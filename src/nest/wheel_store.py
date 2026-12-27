@@ -137,8 +137,8 @@ _RULES = {
     "workdir": "it is, contains or lies inside the work directory, which every function "
     "can change; choose a directory beside it",
     "platform": "`.nest-store` in it names another Platform or deployment, or several; "
-    "every Platform of every deployment needs a store of its own. If two were started on "
-    "this one, make sure which of them uses it, then remove the other name",
+    "every Platform of every deployment needs a store of its own. If there are several, "
+    "make sure which of them uses this one, then remove the other names",
 }
 """What the operator reads in the log about a store that is refused."""
 

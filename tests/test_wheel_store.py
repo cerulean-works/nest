@@ -728,9 +728,11 @@ def test_a_store_belongs_to_one_platform_of_one_deployment(node, caplog):
     assert _marks(node) == [name]
 
 
-def _marks(node: Node) -> list[str]:
-    """The names in the marker. Nothing else of it may be left in the store."""
-    [marker] = node.path.glob(".nest-store*")
+def _marks(node: Node, *, left: int = 0) -> list[str]:
+    """The names in the marker. Of other claims, `left` may be left in the store."""
+    others = list(node.path.glob(".nest-store.*"))
+    assert len(others) == left, others
+    marker = node.path / ".nest-store"
     assert not any(any(path.iterdir()) for path in marker.iterdir() if path.is_dir())
     return sorted(path.name for path in marker.iterdir())
 
@@ -808,73 +810,137 @@ def test_only_prepare_makes_a_marker(node, empty):
     assert _marks(node) == [str(PLATFORM)]
 
 
-def _before_the_name(node: Node, body: str) -> None:
-    """Runs `body` when a `prepare` has seen that no name is there, before it makes its own."""
-    node.tool(
-        "mkdir",
-        f'if [[ "${{!#}}" == {node.path}/.nest-store/* ]]; then\n{body}\nfi\n'
-        f'exec {shutil.which("mkdir", path=SYSTEM)} "$@"',
-    )
+CLAIM = '[[ "$1" == -T && "${!#}" == */.nest-store ]]'
 
 
-def test_two_deployments_that_start_at_once_are_both_refused(node):
-    """Each has seen an empty marker before either makes its name."""
-    their_id = uuid4()
-    theirs = _store(node, their_id)
-    here = node.tools.parent / "here"
+def _claiming(node: Node, body: str) -> None:
+    """Runs `body` instead of the `mv` with which a `prepare` claims the store, after it saw
+    that no name is there. `real` is the login node's own `mv`."""
+    mv = shutil.which("mv", path=SYSTEM)
+    node.tool("mv", f'real() {{ {mv} "$@"; }}\n{CLAIM} || {{ real "$@"; exit; }}\n{body}')
+
+
+def _reason(store: WheelStore) -> str:
+    try:
+        store.prepare([])
+        return "ok"
+    except WheelStoreError as error:
+        return " ".join([error.reason, *error.fields.values()])
+
+
+def _at_once(node: Node, *stores: WheelStore) -> dict[WheelStore, str]:
+    """`prepare` of each, which all have seen an empty store before one of them claims it."""
+    here = node.tools.parent / f"here-{uuid4()}"
     here.mkdir()
-    _before_the_name(
+    _claiming(
         node,
         f"touch {here}/$$\nfor (( i = 0; i < 1000; i++ )); do\n"
-        f"found=({here}/*); (( ${{#found[@]}} < 2 )) || break; sleep 0.02\ndone",
+        f"found=({here}/*); (( ${{#found[@]}} < {len(stores)} )) || break; sleep 0.02\ndone\n"
+        'real "$@"',
     )
     reasons: dict[WheelStore, str] = {}
-
-    def start(store: WheelStore) -> None:
-        try:
-            store.prepare([])
-            reasons[store] = "ok"
-        except WheelStoreError as error:
-            reasons[store] = f"{error.reason} {error.fields.get('rule')}"
-
-    threads = [threading.Thread(target=start, args=(store,)) for store in (node.store, theirs)]
+    threads = [
+        threading.Thread(target=lambda store=store: reasons.update({store: _reason(store)}))
+        for store in stores
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    assert len(list(here.iterdir())) == 2
-    # The one whose name came first may not have seen the other yet. It does in every step.
-    assert sorted(reasons.values()) in (["ok", "unsafe platform"], ["unsafe platform"] * 2)
-    assert len(_marks(node)) == 2
-    (node.tools / "mkdir").unlink()
-    for store in (node.store, theirs):
-        _refused(_steps(store, _wheel()), "platform")
-    # What the docs say.
-    (node.path / ".nest-store" / str(their_id)).rmdir()
-    assert node.store.prepare([]).present == ()
-    _refused(_steps(theirs, _wheel()), "platform")
+    assert len(list(here.iterdir())) == len(stores)
+    (node.tools / "mv").unlink()
+    return reasons
 
 
-def test_a_deployment_that_comes_second_sees_both_names(node):
-    """The other one makes its name between this one's look and its own name, and works."""
-    theirs = uuid4()
-    marker = node.path / ".nest-store"
-    _before_the_name(node, f"/bin/mkdir -m 700 {marker}/{theirs}")
-    with pytest.raises(WheelStoreError) as caught:
+@pytest.mark.parametrize("empty", [True, False])
+def test_of_deployments_that_start_at_once_exactly_one_owns_the_store(node, empty):
+    """Also when a killed step left an empty marker."""
+    if empty:
         node.store.prepare([])
-    assert caught.value.fields == {"rule": "platform", "what": "marker"}
-    assert _marks(node) == sorted([str(theirs), str(PLATFORM)])
+        (node.path / ".nest-store" / str(PLATFORM)).rmdir()
+    ids = [uuid4() for _ in range(3)]
+    stores = [_store(node, id) for id in ids]
+    reasons = _at_once(node, *stores)
+    assert sorted(reasons.values()) == ["ok"] + ["unsafe platform marker"] * 2
+    [owner] = _marks(node)
+    for id, store in zip(ids, stores, strict=True):
+        assert (reasons[store] == "ok") == (str(id) == owner)
+        if str(id) == owner:
+            assert store.prepare([]).present == ()
+        else:
+            _refused(_steps(store, _wheel()), "platform")
+    assert _marks(node) == [owner]
 
 
 def test_two_login_nodes_of_one_platform_can_start_at_once(node):
-    _before_the_name(node, f"/bin/mkdir -m 700 {node.path}/.nest-store/{PLATFORM}")
-    node.store.prepare([])
-    assert _marks(node) == [str(PLATFORM)]
+    reasons = _at_once(node, node.store, _store(node, PLATFORM))
+    assert set(reasons.values()) == {"ok"} and _marks(node) == [str(PLATFORM)]
 
 
-def test_a_kill_between_the_two_directories_is_completed_by_the_next_prepare(node):
+def test_a_store_that_got_a_name_meanwhile_keeps_it(node):
+    """The other deployment makes its marker between this one's look and its claim."""
+    marker = node.path / ".nest-store"
+    theirs = marker / str(uuid4())
+    _claiming(node, f'/bin/mkdir -p -m 700 {marker} {theirs}; real "$@"')
+    assert _reason(node.store) == "unsafe platform marker"
+    assert _marks(node) == [theirs.name]
+
+
+@pytest.mark.parametrize("sees", ["nothing", "an error"])
+def test_a_deployment_that_does_not_see_the_winner_does_not_own_the_store(node, sees):
+    """A network filesystem may show it an old listing."""
+    winner = uuid4()
+    _store(node, winner).prepare([])
+    find = shutil.which("find", path=SYSTEM)
+    node.tool(
+        "find",
+        f'[[ "$1 $2" != "{node.path}/.nest-store -mindepth" ]] || exit {int(sees != "nothing")}\n'
+        f'exec {find} "$@"',
+    )
+    assert _reason(node.store) == ("tool_failed mv" if sees == "nothing" else "tool_failed find")
+    assert _marks(node) == [str(winner)]
+
+
+@pytest.mark.parametrize("what", ["file", "fifo", "link", "dangling"])
+def test_only_a_directory_is_ever_replaced(node, tmp_path, what):
+    """It appears between the look and the claim."""
+    path = node.path / ".nest-store"
+    make = {
+        "file": f"touch {path}",
+        "fifo": f"mkfifo {path}",
+        "link": f"ln -s {tmp_path} {path}",
+        "dangling": f"ln -s {tmp_path}/none {path}",
+    }[what]
+    _claiming(node, f'{make}; real "$@"')
+    before = sorted(tmp_path.iterdir())
+    rule = "symlink" if what in ("link", "dangling") else "type"
+    assert _reason(node.store) == f"unsafe {rule} marker"
+    assert not path.is_dir() or path.is_symlink()
+    assert sorted(tmp_path.iterdir()) == before and list(node.path.glob(".nest-store.*")) == []
+
+
+@pytest.mark.parametrize("theirs", [False, True])
+def test_a_claim_that_was_copied_is_not_trusted(node, theirs):
+    """Where a directory can't be renamed, `mv` makes a new one and copies. Another
+    deployment can do that at the same moment."""
+    marker, other = node.path / ".nest-store", uuid4()
+    come = f"/bin/mkdir -m 700 {marker}/{other}" if theirs else ":"
+    _claiming(node, f'/bin/cp -r "$3" "$4"; {come}; rm -r "$3"')
+    assert _reason(node.store) == "tool_failed mv"
+    (node.tools / "mv").unlink()
+    if theirs:
+        _refused(_steps(node.store, _wheel()), "platform")
+    else:
+        node.store.prepare([])
+        assert _marks(node) == [str(PLATFORM)]
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_kill_at_the_claim_leaves_no_half_made_marker(node, renamed):
+    """Before the rename, and after it."""
     naming, go = node.tools / "naming", node.tools / "go"
-    _before_the_name(node, f"touch {naming}\n{_hold(go)}\nexit 1")
+    first = 'real "$@"; ' if renamed else ""
+    _claiming(node, f"{first}touch {naming}\n{_hold(go)}\nexit 1")
     reasons: list[str] = []
     step = threading.Thread(target=lambda: reasons.append(node.reason(node.store.prepare, [])))
     step.start()
@@ -883,11 +949,26 @@ def test_a_kill_between_the_two_directories_is_completed_by_the_next_prepare(nod
         node.shell.processes[-1].kill()
         node.shell.processes[-1].wait(30)
     finally:
-        # The fake `mkdir` has the step's output open, so the step ends with it.
+        # The fake `mv` has the step's output open, so the step ends with it.
         go.touch()
         step.join()
-    assert reasons == ["no_answer"] and _marks(node) == []
-    (node.tools / "mkdir").unlink()
+    assert reasons == ["no_answer"]
+    (node.tools / "mv").unlink()
+    if renamed:
+        assert _marks(node) == [str(PLATFORM)]
+        node.store.prepare([])
+        assert _marks(node) == [str(PLATFORM)]
+        return
+    assert not (node.path / ".nest-store").exists()
+    [left] = node.path.glob(".nest-store.*")
+    before = _identity(left)
+    # The next one makes its own: the age of this one is not that of the claim.
+    node.store.prepare([])
+    assert _marks(node, left=1) == [str(PLATFORM)] and _identity(left) == before
+
+
+def test_an_answer_that_was_lost_after_the_rename_is_no_failure(node):
+    _claiming(node, 'real "$@"; exit 1')
     node.store.prepare([])
     assert _marks(node) == [str(PLATFORM)]
 
@@ -896,28 +977,25 @@ def test_a_marker_that_could_not_be_read_is_not_taken_for_an_empty_one(node):
     node.store.prepare([])
     marker, theirs = node.path / ".nest-store", uuid4()
     (marker / str(PLATFORM)).rename(marker / str(theirs))
-    find, once = shutil.which("find", path=SYSTEM), node.tools / "once"
-    node.tool(
-        "find",
-        f'if [[ "$1 $2" == "{marker} -mindepth" && ! -e {once} ]]; then touch {once}; exit 1; fi\n'
-        f'exec {find} "$@"',
-    )
-    assert node.reason(node.store.prepare, []) == "tool_failed"
-    assert _marks(node) == [str(theirs)]
-
-
-def test_a_marker_that_cannot_be_made_or_read_is_reported(node):
-    _before_the_name(node, "exit 1")
-    with pytest.raises(WheelStoreError) as caught:
-        node.store.prepare([])
-    assert caught.value.fields == {"tool": "mkdir"}
     find = shutil.which("find", path=SYSTEM)
+    node.tool("find", f'[[ "$1 $2" != "{marker} -mindepth" ]] || exit 1\nexec {find} "$@"')
+    claimed = node.tools / "claimed"
+    node.tool("mv", f"touch {claimed}; exit 1")
+    assert _reason(node.store) == "tool_failed find"
+    assert _marks(node) == [str(theirs)] and not claimed.exists()
+
+
+@pytest.mark.parametrize(("tool", "when"), [("mkdir", 1), ("mkdir", 2), ("mv", 1)])
+def test_a_claim_that_cannot_be_made_is_reported(node, tool, when):
+    node.store.prepare([])
+    (node.path / ".nest-store" / str(PLATFORM)).rmdir()
+    log = node.tools.parent / "log"
     node.tool(
-        "find", f'[[ "$1 $2" != "{node.path}/.nest-store -mindepth" ]] || exit 1\n{find} "$@"'
+        tool,
+        f"echo x >> {log}; (( $(wc -l < {log}) != {when} )) || exit 1\n"
+        f'exec {shutil.which(tool, path=SYSTEM)} "$@"',
     )
-    with pytest.raises(WheelStoreError) as caught:
-        node.store.prepare([])
-    assert caught.value.fields == {"tool": "find"}
+    assert _reason(node.store) == f"tool_failed {tool}"
     assert _marks(node) == []
 
 

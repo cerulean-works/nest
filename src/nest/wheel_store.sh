@@ -95,24 +95,54 @@ check_store() {
 # are in use. `.nest-store` is a directory, and that Platform's ID is the name of the only
 # directory in it. Every step checks that.
 #
-# `mkdir` is atomic on every filesystem, so there is no half-made marker, and no name
-# replaces another. When two deployments start at once, the one whose name comes second
-# sees both, because `prepare` always looks again after it made its own. Then both are
-# refused. No step removes a name: only a person knows which deployment uses the store.
+# No step removes a name: only a person knows which deployment uses the store.
 check_marker() {
-    local marker="$STORE/.nest-store" names
-    check_directory marker "$marker"
-    names=$(marker_names) || result tool_failed tool=find
-    if [[ -z "$names" ]]; then
-        # Also after a `prepare` that was killed between the two directories.
-        [[ "$OP" == prepare ]] || result missing what=marker
-        mkdir -m 700 -- "$marker/$PLATFORM"
+    local marker="$STORE/.nest-store" names=""
+    if describe "$marker"; then
+        require_directory marker
         names=$(marker_names) || result tool_failed tool=find
-        [[ -n "$names" ]] || result tool_failed tool=mkdir
+    fi
+    if [[ -z "$names" ]]; then
+        [[ "$OP" == prepare ]] || result missing what=marker
+        claim_store
+        # Whoever won it: its name decides, as in every step.
+        describe "$marker" || result tool_failed tool=mv
+        require_directory marker
+        names=$(marker_names) || result tool_failed tool=find
+        [[ -n "$names" ]] || result tool_failed tool=mv
     fi
     [[ "$names" == "$PLATFORM/" ]] || result unsafe rule=platform what=marker
     describe "$marker/$PLATFORM" || result missing what=marker
     require_directory marker
+}
+
+# Gives the store this Platform's name, unless it has one. The complete marker is made
+# under a private name and then renamed. A directory can only be renamed to one that is
+# empty or not there, and the filesystem's server decides that, whatever this node's cache
+# shows. So of several deployments that start at once, one wins. When another login node of
+# this Platform wins, that is just as good.
+#
+# A `prepare` that was killed leaves its private directory. It is never used again: its age
+# would not be that of the claim.
+claim_store() {
+    local new="$STORE/.nest-store.$NODE.$$.$RANDOM$RANDOM$RANDOM" file
+    mkdir -m 700 -- "$new" || result tool_failed tool=mkdir
+    if ! mkdir -m 700 -- "$new/$PLATFORM"; then
+        rmdir -- "$new"
+        result tool_failed tool=mkdir
+    fi
+    file=$(inode "$new") || result tool_failed tool=find
+    if mv -T -- "$new" "$STORE/.nest-store"; then
+        # Where a directory can't be renamed, mv makes a new one and copies, which another
+        # deployment could do at the same time.
+        [[ "$(inode "$STORE/.nest-store")" == "$file" ]] || result tool_failed tool=mv
+    else
+        rmdir -- "$new/$PLATFORM" "$new"
+    fi
+}
+
+inode() {
+    find "$1" -maxdepth 0 -printf '%D:%i'
 }
 
 # Every name in the marker, each with a slash behind it, which no name can contain.

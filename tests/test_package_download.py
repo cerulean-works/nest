@@ -539,6 +539,18 @@ def test_what_one_run_fetches_of_a_shared_wheel_counts_once_for_the_other():
     assert _admits(space, "C", 2 * GB, used=None)
 
 
+@pytest.mark.parametrize(("used", "stopped"), [(47 * GB - 10, False), (47 * GB - 9, True)])
+def test_a_shared_wheel_counts_once_when_an_unknown_size_is_stopped(used, stopped):
+    space, unsized = Space(50 * GB), _own("B", None)
+    assert space.admit("A", holds(used=used), [TORCH])
+    assert space.admit("B", holds(0, 0, used=used), [TORCH, unsized])
+    space.holds("B", unsized, 10)
+    assert space.exceeded() == stopped
+    # Nor does it matter who has fetched how much of it.
+    space.holds("A", TORCH, GB)
+    assert space.exceeded() == stopped
+
+
 @pytest.mark.parametrize("left", ["A", "B"])
 def test_a_shared_wheel_stays_reserved_until_the_last_run_ends(left):
     space = Space(50 * GB)
