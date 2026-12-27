@@ -30,6 +30,7 @@ __all__ = [
     "REBUILD_NOTICE_METADATA",
     "active_downloads",
     "download_message",
+    "download_text",
     "notice_text",
     "read_notice",
     "read_rebuild_notice",
@@ -172,6 +173,27 @@ def read_notice(metadata: Iterable[tuple[str, Any]] | None) -> execution_pb2.Reb
             return None
         return notice if notice.packages > 0 else None
     return None
+
+
+def _amount(count: int) -> str:
+    """`312 MB`, `1.2 GB`: decimal units, as package indexes give sizes."""
+    if count < 1_000_000:
+        return f"{count // 1000} kB"
+    if count < 999_500_000:
+        return f"{count / 1e6:.0f} MB"
+    return f"{count / 1e9:.1f} GB"
+
+
+def download_text(download: execution_pb2.PackageDownload) -> str:
+    """A package download as a short phrase, such as `Downloading packages (312 MB of
+    1.2 GB)`, or with the number of files when the total size is unknown."""
+    if download.phase == "waiting" or not download.HasField("files"):
+        return "Waiting to download packages"
+    if download.HasField("bytes"):
+        done = f"{_amount(download.bytes_done)} of {_amount(download.bytes)}"
+    else:
+        done = f"{download.files_done} of {download.files} files"
+    return f"Downloading packages ({done})"
 
 
 def notice_text(

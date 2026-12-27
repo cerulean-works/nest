@@ -10,6 +10,7 @@ from nest.package_status import (
     MAX_SHOWN_NAMES,
     REBUILD_NOTICE_METADATA,
     active_downloads,
+    download_text,
     notice_text,
     read_notice,
     rebuild_notice,
@@ -123,6 +124,31 @@ def test_anything_else_in_metadata_is_no_notice(metadata):
 )
 def test_the_text(message, options, text):
     assert notice_text(message, **options) == START + text
+
+
+@pytest.mark.parametrize(
+    ("fields", "text"),
+    [
+        ({}, "Waiting to download packages"),
+        ({"phase": "waiting", "files": 4, "bytes": 9}, "Waiting to download packages"),
+        ({"phase": "downloading"}, "Waiting to download packages"),
+        (
+            {"files": 4, "bytes": 1_200_000_000, "bytes_done": 312_000_000},
+            "Downloading packages (312 MB of 1.2 GB)",
+        ),
+        ({"files": 4, "bytes": 5_000}, "Downloading packages (0 kB of 5 kB)"),
+        (
+            {"files": 1, "bytes": 1_000_000_000, "bytes_done": 999_499_999},
+            "Downloading packages (999 MB of 1.0 GB)",
+        ),
+        ({"files": 40, "files_done": 12}, "Downloading packages (12 of 40 files)"),
+        ({"phase": "checking", "files": 0}, "Downloading packages (0 of 0 files)"),
+    ],
+)
+def test_the_progress_text(fields, text):
+    values: dict[str, Any] = {"phase": "downloading", **fields}
+    message = execution_pb2.PackageDownload(**values)
+    assert download_text(message) == text
 
 
 def test_without_a_store_or_a_waiting_run_nothing_is_read():
