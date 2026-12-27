@@ -431,8 +431,9 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | Image | The image file the container runtime says it started (`APPTAINER_CONTAINER` or `SINGULARITY_CONTAINER`), hashed with SHA-256 inside the container | The runner's `image.sha256` |
 | Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
 | Interpreter | The real file behind `sys.executable`, hashed inside the container | The runner's `interpreter_sha256`; and the file is not below a directory the job binds from the host |
-| Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library and the environment's site directories; `include-system-site-packages = false` |
+| Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library (`stdlib` and `platstdlib` below its base prefix) and the environment's site directories; `include-system-site-packages = false`; and every entry of a site directory is a file that an installed distribution's `RECORD` lists |
 | Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages the plan names for the job's platform: nothing missing, nothing extra, nothing at another version |
+| Interpreter and machine | `platform.python_version()`, `platform.machine()` and `platform.system()` inside the container | The runner's `target`: its `python` (as many parts as it names) and, when its `platform` names one, its machine and its system |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
 still binds the image file and lock by path and SHA-256, and the approval still
@@ -446,6 +447,17 @@ other versions runs all the same. The proof therefore reads what the
 environment holds, inside the container, and compares it with the packages the
 plan names; a package that is missing, one the plan does not name, or another
 version of one each fails the proof.
+
+**What a site directory may hold.** A list of packages does not say what files
+they left, so each rank walks every site directory of its environment. A file
+passes when it is a row of the `RECORD` of a distribution installed there, a
+directory when a listed file lies below it, and a distribution's own
+`*.dist-info` directory is its own. The byte-code in `__pycache__` passes when
+the source it was made from stands next to it and is listed; a hash-based file
+that Python does not check against its source does not. Anything else fails the
+proof: a loose module, a `sitecustomize.py`, a `.pth` file, or a directory no
+distribution lists a file below, even one nobody imports. uv writes no such
+file when it makes an environment (0.13.0), so there is none to allow.
 
 **What the plan names.** A `uv.lock` holds a package for every platform, Python
 version and extra the project allows; a marker on each dependency says where it
@@ -462,6 +474,11 @@ and writes no plan: a line that is not a pin (`name==version`), a line with a
 marker left, a pin the export does not hold, or a command that fails. The
 default groups are exported and no extra: as `uv sync` installs them.
 
+Planning reads the lock the matrix names and no other: its SHA-256 is compared
+with the matrix's before the first command runs and again after the second, so
+a lock that differs from the matrix's, or one that changes while uv runs, gives
+no plan.
+
 The list is made when the plan is written and bound by the plan's digest; it is
 not made again when the plan is read, so `submit`, `reconcile` and `report` do
 not need uv. The proof record holds the packages the environment holds
@@ -474,22 +491,31 @@ in sync with an empty environment.
 is the version this was checked with). The first step reads the lock alone and
 needs neither the cache nor the network; the second reads each pinned
 package's metadata, so with an empty uv cache it reads the package index. The
-list is what uv says for `target`; an image whose Python has another platform
-or version than `target` names is not told apart by the proof, and shows only
-in the packages its environment holds.
+list is what uv says for `target`. An image whose Python has another version,
+machine or system than `target` names fails the proof, which reads the three
+inside the container.
 
 The interpreter is checked because the environment is the lock's project, but a
 virtual environment's `python` is a link to another interpreter: the image's own,
 or one the operator's environment names. The proof follows the link and hashes
 the file it finds. A process that would import from anywhere else, the plan
 directory or a directory named in `PYTHONPATH` for example, fails the proof as
-well.
+well. Of the interpreter's library only the paths below its own base prefix
+count: a `stdlib` or `platstdlib` that is a site directory or lies below a
+directory the job binds from the host does not.
 
 **The variables a container receives.** Every container of a job starts with
 `--cleanenv`, so nothing of the batch script's environment reaches it except
 what the harness passes itself. The list is fixed; a matrix cannot add to it or
 take from it, as an added variable could change what a process imports or which
-library it loads. A variable that is unset in the job arrives empty.
+library it loads. The job passes no `--env`: a value given that way is read as
+comma-separated pairs, and `NCCL_DEBUG_SUBSYS=INIT,NET` would not arrive whole.
+Each variable of the list that is set in the step's task is exported with the
+prefix the container program reads, `APPTAINERENV_` for `apptainer` and
+`SINGULARITYENV_` for `singularity`, with its value as it is; a variable that is
+not set stays unset in the container. Before that the task's shell unsets every
+variable with either prefix that it finds, so one left in the environment a job
+was submitted from reaches no container.
 
 | Variable | Why it is passed |
 | --- | --- |
@@ -543,7 +569,14 @@ shape before it trusts it: a record whose keys or values have another form, or
 whose `matches` is not what its own values give, is refused by name, for example
 `results/7/proof/rank0.json: not a well-formed proof: its problems is not a list
 of problems`, and a record that names another job than its results directory
-belongs to.
+belongs to. A workload record (`results/<job>/<variant>.<workload>.<round>.rank<N>.json`)
+is read as strictly: every key is required and no other is allowed, the layout
+names a host and its CPUs, and each metric has its name, unit, direction and
+samples. A record of another shape is refused by name and never with a
+traceback, for example `results/7/native.probe.0.rank0.json is not a
+well-formed workload record: its status 'fine' is not one of ('ok', 'failed',
+'unavailable')`. A well-formed record whose `job_index` names no job of the plan
+is a reconciliation problem, which the report lists.
 
 To read the proof in the report:
 
@@ -719,10 +752,10 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
 
    The harness binds each job's own temporary home directory, the plan directory
    and the directories of the image file and the lock into the container, so a
-   process inside can read the files it proves. It passes neither `--cleanenv` nor
-   `--env`: the job's `SLURM_*`, `MASTER_ADDR`, `MASTER_PORT`,
-   `CUDA_VISIBLE_DEVICES` and `NCCL_*` variables must reach the container for the
-   workloads to run.
+   process inside can read the files it proves. It starts each container with
+   `--cleanenv` and no `--env`: the variables a workload needs reach it under
+   the container program's own prefix, as
+   [the variables a container receives](#runtime-proof) says.
    Building the benchmark environment (`uv sync` in `/path/to/bench-env`) is a job
    and counts toward the budget; the benchmark jobs never sync it.
    Size `time` and `rounds` from a dry timing of one step per workload with this
@@ -860,7 +893,10 @@ the command line while the container program starts another image; the image
 file or the lock replaced after the job's own check on the host; and a container
 program that cannot start, so no rank leaves a proof. In each failing case no
 workload step starts, `submit` stops before the next job, and reconciliation and
-the report refuse the run. `tests/test_slurm_profile_bench.py` checks each value
+the report refuse the run. With either container program, each step of a job
+(the proof, a `cpu_bind` variant and `nccl-allreduce` included) starts its
+container with `--cleanenv` and no `--env`. `tests/test_slurm_profile_bench.py`
+checks each value
 of the runner object and the proof of one rank on its own, what planning takes
 from uv's two answers and refuses, and that this repository's own `uv.lock` is
 planned as real uv reads it for a Linux target (skipped where `uv` is not

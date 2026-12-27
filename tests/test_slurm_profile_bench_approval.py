@@ -97,6 +97,8 @@ def install(environment, packages):
         info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
         info.mkdir(parents=True)
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        # As an installer writes it: the distribution's own files, each listed.
+        (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
 
 
 def make_candidate(directory, packages=None, *, installed=None, markers=None):
@@ -1254,6 +1256,93 @@ def test_a_job_started_with_singularity_proves_its_runtime(tmp_path, hpc):
     )
 
 
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+def test_every_step_starts_its_container_with_a_clean_environment(tmp_path, hpc, container):
+    """Each step of a job, the proof of each rank, the `cpu_bind` variants and the
+    `nccl-allreduce` workload included, starts its container with `--cleanenv`
+    and no `--env`: a variable reaches a container only under the prefix its
+    program reads, which the task's shell exports."""
+    candidate, runner, image, _ = runtime_of(tmp_path, container)
+    if container == "singularity":
+        runner["options"] = ["--no-oci"]
+    # A `cpu_bind` variant and the `nccl-allreduce` workload, beside the baseline.
+    value = matrix(
+        candidate=candidate,
+        runner=runner,
+        variants=[{"name": "native", "srun": {}}, {"name": "cores", "srun": {"cpu_bind": "cores"}}],
+        workloads=[{"name": "probe"}, {"name": "nccl-allreduce"}],
+    )
+    plan_dir, plan = planned(tmp_path, value)
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    steps = [(v["name"], w["name"]) for v in value["variants"] for w in value["workloads"]]
+    assert ("cores", "nccl-allreduce") in steps  # a `cpu_bind` step
+    ranks = plan["allocation"]["world_size"]
+    # One container per rank and step of the job: the proof, then each workload.
+    per_rank = 1 + plan["rounds"] * len(steps)
+    started = [c for c in hpc.calls(container) if "image" in c]
+    # The fake node has no GPU, so `nccl-allreduce` ends as `unavailable` in each
+    # rank's container, which fails the job; the run stops there: the second job
+    # is not submitted. Every step of the first started, its containers included.
+    assert len(started) == 1 * ranks * per_rank, len(started)
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert [e["state"] for e in ledger["entries"]] == ["FAILED"]
+    assert done.returncode == 1 and "is not available" in ledger["stopped"], done.stderr
+    for variant in ("native", "cores"):
+        # The first rank to fail ends the step, so not every rank leaves a record.
+        left = list((plan_dir / "results" / "1000").glob(f"{variant}.nccl-allreduce.0.rank*.json"))
+        assert left and all(json.loads(p.read_text())["status"] == "unavailable" for p in left)
+    assert all(c["image"] == str(image) for c in started)
+    for call in hpc.calls(container):
+        assert "--env" not in call["argv"], call["argv"]
+        if "image" in call:
+            assert call["clean"] is True and call["env"] == {}, call
+    flags = [flag for call in hpc.calls("srun") for flag in call["flags"]]
+    assert "--cpu-bind=cores" in flags, flags
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    # The ledger names the step that found no GPU; the second job was never submitted.
+    assert "job 0 results: native.nccl-allreduce" in ledger["stopped"]
+    assert len(hpc.calls("sbatch")) == 1
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda record: {**record, "extra": 1},
+        lambda record: {k: v for k, v in record.items() if k != "metrics"},
+        lambda record: {**record, "status": "fine"},
+        lambda record: {**record, "versions": ["torch 2.9"]},
+        lambda record: {**record, "layout": {"rank": "0"}},
+    ],
+)
+def test_a_workload_record_of_the_wrong_shape_is_a_named_problem_of_the_job(
+    tmp_path, hpc, container, change
+):
+    """With either container program, a workload record that is not well formed
+    stops the report with its path and the problem named, never a traceback; the
+    proofs and the accounting, which read no workload record, still hold."""
+    candidate, runner, _, _ = runtime_of(tmp_path, container)
+    if container == "singularity":
+        runner["options"] = ["--no-oci"]
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    assert submit(hpc, plan_dir, approval_path, approval["digest"]).returncode == 0
+    job = json.loads((plan_dir / "submissions.json").read_text())["entries"][0]["job_id"]
+    record_path = plan_dir / "results" / str(job) / "native.probe.0.rank0.json"
+    record = json.loads(record_path.read_text())
+    assert bench.record_problems(record) == []
+    record_path.write_text(json.dumps(change(record)))
+    problem = bench.record_problems(json.loads(record_path.read_text()))
+    assert problem and "Traceback" not in " ".join(problem)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    done = report_of(plan_dir)
+    assert done.returncode == 2 and "Traceback" not in done.stderr, done.stderr
+    assert done.stderr.startswith("nest_bench: "), done.stderr
+    assert f"{record_path} is not a well-formed workload record: " in done.stderr, done.stderr
+    assert problem[0] in done.stderr
+
+
 # ---------------------------------------------------------------- budget rules
 
 
@@ -1644,9 +1733,9 @@ def test_the_operator_s_python_path_and_the_plan_directory_never_reach_a_job(tmp
     assert [e["state"] for e in ledger["entries"]] == ["COMPLETED", "COMPLETED"]
     starts = [c for c in hpc.calls("apptainer") if c["argv"][:1] == ["exec"]]
     assert starts and all(c["clean"] for c in starts)
-    # Only the fixed list is passed, from what the task's shell holds.
-    assert all(set(c["env"]) == set(bench.CONTAINER_PASSTHROUGH) for c in starts)
-    assert "PYTHONPATH" not in {k for c in starts for k in c["env"]}
+    # Nothing is passed with `--env`: the fixed list reaches the container under
+    # the program's own prefix, from what the task's shell holds (not logged here).
+    assert all(c["env"] == {} for c in starts)
     allowed = {str(plan_dir), str(operator)}
     for entry in ledger["entries"]:
         results = plan_dir / "results" / str(entry["job_id"])

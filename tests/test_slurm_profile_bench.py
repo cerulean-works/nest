@@ -6,6 +6,7 @@ import importlib.util
 import itertools
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -120,16 +121,23 @@ PROVED_IMPORTS = {
     "executable": "/usr/bin/python3",
     "base_prefix": "/usr",
     "sha256": RUNNER["interpreter_sha256"],
+    "library": ["/usr/lib/python3", "/usr/lib/python3/lib-dynload"],
     "site_directories": ["/placeholder/environment/.venv/lib/python3/site-packages"],
+    "unowned": [],
     "sys_path": [
         "/usr/lib/python3",
         "/usr/lib/python3/lib-dynload",
         "/placeholder/environment/.venv/lib/python3/site-packages",
     ],
     "system_site_packages": False,
+    "python_version": "3.14.0",
+    "machine": "x86_64",
+    "system": "Linux",
 }
 """What a proof records of what its process could import: the interpreter's own
-library and the environment's site directory only."""
+library and the environment's site directory only, holding no file that no
+package lists; and of the interpreter: Python 3.14 on x86-64 Linux, as the
+runner's target names."""
 
 
 def write_proofs(plan, results, job=7, ranks=2, index=0, marked=True):
@@ -548,8 +556,9 @@ def test_the_harness_renders_the_container_command(tmp_path):
     assert "if ! srun --kill-on-bad-exit=1 " in script  # one srun task per rank proves
     # Only the variables of the fixed list go back into the clean environment, each
     # taken from what the task's own shell holds when it starts the container.
-    assert script.count(bench._PASS_THROUGH) == 1 + len(plan["jobs"][0])
-    named = re.search(r"for name in (.*?); do set", bench._PASS_THROUGH)
+    passthrough = bench._pass_through(plan)
+    assert script.count(passthrough) == 1 + len(plan["jobs"][0])
+    named = re.search(r"for name in (TMPDIR .*?); do if", passthrough)
     assert named is not None
     passed = named.group(1).split()
     assert passed == list(bench.CONTAINER_PASSTHROUGH)
@@ -572,6 +581,7 @@ def test_a_plan_directory_a_container_would_bind_partly_is_refused(tmp_path, mon
     value = matrix()
     value["profile"] = str(BENCH / "profiles" / "nano4-h200.json")
     (tmp_path / "matrix.json").write_text(json.dumps(value))
+    monkeypatch.setattr(bench, "_approved_lock", lambda lock, approved: None)
     uv_answers(monkeypatch, ["demo-math==1.2.3\n", "demo-math==1.2.3\n"])
     for name in ("plan:one", "plan,two"):
         with pytest.raises(bench.BenchError, match="the plan directory .* must not contain"):
@@ -594,6 +604,7 @@ def test_synthetic_plan_scripts_refuse_to_run():
 
 def test_write_plan_and_tamper_detection(tmp_path, monkeypatch):
     calls = []
+    monkeypatch.setattr(bench, "_approved_lock", lambda lock, approved: None)
     uv_answers(monkeypatch, ["demo-math==1.2.3\n", "demo-math==1.2.3\n"], calls)
     source = tmp_path / "matrix.json"
     (tmp_path / "profiles").mkdir()
@@ -807,8 +818,9 @@ def test_a_rank_proves_the_image_and_lock_it_runs(tmp_path, monkeypatch):
         "matches": True,
         "problems": [],
     }
+    env = proving_env(plan)
     _, status = bench.run_step(
-        plan, results, "native", "probe", 0, env=proving_env(plan), layout={"rank": 0}
+        plan, results, "native", "probe", 0, env=env, layout=bench.probe_layout(env)
     )
     assert status == 0
     record = json.loads((results / "native.probe.0.rank0.json").read_text())
@@ -1169,6 +1181,431 @@ def test_a_step_whose_environment_changed_after_its_proof_does_not_run(tmp_path,
     assert status == 0 and record["status"] == "ok", record
 
 
+def site_dir(environment):
+    """The first site directory the interpreter names for the environment."""
+    import site
+
+    return Path(site.getsitepackages(prefixes=[str(environment)])[0])
+
+
+def other_than(value, choices):
+    """The first of `choices` that is not `value`."""
+    return next(choice for choice in choices if choice != value)
+
+
+@pytest.mark.parametrize("what", ["module", "sitecustomize", "pth-import", "pth-directory"])
+def test_a_file_in_the_site_directory_that_no_package_owns_fails_the_proof(
+    tmp_path, monkeypatch, what
+):
+    """Four things that run under `-I` while nothing checks them: a loose module,
+    `sitecustomize.py`, a `.pth` file with an `import` line, and a `.pth` file
+    naming a directory below the base prefix. Each fails the proof by name, and
+    the checker that reads the record again refuses it."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    # Below the base prefix, as the interpreter sees it; nothing is written under
+    # the interpreter's own installation.
+    below_base = tmp_path / "base" / "share" / "x"
+    below_base.mkdir(parents=True)
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "base"))
+    monkeypatch.setattr(sys, "path", [*sys.path, str(below_base)])  # what the line adds
+    stray = {
+        "module": ("numpy.py", "VALUE = 1\n"),
+        "sitecustomize": ("sitecustomize.py", "import os\n"),
+        "pth-import": ("zz.pth", 'import sys; sys.modules["numpy"] = "injected-by-pth"\n'),
+        "pth-directory": ("zz.pth", f"{below_base}\n"),
+    }[what]
+    (site_dir(environment) / stray[0]).write_text(stray[1])
+    results = tmp_path / "results" / "7"
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 1 and record["matches"] is False, record["problems"]
+    assert (
+        f"the environment's site directory holds {site_dir(environment) / stray[0]}, "
+        "which no installed distribution's RECORD lists" in record["problems"]
+    )
+    if what == "pth-directory":
+        # Nothing below the base prefix counts as the interpreter's library.
+        assert (
+            f"the process would import from {below_base}, which is neither the interpreter's "
+            "library nor the environment's own site directories" in record["problems"]
+        )
+    proofs, problems = bench.job_proofs(plan, results)
+    assert proofs == [] and any("site directory holds" in p for p in problems), problems
+
+
+def test_what_an_installed_package_lists_passes_and_what_it_does_not_fails(tmp_path, monkeypatch):
+    """A package's files, the directory they are in, its `dist-info` and the
+    byte-code Python compares with a listed source pass. A file or an empty
+    directory no `RECORD` lists, a `dist-info` without one, and byte-code
+    without a listed source or of a kind Python does not check each fail."""
+    import py_compile
+
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    folder = site_dir(environment)
+    package = folder / "demo_math"
+    package.mkdir()
+    source = package / "__init__.py"
+    source.write_text("VALUE = 1\n")
+    dist = folder / "demo_math-1.2.3.dist-info"
+    record_file = dist / "RECORD"
+    # As an installer lists an installed file, with its hash: a row without a
+    # hash and a size names a file that was not installed.
+    digest_ = "sha256=" + hashlib.sha256(source.read_bytes()).hexdigest() + ","
+    listed = record_file.read_text() + f"demo_math/__init__.py,{digest_}{source.stat().st_size}\n"
+    record_file.write_text(listed)
+    py_compile.compile(str(source), doraise=True)
+    code = package / "__pycache__" / "__init__.cpython-314.pyc"
+    assert code.is_file()
+    results = tmp_path / "results" / "7"
+
+    def proves(expected):
+        record, status = prove(plan, results, env=proving_env(plan))
+        found = [p for p in record["problems"] if "site directory holds" in p]
+        assert found == expected, record["problems"]
+        assert (status == 0) is (not record["problems"])
+        proofs, _ = bench.job_proofs(plan, results)
+        assert bool(proofs) is (not record["problems"])
+
+    holds = "the environment's site directory holds "
+    proves([])
+    record_file.write_text(listed.replace(f"demo_math/__init__.py,{digest_}", ""))
+    # Its directory then holds a file nobody lists.
+    proves([f"{holds}{package}, under which no installed distribution's RECORD lists a file"])
+    record_file.write_text(listed)
+    code.write_bytes(code.read_bytes()[:4] + (0b11).to_bytes(4, "little") + code.read_bytes()[8:])
+    proves([f"{holds}{code}, which is a hash-based byte-code file that Python does not check"])
+    py_compile.compile(str(source), doraise=True)
+    kept = code.read_bytes()
+    shutil.copy2(source, tmp_path / "kept")
+    source.unlink()
+    proves([f"{holds}{code}, whose byte code is kept although its source __init__.py is missing"])
+    record_file.write_text(listed.replace(f"demo_math/__init__.py,{digest_}", ""))
+    proves([f"{holds}{package}, under which no installed distribution's RECORD lists a file"])
+    record_file.write_text(listed)
+    shutil.copy2(tmp_path / "kept", source)
+    code.write_bytes(kept)
+    (folder / "left_behind").mkdir()
+    proves(
+        [
+            f"{holds}{folder / 'left_behind'}, under which no installed distribution's RECORD lists a file"
+        ]
+    )
+    shutil.rmtree(folder / "left_behind")
+    # A directory named like a `dist-info` that is no distribution's (no
+    # `METADATA`) is a directory no `RECORD` lists a file below.
+    (folder / "broken-0.dist-info").mkdir()
+    proves(
+        [
+            (
+                f"{holds}{folder / 'broken-0.dist-info'}, under which no installed "
+                "distribution's RECORD lists a file"
+            ),
+        ]
+    )
+    shutil.rmtree(folder / "broken-0.dist-info")
+    proves([])
+
+
+def test_only_the_interpreter_s_own_library_is_the_library(tmp_path, monkeypatch):
+    """A directory below the base prefix that is not the interpreter's `stdlib`
+    or `platstdlib` is not the interpreter's; and the checker that reads a
+    record again refuses a library path below a directory the job binds."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    base = Path(sys.base_prefix).resolve()
+    library = [Path(path) for path in bench.library_directories()]
+    assert library and all(bench._within(path, base) for path in library)
+    assert not any("site-packages" in str(path) for path in library)
+    assert str(Path(environment).resolve()) not in {str(path) for path in library}
+    # Below the base prefix, as the interpreter sees it; nothing is written under
+    # the interpreter's own installation.
+    elsewhere = tmp_path / "base" / "share" / "python"
+    elsewhere.mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as standing:
+        standing.setattr(sys, "base_prefix", str(tmp_path / "base"))
+        standing.setattr(sys, "path", [*sys.path, str(elsewhere)])
+        _, problems = bench.import_account(environment, [])
+    assert (
+        f"the process would import from {elsewhere}, which is neither the interpreter's "
+        "library nor the environment's own site directories" in problems
+    )
+    shutil.rmtree(tmp_path / "base")
+    results = tmp_path / "results" / "7"
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 0, record["problems"]
+    path = results / "proof" / "rank0.json"
+    edited = json.loads(path.read_text())
+    edited["environment"]["library"].append(
+        plan["runner"]["environment_lock"]["path"][: -len("/uv.lock")]
+    )
+    edited["digest"] = bench.digest({k: v for k, v in edited.items() if k != "digest"})
+    path.write_text(json.dumps(edited))
+    proofs, problems = bench.job_proofs(plan, results)
+    assert proofs == [] and any("is a site directory or below" in p for p in problems), problems
+
+
+def target_of(**changes):
+    """A target as the tests' runner names it, with `changes` in it."""
+    return {**TARGET, **changes}
+
+
+def test_the_proof_records_the_interpreter_and_holds_it_to_the_target(tmp_path, monkeypatch):
+    """The record names the Python version, the machine and the system of the
+    interpreter; one that is not what the plan's target names fails the proof,
+    inside the job and again when the record is read."""
+    other_version = f"{sys.version_info[0]}.{sys.version_info[1] + 1}"
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    results = tmp_path / "results" / "7"
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 0, record["problems"]
+    found = record["environment"]
+    assert (found["python_version"], found["machine"], found["system"]) == (
+        platform.python_version(),
+        platform.machine().lower(),
+        platform.system(),
+    )
+    other_machine = "aarch64" if platform.machine().lower() == "x86_64" else "x86_64"
+    for change in (
+        {"python": other_version},
+        {"platform": f"{other_machine}-manylinux_2_39"},
+        {"platform": f"{platform.machine().lower()}-pc-windows-msvc"},
+        {"platform": f"{platform.machine().lower()}-apple-darwin"},
+        {"python": f"{sys.version_info.major}.{sys.version_info.minor}.0"},
+    ):
+        plan = plan_for(
+            matrix(runner=runner_on(tmp_path / "other", target=target_of(**change))),
+            packages={"demo-math": "1.2.3"},
+        )
+        record, status = prove(plan, results, env=proving_env(plan))
+        assert status == 1 and record["matches"] is False, change
+        expected = (
+            f"the interpreter is Python {platform.python_version()} on "
+            f"{platform.machine().lower()} ({platform.system()}), but the plan's target is "
+        )
+        assert [p for p in record["problems"] if p.startswith(expected)] == [
+            expected + f"{change.get('platform', TARGET['platform'])} with Python "
+            f"{change.get('python', TARGET['python'])}"
+        ], record["problems"]
+        proofs, problems = bench.job_proofs(plan, results)
+        assert proofs == [] and any(p.startswith("rank 0: " + expected) for p in problems)
+    # A target that names neither a machine nor a system leaves both unchecked.
+    loose = tmp_path / "loose"
+    runner = runner_on(loose, target=target_of(platform="linux"))
+    lock = Path(runner["environment_lock"]["path"])
+    lock.write_text(lock_text(*[("demo-math", "1.2.3", REGISTRY)]))
+    runner["environment_lock"]["sha256"] = sha256_of(lock)
+    environment = loose / ".venv"
+    environment.mkdir()
+    install(environment, {"demo-math": "1.2.3"})
+    plan = plan_for(matrix(runner=runner), packages={"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    record, status = prove(plan, results, env=proving_env(plan))
+    assert status == 0, record["problems"]
+    # The record's shape is exact: each of the three is a text.
+    plan, _, _ = environment_of(tmp_path / "shape", {"demo-math": "1.2.3"})
+    record = proof_of(plan)
+    for key in ("python_version", "machine", "system"):
+        edited = json.loads(json.dumps(record))
+        edited["environment"][key] = 3
+        edited["digest"] = bench.digest({k: v for k, v in edited.items() if k != "digest"})
+        problems = bench._shape_problems(edited, plan, 0)
+        assert problems == [f"its environment.{key} is not a text"], problems
+
+
+def test_planning_refuses_a_lock_that_is_not_the_matrix_s(tmp_path, monkeypatch):
+    """The packages are read from the lock the matrix names: one whose SHA-256
+    is not the matrix's is refused before uv runs, and one that changes while
+    uv runs is refused after, with no plan written."""
+    (tmp_path / "profiles").mkdir()
+    (tmp_path / "profiles" / "nano4-h200.json").write_text(json.dumps(NANO4))
+    runner = runner_on(tmp_path / "runtime")
+    out = tmp_path / "plan"
+
+    def write(**changes):
+        value = matrix(runner={**runner, **changes})
+        (tmp_path / "matrix.json").write_text(json.dumps(value))
+        return bench.write_plan(tmp_path / "matrix.json", out)
+
+    lock = Path(runner["environment_lock"]["path"])
+    uv_answers(monkeypatch, ["demo-math==1.2.3\n", "demo-math==1.2.3\n"])
+    write()
+    assert (out / "plan.json").is_file()
+    shutil.rmtree(out)
+    with pytest.raises(bench.BenchError) as refused:
+        write(environment_lock={**runner["environment_lock"], "sha256": "a" * 64})
+    assert re.fullmatch(
+        f"cannot plan the packages: the environment lock {re.escape(str(lock))} has SHA-256 "
+        f"{runner['environment_lock']['sha256']}, not the matrix's {'a' * 64}",
+        str(refused.value),
+    ), refused.value
+    assert not out.exists()
+
+    def uv_that_rewrites(argv, directory, stdin=None):
+        if argv[0] == "pip":
+            lock.write_text("changed while planning\n")
+        return "demo-math==1.2.3\n"
+
+    monkeypatch.setattr(bench, "_uv", uv_that_rewrites)
+    with pytest.raises(
+        bench.BenchError,
+        match=re.escape(f"the environment lock {lock} has SHA-256 ")
+        + "[0-9a-f]{64}, not the matrix's "
+        + runner["environment_lock"]["sha256"],
+    ):
+        write()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: None,
+        lambda r: ["not", "an", "object"],
+        lambda r: "a text",
+        lambda r: {**r, "extra": 1},
+        lambda r: {k: v for k, v in r.items() if k != "versions"},
+        lambda r: {**r, "layout": []},
+        lambda r: {**r, "layout": "rank 0"},
+        lambda r: {**r, "runtime": None},
+        lambda r: {**r, "runtime": []},
+        lambda r: {**r, "status": "fine"},
+        lambda r: {**r, "round": "0"},
+        lambda r: {**r, "metrics": {}},
+        lambda r: {**r, "metrics": [{"name": "matmul"}]},
+        lambda r: {**r, "metrics": [{**r["metrics"][0], "samples": ["1"]}]},
+        lambda r: {**r, "layout": {k: v for k, v in r["layout"].items() if k != "hostname"}},
+        lambda r: {**r, "layout": {**r["layout"], "cpus": "0-1"}},
+        lambda r: {**r, "layout": {**r["layout"], "local_rank": "0"}},
+        lambda r: {**r, "layout": {**r["layout"], "visible_gpus": "0,1"}},
+        lambda r: {**r, "error": 3},
+        lambda r: {**r, "runtime": {**r["runtime"], "image": {"inode": 1}}},
+    ],
+)
+def test_a_workload_record_of_the_wrong_shape_is_a_named_problem(tmp_path, change):
+    """A workload record has exact keys and types, as a proof record has. A
+    record of another shape is a named problem of the job's results and of the
+    report, never a traceback."""
+    plan = two_job_plan()
+    results = tmp_path / "results"
+    write_records(plan, results, "native", 100.0)
+    path = results / "7.native.gpu-matmul.0.rank0.json"
+    original = json.loads(path.read_text())
+    edited = copy.deepcopy(original)
+    change(edited)
+    path.write_text(json.dumps(edited))
+    if edited == original:
+        assert bench.record_problems(edited) == []
+        assert "is not a well-formed record" not in " ".join(
+            bench.check_job_results(plan, results, 0)
+        )
+        return
+    assert bench.record_problems(edited), edited
+    assert any(
+        f"{path.name} is not a well-formed record: " in p
+        for p in bench.check_job_results(plan, results, 0)
+    ), bench.check_job_results(plan, results, 0)
+    with pytest.raises(bench.BenchError) as refused:
+        bench.build_report(plan, results)
+    assert re.fullmatch(
+        re.escape(f"{path} is not a well-formed workload record: .+"), str(refused.value)
+    ), refused.value
+    # A file that holds no object at all is named the same way.
+    path.write_text("[1, 2]")
+    assert any(
+        "is not a well-formed record" in p for p in bench.check_job_results(plan, results, 0)
+    )
+    with pytest.raises(
+        bench.BenchError, match=re.escape(f"{path} is not a well-formed workload record")
+    ):
+        bench.build_report(plan, results)
+    # A record that names no planned job index is well formed: the report
+    # names it as a reconciliation problem, in a record of this shape.
+    kept = path.read_text()
+    edited = json.loads(kept)
+    for index in (None, "0", 5):
+        edited["job_index"] = index
+        path.write_text(json.dumps(edited))
+        assert bench.record_problems(edited) == []
+        problem = next(p for p in bench.check_job_results(plan, results, 0) if path.name in p)
+        assert problem.endswith("is not this plan's job 0"), problem
+    path.write_text(kept)
+    # A file of another schema is not a workload record: the report leaves it out.
+    path.write_text(json.dumps({"schema": "other", "rank": 1}))
+    assert bench.record_problems(json.loads(path.read_text()))
+
+
+def test_the_task_shell_passes_only_the_fixed_variables_unchanged(tmp_path):
+    """Run by bash with the fake runtime, as a job's task runs it: each variable
+    of the fixed list that is set reaches the container with its value
+    unchanged, commas included; one that is not set does not; and no
+    `APPTAINERENV_*` or `SINGULARITYENV_*` variable left in the environment
+    reaches it. The program decides the prefix, as each program reads its own."""
+    from fake_hpc import FakeHpc
+
+    tools = FakeHpc(tmp_path / "hpc", nvidia_driver=False, project_checkout=False)
+    image, lock = tmp_path / "runtime.sif", tmp_path / "lock" / "uv.lock"
+    image.write_bytes(b"fake image\n")
+    lock.parent.mkdir()
+    lock.write_text(MINIMAL_LOCK)
+    home = tmp_path / "home"
+    home.mkdir()
+    code = "import json, os, sys; print(json.dumps([dict(os.environ), sys.prefix]))"
+    for container, prefix in bench.ENVIRONMENT_PREFIXES.items():
+        runner = {
+            **json.loads(json.dumps(RUNNER)),
+            "container": container,
+            "image": {"path": str(image), "sha256": sha256_of(image)},
+            "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+        }
+        runner["target"] = dict(TARGET)
+        plan = plan_for(matrix(runner=runner))
+        argv = bench.container_argv(
+            plan, home=str(home), home_directory=str(home), directory=str(tmp_path)
+        )
+        assert "--env" not in argv
+        places = bench._pass_through(plan)
+        # Both prefixes are removed first; one is used for the variables.
+        assert "APPTAINERENV_*|SINGULARITYENV_*) unset" in places
+        assert f'export "{prefix}$name=' in places
+        other = [p for p in bench.ENVIRONMENT_PREFIXES.values() if p != prefix]
+        assert f'export "{other[0]}$name=' not in places
+        env = {
+            **os.environ,
+            **tools.controller_settings(),
+            "NCCL_DEBUG_SUBSYS": "INIT,NET",
+            "SLURM_CPU_BIND": "quiet,mask_cpu:0x3",
+            "SLURM_JOB_NODELIST": "gpu[01,03]",
+            "SLURM_PROCID": "3",
+            "APPTAINERENV_PYTHONPATH": "/left-over",
+            "SINGULARITYENV_CUDA_VISIBLE_DEVICES": "9",
+            "APPTAINERENV_SLURM_PROCID": "7",
+        }
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        done = subprocess.run(
+            ["bash", "-c", places, "nest-bench", *argv, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        inside, prefix_ = json.loads(done.stdout)
+        assert prefix_ == str(lock.parent / ".venv")
+        assert inside["NCCL_DEBUG_SUBSYS"] == "INIT,NET"
+        assert inside["SLURM_CPU_BIND"] == "quiet,mask_cpu:0x3"
+        assert inside["SLURM_JOB_NODELIST"] == "gpu[01,03]"
+        assert inside["SLURM_PROCID"] == "3"
+        assert "CUDA_VISIBLE_DEVICES" not in inside
+        assert "PYTHONPATH" not in inside
+        leftovers = [
+            name for name in inside if name.startswith(("APPTAINERENV_", "SINGULARITYENV_"))
+        ]
+        assert leftovers == [], leftovers
+        assert inside[container.upper() + "_CONTAINER"] == str(image.resolve())
+
+
 LOCK_HEAD = (
     'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
     'source = { virtual = "." }\n'
@@ -1205,6 +1642,8 @@ def install(environment: Path, packages: dict) -> None:
         info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
         info.mkdir(parents=True)
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+        # As an installer writes it: the distribution's own files, each listed.
+        (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
 
 
 def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
@@ -1756,6 +2195,32 @@ def test_job_proofs_refuse_edited_foreign_and_missing_proofs(tmp_path, monkeypat
     assert any("rank 5" in p for p in bench.job_proofs(plan, results)[1])
 
 
+def attested_record(rank, runtime):
+    """A well-formed workload record of rank `rank` with the attestation `runtime`."""
+    return {
+        "schema": bench.RECORD_SCHEMA,
+        "plan": "sha256:" + "0" * 64,
+        "variant": "native",
+        "workload": "probe",
+        "round": 0,
+        "job_index": 0,
+        "layout": {
+            "hostname": "hgpn01",
+            "rank": rank,
+            "local_rank": rank,
+            "node_rank": 0,
+            "job_id": 7,
+            "cpus": [rank * 2, rank * 2 + 1],
+            "visible_gpus": ["0", "1"],
+        },
+        "runtime": runtime,
+        "versions": {},
+        "status": "ok",
+        "metrics": [],
+        "error": None,
+    }
+
+
 def test_attestations_name_the_proved_image_lock_and_environment(tmp_path, monkeypatch):
     plan, environment = proving_plan(tmp_path)
     proofs = [proof_of(plan), proof_of(plan, 1)]
@@ -1765,11 +2230,11 @@ def test_attestations_name_the_proved_image_lock_and_environment(tmp_path, monke
         "environment_lock_sha256": plan["runner"]["environment_lock"]["sha256"],
         "environment": str(environment.resolve()),
     }
-    assert bench.check_attestations(proofs, [{"layout": {"rank": 0}, "runtime": attested}]) == []
+    assert bench.check_attestations(proofs, [attested_record(0, attested)]) == []
     for change in ("image", "lock", "environment", "none"):
         found = dict(attested)
         rank = {"image": 0, "lock": 1, "environment": 0, "none": 1}[change]
-        record = {"layout": {"rank": rank}, "runtime": found}
+        record = attested_record(rank, found)
         if change == "image":
             found["image"] = {**IDENTITY, "inode": IDENTITY["inode"] + 1}
         elif change == "lock":

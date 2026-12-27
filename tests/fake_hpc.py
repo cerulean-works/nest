@@ -764,8 +764,13 @@ while args[0].startswith("--"):
     elif flag == "--pwd":
         pwd = args.pop(0)
     elif flag == "--env":
-        key, value = args.pop(0).split("=", 1)
-        extra_env[key] = value
+        # As the real `--env` (a comma-separated list of NAME=VALUE pairs): a pair
+        # without `=` is refused, so a value that holds a comma does not arrive whole.
+        for pair in args.pop(0).split(","):
+            key, found, value = pair.partition("=")
+            if not key or not found:
+                sys.exit(f'invalid argument "{pair}" for "--env" flag: must be in KEY=VALUE form')
+            extra_env[key] = value
     elif flag == "--bind":
         # `--bind <path>` mounts a path at the same path; `<path>:<target>` elsewhere.
         source, _, target = args.pop(0).partition(":")
