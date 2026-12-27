@@ -1093,7 +1093,8 @@ exit 99
             with open(os.path.join(directory, made), "wb") as f:
                 f.write(b"not ours")
         self.assertEqual(self.delete(), "missing")
-        self.assertEqual(os.listdir(directory), ["keep", "t"])
+        # A directory's listing has no order that holds on every file system.
+        self.assertCountEqual(os.listdir(directory), ["keep", "t"])
         for made in ("t", "keep"):
             with open(os.path.join(directory, made), "rb") as f:
                 self.assertEqual(f.read(), b"not ours")
