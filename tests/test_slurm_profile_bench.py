@@ -1327,9 +1327,11 @@ def test_a_file_in_the_site_directory_that_no_package_owns_fails_the_proof(
 
 def test_what_an_installed_package_lists_passes_and_what_it_does_not_fails(tmp_path, monkeypatch):
     """A package's files, the directory they are in, its `dist-info` and the
-    byte-code Python compares with a listed source pass. A file or an empty
-    directory no `RECORD` lists, a `dist-info` without one, and byte-code
-    without a listed source or of a kind Python does not check each fail."""
+    byte-code Python compares with a listed source pass, as does a hash-based
+    file of the checked kind and a file named for another interpreter or a tool.
+    A file or an empty directory no `RECORD` lists, a `dist-info` without one,
+    and byte-code without a listed source or of the unchecked hash kind each
+    fail."""
     import py_compile
 
     plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
@@ -1365,10 +1367,27 @@ def test_what_an_installed_package_lists_passes_and_what_it_does_not_fails(tmp_p
     # Its directory then holds a file nobody lists.
     proves([f"{holds}{package}, under which no installed distribution's RECORD lists a file"])
     record_file.write_text(listed)
-    code.write_bytes(code.read_bytes()[:4] + (0b11).to_bytes(4, "little") + code.read_bytes()[8:])
+    whole = code.read_bytes()
+
+    def with_hash_flags(flags):
+        # The file's header with other flags: four magic bytes, then the flags.
+        return whole[:4] + flags.to_bytes(4, "little") + whole[8:]
+
+    # A hash-based file of the checked kind passes; one Python does not check fails.
+    code.write_bytes(with_hash_flags(0b11))
+    proves([])
+    code.write_bytes(with_hash_flags(0b01))
     proves([f"{holds}{code}, which is a hash-based byte-code file that Python does not check"])
-    py_compile.compile(str(source), doraise=True)
-    kept = code.read_bytes()
+    code.write_bytes(whole)
+    # A file named for another interpreter or for a tool is never loaded by an
+    # import: its content is not read.
+    tag = sys.implementation.cache_tag
+    for name in (f"__init__.{tag}-pytest-9.2.0.pyc", f"__init__.{tag[:-1]}{int(tag[-1]) + 1}.pyc"):
+        other = code.with_name(name)
+        other.write_bytes(b"not byte code")
+        proves([])
+        other.unlink()
+    kept = whole
     shutil.copy2(source, tmp_path / "kept")
     source.unlink()
     proves([f"{holds}{code}, whose byte code is kept although its source __init__.py is missing"])

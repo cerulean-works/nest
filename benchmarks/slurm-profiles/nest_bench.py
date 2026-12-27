@@ -2176,6 +2176,10 @@ def _listed(dist: importlib.metadata.Distribution) -> set[str]:
     return {row[0] for row in csv.reader(text.splitlines()) if len(row) == 3 and (row[1] or row[2])}
 
 
+_OWN_BYTE_CODE = re.compile(rf"\.{re.escape(sys.implementation.cache_tag)}(?:\.opt-[1-3])?\.pyc$")
+"""A `__pycache__` file this interpreter would load: named for its cache tag."""
+
+
 def unowned_entries(sites: list[Path]) -> list[str]:
     """
     Every entry of the environment's site directories that the `RECORD` of no
@@ -2183,8 +2187,10 @@ def unowned_entries(sites: list[Path]) -> list[str]:
     without its `dist-info`, a `.pth` or `sitecustomize.py` of nobody's. A
     directory is kept when a listed file lies below it. A distribution's own
     `dist-info` directory is its own. The byte-code in `__pycache__` is kept
-    when a listed source stands next to it and Python compares it with that
-    source; a hash-based file Python does not check is refused. Nothing else
+    when a listed source stands next to it: a file this interpreter would load
+    is refused when it is of the hash-based kind Python does not check against
+    the source, and a file named for another interpreter or for a tool is not
+    read. Nothing else
     is allowed: uv 0.13.0 writes no file into an environment's site
     directories when it makes one, so there is no file to name and check.
     """
@@ -2199,18 +2205,22 @@ def unowned_entries(sites: list[Path]) -> list[str]:
         if relative in owned:
             return None
         if entry.name.endswith(".pyc") and entry.parent.name == "__pycache__":
-            # Python uses a `__pycache__` file only next to its source, and
-            # compares a timestamped one with it; a hash-based file it does not
-            # check is refused.
+            # Python loads a `__pycache__` file only next to its source. One named
+            # for this interpreter is read: it passes unless it is of the
+            # hash-based kind Python does not check. One named for another
+            # interpreter, or for a tool (pytest's rewrite caches), is never
+            # loaded by an import and is not read.
             source = entry.parent.parent / (entry.name.partition(".")[0] + ".py")
             if source.relative_to(folder).as_posix() not in owned:
                 return f", whose byte code is kept although no RECORD lists {source.name}"
             if not source.is_file():
                 return f", whose byte code is kept although its source {source.name} is missing"
-            with entry.open("rb") as code:
-                flags = int.from_bytes(code.read(8)[4:8], "little")
-            if flags & 0b1:
-                return ", which is a hash-based byte-code file that Python does not check"
+            if _OWN_BYTE_CODE.search(entry.name):
+                with entry.open("rb") as code:
+                    flags = int.from_bytes(code.read(8)[4:8], "little")
+                # Parentheses: `&` binds less tightly than `==`.
+                if (flags & 0b11) == 0b01:
+                    return ", which is a hash-based byte-code file that Python does not check"
             return None
         if entry.is_dir() and not entry.is_symlink():
             # A `__pycache__` holds byte-code only, which is judged below.
