@@ -332,6 +332,56 @@ class NothingMovesTests(_Observing):
         self.assertTrue(self.observer().observe())
         self.assertEqual([s for s, _ in self.states()], ["succeeded", "running"])
 
+    def test_an_answer_that_leaves_a_job_out_beside_an_error_fails_its_chunk(self):
+        # `squeue` lists one job, prints another error and lists the second job
+        # not at all: the second is not known to have left the queue, so nothing of
+        # the chunk is answered or asked of the accounting base.
+        first, second = self.held_jobs(2)
+        before = self.states()
+        self.hpc.drop_queue_rows([second], "slurm_load_jobs error: Socket timed out")
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.hpc.clear_queue_rows()
+        self.assertEqual(self.commands("squeue"), [[first, second]])
+        self.assertEqual(self.commands("sacct"), [])
+        self.assertEqual(self.states(), before)
+        self.assertEqual(
+            self.signals(logs.output),
+            [
+                "signal slurm_command command=squeue_failed",
+                "signal observe outcome=failed observed=none changed=none",
+            ],
+        )
+        # A complete answer is all the next pass needs: both jobs are then `running`.
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("squeue")[-1:], [[first, second]])
+        self.assertEqual(self.states(), [("running", "RUNNING")] * 2)
+
+    def test_a_chunk_that_fails_beside_an_error_costs_the_other_chunks_nothing(self):
+        jobs = self.held_jobs(4)
+        self.hpc.set_job_state(jobs[1], "COMPLETED")
+        self.hpc.set_job_state(jobs[3], "COMPLETED")
+        self.hpc.drop_queue_rows([jobs[2]], "slurm_load_jobs error: Socket timed out")
+        backend = self.admission.backend
+        with (
+            mock.patch.object(SlurmBackend, "STATUS_CHUNK", 2),
+            mock.patch.object(backend, "final_states", wraps=backend.final_states) as accounting,
+            self.observing(),
+        ):
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("squeue"), [jobs[0:2], jobs[2:4]])
+        # The first chunk is answered as usual; the failed one is not applied at
+        # all, so it sends nothing to accounting and its jobs stay as they were.
+        accounting.assert_called_once_with([jobs[1]])
+        self.assertEqual(
+            [s for s, _ in self.states()], ["running", "succeeded", "submitted", "submitted"]
+        )
+        self.hpc.clear_queue_rows()
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual([s for s, _ in self.states()], ["running", "succeeded"] * 2)
+
     def test_a_failed_sacct_leaves_the_departed_job_as_it_was(self):
         (job_id,) = self.held_jobs()
         self.hpc.set_job_state(job_id, "COMPLETED")

@@ -419,13 +419,18 @@ if (STATE / "squeue-jobs-fails").exists():
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "%T")
 listed = 0
 listed_all = 0
+# FakeHpc.drop_queue_rows: jobs this answer leaves out whatever their state, while
+# `squeue-jobs-error` is the error it prints after the rows.
+lost_file = STATE / "squeue-rows-lost"
+lost = set(lost_file.read_text().split()) if lost_file.exists() else frozenset()
+error_file = STATE / "squeue-jobs-error"
 for job_id in job_flag(sys.argv[1:]).split(","):
     path = state_file(job_id)
     state = path.read_text() if path.exists() else None
     # Real Slurm forgets finished jobs after MinJobAge: with several jobs named it
     # lists those still active and fails for a job that is no longer in the queue.
     listed_all += 1
-    if state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
+    if state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING") or job_id in lost:
         continue
     listed += 1
     info = meta(job_id)
@@ -441,6 +446,11 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "%N": "fake-node1" if state != "PENDING" else "",
     }
     print("|".join(fields[field] for field in fmt.split("|")))
+if error_file.exists() and lost & set(job_flag(sys.argv[1:]).split(",")):
+    # The rows were printed first, then the error FakeHpc.drop_queue_rows named.
+    sys.stdout.flush()
+    print(error_file.read_text(), file=sys.stderr)
+    sys.exit(1)
 if listed < listed_all:
     # Real squeue prints the jobs it still lists, then exits unsuccessfully
     # because of a job it no longer knows: one that ended, or none of them.
@@ -1377,6 +1387,18 @@ class FakeHpc:
     def fail_sacct_search(self) -> None:
         """Makes a `sacct` search by user and window fail, as when slurmdbd is down."""
         (self.state / "sacct-search-fails").write_text("")
+
+    def drop_queue_rows(self, job_ids: list[int], error: str) -> None:
+        """Makes `squeue --jobs=…` print no row for `job_ids` whatever their state,
+        then print `error` and exit unsuccessfully: a job it was asked for and could
+        not read."""
+        (self.state / "squeue-rows-lost").write_text("\n".join(map(str, job_ids)))
+        (self.state / "squeue-jobs-error").write_text(error)
+
+    def clear_queue_rows(self) -> None:
+        """Ends what `drop_queue_rows` set up."""
+        for name in ("squeue-rows-lost", "squeue-jobs-error"):
+            (self.state / name).unlink(missing_ok=True)
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

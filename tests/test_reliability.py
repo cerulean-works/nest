@@ -384,6 +384,34 @@ class PendingReasonTests(unittest.TestCase):
             self.assertEqual(slurm.job_info(9), job("COMPLETED"))
 
 
+class QueueBatchTests(unittest.TestCase):
+    ROW = "8|RUNNING|None|gpu|normal|acct|fake-node1\n"
+    LOST = "slurm_load_jobs error: Socket timed out on send/recv operation\n"
+    DEPARTED = "slurm_load_jobs error: Invalid job id specified\n"
+
+    def test_another_error_fails_the_chunk_whatever_was_listed(self):
+        # The row of one job, then an error, and no row of the other: the job left
+        # out is not known to have left the queue, so nothing of the chunk is read.
+        slurm = backend()
+        for output in (self.ROW + self.LOST, self.LOST + self.ROW, self.LOST):
+            with (
+                self.subTest(output=output),
+                mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode()),
+                self.assertRaises(RemoteCommandError) as caught,
+            ):
+                slurm.queue_batch([7, 8])
+            self.assertIn("Socket timed out", str(caught.exception))
+
+    def test_a_departed_job_among_rows_of_others_costs_them_nothing(self):
+        slurm = backend()
+        for output in (self.ROW + self.DEPARTED, self.DEPARTED + self.ROW):
+            with (
+                self.subTest(output=output),
+                mock.patch.object(slurm, "_ssh_bounded", return_value=output.encode()),
+            ):
+                self.assertEqual(list(slurm.queue_batch([7, 8])), [8])
+
+
 class PendingWaitTests(Polling, unittest.TestCase):
     gpu_limit = job("PENDING", "MaxGRESPerAccount", partition="gpu", qos="normal", account="acct")
     bad_partition = job("PENDING", "PartitionConfig", partition="gpu", qos="normal", account="a")

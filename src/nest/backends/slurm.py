@@ -2746,8 +2746,11 @@ class SlurmBackend:
         A job Slurm no longer lists makes `squeue` print an error for it, and exit
         unsuccessfully, while it lists the other jobs as usual. So the answer is
         read from what `squeue` printed, not from its exit status: a finished job
-        among those named costs nothing to the others. Only a call that listed no
-        job and failed for another reason is an error.
+        among those named costs nothing to the others.
+
+        Any other line makes the whole chunk fail, also when `squeue` listed some of
+        its jobs: a job it left out is then not known to have left the queue, and a
+        state read from accounting could be that of an earlier run of its job ID.
 
         Args:
             job_ids (`list[int]`): Slurm job IDs, each positive.
@@ -2760,8 +2763,8 @@ class SlurmBackend:
         Raises:
             `ValueError`: If no job is named, or one is not positive.
             [`errors.SessionUnavailableError`]: If the transport cannot read now.
-            [`errors.InfrastructureError`]: If the remote query fails, except for jobs
-                Slurm no longer lists.
+            [`errors.InfrastructureError`]: If the remote query fails or prints another
+                error, except for jobs Slurm no longer lists.
         """
         ids = _positive(job_ids)
         queued: dict[int, SlurmJobInfo] = {}
@@ -2784,7 +2787,9 @@ class SlurmBackend:
                     queued[job_id] = self._queue_info(job_id, fields[1:])
                 elif "Invalid job id specified" not in line and line.strip():
                     failures.append(line.strip())
-            if not queued.keys() & wanted and failures:
+            if failures:
+                # Nothing of the chunk is answered: a job missing beside an error
+                # is not known to have left the queue.
                 raise RemoteCommandError("Remote command failed:\n" + "\n".join(failures))
         return queued
 
