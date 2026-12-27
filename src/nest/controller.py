@@ -171,6 +171,7 @@ from .outcome import (
 )
 from .package_errors import PackageError
 from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
+from .package_status import active_downloads
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
@@ -3845,6 +3846,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         else:
             reads = lambda _: True  # A service principal lists only its own runs.
         rows = listed[:limit]
+        downloads = self._guarded(
+            context,
+            lambda: active_downloads(
+                admission, [row.attempt for row in rows], project_id=project_id
+            ),
+        )
         last = rows[-1] if truncated else None
         next_page_token = (
             page_token(
@@ -3860,6 +3867,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     row,
                     owners_visible=owners_visible,
                     output=reads(row.execution.owner_user_id),
+                    download=downloads.get(row.attempt.id),
                 )
                 for row in rows
             ],

@@ -1,0 +1,144 @@
+"""What a caller sees of a run's packages (#435): the messages, their limits and texts."""
+
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from nest.db.packages import EnvironmentSelection
+from nest.package_status import (
+    MAX_SHOWN_NAMES,
+    REBUILD_NOTICE_METADATA,
+    active_downloads,
+    notice_text,
+    read_notice,
+    rebuild_notice,
+    shortened,
+    valid_names,
+)
+from nest.proto import execution_pb2
+from nest.wheel_selection import Refusal
+
+ENV = "e" * 64
+START = "This environment works, but it can't be rebuilt on this Platform: "
+WHO = " The run's submitter and the Project's Owners and Admins can see "
+BAD_NAMES = [
+    "",
+    "Upper",
+    "a--b",
+    "-a",
+    "a-",
+    "a\n",
+    "a\x1b[31m",
+    "a\x00",
+    "a\u202eb",
+    "é",
+    "a b",
+    "a" * 201,
+]
+
+
+def selection(*names: str, result: str = "refused") -> EnvironmentSelection:
+    return EnvironmentSelection(ENV, result, tuple(Refusal(n, "1", "no_wheel") for n in names))
+
+
+def notice(*names: str, packages: int | None = None) -> execution_pb2.RebuildNotice:
+    count = len(names) if packages is None else packages
+    return execution_pb2.RebuildNotice(environment_id=ENV, packages=count, names=names)
+
+
+@pytest.mark.parametrize(
+    "found", [None, selection(result="unknown"), selection(result="supported")]
+)
+@pytest.mark.parametrize("names", [False, True])
+def test_only_a_refused_environment_has_a_notice(found, names):
+    assert rebuild_notice(found, names=names) is None
+
+
+def test_names_are_left_out_unless_the_caller_asks():
+    found = selection("inner", "demo", "demo")
+    assert rebuild_notice(found) == notice(packages=2)
+    assert rebuild_notice(found, names=True) == notice("demo", "inner")
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+def test_a_name_that_is_no_package_name_goes_nowhere(bad):
+    assert valid_names(["demo", bad]) == ["demo"]
+    message = rebuild_notice(selection("demo", bad), names=True)
+    assert message is not None and list(message.names) == ["demo"]
+    assert message.packages == 2
+    assert notice_text(notice("demo", bad)) == START + "demo and 1 more have no usable wheel."
+
+
+def test_a_shortened_notice_keeps_the_total_and_fits_in_metadata():
+    many = notice(*(f"p{i:03}" for i in range(500)))
+    short = shortened(many)
+    assert list(short.names) == list(many.names)[:MAX_SHOWN_NAMES]
+    assert (short.packages, short.environment_id) == (500, ENV)
+    long = shortened(notice(*(f"{i:03}" + "a" * 197 for i in range(500))))
+    assert 0 < len(long.names) < MAX_SHOWN_NAMES
+    assert long.ByteSize() < 2400
+    assert shortened(notice("demo")) == notice("demo")
+
+
+def test_the_notice_is_read_from_metadata():
+    sent = notice("demo").SerializeToString()
+    other = ("nest-execution-id", "x")
+    assert read_notice([other, (REBUILD_NOTICE_METADATA, sent)]) == notice("demo")
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        [],
+        [("nest-execution-id", "x")],
+        [(REBUILD_NOTICE_METADATA, b"")],
+        [(REBUILD_NOTICE_METADATA, b"\xff\xff")],
+        [(REBUILD_NOTICE_METADATA, "text")],
+        [(REBUILD_NOTICE_METADATA, notice(packages=-1).SerializeToString())],
+        [(REBUILD_NOTICE_METADATA, notice(*["a" * 100] * 100).SerializeToString())],
+    ],
+)
+def test_anything_else_in_metadata_is_no_notice(metadata):
+    assert read_notice(metadata) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "options", "text"),
+    [
+        (notice("demo"), {}, "demo has no usable wheel."),
+        (notice("demo", "inner"), {}, "demo, inner have no usable wheel."),
+        (notice(packages=1), {}, "1 package has no usable wheel." + WHO + "its name."),
+        (notice(packages=3), {}, "3 packages have no usable wheel." + WHO + "their names."),
+        (notice("a", "b", packages=5), {}, "a, b and 3 more have no usable wheel."),
+        (notice("a", "b", "c"), {"limit": 1}, "a and 2 more have no usable wheel."),
+        (notice("a", "b"), {"limit": 2, "execution_id": "x1"}, "a, b have no usable wheel."),
+        (
+            notice("a", "b"),
+            {"limit": 1, "execution_id": "x1"},
+            "a and 1 more have no usable wheel. `nest execution status x1` shows all names.",
+        ),
+    ],
+)
+def test_the_text(message, options, text):
+    assert notice_text(message, **options) == START + text
+
+
+def test_without_a_store_or_a_waiting_run_nothing_is_read():
+    class Admission:
+        profile = SimpleNamespace(wheel_store=None)
+
+        @property
+        def registry(self):
+            raise AssertionError("read")
+
+    waiting = SimpleNamespace(id=1, status="submitting", sbatch_fence="armed")
+    admission: Any = Admission()
+    assert active_downloads(admission, [cast(Any, waiting)], project_id=None) == {}
+    admission.profile = SimpleNamespace(wheel_store="/store")
+    others = [
+        SimpleNamespace(id=1, status=status, sbatch_fence=fence)
+        for status, fence in (("submitting", "passed"), ("submitting", None), ("failed", "armed"))
+    ]
+    assert active_downloads(admission, cast(Any, others), project_id=None) == {}

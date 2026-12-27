@@ -40,6 +40,11 @@ _ARCHITECTURE = re.compile(r"[a-z0-9_]{1,32}")
 _MAX_INTEGER = 2**31 - 1
 _MAX_BIGINT = 2**63 - 1
 
+_DOWNLOAD = (
+    "d.attempt_id, d.environment_id, d.phase, d.list_sha256, d.files, d.files_done, "
+    "d.bytes, d.bytes_done, d.reason, d.created_at, d.updated_at, d.finished_at"
+)
+
 SELECTION_RETRY = timedelta(hours=24)
 """When a check that gave no answer is due again."""
 
@@ -109,6 +114,7 @@ class EnvironmentSelection:
     """Whether an environment could be built again: `result` is `unknown`, `supported`
     or `refused`, and `refusals` names every package that prevents it."""
 
+    environment_id: str
     result: str
     refusals: tuple[Refusal, ...]
 
@@ -275,13 +281,33 @@ class PackageRegistry:
         """The execution's downloads by attempt ID; `{}` outside `project_id`."""
         with transaction(self.database, None, "read package downloads") as cursor:
             rows = cursor.execute(
-                "SELECT d.attempt_id, d.environment_id, d.phase, d.list_sha256, d.files, "
-                "d.files_done, d.bytes, d.bytes_done, d.reason, d.created_at, d.updated_at, "
-                "d.finished_at FROM attempt_package_downloads d "
+                f"SELECT {_DOWNLOAD} FROM attempt_package_downloads d "
                 "JOIN execution_attempts a ON a.id = d.attempt_id "
                 "JOIN executions e ON e.execution_id = a.execution_id "
                 "WHERE a.execution_id = %s AND e.project_id = %s",
                 (execution_id, as_uuid(project_id, "project_id")),
+            ).fetchall()
+        return {row["attempt_id"]: PackageDownload(**row) for row in rows}
+
+    def active_downloads(
+        self, attempts: Collection[int], *, project_id: UUID | str
+    ) -> dict[int, PackageDownload]:
+        """
+        The downloads that `attempts` of `project_id` wait for now, by attempt ID. The row
+        of an attempt that was cancelled, interrupted or went on isn't among them, though
+        it may still be open.
+        """
+        if not attempts:
+            return {}
+        with transaction(self.database, None, "read active package downloads") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_DOWNLOAD} FROM attempt_package_downloads d "
+                "JOIN execution_attempts a ON a.id = d.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE d.attempt_id = ANY(%s::bigint[]) AND e.project_id = %s "
+                "AND a.status = 'submitting' AND a.sbatch_fence = 'armed' "
+                "AND d.phase = ANY(%s)",
+                (list(attempts), as_uuid(project_id, "project_id"), list(_ACTIVE_PHASES)),
             ).fetchall()
         return {row["attempt_id"]: PackageDownload(**row) for row in rows}
 
@@ -423,7 +449,7 @@ class PackageRegistry:
         `project_id`. The only way to read package names."""
         with transaction(self.database, None, "read environment checks") as cursor:
             rows = cursor.execute(
-                "SELECT l.attempt_id, s.result, s.refusals "
+                "SELECT l.attempt_id, s.environment_id, s.result, s.refusals "
                 "FROM attempt_environment_selections l "
                 "JOIN environment_selections s ON s.id = l.selection_id "
                 "JOIN execution_attempts a ON a.id = l.attempt_id "
@@ -433,7 +459,9 @@ class PackageRegistry:
             ).fetchall()
         return {
             row["attempt_id"]: EnvironmentSelection(
-                row["result"], tuple(Refusal(**refusal) for refusal in row["refusals"] or ())
+                row["environment_id"],
+                row["result"],
+                tuple(Refusal(**refusal) for refusal in row["refusals"] or ()),
             )
             for row in rows
         }

@@ -1,0 +1,182 @@
+"""
+What a caller sees of a run's packages on a Platform whose compute nodes have no network
+(#435 Phase 2): how far the download is, and the notice that a working environment
+couldn't be built again.
+
+Shared by the Controller, which fills in the messages, and the SDK and CLI, which show
+them. Package names come from a user's `uv.lock`. They are part of a run's output
+(`artifact.read_sensitive`), so [`package_status.rebuild_notice`] leaves them out unless
+its caller asks for them.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING, Any
+
+from google.protobuf.message import DecodeError
+
+from ._logging import get_logger
+from .proto import execution_pb2
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
+    from .admission import RegistryAdmission
+    from .db.executions import Attempt
+    from .db.packages import EnvironmentSelection, PackageDownload
+
+__all__ = [
+    "REBUILD_NOTICE_METADATA",
+    "active_downloads",
+    "download_message",
+    "notice_text",
+    "read_notice",
+    "rebuild_notice",
+    "shortened",
+    "valid_names",
+]
+
+logger = get_logger(__name__)
+
+REBUILD_NOTICE_METADATA = "nest-rebuild-notice-bin"
+"""Trailing metadata of a blocking call: a serialized `RebuildNotice`, shortened."""
+
+MAX_SHOWN_NAMES = 20
+"""Most names in metadata and in the SDK's warning."""
+
+_MAX_METADATA_NAME_BYTES = 2048
+"""Of all names together: gRPC refuses replies with more than 8 KiB of metadata."""
+
+_MAX_METADATA_BYTES = 4096
+
+# A normalized package name, as `wheel_selection` checks it. Names are checked again here,
+# so nothing else from the database or the network reaches a terminal.
+_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_MAX_NAME = 200
+
+
+def valid_names(names: Iterable[str]) -> list[str]:
+    """The distinct normalized package names among `names`, sorted."""
+    return sorted({n for n in names if len(n) <= _MAX_NAME and _NAME.fullmatch(n)})
+
+
+# For the Controller --------------------------------------------------------------------
+
+
+def active_downloads(
+    admission: RegistryAdmission, attempts: Iterable[Attempt], *, project_id: Any
+) -> Mapping[int, PackageDownload]:
+    """
+    The downloads that `attempts` wait for, by attempt ID, in one query. Nothing is read
+    on a Platform without a wheel store, or when none of them can wait.
+    """
+    if admission.profile.wheel_store is None:
+        return {}
+    waiting = [a.id for a in attempts if a.status == "submitting" and a.sbatch_fence == "armed"]
+    if not waiting:
+        return {}
+    from .db.packages import PackageRegistry
+
+    return PackageRegistry(admission.registry.database).active_downloads(
+        waiting, project_id=project_id
+    )
+
+
+def download_message(download: PackageDownload) -> execution_pb2.PackageDownload:
+    """An active download, as `ExecutionStatus.package_download`."""
+    return execution_pb2.PackageDownload(
+        phase=download.phase,
+        files=download.files,
+        files_done=download.files_done,
+        bytes=download.bytes,
+        bytes_done=download.bytes_done,
+    )
+
+
+def rebuild_notice(
+    selection: EnvironmentSelection | None, *, names: bool = False
+) -> execution_pb2.RebuildNotice | None:
+    """
+    The notice for a run whose environment couldn't be built again, or `None`.
+
+    Args:
+        selection ([`db.packages.EnvironmentSelection`] or `None`): The result linked to
+            the run's attempt.
+        names (`bool`): Whether the caller may read the run's output, decided for this
+            answer. Otherwise the notice only says how many packages there are.
+    """
+    if selection is None or selection.result != "refused":
+        return None
+    found = {refusal.name for refusal in selection.refusals}
+    return execution_pb2.RebuildNotice(
+        environment_id=selection.environment_id,
+        packages=len(found),
+        names=valid_names(found) if names else (),
+    )
+
+
+def shortened(notice: execution_pb2.RebuildNotice) -> execution_pb2.RebuildNotice:
+    """`notice` as it fits in a blocking call's metadata: the total stays."""
+    kept: list[str] = []
+    size = 0
+    for name in notice.names[:MAX_SHOWN_NAMES]:
+        size += len(name)
+        if size > _MAX_METADATA_NAME_BYTES:
+            break
+        kept.append(name)
+    return execution_pb2.RebuildNotice(
+        environment_id=notice.environment_id, packages=notice.packages, names=kept
+    )
+
+
+# For the SDK and CLI -------------------------------------------------------------------
+
+
+def read_notice(metadata: Iterable[tuple[str, Any]] | None) -> execution_pb2.RebuildNotice | None:
+    """The notice in a call's trailing metadata. `None` when there is none, or for
+    anything a Controller wouldn't send: a notice never makes a call fail."""
+    for key, value in metadata or ():
+        if key != REBUILD_NOTICE_METADATA:
+            continue
+        if not isinstance(value, bytes) or len(value) > _MAX_METADATA_BYTES:
+            return None
+        try:
+            notice = execution_pb2.RebuildNotice.FromString(value)
+        except DecodeError:
+            logger.debug("Malformed notice in the trailing metadata")
+            return None
+        return notice if notice.packages > 0 else None
+    return None
+
+
+def notice_text(
+    notice: execution_pb2.RebuildNotice, *, limit: int | None = None, execution_id: str = ""
+) -> str:
+    """
+    The notice as a sentence.
+
+    Args:
+        limit (`int`, *optional*): Most names to show.
+        execution_id (`str`, *optional*): Names the command that shows every name, when
+            some are left out.
+    """
+    start = "This environment works, but it can't be rebuilt on this Platform: "
+    names = valid_names(notice.names)
+    total = max(notice.packages, len(names))
+    shown = names[:limit]
+    rest = total - len(shown)
+    if not shown:
+        what = "1 package has" if total == 1 else f"{total} packages have"
+        text = f"{start}{what} no usable wheel."
+        if not notice.names:
+            text += " The run's submitter and the Project's Owners and Admins can see " + (
+                "its name." if total == 1 else "their names."
+            )
+        return text
+    if not rest:
+        return f"{start}{', '.join(shown)} {'has' if total == 1 else 'have'} no usable wheel."
+    text = f"{start}{', '.join(shown)} and {rest} more have no usable wheel."
+    if execution_id:
+        text += f" `nest execution status {execution_id}` shows all names."
+    return text
