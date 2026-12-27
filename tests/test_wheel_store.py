@@ -1018,9 +1018,10 @@ class Stored:
         return self.answer()[0]
 
     def appears(self, which: str) -> str:
-        """Shell: another node gives a file the final name, in one move."""
-        new = self.files / "new"
-        return f"cp {self.files / which} {new}; mv -fT {new} {self.path}"
+        """Shell: another node gives a file the final name, in one move. Never with this
+        node's own `mv`, which a test may have replaced."""
+        new, mv = self.files / "new", shutil.which("mv", path=SYSTEM)
+        return f"cp {self.files / which} {new}; {mv} -fT {new} {self.path}"
 
     def after_hash(self, **actions: str) -> None:
         """Does something right after the nth hash: `h1="..."`, or `every="..."`."""
@@ -1668,7 +1669,8 @@ def test_a_file_from_an_older_check_does_not_count_as_checked(node, other, found
     assert _receipts(node) == ([] if found == "damaged" else [_receipt(node, wheel, OTHER_ID).name])
     hashes = _hashes(node, before="exit 1")
     assert node.reason(lambda: node.store.verify(wheel, check=ID)) == "tool_failed"
-    assert hashes() == 1
+    # Tried again each time, because the file is still there.
+    assert hashes() == 5
     hashes = _hashes(node)
     assert node.store.verify(wheel, check=ID) == len(DATA) and hashes() == 1
 
