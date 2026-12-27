@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from test_file_lock import LOCKS, FakeMsvcrt, use_lock
 
 from nest import cli as nest_cli
-from nest import file_lock
+from nest import file_lock, no_redirect
 from nest import login as nest_login
 from nest.config import CLIAuthConfig
 from nest.login import CredentialsBusyError, CredentialStore, NestSession, NotSignedInError
@@ -762,7 +762,7 @@ class CredentialsLockTests(unittest.TestCase):
             time.sleep(0.01)
             self.fail("the request went on")
 
-        with unittest.mock.patch.object(nest_login._opener(), "open", request):
+        with unittest.mock.patch.object(no_redirect.opener(), "open", request):
             self.ensure_interrupted()
         self.assertEqual((self.stored(), self.renewed()), (old, []))
 
