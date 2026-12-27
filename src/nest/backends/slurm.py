@@ -1738,6 +1738,14 @@ ENVIRONMENT_GC_LOCK = ".gc.lock"
 """The lock in `environments/` that cache hits hold shared and environment GC exclusively."""
 ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
+ENVIRONMENTS_DIR = "environments"
+"""The environment cache's directory under `worker_workdir`."""
+DELETE_TRASH = (
+    'cd -P -- "$1" 2>/dev/null && [ "$(pwd -P)" = "$2" ] || exit 1; x=$3; shift 3; '
+    'exec rm -rf -- "$x" "$@"'
+)
+"""Shell of the background deletion: entered the trash by name and found it where
+the pass did; removes the names it was given from inside it (see `collect_environments`)."""
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
 MAX_GC_CHUNK = 400
@@ -5045,7 +5053,7 @@ class SlurmBackend:
     def _environments_dir(self) -> str:
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
-        return f"{self.config.worker_workdir.rstrip('/')}/environments"
+        return f"{self.config.worker_workdir.rstrip('/')}/{ENVIRONMENTS_DIR}"
 
     def _environment_use_lock(self) -> str:
         """Shell holding a shared lock on `environments/.gc.lock` until the command ends."""
@@ -5064,16 +5072,24 @@ class SlurmBackend:
             `ValueError`: If `worker_workdir` is missing.
             [`errors.InfrastructureError`]: If the listing fails.
         """
-        envs = shlex.quote(self._environments_dir())
+        work = shlex.quote(self._environments_dir().removesuffix(f"/{ENVIRONMENTS_DIR}"))
         self._require_session(Operation.PREPARE)
         output = self._ssh_bounded(
-            f"cd -P -- {envs} 2>/dev/null || exit 0; for d in *; do "
+            # The working directory must be the configured environments directory
+            # itself, not one reached through a link at that name.
+            f"r=$(cd -P -- {work} 2>/dev/null && pwd -P) || exit 0; "
+            f'cd -P -- "$r/{ENVIRONMENTS_DIR}" 2>/dev/null || exit 0; '
+            f'[ "$(pwd -P)" = "$r/{ENVIRONMENTS_DIR}" ] || {{ echo \'nest-list mismatch\'; exit 0; }}; '
+            "for d in *; do "
             'case "$d" in *[!0-9a-f]*) continue ;; esac; '
             '[ ${#d} -eq 64 ] && test -d "$d" && ! test -L "$d" && printf "%s\\n" "$d"; '
             "done | head -n " + str(MAX_LISTED_ENVIRONMENTS),
             65 * MAX_LISTED_ENVIRONMENTS + 1,
         )
-        return [line for line in output.decode().split() if re.fullmatch(r"[0-9a-f]{64}", line)]
+        lines = output.decode().split()
+        if lines and not all(re.fullmatch(r"[0-9a-f]{64}", line) for line in lines):
+            raise InfrastructureError("The login node's environments directory is a link")
+        return lines
 
     _GC_LINE = re.compile(
         r"nest-gc (removed|unmarked|recent|absent) ([0-9a-f]{64})"
@@ -5109,6 +5125,19 @@ class SlurmBackend:
           between hashing it and taking the lock, no runtime is removed.
         - A directory is moved into `environments/.gc-trash/` under the lock, and
           deleted after the lock is released, in the background.
+        - The working directory is the configured environments directory
+          itself, never one reached through a link at that name (`mismatch`
+          otherwise), and the same is true of the listing
+          ([`backends.slurm.SlurmBackend.environment_ids`]). The trash must be
+          a directory and not a link right before each command that writes
+          through it; the directory made in it for one command must then be
+          where it was asked for; and the background deletion enters the trash
+          by name, checks it, and removes names from inside it. A trash or a
+          parent replaced by a link between one of these checks and the
+          command after it is not caught. A move made then fails, because the
+          random name it needs does not exist in the substituted directory;
+          only a process of the Controller's own identity, which can change
+          anything here, could have put it there (Mode A's trust boundary).
 
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
@@ -5127,14 +5156,21 @@ class SlurmBackend:
             raise ValueError(f"At most {MAX_GC_CHUNK} idle environments, expired among them")
         self._require_session(Operation.PREPARE)
         environments = self._environments_dir()
-        envs = shlex.quote(environments)
-        image = shlex.quote(f"{environments.removesuffix('/environments')}/images/uv-python314.sif")
+        work = shlex.quote(environments.removesuffix(f"/{ENVIRONMENTS_DIR}"))
+        image = shlex.quote(
+            f"{environments.removesuffix(f'/{ENVIRONMENTS_DIR}')}/images/uv-python314.sif"
+        )
         minutes = days * 1440
         archs = " ".join(sorted(ARCHITECTURES))
         wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
         lock, trash, mark = ENVIRONMENT_GC_LOCK, ENVIRONMENT_GC_TRASH, ENVIRONMENT_USE_MARK
         command = (
-            f"cd -P -- {envs} 2>/dev/null || {{ echo 'nest-gc noroot'; exit 0; }}; "
+            # The working directory must be the configured environments directory
+            # itself, not one reached through a link at that name.
+            f"r=$(cd -P -- {work} 2>/dev/null && pwd -P) || {{ echo 'nest-gc noroot'; exit 0; }}; "
+            f'e="$r/{ENVIRONMENTS_DIR}"; cd -P -- "$e" 2>/dev/null '
+            "|| { echo 'nest-gc noroot'; exit 0; }; "
+            '[ "$(pwd -P)" = "$e" ] || { echo \'nest-gc mismatch\'; exit 0; }; '
             f"{{ test -L {lock} || test -L {trash}; }} && {{ echo 'nest-gc mismatch'; exit 0; }}; "
             "keep=; s=; "
             f'if test -r {image} && [ -n "$(find {image} -maxdepth 0 ! -cmin -{minutes} -print)" ]; '
@@ -5148,13 +5184,23 @@ class SlurmBackend:
             f"""[ -n "$s" ] && [ "$(stat -L -c '%d %i %s %Y %Z' {image} 2>/dev/null)" = "$s" ] """
             "|| keep=; "
             "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
-            f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            # The trash is a directory and not a link right before the temporary
+            # directory is made in it, and that directory is then where it was
+            # asked for (so the name was not swapped in between).
+            f"[ ! -L {trash} ] && {{ [ -d {trash} ] || mkdir -- {trash}; }} "
+            "|| { echo 'nest-gc mismatch'; exit 0; }; "
+            f"trash_ok() {{ [ -d {trash} ] && [ ! -L {trash} ]; }}; "
+            "trash_ok || { echo 'nest-gc mismatch'; exit 0; }; "
+            f"t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            '[ "$(cd -P -- "$t" 2>/dev/null && pwd -P)" = "$e/$t" ] '
+            "|| { echo 'nest-gc mismatch'; exit 0; }; "
             f"for id in {' '.join(expired)}; do "
             '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
             f'm="$id/{mark}"; '
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
             f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
             '|| { echo "nest-gc recent $id"; continue; }; '
+            'trash_ok || { echo "nest-gc mismatch"; exit 0; }; '
             'mv -- "$id" "$t/$id" && echo "nest-gc removed $id"; '
             "done; "
             'if [ -n "$keep" ]; then '
@@ -5169,14 +5215,20 @@ class SlurmBackend:
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
+            'trash_ok || { echo "nest-gc mismatch"; exit 0; }; '
             'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" && echo "nest-gc runtime $id $rid"; '
             "done; done; fi; "
             "exec 9>&-; "
             # Deleting can take long on a parallel file system: it runs on after
             # this command answers, and a leftover from an interrupted one is
             # deleted by a later pass.
-            f"old=$(find {trash} -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print); "
-            'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
+            # It runs from inside the trash, entered by name and checked: the
+            # names it removes are resolved there, whatever is put at the
+            # trash's name afterwards.
+            f"old=; for x in $(find {trash} -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print); "
+            'do old="$old ${x##*/}"; done; '
+            f'nohup sh -c {shlex.quote(DELETE_TRASH)} sh {trash} "$e/{trash}" "${{t##*/}}" $old '
+            "</dev/null >/dev/null 2>&1 & "
             "echo 'nest-gc done'"
         )
         output = self._ssh_bounded(command, 200 * (len(expired) + len(idle)) + 4096)

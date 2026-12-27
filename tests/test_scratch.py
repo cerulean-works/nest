@@ -105,6 +105,12 @@ class _Shell(unittest.TestCase):
         backend._require_session = lambda operation, job_id=None: None
         return backend
 
+    def shim(self, name: str, body: str) -> None:
+        """Puts `body`'s shell ahead of the real `name` on the login node's `PATH`."""
+        real = shutil.which(name)
+        (self.shims / name).write_text(f"#!/bin/sh\nREAL={real}\n{body}\n")
+        (self.shims / name).chmod(0o755)
+
 
 class DeleteInputTests(_Shell):
     """The login node's half of input.pkl deletion."""
@@ -126,12 +132,6 @@ class DeleteInputTests(_Shell):
     @staticmethod
     def private_of(directory: Path) -> list[Path]:
         return [p for p in directory.iterdir() if p.name.startswith(".nest-input.")]
-
-    def shim(self, name: str, body: str) -> None:
-        """Puts `body`'s shell ahead of the real `name` on the login node's `PATH`."""
-        real = shutil.which(name)
-        (self.shims / name).write_text(f"#!/bin/sh\nREAL={real}\n{body}\n")
-        (self.shims / name).chmod(0o755)
 
     def test_only_input_pkl_is_deleted(self):
         before = self.others()
@@ -592,6 +592,76 @@ class EnvironmentGcShellTests(_Shell):
         busy = self.environment("busy", runtimes=("f" * 64,))
         self.collect(idle=[])
         self.assertTrue((busy / "runtimes" / ("f" * 64)).exists())
+
+    def test_an_environments_directory_reached_through_a_link_is_refused(self):
+        # The working directory must be the configured environments directory
+        # itself: one reached through a link at that name is refused, and
+        # nothing in it is listed or touched.
+        real = self.root / "real-environments"
+        shutil.move(str(self.envs), str(real))
+        self.envs.symlink_to(real)
+        env = self.environment("a")
+        sentinel = real / "sentinel"
+        sentinel.write_bytes(b"keep")
+        with self.assertRaises(InfrastructureError):
+            self.backend.environment_ids()
+        with self.assertRaises(InfrastructureError):
+            self.collect(expired=[env], idle=[env])
+        self.assertTrue(env.is_dir())
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.assertEqual(sorted(p.name for p in real.iterdir()), [env.name, "sentinel"])
+
+    def test_a_trash_replaced_by_a_link_before_the_temporary_directory_writes_nothing_outside(
+        self,
+    ):
+        # `mkdir` makes the trash under the lock. Right after it, before the
+        # temporary directory is made there, the trash is replaced by a link
+        # to a directory outside.
+        env = self.environment("a")
+        outside, aside = self.root / "outside", self.root / "aside"
+        outside.mkdir()
+        sentinel = outside / "sentinel"
+        sentinel.write_bytes(b"keep")
+        trash, link = ".gc-trash", shlex.quote(str(outside))
+        move = shlex.quote(cast(str, shutil.which("mv")))
+        self.shim(
+            "mkdir",
+            f'"$REAL" "$@"; rc=$?; [ -d {trash} ] && [ ! -L {trash} ] '
+            f"&& {move} {trash} {shlex.quote(str(aside))} && ln -s {link} {trash}; exit $rc",
+        )
+        with self.assertRaises(InfrastructureError):
+            self.collect(expired=[env], idle=[env])
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["sentinel"])
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.assertEqual(list(aside.iterdir()), [])
+        self.assertTrue(env.is_dir())
+
+    def test_a_trash_replaced_by_a_link_before_the_deletion_deletes_nothing_outside(self):
+        # The deletion runs on after the command has answered, from inside the
+        # trash directory it entered by name and checked. A link put at the
+        # trash's name meanwhile is not followed.
+        env = self.environment("a")
+        outside, aside, done = self.root / "outside", self.root / "aside", self.root / "done"
+        outside.mkdir()
+        sentinel = outside / "sentinel"
+        sentinel.write_bytes(b"keep")
+        trash = ".gc-trash"
+        move = shlex.quote(cast(str, shutil.which("mv")))
+        self.shim(
+            "nohup",
+            f"[ -d {trash} ] && [ ! -L {trash} ] "
+            f"&& {move} {trash} {shlex.quote(str(aside))} && ln -s {shlex.quote(str(outside))} {trash}; "
+            f'"$REAL" "$@"; : > {shlex.quote(str(done))}',
+        )
+        self.assertEqual(self.collect(expired=[env], idle=[env]).removed, [env.name])
+        deadline = time.monotonic() + 10
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(done.exists(), "the deletion never ended")
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["sentinel"])
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        [held] = aside.iterdir()
+        self.assertEqual([p.name for p in held.iterdir()], [env.name])
 
     def test_listing_shows_environment_directories_only(self):
         env = self.environment("a")
