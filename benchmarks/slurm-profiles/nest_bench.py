@@ -987,8 +987,10 @@ def _pass_through(plan: dict) -> str:
     `SINGULARITYENV_*` variable it finds, so one left over in the environment
     a job was submitted from reaches no container, then exports each variable
     of the list that is set with the prefix its container program reads. The
-    value is never parsed: `--env NAME=VALUE` reads its value as comma-separated
-    pairs, and the harness's own `NCCL_DEBUG_SUBSYS=INIT,NET` does not fit it.
+    value is never parsed: a variable given with `--env` is read by the number
+    of `=` in its word (one: the whole word is one pair; two or more: a line of
+    pairs split at commas), so a value that holds both an `=` and a comma does
+    not arrive that way. Under the prefix it arrives as it is.
     """
     prefix = ENVIRONMENT_PREFIXES[Path(plan["runner"]["container"]).name]
     names = " ".join(CONTAINER_PASSTHROUGH)

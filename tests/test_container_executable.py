@@ -744,6 +744,112 @@ def real_hpc(tmp_path):
     return hpc
 
 
+def _fake_env(hpc, word, container="apptainer"):
+    """Starts the fake container program by hand with `--env word` and a command
+    that prints what it finds; returns its status, output and error."""
+    home = hpc.base / "home"
+    home.mkdir(exist_ok=True)
+    image = hpc.base / "images" / "runtime.sif"
+    if not image.is_file():
+        image.parent.mkdir(exist_ok=True)
+        image.write_bytes(b"fake image\n")
+    code = "import json, os; print(json.dumps(dict(os.environ)))"
+    return subprocess.run(
+        [
+            str(hpc.bin / container),
+            "exec",
+            "--cleanenv",
+            "--home",
+            str(home),
+            "--env",
+            word,
+            str(image),
+            sys.executable,
+            "-c",
+            code,
+        ],
+        env={**os.environ, **hpc.controller_settings()},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    ("word", "inside"),
+    [
+        # One `=`: the whole word is one pair, commas included.
+        ("CUDA_VISIBLE_DEVICES=0,1", {"CUDA_VISIBLE_DEVICES": "0,1"}),
+        ("CANARY=gpu:0,1", {"CANARY": "gpu:0,1"}),
+        # Two `=`: one comma-separated line of pairs.
+        ("CANARY_A=x,CANARY_B=y", {"CANARY_A": "x", "CANARY_B": "y"}),
+    ],
+)
+def test_a_fake_env_word_with_one_or_two_equals_reaches_the_container(hpc, container, word, inside):
+    import json
+
+    done = _fake_env(hpc, word, container)
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout)
+    assert {name: found[name] for name in inside} == inside
+    assert sorted(name for name in found if name.startswith("CANARY")) == sorted(
+        name for name in inside if name.startswith("CANARY")
+    )
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+@pytest.mark.parametrize(
+    "word",
+    [
+        ("CANARY=x=1,2"),  # two `=`: the second pair of the line has no `=`
+        ("CANARY"),  # no `=`
+    ],
+)
+def test_a_fake_env_word_that_is_no_pair_is_refused(hpc, container, word):
+    done = _fake_env(hpc, word, container)
+    assert done.returncode != 0 and done.stdout == ""
+    assert f'invalid argument "{word}" for "--env" flag' in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("container", ["apptainer", "singularity"])
+def test_the_fake_reads_the_worker_s_gpu_word_as_one_pair(hpc, container):
+    """The word `worker.sbatch` gives the container program for a call with two
+    GPUs, with its value in double quotes, which the shell removes."""
+    import shlex
+
+    home = hpc.base / "home"
+    home.mkdir(exist_ok=True)
+    image = hpc.base / "images" / "runtime.sif"
+    image.parent.mkdir(exist_ok=True)
+    image.write_bytes(b"fake image\n")
+    # The line `worker.sbatch` runs, with each word in quotes the shell removes;
+    # the value stays in double quotes, so the shell puts the first argument of
+    # the script in the place of `$1`.
+    script = [
+        shlex.quote(str(hpc.bin / container)),
+        "exec",
+        "--cleanenv",
+        "--home",
+        shlex.quote(str(home)),
+        "--env",
+        'CUDA_VISIBLE_DEVICES="$1"',
+        shlex.quote(str(image)),
+        shlex.quote(sys.executable),
+        "-c",
+        shlex.quote("import os; print(os.environ.get('CUDA_VISIBLE_DEVICES'))"),
+    ]
+    command = " ".join(script)
+    done = subprocess.run(
+        ["bash", "-c", command, "nest-bench", "0,1"],
+        env={**os.environ, **hpc.controller_settings()},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0 and done.stdout.strip() == "0,1", done.stderr
+
+
 def _container_view(marker: str):
     import os
     import sys

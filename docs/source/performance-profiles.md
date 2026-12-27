@@ -510,14 +510,21 @@ directory the job binds from the host does not.
 `--cleanenv`, so nothing of the batch script's environment reaches it except
 what the harness passes itself. The list is fixed; a matrix cannot add to it or
 take from it, as an added variable could change what a process imports or which
-library it loads. The job passes no `--env`: a value given that way is read as
-comma-separated pairs, and `NCCL_DEBUG_SUBSYS=INIT,NET` would not arrive whole.
-Each variable of the list that is set in the step's task is exported with the
-prefix the container program reads, `APPTAINERENV_` for `apptainer` and
-`SINGULARITYENV_` for `singularity`, with its value as it is; a variable that is
-not set stays unset in the container. Before that the task's shell unsets every
-variable with either prefix that it finds, so one left in the environment a job
-was submitted from reaches no container.
+library it loads. Each variable of the list that is set in the step's task is
+exported with the prefix the container program reads, `APPTAINERENV_` for
+`apptainer` and `SINGULARITYENV_` for `singularity`, with its value as it is,
+whatever `=` or comma it holds; a variable that is not set stays unset in the
+container. Before that the task's shell unsets every variable with either prefix
+that it finds, so one left in the environment a job was submitted from reaches no
+container.
+
+The job passes no variable with `--env`. That flag reads each of its words by
+the number of `=` in it (Apptainer 1.0.3 to 1.4.0 and SingularityCE 3.11 to
+4.2, where it is a `pflag` flag): with one `=` the whole word is one pair, commas
+included, so `CUDA_VISIBLE_DEVICES=0,1` arrives whole; with two or more the
+word is one comma-separated line of pairs, so `A=x,B=y` is two pairs and
+`A=x=1,2` is refused; with none the word is refused. A value that holds both an
+`=` and a comma cannot be given this way.
 
 | Variable | Why it is passed |
 | --- | --- |

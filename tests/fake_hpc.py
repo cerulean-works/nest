@@ -35,8 +35,11 @@ then run unmodified:
   than the one on the command line, and `FakeHpc.container_replaces` makes them
   overwrite a file before each container starts, or from a given start on.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
-  `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
-  working directory; an exec with neither `--home` nor `--no-home` fails, since it
+  `--env` values. The fake reads one `--env` word as the real flag does, by the
+  number of `=` in the word: one pair when there is one (commas included), a line
+  of pairs split at commas when there are more, and a word without `=` is refused.
+  `--home SRC` sets HOME (the directory must exist), `--pwd` the working
+  directory; an exec with neither `--home` nor `--no-home` fails, since it
   would mount the host home directory. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
@@ -764,8 +767,19 @@ while args[0].startswith("--"):
     elif flag == "--pwd":
         pwd = args.pop(0)
     elif flag == "--env":
-        key, value = args.pop(0).split("=", 1)
-        extra_env[key] = value
+        # As the real `--env`, a `StringToString` flag of `pflag`, reads one word by
+        # the number of `=` in it: one makes the whole word one pair, commas included;
+        # two or more make it one comma-separated line of pairs; a pair without `=` is
+        # refused.
+        word = args.pop(0)
+        import csv
+
+        listed = [word] if word.count("=") == 1 else next(csv.reader([word]), [])
+        pairs = [pair.split("=", 1) for pair in listed]
+        if not pairs or any(len(pair) != 2 for pair in pairs):
+            sys.exit(f'invalid argument "{word}" for "--env" flag: must be in KEY=VALUE form')
+        for key, value in pairs:
+            extra_env[key] = value
     elif flag == "--bind":
         # `--bind <path>` mounts a path at the same path; `<path>:<target>` elsewhere.
         source, _, target = args.pop(0).partition(":")
