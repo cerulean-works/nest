@@ -1439,6 +1439,50 @@ def test_threads_begin_at_most_so_much_at_once_and_go_on_after_an_error():
     assert not done.acquire(timeout=0.1)
 
 
+def test_after_close_queued_work_is_dropped_and_no_thread_stays():
+    before = set(threading.enumerate())
+    threads, idle = _Threads(1, "test"), _Threads(1, "test")
+    entered, release = threading.Event(), threading.Event()
+    begun: list[str] = []
+
+    def hold() -> None:
+        entered.set()
+        release.wait(WAIT)
+
+    threads.submit(hold)
+    threads.submit(lambda: begun.append("queued"))
+    assert entered.wait(WAIT)
+    for each in (threads, idle):
+        each.close()
+        each.submit(lambda: begun.append("late"))
+    assert idle._threads == 0
+    release.set()
+    for thread in set(threading.enumerate()) - before:
+        thread.join(WAIT)
+        assert not thread.is_alive()
+    assert begun == []
+
+
+def test_close_ends_the_threads_that_have_nothing_to_do():
+    before = set(threading.enumerate())
+    world = World()
+    world.answers = [None]
+    a, b = world.join("alice"), world.waiting("bob", OTHER)
+    assert a.check(1).state == "no_answer"
+    world.admit(a)
+    world.now += 15  # Then it is asked again, on a thread of its own.
+    world.downloading(2)
+    world.finish_download()
+    left = set(threading.enumerate()) - before
+    assert {t.name.rpartition("-")[0] for t in left} == {"nest-package-check", "nest-packages"}
+    world.shared.close()
+    for thread in left:
+        thread.join(WAIT)
+        assert not thread.is_alive()
+    for member in (a, b):
+        member.leave()
+
+
 # Many threads at once -----------------------------------------------------------------------------
 
 
