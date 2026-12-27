@@ -3309,7 +3309,8 @@ class SlurmBackend:
             # create a name only when nothing is there, in a subshell so that
             # no later redirection inherits it. A `t` that is there is left as
             # it is: the check above refused every `t` that is not an empty
-            # regular file, and an empty file is Nest's own mark.
+            # regular file with a link count of 1, and such a file is Nest's
+            # own mark.
             'test -e "$qd/t" || { ( set -C; : > "$qd/t" ) 2>/dev/null || exit 1; }; '
             ": nest-sweep-marked; "
             f": > {fd} || exit 1; "
