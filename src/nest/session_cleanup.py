@@ -76,13 +76,14 @@ class SessionCleaner:
         Returns:
             `tuple[int, bool]`: How many sessions were deleted, and whether more
             may be waiting: an ended login a batch left, or a pass that deleted
-            sessions and stopped at its limit, or one with a failed batch.
+            sessions and stopped at its limit. A login whose batch failed is not
+            one: the next pass tries it again when the walk comes back to it.
 
         Raises:
             `DatabaseError`: When the first login after a failed batch could not be
                 found; the pass stops there and is tried again after the interval.
         """
-        deleted, failed, skipped, pending = 0, 0, 0, False
+        deleted, failed, pending = 0, 0, False
         for _ in range(self.batches):
             try:
                 result = self.sessions.clean_up(after=self._after)
@@ -98,7 +99,6 @@ class SessionCleaner:
                 if following is None:
                     break  # past the last login: the next pass starts at the first
                 self._after = following
-                skipped += 1
                 continue
             deleted += result.deleted
             pending = result.pending
@@ -106,10 +106,10 @@ class SessionCleaner:
             if result.after is None:
                 # The last login: what a batch left undeleted is a backlog, deleted
                 # sessions alone are not.
-                return deleted, pending or skipped > 0
+                return deleted, pending
         if failed > 1:
             logger.error("Session clean-up: %s batches failed in one pass", failed)
-        return deleted, pending or deleted > 0 or skipped > 0
+        return deleted, pending or deleted > 0
 
     def _run(self) -> None:
         while not self._stop.wait(self._wait):

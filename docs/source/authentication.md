@@ -255,10 +255,10 @@ defaults](configuration#google-sign-in).
   looks at 128 logins a batch, so at most 20 × 128 = 2,560 logins, and then waits
   the whole interval: with the setting at one hour and 100,000 live logins, one
   sweep of the table takes about 39 intervals. A batch that fails, for example on
-  a login too large for a statement timeout, is logged and skipped until the walk
-  comes back to it; the logins behind it are served all the same. With the setting
-  unset nothing is deleted; the checks a submission and a sign-in request make
-  use the new indexes either way.
+  a login too large for a statement timeout, is logged, and the walk goes past it
+  to the logins behind it in the same pass; that login is tried again at the next
+  pass, not once a second. With the setting unset nothing is deleted; the checks
+  a submission and a sign-in request make use the new indexes either way.
 
 ## Refused sign-ins
 

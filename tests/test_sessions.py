@@ -1014,18 +1014,80 @@ class SessionCleanUpTests(_StoreBase):
         with batches, self.assertLogs("nest.session_cleanup", level="ERROR") as logs:
             # One pass of 20 batches: the first and the third login are deleted, and
             # the walk went past the second to the end of the table.
-            self.assertEqual(cleaner.run_once(), (2, True))
+            # The walk reached the end of the table: the failed login is not a
+            # backlog, so the next pass waits for the interval.
+            self.assertEqual(cleaner.run_once(), (2, False))
             self.assertEqual(self.family(first), set())
             self.assertEqual(self.family(last), set())
             self.assertEqual(len(self.family(failing)), 1)
             # Each later pass starts again at the first login, which is the failed
             # one now: it is tried again, and the walk still reaches the end.
-            self.assertEqual(cleaner.run_once(), (0, True))
-            self.assertEqual(cleaner.run_once(), (0, True))
+            self.assertEqual(cleaner.run_once(), (0, False))
+            self.assertEqual(cleaner.run_once(), (0, False))
         self.assertEqual(sum("batch failed" in line for line in logs.output), 3)
         # The sweep of the table comes back to the login once its batch can run.
         self.assertEqual(cleaner.run_once(), (1, False))
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+    def test_a_pass_that_stops_at_its_limit_behind_a_failed_batch_is_followed_at_once(self):
+        # Four ended logins of one session each, in family_id order; the first
+        # fails every time it is tried.
+        alice = self.user()
+        self.sql(
+            "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, revoked_at, "
+            "revoked_reason) SELECT %s, 'browser', decode(md5('ended ' || g) || md5('ended ' || g), 'hex'), "
+            "now() + interval '1 day', now() - interval '1 minute', 'logout' FROM generate_series(1, 4) AS g",
+            alice,
+        )
+        logins = [
+            row[0] for row in self.sql("SELECT DISTINCT family_id FROM user_sessions ORDER BY 1")
+        ]
+        failing, third, fourth = logins[0], logins[2], logins[3]
+        clean_up = SessionStore.clean_up
+
+        def batches_of_one(store, *, after=None, **kwargs):
+            if store.next_login(after) == failing:
+                raise DatabaseError("canceling statement due to statement timeout")
+            return clean_up(store, after=after, logins=1, **kwargs)
+
+        cleaner = SessionCleaner(self.db, interval=60, batches=2)
+        batches = mock.patch.object(
+            SessionStore, "clean_up", autospec=True, side_effect=batches_of_one
+        )
+        with batches, self.assertLogs("nest.session_cleanup", level="ERROR"):
+            # Two batches: the first fails, the second deletes the next login. The
+            # pass stopped at its limit with logins not examined behind it.
+            self.assertEqual(cleaner.run_once(), (1, True))
+            self.assertEqual(len(self.family(third)), 1)
+            # The next pass goes on behind the cursor: these logins are a backlog.
+            self.assertEqual(cleaner.run_once(), (2, True))
+            self.assertEqual(self.family(third), set())
+            self.assertEqual(self.family(fourth), set())
+            # It reached the end of the table: the failed login alone is not one.
+            self.assertEqual(cleaner.run_once(), (0, False))
+        self.assertEqual(cleaner.run_once(), (1, False))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+    def test_a_pass_in_which_every_batch_fails_waits_for_the_interval(self):
+        [session], _, _ = self.login(self.user(), refreshes=0)
+        self.identities.revoke_session(session.id)
+        cleaner = SessionCleaner(self.db, interval=60)
+        failing = mock.patch.object(
+            SessionStore, "clean_up", side_effect=DatabaseError("database is down")
+        )
+        with failing, self.assertLogs("nest.session_cleanup", level="ERROR") as logs:
+            # The batch of the only login fails; the walk goes past it and finds
+            # nothing more. Nothing was deleted and nothing is waiting.
+            self.assertEqual(cleaner.run_once(), (0, False))
+        # The first failure is logged once, and once how many batches failed.
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("Session clean-up batch failed: database is down", logs.output[0])
+        self.assertIn("Session clean-up: 2 batches failed in one pass", logs.output[1])
+        self.assertEqual(self.family(session.family_id), {session.id})
+        # The next pass starts behind the login and finds nothing; the one after
+        # it comes round to the login and deletes it.
+        self.assertEqual(cleaner.run_once(), (0, False))
+        self.assertEqual(cleaner.run_once(), (1, False))
 
     def test_the_next_pass_follows_at_once_while_a_backlog_waits(self):
         # Three hundred ended logins of one session each: a batch leaves a backlog
