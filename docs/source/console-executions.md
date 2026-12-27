@@ -463,7 +463,13 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   beside the file is a quarantine, which refuses the sweep, only when it holds
   something, because nothing says that Nest and not a process running as the
   HPC identity made an empty one. Each stop of that kind leaves one empty
-  directory behind. Each run is
+  directory behind. A directory of that shape beside a name that is gone
+  and that holds no file named `f` is also left alone: the sweep answers
+  `missing` for the run's file and removes nothing in that directory, not
+  a file named `t` nor the directory when it is empty, because it knows the
+  directory by the shape of its name only and nothing says that Nest made
+  it. An operator who finds such a directory looks at what it holds and
+  removes it by hand only when nothing there is needed. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt

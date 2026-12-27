@@ -1063,6 +1063,43 @@ exit 99
                 with open(self.path, "wb") as f:
                     f.write(b"the output\n")
 
+    def test_with_the_file_absent_a_directory_beside_it_holding_a_file_named_t_is_left_as_it_is(
+        self,
+    ):
+        # The directory is known by its name's shape only, so a file named `t` in
+        # it is not shown to be Nest's mark: neither is removed. On `dev` the
+        # branch for a quarantined file that is not there removed `t` and then
+        # the empty directory, so this fails there; it fails again if `rm -f --
+        # "$qd/t"` returns to that branch of `delete_verified_file`.
+        os.unlink(self.path)
+        directory = self.empty_directory()
+        marker = os.path.join(directory, "t")
+        with open(marker, "wb") as f:
+            f.write(b"not ours")
+        self.assertEqual(self.delete(), "missing")
+        self.assertEqual(os.listdir(directory), ["t"])
+        with open(marker, "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
+        os.unlink(marker)
+        os.rmdir(directory)
+
+    def test_with_the_file_absent_a_directory_beside_it_holding_t_and_other_files_keeps_them(self):
+        # The same with other files beside `t`: nothing there is removed. This
+        # fails if that branch removes the file named `t`, as the code of `dev`
+        # did.
+        os.unlink(self.path)
+        directory = self.empty_directory()
+        for made in ("t", "keep"):
+            with open(os.path.join(directory, made), "wb") as f:
+                f.write(b"not ours")
+        self.assertEqual(self.delete(), "missing")
+        self.assertEqual(os.listdir(directory), ["keep", "t"])
+        for made in ("t", "keep"):
+            with open(os.path.join(directory, made), "rb") as f:
+                self.assertEqual(f.read(), b"not ours")
+            os.unlink(os.path.join(directory, made))
+        os.rmdir(directory)
+
     def test_a_directory_holding_only_a_dotfile_a_subdirectory_or_a_dangling_link_refuses(self):
         for made in ("dotfile", "subdirectory", "dangling link"):
             with self.subTest(made=made):
@@ -1170,6 +1207,10 @@ exit 99
         return quarantine
 
     def test_an_interrupted_sweep_is_finished_or_restored_by_the_next(self):
+        # The restore is not changed by the branch that answers `missing` when
+        # the quarantined file is not there: this fails if that branch is taken
+        # while `$qd/f` is there, or if a quarantined file that does not match
+        # is no longer put back under its old name.
         self.interrupt()
         self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
         self.assertTrue(os.path.exists(self.path))  # Restored.
