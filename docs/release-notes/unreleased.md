@@ -97,6 +97,50 @@
   close to the cleanup time, and never remove a stack's containers while its
   volumes are still needed (#494).
 
+- **The Controller observes finished runs without a client poll (#462, item 3).**
+  With `NEST_OBSERVE_INTERVAL=<seconds>` (unset, so off, by default; also
+  `controller.observe_interval` in `nest.toml`), the Controller asks Slurm for
+  every live attempt of its Platform in one batched pass per interval: one
+  `squeue`, then one `sacct` for the jobs that left the queue, each naming at
+  most 200 jobs. A run that finished while no client asked for its status is then
+  recorded within one interval, where the recovery sweep alone takes at least 13
+  minutes and up to two commands per attempt. One pass per interval is shared by
+  all replicas of a Platform through new database migration `0054_slurm_observers`
+  (additive, empty while the setting is off), and one pass runs at a time: the
+  Controller that starts one keeps the Platform's turn until it ends, and a pass
+  that lasts longer than the interval is followed at once by the next one. A
+  Controller that stops in the middle of a pass loses the turn once it has gone
+  twice `NEST_SSH_TIMEOUT` without renewing it (120 seconds with the default
+  timeout); another replica then takes the pass over. Only a state Slurm reports
+  settles an attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  never asked for with the Controller's credentials. New signals
+  `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
+  `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
+  The per-job state query now also reads every run of a requeued job (`sacct -D`),
+  as the accounting collector does, and reports the state of its newest record.
+  When that record says Slurm requeued the job, nothing is applied until its next
+  run has a record. A pass counts no accounting record dated before the second in
+  which the attempt's own submission began (Slurm may give a job ID to a newer
+  job), with no margin for a clock difference: if the cluster's clock runs behind
+  the database's, the recovery sweep, not the pass, settles the job. If the
+  cluster's clock runs ahead of the database's, a record of an older job with
+  the same ID can fall into the time since the submission and cannot be told
+  apart by its date. Slurm does not give an ID out again while it still holds
+  the ended job's record, for at least `MinJobAge` (300 seconds by default), so
+  this needs a clock that is ahead by more than that, or a controller that lost
+  its state. Turn the setting on only when `MinJobAge` is not set below 60
+  seconds (`0` is fine) and the two clocks differ by much less than it:
+  `scontrol show config | grep MinJobAge` shows the first, and the time on the
+  login node (`date -u`) next to `SELECT now()` on the database shows the second.
+  A `squeue` answer that
+  failed without saying which job it no
+  longer knows fails its whole batch instead of reading every job of it as
+  finished.
+  Choosing that run relies on `sacct` printing a job's records oldest first (found
+  in the Slurm source for 22.05 and master); it was not checked on a cluster.
+  Sites may limit `squeue`/`sacct` rates, so agree on the interval with the
+  Platform's operator.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**
@@ -180,6 +224,48 @@
   `.credentials-` and eight characters, stay: delete them yourself. See *Unfinished files*
   in the command-line sign-in guide.
 
+- **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
+  adds a session, and rows were never deleted: a login that lasts the default 30
+  days has about 2,900. Migration `0055_ended_session_cleanup` stores when a User
+  was last active per User instead of reading every session for it, and adds
+  indexes for the checks a submission and a sign-out make. With the new
+  `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set (off by default; 60 seconds to 30
+  days; in the configuration file `[auth] session_cleanup_interval`), the
+  Controller deletes the sessions of a login once every session of it is revoked
+  or has expired, in batches of up to 1,000 sessions, in the background. A login
+  that can still be refreshed keeps every session, so a refresh secret used twice
+  is still detected, and a sign-out, a revocation, a disabling or a deletion still
+  stops a submission that waits for them. The security audit log and the sign-in
+  requests of the command line are kept, and nothing shown to a User or an
+  operator changes when sessions are deleted.
+  **Measured** (PostgreSQL 16 with default settings, one submission re-check per
+  run; median milliseconds by sessions in the login's family):
+
+  | Sessions in the family | 1 | 670 | 2,900 |
+  | --- | --- | --- | --- |
+  | Before | 0.5 to 0.7 | 2.1 to 2.6 | 7.1 to 7.5 |
+  | After | 0.7 to 0.8 | 0.6 to 1.0 | 0.8 to 0.9 |
+
+  The clean-up deleted the 580,000 sessions of 200 ended logins of 2,900 sessions
+  each in about 22 seconds, in 200 batches of 98 ms (median). **Upgrade:** the
+  migration adds a table, a trigger and indexes only; it deletes nothing and
+  changes no existing row. It takes the lock of the sign-in cap and table locks on
+  `users`, `user_sessions` and `cli_login_requests` first, and holds them until
+  it commits. While it runs, CLI sign-ins, disabling and deleting Users, sign-out
+  everywhere and refreshes wait until the migration has finished: 0.7 to 0.9
+  seconds in a measurement on 25,000 Users with 725,000 sessions, on a test
+  server with `fsync` off, so a lower bound. Submissions wait as well, as they
+  lock a User. A deployment that grants per table grants the Controller's role
+  `INSERT` and `UPDATE` on the new table `user_last_active` once the migration
+  has run, before the Controller starts: its trigger runs at every sign-in and
+  refresh with the setting off too, and without the grants they fail. The first
+  pass with the setting on deletes ended logins of existing Users in the
+  background.
+  **Rollback:** restore the backup taken before the upgrade before starting a
+  Controller of an earlier version; it does not start on the upgraded database,
+  as `nest-db verify` refuses a migration that version does not have. See
+  *0055: Sessions of ended logins* in the database docs.
+
 ## Console
 
 - **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
@@ -189,15 +275,36 @@
   counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
   The Console checks the storage answer's shape before showing it, shows an error in the section
   if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
-- **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
-  shows each deployment setting that will become Console-tunable (`console.*`,
+- **Runtime settings: import and edit the Console connection (#428 items 1 and 3).**
+  *Platform → Runtime settings* shows each deployment setting (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
-  lease and drift report. Migration 0046 adds `config_versions`, the immutable
+  lease and drift report. A platform administrator imports the deployment `console`
+  section from env/file as version 1 (explicit values only, reason required), then
+  edits `console.install_ref`, `controller_address`, `controller_tls` and
+  `hosted_profile` with optimistic concurrency, startup validation and
+  `settings.imported` / `settings.changed` audit; refused writes are audited as
+  `admin.settings.*` with outcome `denied`. Cross-origin refusals of the two
+  settings writes are also audited as denied with reason `cross_origin` and no
+  request values. Before the import is confirmed, its dialog warns that importing
+  fences every earlier Controller release: after the import, every earlier release
+  refuses to start on this database. Going back to an earlier release then means
+  restoring a backup taken before the import, so take a backup first; this release
+  has no settings release or rollback command. Changes apply on the next Console
+  render without a restart, env/file values for the section are ignored with a
+  drift warning, and an invalid stored version fails closed (`config_invalid`) and
+  can be repaired by writing a valid version. Before its first successful read of
+  stored settings, a Controller answers `/api/connect` with `503 config_unavailable`
+  and never uses env or file values. The Console validates the shape of every
+  settings answer and gives settings requests 10 seconds, so a malformed or
+  unfinished answer is shown as an error, never as success, and after a timed-out
+  or malformed save the page reads the current version before enabling another
+  attempt. Values with surrounding whitespace or control characters are refused,
+  and a lost unique or sequence version race answers `409 version_conflict`.
+  `limits.*` stays read-only. Migration 0046 adds `config_versions`, the immutable
   settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
-  `nest-controller config show --database` reports the source `database vN`.
-  Nothing writes a settings version yet. Storing one registers forward-guard
-  requirements that this release does not support, so this release refuses to
-  start on a database that holds one.
+  `nest-controller config show --database` reports the source `database vN`. This
+  release supports `config_db_settings` and `config_schema_console_v1` (written by
+  the import) and refuses to start on any other requirement it does not support.
 
 - **The Release Console derives its install ref (#424).** With
   `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
@@ -233,6 +340,14 @@
   a user's page list and revoke anyone's. Disabling or deleting a User, or
   revoking all their sessions, revokes their tokens. See *Read GPU usage from a
   service*.
+- **CPU-hours beside the GPU-hours (#460).** Every figure of the GPU usage pages,
+  their CSV exports and `GET /api/v1/usage` now also carries the CPU-hours of
+  the same attempts: CPUs allocated × the time the allocation ran, for jobs with
+  or without GPUs (`cpu_hours`, `cpu_seconds`, `cpu_attempts` and what is left
+  out of them). It measures what was allocated, not what the job used; a job
+  without `cpu=` in its record is left out as `incomplete`, never counted as
+  zero. No migration, setting or reader change. See *CPU-hours* in the GPU usage
+  docs.
 - **GPU usage: mixed-type allocations map each type through the inventory**
   (#458 follow-up): accounting recorded from now on keeps each typed GRES's
   logical GPU type, so a job with H100s and A100s counts under the inventory's
@@ -252,17 +367,22 @@
   `0044_controller_requirements` adds the empty table `controller_requirements`.
   A Controller refuses to start (exit status 3) while it lists a requirement the
   Controller does not support, and `nest-db verify` and `nest-db status` report
-  it. Nothing in this release writes a row, so behaviour is unchanged. Later
-  features that a rolled-back Controller would silently ignore (database-backed
-  Platforms and settings, agent transport) write their requirement, so this must
-  be in a deployed release first. See *Controller requirements*.
-- **Runtime settings storage (#428 item 1).** Database migration
+  it. This release supports `config_db_settings` and
+  `config_schema_console_v1`, written when the deployment `console` section is
+  imported; other features' requirements (database-backed Platforms, agent
+  transport) remain unsupported until they ship. See *Controller requirements*.
+- **Runtime settings storage (#428 items 1 and 3).** Database migration
   `0046_config_versions` adds `config_versions` (immutable, numbered settings
   versions; storing one records `config_db_settings` and
   `config_schema_<section>_v<N>` in `controller_requirements`), and
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
-  drift report, written every 30 seconds. See *Runtime
-  settings* in the database docs.
+  drift report, written every 30 seconds. The Console's *Runtime settings* page
+  imports and edits the deployment `console` section (see *Runtime
+  settings* in the database docs). Importing fences every earlier Controller
+  release: after the import, every earlier release refuses to start on this
+  database, and going back then means restoring a backup taken before the import,
+  so take a backup first. Manual SQL inserts into `config_versions` are validated on
+  load but are not recorded by a database audit trigger yet.
 - **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
   `api_tokens` (salted HMAC-SHA256 per token, never the secret),
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
@@ -338,7 +458,31 @@
   moving the file into it no longer makes the next one refuse the run for
   good: the empty directory it leaves beside the file is not a quarantine
   and stays there, so the next goes on. A directory beside the file that
-  holds something still refuses the run. It is not yet safe to enable: a Controller with the sweep on
+  holds something still refuses the run. A sweep that finds the cluster file
+  gone and one directory of the quarantine's shape beside it answers
+  `missing` and leaves that directory as it is: it removes neither a file
+  named `t` in it nor the directory when it is empty, because nothing says
+  that Nest made them. An operator looks at what such a directory holds and
+  removes it by hand when nothing there is needed. A file `t` in
+  such a directory counts as Nest's mark only when it is an empty regular
+  file that is not a link and has a link count of exactly 1, read without
+  following links; when it is there and is not, the sweep refuses the run and
+  touches nothing in the directory. A sweep stopped while it removes an
+  emptied file and its mark can leave the directory with that mark alone,
+  empty; the next sweep answers `missing` for the file, and the leftover is
+  safe to remove. When the sweep makes its mark, a `t` that it finds is
+  taken as the mark without another check; `set -C` refuses only a regular
+  file or a dangling link under that name, and the sweep stops then. Anything
+  else put there in that moment falls under the same window: it can leave no
+  mark, or block the sweep until its timeout. The name windows of the two
+  names it removes by name, `f` and `t`, at three points (the emptied file
+  and its mark after a truncation and in the recovery of an emptied
+  quarantine, and the quarantined name in a restore) are accepted as a
+  limit: a file put under one of those names inside the private directory,
+  between the last check and the removal, is removed unverified. Only a
+  process running as the HPC identity can put a file there. The archived
+  bytes are destroyed only through the checked descriptor. It is not yet
+  safe to enable: a Controller with the sweep on
   refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
   and test only) until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
@@ -372,6 +516,27 @@
   Database migration
   `0049_scratch_maintenance` adds `attempt_input_deletions` and
   `platform_disk_reports`.
+
+- **Scratch maintenance review findings (#454).** No setting changes; both
+  tasks stay off and behind `NEST_MAINTENANCE_ALLOW_UNSAFE`.
+  - Input deletion: the walk that decides whether an absent attempt directory
+    is `missing` stops at the work directory, so it cannot run without end
+    when the work directory has disappeared. The removal of `input.pkl` keeps
+    an accepted limit: between the check that it is a regular file and its
+    removal, another writer of the attempt's directory can change what has
+    that name. The removal never follows a link and never leaves the attempt's
+    directory.
+  - Environment GC records (signals and the audit count) what each command
+    removed as soon as its answer arrives, so a later command that fails does
+    not lose the record of what was removed before it. One command now removes
+    at most 16 stale runtimes of an environment and leaves the rest for a later
+    pass, so its answer cannot overflow on runtime lines, where it overflowed
+    before when an environment had more. When a command fails or times out,
+    the removals whose lines arrived whole are still recorded.
+  - Stated limits, to be fixed in later changes: removals whose lines never
+    reached the Controller cannot be audited; the listing of environments
+    stops at 20,000 names without saying so; and `environments/.gc-trash` can
+    be replaced after its check.
 
 ## Platforms
 
@@ -454,6 +619,47 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+- **The Slurm benchmark harness starts each job from a structured runner and
+  proves the runtime it used, inside the job (#167).** The matrix's `runner` is an
+  object (`nest.bench.matrix/v2`), no longer a command line: the Platform's
+  container program (`apptainer`, `singularity` or an absolute path to either),
+  the image file and the environment lock by absolute path and SHA-256, the
+  SHA-256 of the image's Python interpreter, the options `--nv` and `--no-oci`,
+  and the interpreter uv starts in the lock's project, isolated (`-I`) in a
+  container with a clean environment and a fixed list of variables, passed
+  under the container program's own `APPTAINERENV_` or `SINGULARITYENV_` prefix
+  and never with `--env`. Before the
+  first workload step, every rank hashes, from inside its container, the image
+  file the container runtime reports it started, the approved lock and the real
+  file behind `sys.executable`, checks that the process imports only from the
+  interpreter's own library and the environment's site directories, where
+  every file is one an installed distribution's `RECORD` lists, checks that
+  the interpreter's Python version, machine and system are those the runner's
+  `target` names, and checks that its environment is the lock's project
+  environment and holds exactly the packages the plan names for the job's
+  platform. The lock's SHA-256 is compared with the matrix's before and after
+  planning. Planning asks uv, in two steps, which packages the lock installs
+  for the platform and Python version the runner's `target` names (its default
+  groups and no extra, as `uv sync` installs them); the plan holds that list
+  (`runner.packages`), the approval covers it and the approval's reader holds
+  each job's proof to it. A rank
+  that cannot prove each of them ends the job before any workload, and the
+  submission ledger names the reason. Before each workload step, the step's
+  process compares the runtime it finds with its rank's proof: the image file,
+  the lock and the environment, then the interpreter's file, its import path
+  and the packages its environment holds, read again; when they differ
+  the step writes no measurements and its records say `unavailable`, and the
+  job ends `FAILED`. A step records the versions of its environment, which
+  imports `torch` and `numpy`, only after its proof holds; a refused step
+  imports nothing and its record has `versions` null. A reader of a proof record or of a workload record refuses
+  one of another shape by name. The report (`nest.bench.report/v3`) carries
+  the proof under `proof` (what was approved and what each job's ranks
+  established) and refuses a run whose proof differs; the plan is
+  `nest.bench.plan/v3` and the accounting record `nest.bench.accounting/v2`.
+  **Compatibility:** a plan or accounting record made with the earlier schemas
+  is refused, so a plan made before this change needs a new plan, approval and GO
+  before any live batch. No live job was run or authorised by this change. Docs:
+  *Benchmark Slurm launch settings for performance profiles*.
 
 ## Offline packages
 

@@ -564,6 +564,20 @@ class RestartTests(_ChainBase):
             )
             with self.assertRaises(MigrationError):
                 upgrade(conn, chain[:-1])
+            # The same for a named migration: 0055 applied, checked by a Nest whose
+            # list ends at 0053, also once a later migration exists.
+            before_0055 = [m for m in chain if m.version < 55]
+            applied_0055 = next(m for m in chain if m.version == 55)
+            self.assertIn(
+                applied_0055.version, [a.version for a in schema_status(conn, before_0055).unknown]
+            )
+            with self.assertRaises(MigrationError) as refused:
+                verify(conn, before_0055)
+            self.assertIn(
+                f"The database has migration {applied_0055.label}, which this Nest version "
+                "does not have; upgrade Nest or restore a matching backup",
+                str(refused.exception),
+            )
             # Nothing was rolled back or rewritten by the refusals.
             self.assertEqual(schema_status(conn, chain).current_version, newest.version)
             verify(conn, chain)

@@ -129,6 +129,16 @@ figure leaves out ([Not counted yet](gpu-usage#not-counted-yet)); they have no
 GPU type, so with `gpu_type` they are in a row whose `gpu_type` is `null`. Rows
 sort by their keys, and `next_cursor` is `null` on the last page.
 
+Each row also carries the **CPU-hours** beside the GPU-hours ([CPU-hours](gpu-usage#cpu-hours)):
+`cpu_hours`, `cpu_seconds`, `cpu_attempts` (attempts that added time) and the
+attempts left out of them, `cpu_attempts_running`, `cpu_attempts_pending`,
+`cpu_attempts_unavailable` and `cpu_attempts_incomplete`. They count every
+recorded attempt, with or without GPUs. The CPU-hours are neither grouped nor
+filtered by GPU type: on every row of a query that has `gpu_type` in its
+`group_by` or a `gpu_type` filter, the seven `cpu_*` fields are `null`, not `0`.
+On a CPU-only Platform they are the figure to read; that row's GPU figures are
+`null`.
+
 ### Refusals
 
 | Status | `error` | When |

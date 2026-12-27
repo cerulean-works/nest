@@ -196,7 +196,7 @@ versioned document, kept in review history next to the benchmark report, that
 justifies one operator profile entry at one version.
 
 ```text
-benchmark report (nest.bench.report/v2, digest D)
+benchmark report (nest.bench.report/v3, digest D)
         │ cited by
         ▼
 evidence document (nest.bench.profile/v2) ── embeds ──► operator entry
@@ -448,7 +448,7 @@ Gaps to close before Stage B (small harness follow-ups, not in this PR):
 
 ### 4.4 Dispersion and outcomes
 
-As implemented in `nest.bench.report/v2`: per variant and metric, sample count,
+As implemented in `nest.bench.report/v3`: per variant and metric, sample count,
 median, mean, standard deviation, coefficient of variation, minimum and maximum. A
 change against the baseline is an `improvement` or `regression` only when it
 exceeds both the threshold (3 %) and twice the larger coefficient of variation;
@@ -459,9 +459,8 @@ and a variant is compared only when it and the baseline are both `ok`.
 
 ### 4.5 Report schema
 
-`nest.bench.report/v2` holds: plan digest, harness SHA-256, candidate (Nest
-commit, runtime image digest, and the runtime file and environment lock by path
-and SHA-256), profile, allocation, baseline,
+`nest.bench.report/v3` holds: plan digest, harness SHA-256, candidate (Nest
+commit and runtime image digest), profile, allocation, baseline,
 threshold, job IDs and their reconciliation against the plan, each job's
 `AllocTRES` and node list as seen at start, the variant order, hosts, software
 versions (Python, PyTorch, CUDA build, NCCL, NumPy), visible RDMA devices,
@@ -469,9 +468,15 @@ per-variant statistics, outcomes and NCCL transport classification
 (`socket_fallback` flags a multi-node run that used only sockets), and the
 report's own digest. Stage B step 1 added: the approval record it ran under
 (`nest.bench.approval/v1`, bound to the plan digest, Platform, budget and claims directory), the
-digest of the `sacct` reconciliation (`nest.bench.accounting/v1`), per-job
+digest of the `sacct` reconciliation (`nest.bench.accounting/v2`), per-job
 provenance (submission time, terminal state, exit code, `AllocTRES`, elapsed
-time, GPU-hours, `srun --version` and `apptainer --version`), and a `verdict`.
+time, GPU-hours, `srun --version` and the container program's `--version`), and a
+`verdict`. Each job also proves, from inside its containers, which image file and
+environment lock it used and that its environment holds what the lock installs
+here
+([Runtime proof](performance-profiles#runtime-proof)):
+the report's `proof` holds what the plan approved and what each job's ranks
+established, and a mismatch fails the `verdict`.
 Only a report whose `verdict` is `ok` is evidence; see
 [the runbook](performance-profiles#operator-runbook).
 

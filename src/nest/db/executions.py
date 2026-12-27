@@ -51,7 +51,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal, LiteralString
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -736,12 +736,12 @@ def _check_submitter(
 
     The locks follow the order session rotation and revocation use (see
     `db.identity.lock_session_family`): the session family's advisory lock, then the User
-    row (`FOR SHARE`), then the family's session rows (`FOR SHARE`), then the
-    membership. So a revocation (`revoke_session` takes the family lock and
-    updates the family's rows; `revoke_user_sessions` and a disable lock the User
-    row `FOR UPDATE`; a removal or role change updates the membership) that
-    commits first is seen here and refuses the attempt, and one that starts later
-    waits until this attempt and its reservation are committed.
+    row (`FOR SHARE`), then the submitting session's row and the live session of
+    its family (`FOR SHARE`), then the membership. So a revocation (`revoke_session`
+    takes the family lock and updates the family's rows; `revoke_user_sessions` and
+    a disable lock the User row `FOR UPDATE`; a removal or role change updates the
+    membership) that commits first is seen here and refuses the attempt, and one
+    that starts later waits until this attempt and its reservation are committed.
     """
     if submitter.service_principal_id is not None:
         if platform_id is None:
@@ -766,17 +766,25 @@ def _check_submitter(
         # revocation that committed while this transaction waited. A session
         # rotated by a refresh is still the same sign-in while its family has a
         # live session; a revocation (sign-out, an admin) revokes the whole family.
-        sessions = cursor.execute(
-            "SELECT id, revoked_at, revoked_reason, expires_at > now() AS live "
-            "FROM user_sessions WHERE family_id = %s FOR SHARE",
+        # Only the submitting session's row is read and locked, besides whether
+        # its family still has one that can be refreshed (at most one session of a
+        # family is unrevoked, so user_sessions_family_live answers that directly).
+        # The sessions a refresh rotated away are neither read nor locked: none can
+        # be refreshed, and a revocation ends the family through its live session.
+        own = cursor.execute(
+            "SELECT revoked_at, revoked_reason, expires_at > now() AS live "
+            "FROM user_sessions WHERE id = %s AND family_id = %s FOR SHARE",
+            (submitter.session_id, family["family_id"]),
+        ).fetchone()
+        family_live = cursor.execute(
+            "SELECT 1 FROM user_sessions WHERE family_id = %s AND revoked_at IS NULL "
+            "AND expires_at > now() LIMIT 1 FOR SHARE",
             (family["family_id"],),
-        ).fetchall()
-        own = next((row for row in sessions if row["id"] == submitter.session_id), None)
-        family_live = any(row["revoked_at"] is None and row["live"] for row in sessions)
+        ).fetchone()
         if (
             own is None
             or not own["live"]
-            or not family_live
+            or family_live is None
             or (own["revoked_at"] is not None and own["revoked_reason"] != "rotated")
         ):
             raise SubmitterNotAuthorizedError("Your Nest session was revoked or has expired")
@@ -3016,6 +3024,109 @@ class ExecutionRegistry:
                 (list(LIVE_ATTEMPT_STATUSES), pid, pid),
             ).fetchall()
             return [self._load_attempt(cursor, row) for row in rows]
+
+    def claim_observation(
+        self, platform_id: UUID | str, interval: timedelta, stale: timedelta
+    ) -> UUID | None:
+        """
+        Takes the Platform's turn for one batched pass of its live attempts' Slurm
+        states (`slurm_observers`, 0054; see [`observation.AttemptObserver`]) and
+        returns the token of that pass, or `None` when this Controller may not run
+        it now.
+
+        A Controller gets the turn only when no Controller of the Platform asked
+        Slurm within `interval` and no pass is running: there is no token, or the
+        pass that holds one renewed its `pass_heartbeat_at` longer than `stale`
+        ago, so its Controller stopped ([`db.ExecutionRegistry.renew_observation`]).
+        The token is made here, on the replica that claims. The Platform's last
+        query time, the token and the heartbeat move in one transaction, so every
+        replica of the Platform together ask Slurm at most once per `interval` and
+        never two passes at once, as the accounting collector shares its `sacct`
+        calls ([`db.accounting.AccountingQueue.claim`]). The two leases are
+        separate: neither pass delays the other. The times are the database's own
+        clock, so replicas agree on when a pass is due and on when one is stale.
+
+        Args:
+            platform_id (`UUID | str`): The Platform whose live attempts a pass
+                asks for.
+            interval (`timedelta`): How long ago another Controller's last pass
+                must have started.
+            stale (`timedelta`): How long a pass may go without renewing before
+                another Controller takes its turn.
+
+        Returns:
+            `UUID | None`: The token of the pass this Controller may run now, else
+                `None`.
+        """
+        if interval <= timedelta(0):
+            raise ValueError("interval must be positive")
+        if stale <= timedelta(0):
+            raise ValueError("stale must be positive")
+        token = uuid4()
+        with transaction(self.database, None, "claim the Slurm observation pass") as cursor:
+            row = cursor.execute(
+                "INSERT INTO slurm_observers AS o (platform_id, last_query_at, pass_token, "
+                "pass_heartbeat_at) VALUES (%s, now(), %s, now()) "
+                "ON CONFLICT (platform_id) DO UPDATE SET last_query_at = now(), "
+                "pass_token = EXCLUDED.pass_token, pass_heartbeat_at = now() "
+                "WHERE o.last_query_at <= now() - %s "
+                "AND (o.pass_token IS NULL OR o.pass_heartbeat_at <= now() - %s) "
+                "RETURNING o.platform_id",
+                (as_uuid(platform_id, "platform_id"), token, interval, stale),
+            ).fetchone()
+        return token if row is not None else None
+
+    def renew_observation(self, platform_id: UUID | str, token: UUID, stale: timedelta) -> bool:
+        """
+        Renews the turn of the pass that holds `token` (see
+        [`db.ExecutionRegistry.claim_observation`]): whether its pass is still the
+        one running, in one transaction. A pass calls this before each Slurm
+        command and each outcome record it reads; one that is refused has lost its
+        turn to a Controller that found the pass stale, and applies nothing more.
+
+        Args:
+            platform_id (`UUID | str`): The Platform of the pass.
+            token (`UUID`): The token [`db.ExecutionRegistry.claim_observation`]
+                returned.
+            stale (`timedelta`): As for the claim.
+
+        Returns:
+            `bool`: Whether the pass still holds its turn.
+        """
+        if stale <= timedelta(0):
+            raise ValueError("stale must be positive")
+        pid = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "renew the Slurm observation pass") as cursor:
+            row = cursor.execute(
+                "UPDATE slurm_observers SET pass_heartbeat_at = now() "
+                "WHERE platform_id = %s AND pass_token = %s "
+                "AND pass_heartbeat_at > now() - %s RETURNING platform_id",
+                (pid, as_uuid(token, "token"), stale),
+            ).fetchone()
+        return row is not None
+
+    def release_observation(self, platform_id: UUID | str, token: UUID) -> bool:
+        """
+        Ends the pass that holds `token` (see
+        [`db.ExecutionRegistry.claim_observation`]), whether it ended well or with
+        an error: the token is cleared where the row still holds it, so a pass
+        that lost its turn never ends the pass of the Controller that took it.
+
+        Args:
+            platform_id (`UUID | str`): The Platform of the pass.
+            token (`UUID`): The token [`db.ExecutionRegistry.claim_observation`]
+                returned.
+
+        Returns:
+            `bool`: Whether this pass was still the one running.
+        """
+        with transaction(self.database, None, "release the Slurm observation pass") as cursor:
+            row = cursor.execute(
+                "UPDATE slurm_observers SET pass_token = NULL WHERE platform_id = %s "
+                "AND pass_token = %s RETURNING platform_id",
+                (as_uuid(platform_id, "platform_id"), as_uuid(token, "token")),
+            ).fetchone()
+        return row is not None
 
     def mark_interrupted(self, older_than: timedelta) -> list[Attempt]:
         """

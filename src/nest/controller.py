@@ -162,6 +162,7 @@ from .executor import execute
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
+from .observation import AttemptObserver
 from .outcome import (
     MAX_RANK,
     WORKER_PROTOCOL,
@@ -174,6 +175,7 @@ from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
+from .session_cleanup import SessionCleaner
 from .settings_monitor import SettingsMonitor
 from .shared_preparation import Times
 from .slurm_options import SlurmOptionError, SlurmOptions
@@ -4310,6 +4312,30 @@ def build_collector(
     )
 
 
+def build_observer(
+    config: ControllerConfig, admission: RegistryAdmission | None
+) -> AttemptObserver | None:
+    """
+    The served Platform's batched observation of its live attempts' Slurm states
+    (#462), or `None` while `NEST_OBSERVE_INTERVAL` is unset (the default) or
+    without the Execution Registry. It shares the admission's backend, and so its
+    SSH transport, with every other Slurm query of this Controller. An attempt
+    whose job completed but whose outcome record is missing is failed after the
+    same grace as the settle sweep ([`controller.settle_threshold`]).
+    """
+    if config.observe_interval is None or admission is None:
+        return None
+    logger.info(
+        "Slurm observation pass platform_id=%s interval=%g chunk=%s",
+        admission.platform_id,
+        config.observe_interval,
+        admission.backend.STATUS_CHUNK,
+    )
+    return AttemptObserver(
+        admission, interval=config.observe_interval, pending_grace=settle_threshold(config)
+    )
+
+
 def build_archive(
     config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
 ) -> RunArchiver | None:
@@ -4373,6 +4399,20 @@ def build_archive(
         batch=config.archive_batch,
         sweeper=sweeper,
     )
+
+
+def build_session_cleaner(
+    config: ControllerConfig, database: Database | None
+) -> SessionCleaner | None:
+    """
+    The clean-up of the sessions of ended logins (#508), or `None` when
+    `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is unset (the default).
+    """
+    interval = config.session_cleanup_interval
+    if interval is None or database is None:
+        return None
+    logger.info("Session clean-up enabled interval=%g", interval)
+    return SessionCleaner(database, interval=interval)
 
 
 SCRATCH_BATCH = 50
@@ -4543,8 +4583,8 @@ def main():
         logger.error("%s", exc)
         raise SystemExit(3) from None
     email = start_email_service(config.email, database)
-    # Stored runtime settings and this replica's heartbeat (#428). This release only
-    # reads them: the forward guard refuses a database that stores a section.
+    # Stored runtime settings and this replica's heartbeat (#428). The database owns an
+    # imported section; replicas reload on NOTIFY and freshen their drift reports.
     settings_monitor = SettingsMonitor(settings, database, nest_version=nest_version).start()
 
     guard = RpcGuard(config.rpc)
@@ -4580,8 +4620,10 @@ def main():
     )
 
     collector = build_collector(config, database, admission)
+    observer = build_observer(config, admission)
     archiver = build_archive(config, database, admission)
     scratch = build_scratch(config, database, admission)
+    session_cleaner = build_session_cleaner(config, database)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     packages = build_packages(config, admission, detached)
@@ -4625,10 +4667,14 @@ def main():
             sweeper.start()
         if collector is not None:
             collector.start()
+        if observer is not None:
+            observer.start()
         if archiver is not None:
             archiver.start()
         if scratch is not None:
             scratch.start()
+        if session_cleaner is not None:
+            session_cleaner.start()
         if packages is not None:
             packages.start()
         server.start()
@@ -4697,11 +4743,15 @@ def main():
             sweeper.stop()
         if collector is not None:
             collector.stop()
+        if observer is not None:
+            observer.stop()
         settings_monitor.stop()
         if archiver is not None:
             archiver.stop()
         if scratch is not None:
             scratch.stop()
+        if session_cleaner is not None:
+            session_cleaner.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

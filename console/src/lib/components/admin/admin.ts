@@ -208,10 +208,11 @@ export const outcomeNote = (e: AuditEvent) =>
 export async function adminChange<T>(
 	path: string,
 	body: Record<string, unknown>,
-	done: string | ((r: T) => string)
+	done: string | ((r: T) => string),
+	parse: (value: unknown) => T = (value) => value as T
 ): Promise<T> {
 	try {
-		return await change(() => post<T>(path, body), done);
+		return await change(async () => parse(await post<unknown>(path, body)), done);
 	} catch (failure) {
 		revoked((failure as Error).cause);
 		throw failure;

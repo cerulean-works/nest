@@ -161,6 +161,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("accounting_interval", "NEST_ACCOUNTING_INTERVAL", "number"),
         ("accounting_batch", "NEST_ACCOUNTING_BATCH", "integer"),
         ("accounting_deadline", "NEST_ACCOUNTING_DEADLINE", "number"),
+        ("observe_interval", "NEST_OBSERVE_INTERVAL", "integer"),
         ("submission_reconcile", "NEST_SUBMISSION_RECONCILE", "boolean"),
         ("admission_abandon_after", "NEST_ADMISSION_ABANDON_AFTER", "number"),
     ),
@@ -303,6 +304,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("refresh_ttl", "NEST_AUTH_REFRESH_TTL", "number"),
         ("session_max_lifetime", "NEST_AUTH_SESSION_MAX_LIFETIME", "number"),
         ("legacy_origins", "NEST_AUTH_LEGACY_ORIGINS", "list"),
+        ("session_cleanup_interval", "NEST_AUTH_SESSION_CLEANUP_INTERVAL", "number"),
     ),
     *_keys(
         "auth.google",

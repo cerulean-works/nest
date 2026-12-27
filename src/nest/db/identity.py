@@ -255,6 +255,10 @@ class IdentityStore:
         they were used too). Only as precise as the last refresh, not a per-request
         time. Users never seen are absent. Callers must already be allowed to see
         these Users' activity.
+
+        Session use is read from `user_last_active`, which a trigger on
+        `user_sessions` keeps at each User's latest use, so the answer is the same
+        after the sessions of ended logins are deleted ([`db.SessionStore.clean_up`]).
         """
         if not user_ids:
             return {}
@@ -264,7 +268,7 @@ class IdentityStore:
                 "  SELECT user_id, last_login_at AS at FROM user_identities "
                 "  WHERE user_id = ANY(%(ids)s) "
                 "  UNION ALL "
-                "  SELECT user_id, GREATEST(created_at, last_used_at) FROM user_sessions "
+                "  SELECT user_id, last_active_at FROM user_last_active "
                 "  WHERE user_id = ANY(%(ids)s)"
                 ") seen GROUP BY user_id HAVING max(at) IS NOT NULL",
                 {"ids": list(user_ids)},

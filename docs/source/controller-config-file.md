@@ -67,6 +67,17 @@ lists, by name, every environment variable it was given that the file could hold
 instead, and a warning naming each file key that an environment variable overrides.
 Values are never logged.
 
+The deployment `console` section can also be imported into the database from the
+Console's *Runtime settings* page. Once stored there, the database owns its four
+runtime fields (`controller_address`, `controller_tls`, `hosted_profile` and
+`install_ref`), and env and file values for them are ignored with a warning naming
+each field, never its value. `languages` stays startup-only. Importing fences
+every earlier Controller release: after the import, every earlier release refuses
+to start on this database, and going back then means restoring a backup taken
+before the import, so take a backup first. The other sections' precedence is
+unchanged until they are imported; see
+[Runtime settings](database#runtime-settings).
+
 ## Secrets stay in the environment
 
 A secret or inline credential in the file is refused at startup, naming the key:
@@ -202,6 +213,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `accounting_interval` | `NEST_ACCOUNTING_INTERVAL` | number |
 | `accounting_batch` | `NEST_ACCOUNTING_BATCH` | integer |
 | `accounting_deadline` | `NEST_ACCOUNTING_DEADLINE` | number |
+| `observe_interval` | `NEST_OBSERVE_INTERVAL` | integer |
 | `submission_reconcile` | `NEST_SUBMISSION_RECONCILE` | boolean |
 | `admission_abandon_after` | `NEST_ADMISSION_ABANDON_AFTER` | number |
 
@@ -398,6 +410,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `refresh_ttl` | `NEST_AUTH_REFRESH_TTL` | number |
 | `session_max_lifetime` | `NEST_AUTH_SESSION_MAX_LIFETIME` | number |
 | `legacy_origins` | `NEST_AUTH_LEGACY_ORIGINS` | array of strings |
+| `session_cleanup_interval` | `NEST_AUTH_SESSION_CLEANUP_INTERVAL` | number |
 
 ### `[auth.google]`
 

@@ -1,4 +1,4 @@
-import { get, q } from '#lib/api.ts';
+import { get, MalformedResponseError, q, RequestTimeoutError } from '#lib/api.ts';
 import { revoked } from '#lib/components/admin/admin.ts';
 import { describe } from '#lib/messages.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -96,11 +96,15 @@ export async function readPlatformStorage(
 	if (answer === null) return { storage: null, error: m.platforms_storage_timeout() };
 	if (answer.failure) {
 		revoked(answer.failure);
+		const failure = answer.failure;
 		return {
 			storage: null,
-			error: isTimeoutFailure(answer.failure)
-				? m.platforms_storage_timeout()
-				: describe(answer.failure)
+			error:
+				failure instanceof RequestTimeoutError || isTimeoutFailure(failure)
+					? m.platforms_storage_timeout()
+					: failure instanceof MalformedResponseError
+						? m.platforms_storage_malformed()
+						: describe(failure)
 		};
 	}
 	const storage = parseStorage(answer.value);

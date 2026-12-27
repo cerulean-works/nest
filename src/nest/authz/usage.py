@@ -1,5 +1,7 @@
 """
-Who may see which GPU-hours (#456), read-only showback over [`db.gpu_usage`].
+Who may see which GPU-hours (#456) and CPU-hours (#460), read-only showback over
+[`db.gpu_usage`]. Every figure carries both: the CPU-hours beside the GPU-hours,
+on the same rows and in the same snapshot.
 
 | Caller | Sees |
 | --- | --- |
@@ -26,7 +28,7 @@ personal; a refusal is recorded like every other.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -37,7 +39,7 @@ import psycopg
 from ..db import gpu_usage
 from ..db._transaction import as_uuid
 from ..db.connection import Database
-from ..db.gpu_usage import GpuUsage, Uncounted, UsageFilter
+from ..db.gpu_usage import CpuUsage, GpuUsage, Uncounted, UsageFilter
 from ..db.projects import LIVE_MEMBERSHIP
 from .policy import Action, Decision, Principal, decide, session_allows
 from .service import AccessDeniedError, Authorizer, ProjectService, is_platform_admin
@@ -102,13 +104,30 @@ class Figures:
         attempts (`int`): Attempts counted.
         breakdown (`list[db.gpu_usage.GpuUsage]`): The same by Platform and GPU
             type, most first; empty where not computed.
-        uncounted ([`db.gpu_usage.Uncounted`]): Attempts left out, and why.
+        uncounted ([`db.gpu_usage.Uncounted`]): Attempts left out of the GPU-hours,
+            and why.
+        cpu_seconds, cpu_attempts (`int`), cpu_hours (`float`): The CPU-hours
+            (`alloc_cpus` times the allocation's time) and the attempts that
+            added time to them, with or without GPUs.
+        cpu_breakdown (`list[db.gpu_usage.CpuUsage`]): The same by Platform, most
+            first; empty where not computed. Never by GPU type.
+        cpu_uncounted ([`db.gpu_usage.Uncounted`]): Attempts left out of the
+            CPU-hours, and why.
     """
 
     gpu_seconds: int = 0
     attempts: int = 0
     breakdown: list[GpuUsage] = field(default_factory=list)
     uncounted: Uncounted = field(default_factory=Uncounted)
+    cpu_seconds: int = 0
+    cpu_attempts: int = 0
+    cpu_breakdown: list[CpuUsage] = field(default_factory=list)
+    cpu_uncounted: Uncounted = field(default_factory=Uncounted)
+
+    @property
+    def cpu_hours(self) -> float:
+        """CPU-hours."""
+        return self.cpu_seconds / 3600
 
 
 @dataclass(frozen=True)
@@ -206,6 +225,10 @@ class AdminUsage:
             service principal) and Project.
         project_names (`dict[UUID, tuple[str, bool]]`): Name and whether deleted.
         user_names (`dict[UUID, tuple[str | None, str | None]]`): Name and email.
+        cpu_pairs (`list[db.gpu_usage.CpuUsage`]): CPU-hours by User (or service
+            principal), Project and Platform.
+        cpu_left_out (`list[db.gpu_usage.Uncounted`]): Attempts left out of the
+            CPU-hours, by User (or service principal) and Project.
     """
 
     start: datetime
@@ -218,10 +241,18 @@ class AdminUsage:
     project_names: dict[UUID, tuple[str, bool]]
     user_names: dict[UUID, tuple[str | None, str | None]]
     platforms: dict[UUID, tuple[str, str]]
+    cpu_pairs: list[CpuUsage] = field(default_factory=list)
+    cpu_left_out: list[Uncounted] = field(default_factory=list)
 
 
-def _figures(rows: Iterable[GpuUsage], uncounted: Uncounted | None = None) -> Figures:
-    """Totals and the Platform x GPU type breakdown of rows that hold both keys."""
+def _figures(
+    rows: Iterable[GpuUsage],
+    uncounted: Uncounted | None = None,
+    cpu_rows: Iterable[CpuUsage] = (),
+    cpu_uncounted: Uncounted | None = None,
+) -> Figures:
+    """Totals and the Platform x GPU type breakdown of rows that hold both keys,
+    and the CPU-hours with their breakdown by Platform."""
     seconds: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
     attempts: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
     primary: dict[tuple[UUID | None, str | None], int] = defaultdict(int)
@@ -244,8 +275,44 @@ def _figures(rows: Iterable[GpuUsage], uncounted: Uncounted | None = None) -> Fi
         ),
         key=lambda u: (-u.gpu_seconds, str(u.platform_id), u.gpu_type or ""),
     )
+    # Rows may also be grouped by owner or Project: the breakdown is by Platform only.
+    by_platform: dict[UUID | None, list[CpuUsage]] = defaultdict(list)
+    for row in cpu_rows:
+        by_platform[row.platform_id].append(row)
     return Figures(
-        sum(seconds.values()), sum(primary.values()), breakdown, uncounted or Uncounted()
+        sum(seconds.values()),
+        sum(primary.values()),
+        breakdown,
+        uncounted or Uncounted(),
+        sum(r.cpu_seconds for parts in by_platform.values() for r in parts),
+        sum(r.attempts for parts in by_platform.values() for r in parts),
+        sorted(
+            (
+                CpuUsage(
+                    sum(r.cpu_seconds for r in parts),
+                    sum(r.attempts for r in parts),
+                    platform_id=platform_id,
+                )
+                for platform_id, parts in by_platform.items()
+            ),
+            key=lambda u: (-u.cpu_seconds, str(u.platform_id)),
+        ),
+        cpu_uncounted or Uncounted(),
+    )
+
+
+def _read(
+    cursor: Any, usage_filter: UsageFilter, group_by: Sequence[str]
+) -> tuple[list[GpuUsage], list[Uncounted], list[CpuUsage], list[Uncounted]]:
+    """Both figures of a scope, grouped the same way, read in the caller's
+    snapshot: GPU-hours, what they leave out, CPU-hours and what they leave out.
+    The CPU-hours are not grouped by GPU type."""
+    keys = tuple(g for g in group_by if g != "gpu_type")
+    return (
+        gpu_usage.gpu_usage(cursor, usage_filter, group_by),
+        gpu_usage.uncounted(cursor, usage_filter, keys),
+        gpu_usage.cpu_usage(cursor, usage_filter, keys),
+        gpu_usage.cpu_uncounted(cursor, usage_filter, keys),
     )
 
 
@@ -267,7 +334,7 @@ def _by[K, T](rows: Iterable[T], key: Callable[[T], K]) -> dict[K, list[T]]:
     return grouped
 
 
-def _platforms(cursor: Any, rows: Iterable[GpuUsage]) -> dict[UUID, tuple[str, str]]:
+def _platforms(cursor: Any, rows: Iterable[GpuUsage | CpuUsage]) -> dict[UUID, tuple[str, str]]:
     ids = list({row.platform_id for row in rows if row.platform_id is not None})
     if not ids:
         return {}
@@ -325,35 +392,41 @@ class UsageService:
             ).fetchall()
             readable = [m for m in memberships if decide(principal, m["role"], Action.USAGE_READ)]
             mine = UsageFilter(start, end, user_ids=[principal.user_id])
-            own_rows = gpu_usage.gpu_usage(cursor, mine, ("project", *_BREAKDOWN))
+            own_rows, own_left, own_cpu, own_cpu_left = _read(
+                cursor, mine, ("project", *_BREAKDOWN)
+            )
             own_by_project = _by(own_rows, lambda r: r.project_id)
-            own_uncounted = {
-                u.project_id: u for u in gpu_usage.uncounted(cursor, mine, ("project",))
-            }
-            own_left_out = _summed(own_uncounted.values())
+            own_cpu_by_project = _by(own_cpu, lambda r: r.project_id)
+            own_uncounted = {u.project_id: u for u in own_left}
+            own_cpu_uncounted = {u.project_id: u for u in own_cpu_left}
+            own_left_out = _summed(own_left)
+            own_cpu_left_out = _summed(own_cpu_left)
             ids = [m["project_id"] for m in readable]
             theirs = UsageFilter(start, end, project_ids=ids)
-            project_rows = _by(
-                gpu_usage.gpu_usage(cursor, theirs, ("project", *_BREAKDOWN)),
-                lambda r: r.project_id,
+            project_rows_all, project_left, project_cpu, project_cpu_left = _read(
+                cursor, theirs, ("project", *_BREAKDOWN)
             )
-            project_uncounted = {
-                u.project_id: u for u in gpu_usage.uncounted(cursor, theirs, ("project",))
-            }
-            platforms = _platforms(
-                cursor, [*own_rows, *(r for rows in project_rows.values() for r in rows)]
-            )
+            project_rows = _by(project_rows_all, lambda r: r.project_id)
+            project_cpu_rows = _by(project_cpu, lambda r: r.project_id)
+            project_uncounted = {u.project_id: u for u in project_left}
+            project_cpu_uncounted = {u.project_id: u for u in project_cpu_left}
+            platforms = _platforms(cursor, [*own_rows, *project_rows_all, *own_cpu, *project_cpu])
             projects = [
                 ProjectTotals(
                     m["project_id"],
                     m["name"],
                     m["role"],
                     _figures(
-                        own_by_project.get(m["project_id"], []), own_uncounted.get(m["project_id"])
+                        own_by_project.get(m["project_id"], []),
+                        own_uncounted.get(m["project_id"]),
+                        own_cpu_by_project.get(m["project_id"], []),
+                        own_cpu_uncounted.get(m["project_id"]),
                     ),
                     _figures(
                         project_rows.get(m["project_id"], []),
                         project_uncounted.get(m["project_id"]),
+                        project_cpu_rows.get(m["project_id"], []),
+                        project_cpu_uncounted.get(m["project_id"]),
                     ),
                 )
                 for m in readable
@@ -362,9 +435,16 @@ class UsageService:
             elsewhere = _figures(
                 (r for r in own_rows if r.project_id not in listed),
                 _summed(u for pid, u in own_uncounted.items() if pid not in listed),
+                (r for r in own_cpu if r.project_id not in listed),
+                _summed(u for pid, u in own_cpu_uncounted.items() if pid not in listed),
             )
             return OwnUsage(
-                start, end, _figures(own_rows, own_left_out), projects, elsewhere, platforms
+                start,
+                end,
+                _figures(own_rows, own_left_out, own_cpu, own_cpu_left_out),
+                projects,
+                elsewhere,
+                platforms,
             )
 
         return gpu_usage.read_snapshot(self.database, "read one's GPU usage", read)
@@ -453,29 +533,38 @@ class UsageService:
     ) -> ProjectUsage:
         name = cursor.execute("SELECT name FROM projects WHERE id = %s", (pid,)).fetchone()["name"]
         scope = UsageFilter(start, end, project_ids=[pid])
-        rows = gpu_usage.gpu_usage(cursor, scope, ("user", *_BREAKDOWN))
-        left_out = gpu_usage.uncounted(cursor, scope, ("user",))
+        rows, left_out, cpu_rows, cpu_left_out = _read(cursor, scope, ("user", *_BREAKDOWN))
         total_left_out = _summed(left_out)
         mine = [r for r in rows if r.user_id == principal.user_id]
         own_left_out = next((u for u in left_out if u.user_id == principal.user_id), None)
         members: list[MemberUsage] | None = None
         if managers:
-            members = self._members(cursor, pid, rows, left_out)
+            members = self._members(cursor, pid, rows, left_out, cpu_rows, cpu_left_out)
         return ProjectUsage(
             start,
             end,
             pid,
             name,
             role,
-            _figures(rows, total_left_out),
-            _figures(mine, own_left_out),
+            _figures(rows, total_left_out, cpu_rows, _summed(cpu_left_out)),
+            _figures(
+                mine,
+                own_left_out,
+                [r for r in cpu_rows if r.user_id == principal.user_id],
+                next((u for u in cpu_left_out if u.user_id == principal.user_id), None),
+            ),
             members,
-            _platforms(cursor, rows),
+            _platforms(cursor, [*rows, *cpu_rows]),
         )
 
     @staticmethod
     def _members(
-        cursor: Any, pid: UUID, rows: list[GpuUsage], left_out: list[Uncounted]
+        cursor: Any,
+        pid: UUID,
+        rows: list[GpuUsage],
+        left_out: list[Uncounted],
+        cpu_rows: list[CpuUsage],
+        cpu_left_out: list[Uncounted],
     ) -> list[MemberUsage]:
         """Each current member's figures; those who left and CI identities each together."""
         current = {
@@ -496,11 +585,20 @@ class UsageService:
         uncounted: dict[tuple[str, UUID | None], list[Uncounted]] = defaultdict(list)
         for u in left_out:
             uncounted[kind(u.user_id)].append(u)
-        keys = set(grouped) | set(uncounted)
+        cpu_grouped = _by(cpu_rows, lambda r: kind(r.user_id))
+        cpu_uncounted: dict[tuple[str, UUID | None], list[Uncounted]] = defaultdict(list)
+        for u in cpu_left_out:
+            cpu_uncounted[kind(u.user_id)].append(u)
+        keys = set(grouped) | set(uncounted) | set(cpu_grouped) | set(cpu_uncounted)
         members = []
         for key in keys:
             parts = uncounted.get(key, [])
-            figures = _figures(grouped.get(key, []), _summed(parts))
+            figures = _figures(
+                grouped.get(key, []),
+                _summed(parts),
+                cpu_grouped.get(key, []),
+                _summed(cpu_uncounted.get(key, [])),
+            )
             member = current.get(key[1]) if key[1] is not None else None
             members.append(
                 MemberUsage(
@@ -561,12 +659,27 @@ class UsageService:
 
         def read(cursor: Any):
             scope = UsageFilter(start, end)
-            pairs = gpu_usage.gpu_usage(cursor, scope, ("user", "project", *_BREAKDOWN))
-            left_out = gpu_usage.uncounted(cursor, scope, ("user", "project"))
-            project_ids = list(
-                ({r.project_id for r in pairs} | {u.project_id for u in left_out}) - {None}
+            pairs, left_out, cpu_pairs, cpu_left_out = _read(
+                cursor, scope, ("user", "project", *_BREAKDOWN)
             )
-            user_ids = list(({r.user_id for r in pairs} | {u.user_id for u in left_out}) - {None})
+            project_ids = list(
+                (
+                    {r.project_id for r in pairs}
+                    | {u.project_id for u in left_out}
+                    | {r.project_id for r in cpu_pairs}
+                    | {u.project_id for u in cpu_left_out}
+                )
+                - {None}
+            )
+            user_ids = list(
+                (
+                    {r.user_id for r in pairs}
+                    | {u.user_id for u in left_out}
+                    | {r.user_id for r in cpu_pairs}
+                    | {u.user_id for u in cpu_left_out}
+                )
+                - {None}
+            )
             project_names = {
                 row["id"]: (row["name"], row["deleted_at"] is not None)
                 for row in cursor.execute(
@@ -579,11 +692,11 @@ class UsageService:
                     "SELECT id, display_name, email FROM users WHERE id = ANY(%s)", (user_ids,)
                 ).fetchall()
             }
-            platforms = _platforms(cursor, pairs)
-            return pairs, left_out, project_names, user_names, platforms
+            platforms = _platforms(cursor, [*pairs, *cpu_pairs])
+            return pairs, left_out, cpu_pairs, cpu_left_out, project_names, user_names, platforms
 
-        pairs, left_out, project_names, user_names, platforms = self._platform_admin(
-            principal, details, read
+        pairs, left_out, cpu_pairs, cpu_left_out, project_names, user_names, platforms = (
+            self._platform_admin(principal, details, read)
         )
         self.audit.record(
             ADMIN_READ_EVENT,
@@ -596,9 +709,19 @@ class UsageService:
         def ranked(key: Any) -> list[tuple[UUID, Figures]]:
             rows = _by(pairs, key)
             parts = _by(left_out, key)
+            cpu_rows = _by(cpu_pairs, key)
+            cpu_parts = _by(cpu_left_out, key)
             figures = [
-                (k, _figures(rows.get(k, []), _summed(parts.get(k, []))))
-                for k in set(rows) | set(parts)
+                (
+                    k,
+                    _figures(
+                        rows.get(k, []),
+                        _summed(parts.get(k, [])),
+                        cpu_rows.get(k, []),
+                        _summed(cpu_parts.get(k, [])),
+                    ),
+                )
+                for k in set(rows) | set(parts) | set(cpu_rows) | set(cpu_parts)
                 if k is not None
             ]
             return sorted(figures, key=lambda f: (-f[1].gpu_seconds, str(f[0])))
@@ -606,7 +729,7 @@ class UsageService:
         return AdminUsage(
             start,
             end,
-            _figures(pairs, _summed(left_out)),
+            _figures(pairs, _summed(left_out), cpu_pairs, _summed(cpu_left_out)),
             ranked(lambda r: r.project_id),
             ranked(lambda r: r.user_id),
             pairs,
@@ -614,4 +737,6 @@ class UsageService:
             project_names,
             user_names,
             platforms,
+            cpu_pairs,
+            cpu_left_out,
         )

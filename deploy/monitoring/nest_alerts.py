@@ -78,6 +78,10 @@ MIN_SIGN_INS = 6
 STORAGE_WINDOW = "1h"
 ENV_GC_WINDOW = "26h"  # environment GC runs at most daily
 DISK_WINDOW = "30m"  # a disk check every scratch pass (10 min by default)
+# The batched Slurm observation (NEST_OBSERVE_INTERVAL, off by default) writes one
+# line per pass. Counted, not a ratio: with no live attempt a pass observes nothing.
+OBSERVE_WINDOW = "1h"
+OBSERVE_FAILURES = 3
 REMOTE_CALL_WINDOW = "1h"
 REMOTE_CALL_PLATFORM_RATIO = 0.25
 MIN_REMOTE_CALLS = 4
@@ -252,6 +256,20 @@ RULES = (
         "A disk check found a work file system at least NEST_DISK_CRITICAL_PERCENT full: "
         "new runs may fail to stage. Free space or enable environment GC.",
         "storage-signals",
+    ),
+    Rule(
+        "NestSlurmObservationFailing",
+        f'sum(increase(nest_slurm_observes_total{{outcome="failed"}}[{OBSERVE_WINDOW}])) '
+        f">= {OBSERVE_FAILURES}",
+        "0m",
+        "warning",
+        "The batched Slurm observation keeps failing",
+        "At least 3 observation passes in an hour had an squeue or sacct command that "
+        "failed (a login node or Slurm that did not answer) or an answer that could not "
+        "be read. Live attempts keep their last recorded state until a pass or a "
+        "status query succeeds; nest_slurm_commands_total's command label tells which "
+        "command failed.",
+        "slurm-observation",
     ),
     Rule(
         "NestControllerSignalUnparsed",
@@ -612,6 +630,16 @@ PANELS = (
         "Disk checks by level (1 h)",
         "sum by (level) (increase(nest_disk_checks_total[1h]))",
         "{{level}}",
+    ),
+    Panel(
+        "Slurm observation passes (1 h)",
+        "sum by (outcome) (increase(nest_slurm_observes_total[1h]))",
+        "{{outcome}}",
+    ),
+    Panel(
+        "Slurm observation commands (1 h)",
+        "sum by (command) (increase(nest_slurm_commands_total[1h]))",
+        "{{command}}",
     ),
     Panel(
         "Gateway requests per minute by code",
