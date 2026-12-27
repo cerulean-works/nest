@@ -27,7 +27,7 @@ from test_submission_golden import LOCK, PAYLOAD, PYPROJECT
 from test_wheel_store import DATA, SYSTEM, _wheel
 
 from nest import controller
-from nest.admission import RegistryAdmission
+from nest.admission import AdmissionRefusedError, RegistryAdmission
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.backends.transport import CommandResult
 from nest.config import AUTO_PARTITION, AdmissionLimits
@@ -228,6 +228,20 @@ class _StoreBase(_DetachedBase):
 
     def curls(self) -> int:
         return len(self.curl_log.read_text().split()) if self.curl_log.exists() else 0
+
+    def store_steps(self) -> list[str]:
+        """The steps that the store's script runs from now on."""
+        steps: list[str] = []
+        step = WheelStore._step
+
+        def note(store, op, *args, **kwargs):
+            steps.append(op)
+            return step(store, op, *args, **kwargs)
+
+        patcher = mock.patch.object(WheelStore, "_step", autospec=True, side_effect=note)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return steps
 
     def waiting(self, count: int) -> None:
         """Until so many admitted runs wait."""
@@ -482,6 +496,58 @@ class StartsTests(_StoreBase):
         self.ended(mine)
 
 
+class AdmissionTests(_StoreBase):
+    """Between the check and the admission (ruling 8113371457)."""
+
+    __test__ = True
+
+    def test_nothing_is_downloaded_until_a_run_is_admitted(self):
+        steps = self.store_steps()
+        gate = self.gate(RegistryAdmission, "admit")
+        calls = [self.blocking(), self.blocking()]
+        shared = self.runs.preparations
+        self.until(lambda: gate.reached.is_set() and shared._slots.held() == 1)
+        self.until(lambda: sum(len(g.members) for g in shared._groups.values()) == 2)
+        for _ in range(5):
+            shared.tick()
+            time.sleep(0.3)
+        self.assertEqual((self.curls(), steps), (0, []))
+        # Both waited too long for their admission and must join again.
+        shared._times = dataclasses.replace(shared._times, admission=0.0)
+        shared.tick()
+        self.assertFalse(shared._groups)
+        self.assertEqual(shared._slots.held(), 0)
+        shared._times = self.times
+        gate.release.set()
+        self.assertEqual([self.value(call) for call in calls], [42, 42])
+        self.assertEqual((self.curls(), len(self.builds())), (1, 1))
+        self.assertIn("fetch", steps)
+        self.free()
+
+    def test_a_call_refused_at_admission_leaves_at_once(self):
+        shared = self.runs.preparations
+        refused = AdmissionRefusedError("limit_active_per_user", "Too many runs")
+        with mock.patch.object(RegistryAdmission, "admit", side_effect=refused):
+            for call in (self.blocking, self.detached):
+                with self.assertRaises(grpc.RpcError) as raised:
+                    cast(Any, call()).result(30)
+                self.assertIn("[limit_active_per_user]", cast(Any, raised.exception).details())
+                # Nothing is waited for: neither the timer nor the 60 seconds.
+                self.assertEqual((shared._groups, shared._slots.held(), shared._bytes), ({}, 0, 0))
+        self.assertEqual((self.curls(), self.attempts()), (0, []))
+        # With another run waiting, only the refused one leaves.
+        self.hold_download()
+        waits = self.detached()
+        self.downloading()
+        with mock.patch.object(RegistryAdmission, "admit", side_effect=refused):
+            self.failure(self.blocking())
+        [group] = shared._groups.values()
+        self.assertEqual((len(group.members), shared._slots.held()), (1, 1))
+        self.curl_gate.touch()
+        self.ended(waits)
+        self.free()
+
+
 class EndTests(_StoreBase):
     """The ways a wait ends early."""
 
@@ -572,6 +638,23 @@ class EndTests(_StoreBase):
         self.assertEqual([a["status"] for a in self.attempts()], ["failed"] * 2)
         self.assertEqual(self.get(execution_id).error_kind, "interrupted_before_sbatch")
         self.assertEqual((self.sbatch_calls(), self.held()), ([], []))
+
+    def test_a_wait_ends_for_a_stop_or_a_cancel_while_the_database_is_unsure(self):
+        """Neither waits for the last look at the database before the run goes on."""
+        with mock.patch.object(Preparations, "_confirm", return_value=None) as unsure:
+            for reason in ("cancel", "stop"):
+                call = self.blocking()
+                before = unsure.call_count
+                self.until(lambda b=before: unsure.call_count > b)
+                started = time.monotonic()
+                if reason == "cancel":
+                    self.cancel(self.attempts()[0]["execution_id"])
+                    code = grpc.StatusCode.CANCELLED
+                else:
+                    self.runs.close()
+                    code = grpc.StatusCode.UNAVAILABLE
+                self.assertEqual(self.failure(call).code(), code)
+                self.assertLess(time.monotonic() - started, 5)
 
     def test_a_failed_download_fails_every_run_with_the_same_words(self):
         with mock.patch.object(WheelStore, "prepare", side_effect=OSError("canary /secret")):
@@ -933,14 +1016,16 @@ class ArchitectureTests(_StoreBase):
         with (
             mock.patch.object(Preparations, "join", autospec=True, side_effect=spy),
             mock.patch.object(PackageRuns, "_expected_architecture", return_value="aarch64"),
+            # Only the call before admission counts as a start.
+            mock.patch.object(PackageRuns, "_may_start", side_effect=[True, True]) as starts,
             self.ready(False),
         ):
             self.assertEqual(self.value(self.blocking()), 42)
             self.assertEqual(keys, ["aarch64", ""])
             # Ready on the wrong architecture means nothing.
             self.runs.preparations._ready = lambda key, timeout: key.architecture != ""
-            self.ended(self.detached())
-        self.assertEqual(keys, ["aarch64", ""] * 2)
+            self.ended(self.detached(self.request(b"version = 1\nrevision = 2\n")))
+        self.assertEqual((keys, starts.call_count), (["aarch64", ""] * 2, 2))
         self.free()
 
 

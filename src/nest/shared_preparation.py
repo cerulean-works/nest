@@ -1109,11 +1109,14 @@ class Preparations:
             group.progress = progress
 
     def _wanted(self, group: _Group, age: float) -> bool:
+        """
+        Whether an admitted run still waits. Nothing is downloaded for runs that aren't
+        admitted yet: they keep the group's slot, and the download goes on once one is.
+        """
         with self._lock:
             if self._closed:
                 return False
             attempts = {m._attempt: None for m in group.waiting() if m._attempt is not None}
-            undecided = any(m._attempt is None for m in group.members)
             old = self._clock() - group.asked_at
         if attempts and old >= age:
             try:
@@ -1122,7 +1125,7 @@ class Preparations:
                 if age <= 0:
                     raise
         with self._lock:
-            return not self._closed and (bool(group.waiting()) or undecided)
+            return not self._closed and bool(group.waiting())
 
     def _begin(self, group: _Group, digest: str, hashes: list[str], total: int | None) -> bool:
         with group.recording:

@@ -43,6 +43,7 @@ from nest.shared_preparation import (
     Preparations,
     Slot,
     Times,
+    TooManyStarts,
     WaitingFull,
     _Threads,
 )
@@ -527,17 +528,61 @@ def test_a_lead_never_goes_to_a_cancelled_run(world, monkeypatch):
     world.settled()
 
 
-def test_a_download_goes_on_for_a_run_that_is_not_admitted_yet(world):
+def test_a_download_stops_until_a_run_is_admitted(world):
+    """The run that isn't admitted yet keeps the slot, but nothing is downloaded for it."""
     first = world.waiting()
     world.downloading()
     with world.join("bob") as second:
         first.leave()
         group = world.shared._groups[KEY]
-        assert world.shared._wanted(group, 0) and world.shared._wanted(group, 15)
-        time.sleep(0.05)
-        assert world.downloads.running == world.downloads.started == 1
+        assert not world.shared._wanted(group, 0) and not world.shared._wanted(group, 15)
+        world.until(lambda: not group.working)
+        world.now += 30
+        for _ in range(3):
+            world.shared.tick()
+        assert (world.downloads.running, world.downloads.started) == (0, 1)
+        assert world.slots.held() == 1
         world.admit(second)
-        world.until(lambda: world.slots._held["bob"] == 1)
+        world.downloading()
+        assert (world.downloads.started, world.slots._held["bob"]) == (2, 1)
+    world.settled()
+
+
+def test_calls_at_the_same_time_start_no_more_than_the_limit():
+    """One call for each environment that exists already is free, also when it was made a
+    moment ago."""
+    world = World()
+    left, asked = [None] * 3, []
+    barrier = threading.Barrier(16)
+    joined: list[Member] = []
+    refused: list[int] = []
+
+    def may_start(principal):
+        asked.append(principal)
+        time.sleep(0.002)  # Another call would get in here.
+        return bool(left) and left.pop() is None
+
+    def call(number: int) -> None:
+        # Twelve different environments, and four calls for one more.
+        key = Key(f"{min(number, 12):064x}", "x86_64")
+        barrier.wait(WAIT)
+        try:
+            joined.append(world.shared.join(key, FILES, "alice", size=1, may_start=may_start))
+        except TooManyStarts:
+            refused.append(number)
+
+    threads = [threading.Thread(target=call, args=(n,)) for n in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(WAIT)
+    groups = world.shared._groups
+    assert len(groups) == 3 and len(joined) + len(refused) == 16
+    assert len(asked) == len(refused) + 3  # Whoever found an environment wasn't counted.
+    assert sum(len(g.members) for g in groups.values()) == world.shared._bytes == len(joined)
+    assert world.asked == [] and world.slots.held() == 0
+    for member in joined:
+        member.leave()
     world.settled()
 
 
@@ -1097,10 +1142,8 @@ def test_close_wakes_everyone_and_starts_nothing(world):
 
 
 def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch):
-    """The database is asked before a step, and the answer comes after `close`. The run
-    that isn't admitted yet, for which a download goes on, doesn't count any more."""
-    member, undecided = world.join("alice"), world.join("bob")
-    world.admit(member)
+    """The database is asked before a step, and the answer comes after `close`."""
+    member = world.waiting()
     group = member._group
     assert world.shared._wanted(group, 0)
     keep = world.registry.keep_waiting
@@ -1111,7 +1154,6 @@ def test_no_step_starts_when_close_comes_during_the_question(world, monkeypatch)
         return found
 
     monkeypatch.setattr(world.registry, "keep_waiting", answer)
-    assert undecided.wait(0) is None
     assert not world.shared._wanted(group, 0)
 
 
@@ -1263,12 +1305,12 @@ def test_a_run_that_is_not_admitted_yet_keeps_the_slot(one_slot):
     group = b._group
     assert b.check(1).state == "download"
     _end_all(world, "lost", a)
-    for _ in range(3):
-        world.shared.pump()
+    world.until(lambda: not group.working)
     assert world.slots.held() == 1 and group.slot is not None
     world.admit(b)
-    world.until(lambda: world.slots._held["bob"] == 1)
-    assert world.downloads.started == 1  # It never stopped.
+    world.now += 2  # A download that stopped begins again after a second.
+    world.downloading()
+    assert world.slots._held["bob"] == 1
     b.leave()
     world.until(lambda: world.slots.held() == 0)
     a.leave()
