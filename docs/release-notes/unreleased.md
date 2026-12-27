@@ -425,7 +425,8 @@
   options `--nv` and `--no-oci`, and the interpreter uv starts in the lock's
   project. Before the first workload step, every rank hashes, from inside its
   container, the image file the container runtime reports it started and the
-  approved lock, and checks its environment against the lock's project. A rank
+  approved lock, and checks that its environment is the lock's project
+  environment and holds exactly the packages and versions the lock names. A rank
   that cannot prove all three ends the job before any workload, and the
   submission ledger names the reason. The report (`nest.bench.report/v3`) carries
   the proof under `proof` (what was approved and what each job's ranks

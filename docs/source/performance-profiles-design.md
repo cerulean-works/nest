@@ -472,7 +472,8 @@ digest of the `sacct` reconciliation (`nest.bench.accounting/v2`), per-job
 provenance (submission time, terminal state, exit code, `AllocTRES`, elapsed
 time, GPU-hours, `srun --version` and the container program's `--version`), and a
 `verdict`. Each job also proves, from inside its containers, which image file and
-environment lock it used ([Runtime proof](performance-profiles#runtime-proof)):
+environment lock it used and that its environment holds what the lock names
+([Runtime proof](performance-profiles#runtime-proof)):
 the report's `proof` holds what the plan approved and what each job's ranks
 established, and a mismatch fails the `verdict`.
 Only a report whose `verdict` is `ok` is evidence; see
