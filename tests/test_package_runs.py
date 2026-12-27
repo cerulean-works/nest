@@ -8,6 +8,7 @@ which installs nothing.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import shutil
@@ -28,7 +29,7 @@ from test_detached import _DetachedBase
 from test_registry_admission import OPS
 from test_service_execution import _ServiceBase
 from test_submission_golden import LOCK, PAYLOAD, PYPROJECT
-from test_wheel_store import DATA, SYSTEM, _wheel
+from test_wheel_store import DATA, SYSTEM, _hold, _wheel
 
 from nest import controller
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionFencedError
@@ -91,13 +92,14 @@ class _StoreBase(_DetachedBase):
         (root / "fs").mkdir(exist_ok=True)
         (root / "tools").mkdir(exist_ok=True)
         (root / "wheel").write_bytes(DATA)
-        # Copies the wheel once `gate` exists, and counts its calls.
+        # Copies the wheel once `gate` exists, counts its calls and records its PID.
         self.curl_log, self.curl_gate = root / "curl.log", root / "gate"
         self.curl_gate.touch()
-        curl = root / "tools" / "curl"
+        self.curl, self.curl_pids = root / "tools" / "curl", root / "curl-pids"
+        curl = self.curl
         curl.write_text(
             '#!/bin/bash\nwhile [[ "$1" != --output ]]; do shift; done\n'
-            f"echo x >> {self.curl_log}\nwhile [[ ! -e {self.curl_gate} ]]; do sleep 0.05; done\n"
+            f"echo $$ >> {self.curl_pids}\necho x >> {self.curl_log}\n{_hold(self.curl_gate)}\n"
             f'cat {root}/wheel > "$2"; printf 200\n'
         )
         curl.chmod(0o755)
@@ -148,7 +150,7 @@ class _StoreBase(_DetachedBase):
             blocking_seconds=self.blocking_seconds,
         )
         self.addCleanup(self.runs.close)
-        self.addCleanup(self.curl_gate.touch)
+        self.addCleanup(self.end_downloads)
         self.service = ExecutionService(
             self.backend,
             executor="slurm",
@@ -241,6 +243,20 @@ class _StoreBase(_DetachedBase):
 
     def hold_download(self) -> None:
         self.curl_gate.unlink()
+
+    def end_downloads(self) -> None:
+        """Before the test's folder goes, or a `curl` that waits would miss the gate."""
+        self.curl_gate.touch()
+        self.until(lambda: not self.waiting_curls())
+
+    def waiting_curls(self) -> list[str]:
+        """The PIDs that the fake `curl` recorded and that are still that program."""
+        left = []
+        for pid in self.curl_pids.read_text().split() if self.curl_pids.exists() else ():
+            with contextlib.suppress(OSError):
+                if str(self.curl).encode() in Path(f"/proc/{pid}/cmdline").read_bytes():
+                    left.append(pid)
+        return left
 
     def downloading(self) -> None:
         self.until(self.curl_log.exists)
@@ -1236,7 +1252,7 @@ class BuildTests(_StoreBase):
             '#!/bin/bash\nif [[ "$1" == pip ]]; then\n'
             f"echo x >> {self.installs}\n"
             f"(( $(wc -l < {self.installs}) == 1 )) || exit 0\n"
-            f"for _ in {{1..600}}; do [[ ! -e {self.install_gate} ]] || break; sleep 0.05; done\n"
+            f"{_hold(self.install_gate)}\n"
             f"{install}\nfi\n" + uv.read_text().split("\n", 1)[1]
         )
         submit, holds, calls = SlurmBackend.build_environment, threading.Event(), []

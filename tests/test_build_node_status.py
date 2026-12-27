@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_wheel_store import BUILD, ENV_ID, SYSTEM, Build, build, certificate, node, server
+from test_wheel_store import BUILD, ENV_ID, SYSTEM, Build, _hold, build, certificate, node, server
 
 from nest.backends.slurm import _BUILD_NODE_FAILED, member_build_log
 from nest.wheel_store import BUILD_NODE_FAILED_EXIT
@@ -328,7 +328,7 @@ def test_a_build_that_is_cancelled_is_not_the_nodes_fault(build, group, during):
     else:
         (build.runtime / ".ready").unlink()
         # The trial isn't in the script's process group. It ends when the test says so.
-        _trial(build, f"touch {waits}; while [[ ! -e {stop} && -e {waits} ]]; do sleep 0.1; done")
+        _trial(build, f"touch {waits}\n{_hold(stop)}")
     with (build.runtime / ".build.lock").open("w") as lock:
         if during == "lock":
             fcntl.flock(lock, fcntl.LOCK_EX)
