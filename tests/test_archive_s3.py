@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -1100,6 +1101,63 @@ exit 99
                 self.assertEqual(f.read(), b"not ours")
             os.unlink(os.path.join(directory, made))
         os.rmdir(directory)
+
+    def test_a_file_named_t_that_is_not_an_empty_regular_file_is_not_nests_mark(self):
+        # Nest's mark is an empty regular file. Anything else under that name
+        # makes the sweep refuse the run, and nothing in the directory is
+        # touched. This fails without the check before the marked branch and
+        # the resume path: the marked branch then removes `t` and `f`, and the
+        # resume path truncates `t` before it removes it.
+        elsewhere = os.path.join(self.root, "elsewhere")
+        with open(elsewhere, "wb"):
+            pass
+        cases = [
+            ("holds bytes", False, b""),
+            ("holds bytes, beside another file", True, b""),
+            ("is a directory", False, b""),
+            ("is a link to an empty file", False, b""),
+            ("holds bytes, and `f` holds the archived bytes", False, b"the output\n"),
+        ]
+        for how, kept_too, held in cases:
+            with self.subTest(t=how):
+                os.unlink(self.path)
+                quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+                os.mkdir(quarantine)
+                with open(os.path.join(quarantine, "f"), "wb") as f:
+                    f.write(held)
+                mark = os.path.join(quarantine, "t")
+                if how == "is a directory":
+                    os.mkdir(mark)
+                    with open(os.path.join(mark, "x"), "wb") as f:
+                        f.write(b"x")
+                elif how == "is a link to an empty file":
+                    os.symlink(elsewhere, mark)
+                else:
+                    with open(mark, "wb") as f:
+                        f.write(b"not ours")
+                if kept_too:
+                    with open(os.path.join(quarantine, "keep"), "wb") as f:
+                        f.write(b"kept")
+                self.assertEqual(self.delete(), "mismatch quarantine-busy", how)
+                self.assertEqual(
+                    sorted(os.listdir(quarantine)),
+                    ["f", "keep", "t"] if kept_too else ["f", "t"],
+                    how,
+                )
+                with open(os.path.join(quarantine, "f"), "rb") as f:
+                    self.assertEqual(f.read(), held, how)
+                if how == "is a directory":
+                    self.assertEqual(os.listdir(mark), ["x"], how)
+                elif how == "is a link to an empty file":
+                    self.assertTrue(os.path.islink(mark), how)
+                else:
+                    with open(mark, "rb") as f:
+                        self.assertEqual(f.read(), b"not ours", how)
+                # The next case starts from a clean directory and the file at
+                # its old name.
+                shutil.rmtree(quarantine)
+                with open(self.path, "wb") as f:
+                    f.write(b"the output\n")
 
     def test_a_directory_holding_only_a_dotfile_a_subdirectory_or_a_dangling_link_refuses(self):
         for made in ("dotfile", "subdirectory", "dangling link"):

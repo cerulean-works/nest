@@ -469,7 +469,13 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   a file named `t` nor the directory when it is empty, because it knows the
   directory by the shape of its name only and nothing says that Nest made
   it. An operator who finds such a directory looks at what it holds and
-  removes it by hand only when nothing there is needed. Each run is
+  removes it by hand only when nothing there is needed. A file named `t` in
+  that directory counts as Nest's mark only when it is an empty regular file:
+  when it is there and is not, the sweep answers `mismatch quarantine-busy` and
+  touches nothing in the directory. A sweep stopped while it removes the
+  emptied file and its mark can leave that directory with the mark `t` alone
+  and empty; the next sweep then answers `missing` for that file. That leftover
+  holds no bytes and is safe to remove. Each run is
   claimed by one Controller at a time (renewed before every deletion and
   checked when the outcome is recorded), and every claim has a newer
   generation: before deleting anything the sweep records it in the attempt
