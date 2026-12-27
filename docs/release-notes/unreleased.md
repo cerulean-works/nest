@@ -167,6 +167,13 @@
 
 ## Console
 
+- **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
+  (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
+  Platform's page shows its summary at once and loads its run storage health from
+  `GET /api/admin/platforms/<slug>/storage` in its own section (archive, sweep and input deletion
+  counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
+  The Console checks the storage answer's shape before showing it, shows an error in the section
+  if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
   shows each deployment setting that will become Console-tunable (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
@@ -432,3 +439,16 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+
+## Offline packages
+
+- **The lock-reading child is confined with Landlock where the kernel supports it
+  (#500).** For Platforms without a compute network, the Controller reads a user's
+  `uv.lock` in a separate child process. On Linux 5.13 or later with Landlock enabled
+  and its syscalls allowed by the container, that child and `uv` can open only the
+  selection's temporary directory, the `uv` binary, the Python runtime and the
+  system libraries; other files, `/proc` included, are refused. Kernels without
+  Landlock keep the earlier behavior and log one fixed warning per Controller
+  process; if the kernel supports it but the restriction can't be applied, the
+  selection fails closed. No new dependency or privilege, and no image change. See
+  *Reading lockfiles for offline packages* in the security docs.

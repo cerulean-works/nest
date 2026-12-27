@@ -643,7 +643,9 @@ controller` (see [Monitoring](monitoring#storage-signals)): archive
 `removed`, `runtime_removed` or `failed`; disk `ok`, `high`, `critical` or
 `unknown`. Platform administrators read the same picture as counts from
 `GET /api/admin/platforms/<platform>/storage` (see
-[Privileged API](privileged-api)). Migration `0049_scratch_maintenance` adds
+[Privileged API](privileged-api)), and the Console's
+[Platform status](console#platform-status) page shows those counts and the latest disk check.
+Migration `0049_scratch_maintenance` adds
 `attempt_input_deletions` and `platform_disk_reports`, empty while the tasks
 are off. To stop a task, unset its setting and restart.
 
