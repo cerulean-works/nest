@@ -1147,6 +1147,8 @@ class Preparations:
             self._write_rows(group, listing)
             if self._audit is None or group.download_id is None:
                 return
+            if not group.auditing and group.downloaded is None:
+                return  # It has stopped. The next one has its own record.
             with self._lock:
                 lead = group.lead if group.lead in group.waiting() else None
             if group.auditing and lead is not None:

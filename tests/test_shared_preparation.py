@@ -1653,14 +1653,16 @@ def test_a_new_leading_run_closes_the_old_record_although_that_run_is_gone(audit
 
 def test_a_download_that_nobody_waits_for_is_closed_and_a_new_one_has_its_own_id(audited):
     world, log = audited
-    a = world.waiting("alice")
+    a, b = world.waiting("alice"), world.join("bob")  # Bob keeps the group.
     world.until(lambda: len(log.records) == 1)
     a.leave()
     world.until(lambda: len(log.records) == 2)
     assert log.told()[-1] == ("exec-1", "stopped")
-    b = world.waiting("bob")
+    world.until(lambda: not b._group.working)
+    world.admit(b)
+    world.now += 2
     world.until(lambda: len(log.records) == 3)
-    assert log.told()[-1] == ("exec-2", "started")
+    assert log.told()[-1] == ("exec-2", "started")  # And it never joined the old one.
     ids = [r["details"]["download_id"] for r in log.records]
     assert ids[0] == ids[1] != ids[2]
     b.leave()
