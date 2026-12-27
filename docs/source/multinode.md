@@ -244,7 +244,8 @@ it is never backfilled. Attempts that have a stored report show it as metadata
 - the channel execution detail API (`/api/executions/...`) includes the report
   as each attempt's `interconnect` metadata;
 - Platform administrators read recent summary rows for a Platform through
-  `GET /api/admin/platforms/<platform>/interconnect`; see
+  `GET /api/admin/platforms/<platform>/interconnect`; the Console's Platform status
+  page shows the same recent results beside run storage health. See
   [Privileged API](privileged-api).
 
 In `warn` mode the preflight never stops a call: if the summary step itself fails,

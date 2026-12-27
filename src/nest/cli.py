@@ -96,6 +96,7 @@ execution `SUCCEEDED`, 4 when it ended otherwise (`FAILED`, `CANCELLED` or
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -128,11 +129,13 @@ from .login import (
     LoginExpiredError,
     NestUnavailableError,
     SessionRefusedError,
+    has_unsaved_login,
     login,
     logout,
+    not_deleted,
     status,
 )
-from .login_notice import remaining_text, show_login_warning
+from .login_notice import remaining_text, show_login_warning, write_line
 from .platforms import (
     PlatformInfo,
     PlatformNotAvailableError,
@@ -1693,16 +1696,32 @@ def _run(args) -> int:
             return _platforms(config, args)
         if args.command == "logout" or (args.command == "auth" and args.action == "logout"):
             result = logout(config, revoke=not args.local)
-            if not result.removed:
+            if result.busy and result.revoked is not None:
+                print(
+                    "Signed out of Nest. The ended login is still in the credentials file, "
+                    "because another command is using it; nest login replaces it."
+                    + _also_stored(result.left),
+                    file=sys.stderr,
+                )
+            elif result.busy:
+                print(
+                    "nest: the login is still stored, because another command is using the "
+                    "credentials file. Try again, or end that command." + _also_stored(result.left),
+                    file=sys.stderr,
+                )
+                return 1
+            elif not result.removed:
                 print("Not signed in to Nest.", file=sys.stderr)
             elif result.revoked is None and not args.local:
                 print(
-                    "Signed out here, but Nest could not be reached to revoke the session; "
+                    "Signed out here, but Nest could not be asked to revoke the session; "
                     "it ends when it expires.",
                     file=sys.stderr,
                 )
             else:
                 print("Signed out of Nest.", file=sys.stderr)
+            if result.left and not result.busy:
+                print(not_deleted(result.left), file=sys.stderr)
             return 0
         return _status(config, args)
     except (LoginDeniedError, LoginExpiredError) as exc:
@@ -1726,10 +1745,33 @@ def _run(args) -> int:
         return 130
 
 
+def _also_stored(files: tuple[str, ...]) -> str:
+    return f" A renewed login may also be stored in {', '.join(files)}." if files else ""
+
+
+def _warn_login_unsaved() -> None:
+    """
+    Prints one line on standard error when this command renewed the login but could
+    not store it, whatever the command's result or output format. Never changes the
+    exit status, and writes nowhere else when standard error cannot be used.
+    """
+    if sys.stderr is None or not has_unsaved_login():
+        return
+    with contextlib.suppress(OSError, ValueError):
+        write_line(
+            sys.stderr,
+            "nest: the renewed login could not be saved, because the credentials file cannot "
+            "be written now. The next command may need a new sign-in: run nest login.",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
-    code = _run(args)
+    try:
+        code = _run(args)
+    finally:
+        _warn_login_unsaved()
     _warn_login_ends(args, code)
     return code
 

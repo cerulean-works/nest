@@ -152,9 +152,32 @@
   the earlier limits, set `NEST_AUTH_REFRESH_TTL=86400` and
   `NEST_AUTH_SESSION_MAX_LIFETIME=604800`. An operator ends every session of a User with
   `nest-db sessions revoke --user-id`.
+- **Windows: commands that run at once no longer end the login (#509).** Windows had no
+  lock around the refresh, so two commands could send the same refresh secret, which
+  Nest takes for a stolen one and ends the login. They now take turns, as on Linux and
+  macOS, waiting at most 120 seconds. Replacing a credentials file that another program
+  has open is retried for 10 seconds; after that the renewed login goes into a second
+  file, `<credentials file>.next-<session ID>`, which also holds a secret and which older
+  versions don't know. The next command that can replace the credentials file removes it.
+  On every system, a renewed login that can't be saved, for example on a full disk, no
+  longer fails the command: it goes there too, or the command says that the next one may
+  need a new sign-in.
+  A system without file locks no longer refreshes: it asks for `nest login`. See *Several
+  commands at once* in the command-line sign-in guide.
 
 ## Console
 
+- **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
+  (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
+  Platform's page shows its summary at once and loads two separate sections on their own: run
+  storage health from `GET /api/admin/platforms/<slug>/storage` (archive, sweep and input deletion
+  counts, latest disk check, and why all-zero counts may just mean the scratch features are off)
+  and recent interconnect preflight results from
+  `GET /api/admin/platforms/<slug>/interconnect?limit=50` (counts by status, latest-result time,
+  an oldest-first status strip and a results table that fits a 320 px-wide page). The Console
+  checks each answer's shape before showing it, shows an error in that section if an answer is
+  malformed, and gives each read 10 seconds before showing a timeout error; one failed or slow
+  section never hides the summary or the other section.
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
   shows each deployment setting that will become Console-tunable (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
@@ -430,3 +453,16 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+
+## Offline packages
+
+- **The lock-reading child is confined with Landlock where the kernel supports it
+  (#500).** For Platforms without a compute network, the Controller reads a user's
+  `uv.lock` in a separate child process. On Linux 5.13 or later with Landlock enabled
+  and its syscalls allowed by the container, that child and `uv` can open only the
+  selection's temporary directory, the `uv` binary, the Python runtime and the
+  system libraries; other files, `/proc` included, are refused. Kernels without
+  Landlock keep the earlier behavior and log one fixed warning per Controller
+  process; if the kernel supports it but the restriction can't be applied, the
+  selection fails closed. No new dependency or privilege, and no image change. See
+  *Reading lockfiles for offline packages* in the security docs.
