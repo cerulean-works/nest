@@ -32,7 +32,9 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/provider-approvals?provider&project_id&status&limit&after` | Provider approvals |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | Provider approval |
 | `GET` | `/api/admin/provider-policy` | Where this Controller takes Provider approvals from |
-| `GET` | `/api/admin/settings` | Runtime settings: each deployment section's effective values and sources, stored versions and the replicas' drift reports (read-only) |
+| `GET` | `/api/admin/settings` | Runtime settings: each deployment section's effective values and sources, stored versions, problems and the replicas' drift reports |
+| `POST` | `/api/admin/settings/import` | Import the deployment `console` section from env and file as version 1: `{"reason", "scope"? ("deployment"), "section"? ("console")}` |
+| `POST` | `/api/admin/settings/console` | Write version n+1 of the deployment `console` section: `{"document", "expected_version", "reason"?}` |
 | `GET` | `/api/admin/email` | Whether email delivery is on, its non-secret settings and the test limits |
 | `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
 | `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
@@ -88,6 +90,25 @@ audit log's `session.created` events with them as `target_user_id`.
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
 applies ([`audit.READ_EVENT_PATTERN`]).
 
+Runtime settings writes are authorized for active `platform_admin`s through a
+browser session in the same transaction as the write (other callers are refused
+with `403 forbidden`, `reason` `browser_only` or `platform_admin_required`), and
+every write is recorded in `security_audit_events` as `settings.imported` or
+`settings.changed` with the scope, section, version and changed field values
+(old and new, passed through [`audit.redact_details`]); refused writes are
+`admin.settings.import` / `admin.settings.update` with outcome `denied`.
+Import requires a non-blank `reason` of 1 to 1000 characters; the edit's reason
+is optional and recorded when given. Import answers `200` with the updated view
+plus `changed: true` and `version`; refusals: `409 version_conflict` with
+`current_version` when a version is already stored, `400 invalid_settings` with
+`problems` (value-free field names) when the env/file bootstrap is invalid, and
+`400 invalid_request`. An edit takes a current-version `document` for the
+`console` section and `expected_version`; answers `200` with the updated view
+plus `changed: true` and `version`; refusals: `409 version_conflict` with
+`current_version` (someone else wrote first; reload and retry),
+`409 not_imported`, `400 invalid_settings` with `problems`, and
+`400 invalid_request`.
+
 `q` finds without an ID: Users whose name or address contains it (at least two
 characters), Projects whose name contains it or whose ID starts with it, ignoring
 case. Each Project in the listing and the access readback also carries its `owner`
@@ -107,6 +128,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from .._logging import get_logger
 from ..audit import SecurityAuditEvent
 from ..authz import (
     DeletionImpact,
@@ -132,10 +154,16 @@ from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
 from ..db.bootstrap import AuditEvent
+from ..db.connection import DatabaseError
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
 from ..db.projects import SUPPORT_MAX_DURATION, Project
 from ..db.scratch import StorageSummary
+from ..runtime_settings import (
+    SettingsNotStoredError,
+    SettingsValidationError,
+    SettingsVersionConflictError,
+)
 from .api_tokens_api import ADMIN_TOKEN_ROUTES, admin_api_tokens
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 from .usage_api import admin_usage_api
@@ -144,6 +172,8 @@ if TYPE_CHECKING:
     from .web import _Handler
 
 __all__ = ["ADMIN_ROUTES", "admin_api"]
+
+logger = get_logger("nest.auth.admin_api")
 
 ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     **ADMIN_TOKEN_ROUTES,
@@ -173,6 +203,8 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-approvals", "revoke"): ("POST",),
     ("provider-policy",): ("GET",),
     ("settings",): ("GET",),
+    ("settings", "import"): ("POST",),
+    ("settings", "console"): ("POST",),
     ("audit",): ("GET",),
     ("usage",): ("GET",),
     ("email",): ("GET",),
@@ -834,6 +866,104 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             if monitor is not None
             else {"database": False, "sections": [], "replicas": []},
         )
+    elif route == ("settings", "import"):
+        monitor = handler.app.runtime_settings
+        if monitor is None:
+            service.read_runtime_settings(who)
+            handler._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime_settings_unavailable"})
+            return
+        try:
+            result = service.import_settings(
+                who,
+                bootstrap=monitor.resolution.environ,
+                reason=body.get("reason"),
+                scope=body.get("scope", "deployment"),
+                section=body.get("section", "console"),
+            )
+        except SettingsVersionConflictError as exc:
+            handler._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "version_conflict",
+                    "current_version": exc.current_version,
+                    "message": str(exc),
+                },
+            )
+            return
+        except SettingsValidationError as exc:
+            handler._json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "error": "invalid_settings",
+                    "problems": list(exc.problems),
+                    "message": str(exc),
+                },
+            )
+            return
+        _refresh_runtime_settings(monitor)
+        handler._json(
+            HTTPStatus.OK,
+            {
+                **monitor.view(),
+                "changed": True,
+                "scope": result.scope,
+                "section": result.section,
+                "version": result.version,
+            },
+        )
+    elif route == ("settings", "console"):
+        monitor = handler.app.runtime_settings
+        if monitor is None:
+            service.read_runtime_settings(who)
+            handler._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime_settings_unavailable"})
+            return
+        try:
+            result = service.update_settings(
+                who,
+                bootstrap=monitor.resolution.environ,
+                document=body.get("document"),
+                expected_version=body.get("expected_version"),
+                reason=body.get("reason"),
+                scope="deployment",
+                section="console",
+            )
+        except SettingsNotStoredError as exc:
+            handler._json(
+                HTTPStatus.CONFLICT,
+                {"error": "not_imported", "message": str(exc)},
+            )
+            return
+        except SettingsVersionConflictError as exc:
+            handler._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "version_conflict",
+                    "current_version": exc.current_version,
+                    "message": str(exc),
+                },
+            )
+            return
+        except SettingsValidationError as exc:
+            handler._json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "error": "invalid_settings",
+                    "problems": list(exc.problems),
+                    "message": str(exc),
+                },
+            )
+            return
+        _refresh_runtime_settings(monitor)
+        handler._json(
+            HTTPStatus.OK,
+            {
+                **monitor.view(),
+                "changed": True,
+                "scope": result.scope,
+                "section": result.section,
+                "version": result.version,
+            },
+        )
     else:
         before = query("before")
         page = service.audit_events(
@@ -910,6 +1040,16 @@ def _email_api(
             handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
         handler._json(HTTPStatus.OK, test_email_json(message))
+
+
+def _refresh_runtime_settings(monitor) -> None:
+    """Applies a committed write on this replica now, not only on its next check."""
+    try:
+        monitor.refresh()
+    except DatabaseError as exc:
+        logger.warning(
+            "Runtime settings refresh after a write failed; the next check will retry: %s", exc
+        )
 
 
 def _flag(value: str | None, name: str) -> bool:

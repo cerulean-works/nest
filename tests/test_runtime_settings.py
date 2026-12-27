@@ -628,24 +628,41 @@ class GuardTests(PostgresTestCase):
     def requirements(self, conn) -> set[str]:
         return {r for (r,) in conn.execute("SELECT requirement FROM controller_requirements")}
 
-    def test_this_release_supports_no_settings_requirement(self):
-        self.assertNotIn("config_db_settings", SUPPORTED_REQUIREMENTS)
-        self.assertNotIn("config_schema_console_v1", SUPPORTED_REQUIREMENTS)
+    def test_this_release_supports_the_console_settings_requirements(self):
+        self.assertIn("config_db_settings", SUPPORTED_REQUIREMENTS)
+        self.assertIn("config_schema_console_v1", SUPPORTED_REQUIREMENTS)
+        self.assertNotIn("config_schema_limits_v1", SUPPORTED_REQUIREMENTS)
 
-    def test_a_stored_version_registers_the_requirements_and_fences_this_release(self):
+    def test_a_stored_version_registers_the_requirements_and_fences_unsupported_ones(self):
+        from nest.controller import open_database
+
+        config = load_controller_config({"NEST_DATABASE_URL": self.url, "NEST_EXECUTOR": "local"})
         with connect(self.url) as conn:
             self.assertEqual(self.requirements(conn), set())
             self.insert(conn)
             self.assertEqual(
                 self.requirements(conn), {"config_db_settings", "config_schema_console_v1"}
             )
-        from nest.controller import open_database
-
-        config = load_controller_config({"NEST_DATABASE_URL": self.url, "NEST_EXECUTOR": "local"})
+        # The console schema v1 is supported now, so this release starts on it.
+        database = open_database(config)
+        assert database is not None
+        database.close()
+        # A schema requirement this release does not know still fences startup.
+        with connect(self.url) as conn:
+            self.insert(conn, "console", {}, version=2, schema_version=2)
+            self.assertEqual(
+                self.requirements(conn),
+                {
+                    "config_db_settings",
+                    "config_schema_console_v1",
+                    "config_schema_console_v2",
+                },
+            )
         with self.assertRaises(MigrationError) as raised:
             open_database(config)
-        self.assertIn("`config_db_settings`", str(raised.exception))
-        self.assertIn("`config_schema_console_v1`", str(raised.exception))
+        message = str(raised.exception)
+        self.assertIn("`config_schema_console_v2`", message)
+        self.assertNotIn("`config_db_settings`", message)
 
     def test_the_entries_stay_while_a_version_is_stored(self):
         with connect(self.url) as conn:
@@ -888,7 +905,7 @@ class StoreTests(PostgresTestCase):
         self.assertEqual(code, 2, err.getvalue())
         self.assertIn("database v1 (invalid)", out.getvalue())
         self.assertIn("invalid stored setting: limits.walltime", err.getvalue())
-        self.assertIn("`config_db_settings`", err.getvalue())
+        self.assertIn("`config_schema_limits_v1`", err.getvalue())
         self.assertIn("would refuse to start", err.getvalue())
 
 

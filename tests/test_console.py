@@ -393,6 +393,8 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/provider-approvals/approve",
                 "/api/admin/provider-approvals/revoke",
                 "/api/admin/settings",
+                "/api/admin/settings/import",
+                "/api/admin/settings/console",
                 "/api/admin/users",
                 "/api/admin/users/",
             },

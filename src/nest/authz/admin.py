@@ -4,8 +4,10 @@ The privileged management API's service: platform administration through Nest (G
 [`authz.AdminService`] is the one enforcement point for operations only an active
 `platform_admin` may perform: the User directory, creating Projects with an
 explicit Owner, Platform grants, Slurm account links, Provider approvals and audit
-readback, granting or revoking `platform_admin` for another User, and joining a
-Project as time-limited support access ([`authz.AdminService.join_as_support`]).
+readback, granting or revoking `platform_admin` for another User, joining a
+Project as time-limited support access ([`authz.AdminService.join_as_support`]),
+and importing and editing the deployment's runtime settings
+([`authz.AdminService.import_settings`], [`authz.AdminService.update_settings`]).
 Every call:
 
 - needs a **browser** session (`browser_only` otherwise): no CLI scope grants
@@ -28,7 +30,10 @@ path and is not subject to this policy.
 Every authorization refusal (`browser_only`, `platform_admin_required`,
 `self_role_change`, `self_deletion`) is recorded in the security audit log; a
 validation or state refusal (unknown or inactive User, last administrator, a
-blocked deletion, a bad reason) changes nothing and is not recorded. Being a `platform_admin`
+blocked deletion, a bad reason) changes nothing and is not recorded. Runtime
+settings writes are the exception: their refused actions (`invalid_settings`,
+`version_conflict`, `not_imported`, `invalid_request`, `invalid_reason`) are also
+audited as `admin.settings.*` with outcome `denied`. Being a `platform_admin`
 grants no Project role, Platform, Slurm account, Provider approval or HPC
 identity: creating a Project for someone else does not make the administrator a
 member, and an approval made here is one of three independent checks a
@@ -40,7 +45,7 @@ not listed here, stays with the audited operator CLI (`nest-db`).
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -48,13 +53,19 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
-from ..audit import AuditLog, SecurityAuditEvent
+from ..audit import AuditLog, SecurityAuditEvent, redact_details
 from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_provider
 from ..db.bootstrap import AuditEvent, audit_events
+from ..db.config_versions import (
+    append_version,
+    current_version,
+    lock_section,
+)
 from ..db.connection import Database, DatabaseError
 from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformNotFoundError, PlatformStore
@@ -72,6 +83,17 @@ from ..db.projects import (
 )
 from ..db.scratch import ScratchIndex, StorageSummary
 from ..mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
+from ..runtime_settings import (
+    DEPLOYMENT,
+    SECTIONS,
+    SettingsError,
+    SettingsNotStoredError,
+    SettingsValidationError,
+    SettingsVersionConflictError,
+    check_document,
+    document_from_bootstrap,
+    validate,
+)
 from .policy import Decision, Principal
 from .service import (
     AccessDeniedError,
@@ -94,6 +116,7 @@ __all__ = [
     "ProjectMember",
     "ProjectSummary",
     "ProviderPolicy",
+    "SettingsChange",
     "SupportAccess",
     "UserDeletion",
     "UserDeletionBlockedError",
@@ -169,6 +192,25 @@ _AFTER_SIGN_IN_KEY = (
 
 USER_SORTS = ("joined", "last_sign_in")
 """How the User directory can be ordered: oldest first, or latest sign-in first."""
+
+
+@dataclass(frozen=True)
+class SettingsChange:
+    """
+    One immutable runtime-settings version written through the management API.
+
+    Attributes:
+        scope (`str`), section (`str`): Which document was written.
+        version (`int`): The new stored version (1 for an import, else previous + 1).
+        schema_version (`int`): The schema version the document uses.
+        changed_fields (`tuple[str, ...]`): Field names added, removed or changed.
+    """
+
+    scope: str
+    section: str
+    version: int
+    schema_version: int
+    changed_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -492,6 +534,22 @@ def _search(search: str | None, fewest: int) -> str | None:
 
 def _reason(reason: str | None) -> str:
     return require_reason(reason)
+
+
+def _optional_reason(reason: str | None) -> str | None:
+    """An optional change reason: absent or blank is none; otherwise 1 to 1000
+    characters after trimming."""
+    if reason is None:
+        return None
+    if isinstance(reason, str) and not reason.strip():
+        return None
+    return require_reason(reason)
+
+
+def _expected_version(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("expected_version must be the version you read, 0 when none was set")
+    return value
 
 
 class AdminService:
@@ -1643,6 +1701,294 @@ class AdminService:
     def read_runtime_settings(self, principal: Principal) -> None:
         """Checks that `principal` may read the runtime settings view (#428)."""
         self._read(principal, "admin.settings.read", "read the runtime settings")
+
+    def _denied_settings(
+        self,
+        principal: Principal,
+        action: str,
+        reason: str,
+        details: Mapping[str, object],
+    ) -> None:
+        self.authorizer.denied(principal, action, None, reason, dict(details))
+
+    @staticmethod
+    def _audit_settings(
+        cursor: Any,
+        principal: Principal,
+        *,
+        event: str,
+        resource_id: str,
+        details: Mapping[str, object],
+        reason: str | None,
+    ) -> None:
+        """Records the successful write in the same transaction, with values
+        redacted by [`audit.redact_details`]."""
+        with audit_context(cursor, actor_user_id=principal.user_id, reason=reason):
+            cursor.execute(
+                "SELECT nest_security_audit(%s, p_actor => %s, p_resource_type => %s, "
+                "p_resource_id => %s, p_details => %s, p_session => %s)",
+                (
+                    event,
+                    principal.user_id,
+                    "runtime_settings",
+                    resource_id,
+                    Jsonb(redact_details(details)),
+                    principal.session_id,
+                ),
+            )
+
+    def import_settings(
+        self,
+        principal: Principal,
+        *,
+        bootstrap: Mapping[str, str],
+        reason: str | None,
+        scope: str = DEPLOYMENT,
+        section: str = "console",
+    ) -> SettingsChange:
+        """
+        Imports one deployment section from the current env and file bootstrap as
+        version 1 (#428 item 3). Only the runtime fields explicitly set in env or
+        file are stored; built-in defaults are not copied. A reason is required
+        because the transition makes the database own the section.
+
+        Refusals after authorization (`invalid_settings`, `version_conflict` when
+        another version is already stored, `invalid_request`, `invalid_reason`) are
+        recorded as `admin.settings.import` with outcome `denied`.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not an active platform admin through a
+                browser session.
+            [`runtime_settings.SettingsValidationError`]: Invalid values or fields.
+            [`runtime_settings.SettingsVersionConflictError`]: Already imported.
+            `ValueError`: Missing/invalid reason or unsupported section.
+        """
+        action = "admin.settings.import"
+        base: dict[str, object] = {"scope": scope, "section": section}
+        request_error = "invalid_request"
+        changed = SettingsChange(scope, section, 0, 0)
+        try:
+            with (
+                self._admin(principal, action, "import the runtime settings", details=base) as conn,
+                transaction(self.database, conn, "import the runtime settings") as cursor,
+            ):
+                if scope != DEPLOYMENT or section != "console":
+                    raise ValueError(
+                        "only the deployment console section can be imported in this release"
+                    )
+                schema = SECTIONS[section]
+                lock_section(cursor, scope=scope, section=section)
+                current = current_version(cursor, scope=scope, section=section)
+                if current is not None:
+                    raise SettingsVersionConflictError(current.version)
+                request_error = "invalid_reason"
+                why = _reason(reason)
+                request_error = "invalid_request"
+                document, parse_problems = document_from_bootstrap(schema, bootstrap)
+                if parse_problems:
+                    raise SettingsValidationError(parse_problems)
+                problems = validate(schema, document, bootstrap)
+                if problems:
+                    raise SettingsValidationError(problems)
+                stored = append_version(
+                    cursor,
+                    scope=scope,
+                    section=section,
+                    version=1,
+                    schema_version=schema.current.version,
+                    document=document,
+                    actor=str(principal.user_id),
+                    reason=why,
+                )
+                changed_fields = tuple(spec.name for spec in schema.fields if spec.name in document)
+                details: dict[str, object] = {
+                    **base,
+                    "version": stored.version,
+                    "schema_version": stored.schema_version,
+                }
+                for spec in schema.fields:
+                    if spec.name in document:
+                        details[f"new_{spec.name}"] = document[spec.name]
+                self._audit_settings(
+                    cursor,
+                    principal,
+                    event="settings.imported",
+                    resource_id=f"{scope}:{section}",
+                    details=details,
+                    reason=why,
+                )
+                changed = SettingsChange(
+                    scope, section, stored.version, stored.schema_version, changed_fields
+                )
+        except SettingsValidationError as exc:
+            self._denied_settings(
+                principal,
+                action,
+                "invalid_settings",
+                {**base, "problems": "; ".join(exc.problems)},
+            )
+            raise
+        except SettingsVersionConflictError as exc:
+            self._denied_settings(
+                principal,
+                action,
+                "version_conflict",
+                {**base, "current_version": exc.current_version},
+            )
+            raise
+        except SettingsNotStoredError:
+            self._denied_settings(principal, action, "not_imported", base)
+            raise
+        except ValueError:
+            self._denied_settings(principal, action, request_error, base)
+            raise
+        logger.info(
+            "Runtime settings imported scope=%s section=%s version=%d actor_user_id=%s",
+            scope,
+            section,
+            changed.version,
+            principal.user_id,
+        )
+        return changed
+
+    def update_settings(
+        self,
+        principal: Principal,
+        *,
+        bootstrap: Mapping[str, str],
+        document: object,
+        expected_version: object,
+        reason: str | None = None,
+        scope: str = DEPLOYMENT,
+        section: str = "console",
+    ) -> SettingsChange:
+        """
+        Writes version n+1 of one deployment section, if it is still at
+        `expected_version` (optimistic concurrency). Every field changed from the
+        previous version is recorded with its old and new value in the
+        `settings.changed` audit event. The reason is optional and, when given,
+        recorded with the version and the audit event.
+
+        Refusals after authorization (`invalid_settings`, `version_conflict`,
+        `not_imported`, `invalid_request`, `invalid_reason`) are recorded as
+        `admin.settings.update` with outcome `denied`.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not an active platform admin through a
+                browser session.
+            [`runtime_settings.SettingsNotStoredError`]: Section not imported yet.
+            [`runtime_settings.SettingsVersionConflictError`]: Stale version.
+            [`runtime_settings.SettingsValidationError`]: Invalid document.
+            `ValueError`: Invalid expected version, reason or section.
+        """
+        action = "admin.settings.update"
+        base: dict[str, object] = {"scope": scope, "section": section}
+        request_error = "invalid_request"
+        changed = SettingsChange(scope, section, 0, 0)
+        try:
+            with (
+                self._admin(principal, action, "change the runtime settings", details=base) as conn,
+                transaction(self.database, conn, "change the runtime settings") as cursor,
+            ):
+                if scope != DEPLOYMENT or section != "console":
+                    raise ValueError(
+                        "only the deployment console section can be changed in this release"
+                    )
+                schema = SECTIONS[section]
+                expected = _expected_version(expected_version)
+                lock_section(cursor, scope=scope, section=section)
+                current = current_version(cursor, scope=scope, section=section)
+                if current is None:
+                    raise SettingsNotStoredError(section)
+                if current.version != expected:
+                    raise SettingsVersionConflictError(current.version)
+                request_error = "invalid_reason"
+                why = _optional_reason(reason)
+                request_error = "invalid_request"
+                if isinstance(document, Mapping):
+                    problems = validate(schema, document, bootstrap)
+                else:
+                    problems = check_document(schema, document)
+                if problems:
+                    raise SettingsValidationError(problems)
+                assert isinstance(document, Mapping)
+                stored = append_version(
+                    cursor,
+                    scope=scope,
+                    section=section,
+                    version=current.version + 1,
+                    schema_version=schema.current.version,
+                    document=document,
+                    actor=str(principal.user_id),
+                    reason=why,
+                )
+                old_document: Mapping[str, object] = (
+                    current.document if isinstance(current.document, Mapping) else {}
+                )
+                changed_fields: list[str] = []
+                details: dict[str, object] = {
+                    **base,
+                    "version": stored.version,
+                    "schema_version": stored.schema_version,
+                }
+                for spec in schema.fields:
+                    old_present = spec.name in old_document
+                    new_present = spec.name in document
+                    old_value = old_document.get(spec.name) if old_present else None
+                    new_value = document.get(spec.name) if new_present else None
+                    if old_present == new_present and old_value == new_value:
+                        continue
+                    changed_fields.append(spec.name)
+                    details[f"old_{spec.name}"] = old_value
+                    details[f"new_{spec.name}"] = new_value
+                self._audit_settings(
+                    cursor,
+                    principal,
+                    event="settings.changed",
+                    resource_id=f"{scope}:{section}",
+                    details=details,
+                    reason=why,
+                )
+                changed = SettingsChange(
+                    scope,
+                    section,
+                    stored.version,
+                    stored.schema_version,
+                    tuple(changed_fields),
+                )
+        except SettingsValidationError as exc:
+            self._denied_settings(
+                principal,
+                action,
+                "invalid_settings",
+                {**base, "problems": "; ".join(exc.problems)},
+            )
+            raise
+        except SettingsVersionConflictError as exc:
+            self._denied_settings(
+                principal,
+                action,
+                "version_conflict",
+                {**base, "current_version": exc.current_version},
+            )
+            raise
+        except SettingsNotStoredError:
+            self._denied_settings(principal, action, "not_imported", base)
+            raise
+        except SettingsError:
+            raise
+        except ValueError:
+            self._denied_settings(principal, action, request_error, base)
+            raise
+        logger.info(
+            "Runtime settings changed scope=%s section=%s version=%d fields=%s actor_user_id=%s",
+            scope,
+            section,
+            changed.version,
+            ",".join(changed.changed_fields),
+            principal.user_id,
+        )
+        return changed
 
     # Provider approvals --------------------------------------------------------
 

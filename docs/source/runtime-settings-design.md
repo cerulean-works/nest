@@ -1,12 +1,16 @@
 # Design: runtime settings in the database
 
 > [!WARNING]
-> **Design proposal.** Only item 1 of the [phases](#9-phases-and-follow-up-issues)
-> is implemented: the shared `config_versions` table with the deployment's `console`
-> and `limits` sections, their schemas, `config show --database`, the read-only
-> Console page and the replica drift heartbeat (see
-> [Runtime settings](database#runtime-settings)). Nothing imports or edits a
-> setting yet. It covers
+> **Design proposal.** Items 1 and 3 (batch 1) of the
+> [phases](#9-phases-and-follow-up-issues) are implemented: the shared
+> `config_versions` table with the deployment's `console` and `limits` sections,
+> their schemas, `config show --database`, the Console's *Runtime settings* page
+> with the replica drift heartbeat, import of the deployment `console` section and
+> editing of the four `console.*` settings with the `settings.imported` and
+> `settings.changed` audit (see
+> [Runtime settings](database#runtime-settings)). Operator tooling, the remaining
+> batches, export/diff/import, the `nest-db settings` recovery commands and
+> database-backed Platforms remain proposals. It covers
 > [#428](https://github.com/cerulean-works/nest/issues/428) (runtime-tunable
 > Controller settings managed from the Console) and supersedes
 > [#211](https://github.com/cerulean-works/nest/issues/211) (a `config/` directory
@@ -503,17 +507,17 @@ between them. It makes a difference visible and cheap to remove:
 
 Depends on #436 Phase 2b (forward guard) and the Phase 3 storage. In priority order,
 one issue each, filed after this design is accepted (#428 is Wave 2 for the next
-version):
+version). Items 1 and 3 (batch 1) are implemented; the others remain proposals:
 
 1. **Shared versions table, schema and deployment scope.** The `config_versions`
    change to #436, the versioned allowlist schemas with upgrade functions, the
    read-only Console view of effective values and sources, `config show` source
-   `database`, and the replica drift heartbeat.
+   `database`, and the replica drift heartbeat. *(Implemented.)*
 2. **Operator tooling on effective values:** deploy-doctor, `config check` and
    `config show` read imported scopes from the database and flag ignored env keys;
    env templates updated. Before batches 2 and 3.
 3. **Console connection display editable** (batch 1): import of the deployment
-   scope, the four `console.*` settings, `settings.changed` audit.
+   scope, the four `console.*` settings, `settings.changed` audit. *(Implemented.)*
 4. **Platform excludes editable** (batch 2): `WORKER_EXCLUDE`, `ENV_BUILD_EXCLUDE`,
    `ENV_BUILD_CONSTRAINT` in the Platform document. Needs #436 Phase 3 Import.
 5. **Export, diff and import**, and the release checklist step.

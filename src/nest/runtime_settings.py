@@ -26,11 +26,14 @@ Every load checks a stored document, and so will every write:
 An invalid current version never falls back to an earlier one: the section reports
 its problems instead of values.
 
-This release reads stored versions but cannot apply them: nothing here writes one,
-and storing one registers the forward-guard requirements (`config_db_settings`,
-`config_schema_<section>_v<N>`) that this build does not support, so a Controller
-of this release refuses to start on a database that holds one (see
-[`db.SUPPORTED_REQUIREMENTS`]).
+Storing a version registers the forward-guard requirements (`config_db_settings`,
+`config_schema_<section>_v<N>`) in the same transaction (migration 0046). This
+release applies the deployment `console` section's schema v1; a Controller that
+does not list a stored version's requirements in [`db.SUPPORTED_REQUIREMENTS`]
+refuses to start on that database. Writes and imports validate with
+[`runtime_settings.validate`] and record `settings.changed` / `settings.imported`
+in the security audit log; an invalid current version fails closed for the Console
+connection display and never falls back to env, file or an earlier version.
 """
 
 from __future__ import annotations
@@ -44,11 +47,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
+from packaging.version import InvalidVersion, Version
+
 from . import config_file
 from .config import (
     CONSOLE_HOSTED_PROFILES,
     SECRET_SETTINGS,
     ConfigError,
+    ConsoleConnectConfig,
+    console_connect_from_environ,
     load_controller_config,
 )
 
@@ -60,15 +67,23 @@ __all__ = [
     "SchemaVersion",
     "SectionSchema",
     "SectionState",
+    "SettingsError",
+    "SettingsNotStoredError",
+    "SettingsValidationError",
+    "SettingsVersionConflictError",
     "StoredVersion",
     "applies",
     "bootstrap_digest",
     "bootstrap_problems",
     "check_document",
+    "console_connect",
+    "document_from_bootstrap",
     "drifted_fields",
     "effective_rows",
     "evaluate",
     "schema_requirement",
+    "to_environ",
+    "validate",
 ]
 
 UNLIMITED = "unlimited"
@@ -95,6 +110,61 @@ class DocumentError(ValueError):
     def __init__(self, problems: list[str]):
         super().__init__("; ".join(problems))
         self.problems = problems
+
+
+class SettingsError(ValueError):
+    """A settings write or import was refused. Nothing was changed.
+
+    Attributes:
+        reason (`str`): Machine-readable reason, for the API and the audit log.
+    """
+
+    reason = "invalid_settings"
+
+
+class SettingsValidationError(SettingsError):
+    """The submitted document failed validation; nothing was written.
+
+    Attributes:
+        problems (`list[str]`): What failed, each naming a field and never its
+            value.
+    """
+
+    reason = "invalid_settings"
+
+    def __init__(self, problems: list[str]):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+class SettingsVersionConflictError(SettingsError):
+    """
+    The section changed since the caller read it (optimistic concurrency), or an
+    import found it already stored.
+
+    Attributes:
+        current_version (`int`): The version now stored.
+    """
+
+    reason = "version_conflict"
+
+    def __init__(self, current_version: int):
+        self.current_version = current_version
+        super().__init__(
+            "The runtime settings were changed by someone else since you read them "
+            f"(they are now at version {current_version}); reload and try again"
+        )
+
+
+class SettingsNotStoredError(SettingsError):
+    """The section was never imported into the database; import it before editing."""
+
+    reason = "not_imported"
+
+    def __init__(self, section: str):
+        super().__init__(
+            f"The {section} section has not been imported into the database; import it first"
+        )
 
 
 @dataclass(frozen=True)
@@ -346,6 +416,53 @@ def _type_name(value: object) -> str:
     return "null" if value is None else type(value).__name__
 
 
+def document_from_bootstrap(
+    schema: SectionSchema, bootstrap: Mapping[str, str]
+) -> tuple[dict[str, object], list[str]]:
+    """
+    The version 1 document imported from env and file values: only the section's
+    runtime fields that are explicitly set (non-empty), typed and canonicalised.
+    Built-in defaults are never copied, and an unparseable boolean or integer is
+    reported by field name without echoing its value.
+
+    Returns:
+        `(document, problems)`: The document (also usable when a problem is
+            returned, though it will not pass validation) and any parse problems.
+    """
+    document: dict[str, object] = {}
+    problems: list[str] = []
+    for spec in schema.fields:
+        raw = bootstrap.get(spec.env)
+        if raw is None:
+            continue
+        value = raw.strip()
+        if not value:
+            continue
+        key = schema.key(spec.name)
+        if spec.unlimited and value == UNLIMITED:
+            document[spec.name] = UNLIMITED
+            continue
+        if spec.kind == "boolean":
+            lowered = value.lower()
+            if lowered in ("1", "true", "yes", "on"):
+                document[spec.name] = True
+            elif lowered in ("0", "false", "no", "off"):
+                document[spec.name] = False
+            else:
+                problems.append(f"{key} must be true or false")
+        elif spec.kind == "integer":
+            try:
+                document[spec.name] = int(value)
+            except ValueError:
+                problems.append(f"{key} must be a whole number")
+        elif spec.choices:
+            lowered = value.lower()
+            document[spec.name] = lowered
+        else:
+            document[spec.name] = value
+    return document, problems
+
+
 def check_document(schema: SectionSchema, document: object) -> list[str]:
     """
     Checks a current-version document against `schema`'s allowlist and types.
@@ -490,24 +607,62 @@ def _value_free(
     return clean
 
 
+_RELEASE_TAG = re.compile(r"v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")
+
+
+def _install_ref_problems(document: Mapping[str, object]) -> list[str]:
+    """A stored release ref must not name a release newer than this Controller."""
+    ref = document.get("install_ref")
+    if not isinstance(ref, str) or not _RELEASE_TAG.fullmatch(ref):
+        return []
+    from . import __version__
+
+    try:
+        running = Version(__version__)
+        wanted = Version(ref[1:])
+    except InvalidVersion, TypeError:
+        return []
+    if wanted > running:
+        return [
+            (
+                "console.install_ref names a release newer than this Controller's version "
+                f"{running}; move it with the Release Deploy"
+            )
+        ]
+    return []
+
+
+def _bootstrap_without_section(
+    schema: SectionSchema, bootstrap: Mapping[str, str]
+) -> dict[str, str]:
+    """The bootstrap with the section's own runtime variables removed, so problems
+    they cause are not mistaken for problems of the rest of the configuration."""
+    keys = {spec.env for spec in schema.fields}
+    return {name: value for name, value in bootstrap.items() if name not in keys}
+
+
 def validate(
     schema: SectionSchema,
     document: Mapping[str, object],
     bootstrap: Mapping[str, str],
-    *,
-    baseline: list[str] | None = None,
 ) -> list[str]:
     """
     Checks a current-version document merged with the current env and file values,
-    with the startup loader. Problems the bootstrap has on its own (`baseline`) are
-    not the document's and are left out.
+    with the startup loader. Problems the bootstrap has on its own outside this
+    section are not the document's and are left out; problems caused by the
+    section's variables (mounting defaults from the document) are the document's.
     """
     problems = check_document(schema, document)
     if problems:
         return problems
     merged = {**bootstrap, **to_environ(schema, document)}
-    known = set(bootstrap_problems(bootstrap) if baseline is None else baseline)
-    return _value_free(schema, document, [p for p in bootstrap_problems(merged) if p not in known])
+    known = set(bootstrap_problems(_bootstrap_without_section(schema, bootstrap)))
+    problems = _value_free(
+        schema, document, [p for p in bootstrap_problems(merged) if p not in known]
+    )
+    if schema.section == "console":
+        problems.extend(_install_ref_problems(document))
+    return problems
 
 
 # Stored versions and their state --------------------------------------------------
@@ -575,8 +730,6 @@ def evaluate(
     schema: SectionSchema,
     stored: StoredVersion | None,
     bootstrap: Mapping[str, str],
-    *,
-    baseline: list[str] | None = None,
 ) -> SectionState:
     """
     Loads a section's current stored version: upgrade, allowlist, then validation
@@ -595,7 +748,7 @@ def evaluate(
         document = schema.upgrade(stored.schema_version, stored.document)
     except DocumentError as exc:
         return SectionState(schema, stored, problems=tuple(exc.problems))
-    problems = validate(schema, document, bootstrap, baseline=baseline)
+    problems = validate(schema, document, bootstrap)
     if problems:
         return SectionState(schema, stored, problems=tuple(problems))
     return SectionState(schema, stored, document)
@@ -714,6 +867,37 @@ def applies(state: SectionState, supported: frozenset[str]) -> bool:
         }
         <= supported
     )
+
+
+def console_connect(
+    state: SectionState,
+    bootstrap: Mapping[str, str],
+    redirect_url: str | None = None,
+) -> tuple[ConsoleConnectConfig | None, list[str]]:
+    """
+    The Console connection settings built from a stored `console` section merged
+    with the current bootstrap, or the section's problems when it is invalid.
+
+    The database owns every runtime field of a stored section: a field absent from
+    the document is unset (its built-in default), never the env or file value. A
+    caller uses env and file only when no version applies.
+
+    Returns:
+        `(connect, problems)`: The effective settings, or `None` with the value-free
+            problems when the stored section does not load.
+    """
+    if state.schema.section != "console":
+        raise ValueError("only the console section has connection settings")
+    if state.stored is None:
+        return None, []
+    if state.document is None:
+        return None, list(state.problems)
+    merged = {**bootstrap, **to_environ(state.schema, state.document)}
+    redirect = redirect_url or bootstrap.get("NEST_GOOGLE_REDIRECT_URL")
+    connect, problems = console_connect_from_environ(merged, redirect)
+    if problems:
+        return None, _value_free(state.schema, state.document, problems)
+    return connect, []
 
 
 def field_views(

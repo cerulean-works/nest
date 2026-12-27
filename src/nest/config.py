@@ -4397,6 +4397,20 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
     )
 
 
+def console_connect_from_environ(
+    environ: Mapping[str, str], redirect_url: str | None
+) -> tuple[ConsoleConnectConfig, list[str]]:
+    """
+    Builds the Console connection settings from an effective environment (env and
+    file merged with a stored document, when one applies), using the same reader
+    and checks as startup. Returns the settings and any problems; on problems the
+    settings are the empty default and must not be served.
+    """
+    reader = _Reader(environ)
+    config = _console_connect(reader, redirect_url)
+    return config, list(reader.problems)
+
+
 def _console_languages(reader: _Reader) -> tuple[str, ...]:
     """`NEST_CONSOLE_LANGUAGES`: a comma-separated list from [`config.CONSOLE_LOCALES`],
     matched without regard to case, in their canonical order with English always first.

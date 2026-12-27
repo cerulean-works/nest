@@ -4244,8 +4244,8 @@ def main():
         logger.error("%s", exc)
         raise SystemExit(3) from None
     email = start_email_service(config.email, database)
-    # Stored runtime settings and this replica's heartbeat (#428). This release only
-    # reads them: the forward guard refuses a database that stores a section.
+    # Stored runtime settings and this replica's heartbeat (#428). The database owns an
+    # imported section; replicas reload on NOTIFY and freshen their drift reports.
     settings_monitor = SettingsMonitor(settings, database, nest_version=nest_version).start()
 
     guard = RpcGuard(config.rpc)

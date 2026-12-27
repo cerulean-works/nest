@@ -26,13 +26,17 @@ Every route is deny by default. A request is served only when all of these hold:
   equal to the Nest origin, `Sec-Fetch-Site: same-origin` when sent, and
   `Content-Type: application/json` (`403 {"error": "cross_origin"}` and `415`
   otherwise);
-- a change names a `reason` of 1 to 1000 characters (`400` otherwise).
+- a change names a `reason` of 1 to 1000 characters (`400` otherwise), except that
+  editing a stored runtime settings section may omit it while importing requires
+  one.
 
 Without a session, every route answers `401`. Authorization refusals (for example
 `browser_only` or `platform_admin_required`) are recorded in the
 [security audit log](audit-log) with the actor, the action (such as
 `admin.provider.approve`) and the reason. Validation and state refusals (`400`,
-`404`, `409`) change nothing and are not recorded there.
+`404`, `409`) change nothing and are not recorded there, except runtime settings
+writes, whose refusals are recorded as `admin.settings.import` or
+`admin.settings.update` with outcome `denied`.
 
 `platform_admin` still grants no Project role, Platform, Slurm account, Provider
 approval or HPC identity. Creating a Project for someone else does not make the
@@ -66,7 +70,9 @@ credential.
 | `GET` | `/api/admin/provider-approvals` | `provider`, `project_id`, `status`, `limit`, `after` | `{"provider_approvals": [...], "next_after"}` |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |
-| `GET` | `/api/admin/settings` | | Read-only runtime settings: `{"database", "stale", "sections", "replicas", ...}`, each section with its `owner` (`bootstrap` or `database`), whether this Controller `applied` the stored version, the stored version, `valid`, `problems` and `fields` (`key`, `env`, `source` and `value` in force, `stored`, `safety`, `drifted`); each replica with its lease and drift reports (see [Runtime settings](console#runtime-settings)) |
+| `GET` | `/api/admin/settings` | | Runtime settings: `{"database", "stale", "sections", "replicas", ...}`, each section with its `owner` (`bootstrap` or `database`), whether this Controller `applied` the stored version, the stored version, `valid`, `problems` and `fields` (`key`, `env`, `source` and `value` in force, `stored`, `safety`, `drifted`); each replica with its lease and drift reports (see [Runtime settings](console#runtime-settings)) |
+| `POST` | `/api/admin/settings/import` | `reason` (required), `scope` (`deployment`, the default), `section` (`console`, the default) | `{"changed": true, "scope", "section", "version", ...settings view}`; `409 version_conflict` when already stored, `400 invalid_settings` with value-free `problems` (see [Runtime settings](database#runtime-settings)) |
+| `POST` | `/api/admin/settings/console` | `document` (the four `console.*` runtime fields), `expected_version`, `reason` (optional) | `{"changed": true, "scope", "section", "version", ...settings view}`; `409 version_conflict` with `current_version`, `409 not_imported`, `400 invalid_settings` with value-free `problems` (see [Runtime settings](database#runtime-settings)) |
 | `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id`, `target_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
 | `GET` | `/api/admin/email` | | `{"enabled", "provider", "sender", "tls_mode", "authenticated", "custom_ca", "max_attempts", "public_url", "limits"}` |
 | `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |
