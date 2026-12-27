@@ -1642,5 +1642,8 @@
 	"platforms_status_warn_hint": "可看到 HCA，但 RDMA 堆疊不完整；NCCL 可能會改用 TCP 通訊端。",
 	"platforms_status_unsupported_hint": "容器內看不到任何 RDMA 裝置。",
 	"platforms_status_inconclusive_hint": "檢查無法完成：有節點未及時回報，或無法讀取連接埠狀態。",
-	"platforms_status_skipped_hint": "未檢查：僅 CPU 的呼叫，或預檢已停用。"
+	"platforms_status_skipped_hint": "未檢查：僅 CPU 的呼叫，或預檢已停用。",
+	"usage_load_timeout": "Nest 未及時回應用量讀取。請再試一次。",
+	"usage_load_malformed": "Nest 傳回的用量內容無法讀取。",
+	"usage_figures_old": "這些數字是先前期間的資料。您所選的期間尚未讀取，或無法讀取。"
 }

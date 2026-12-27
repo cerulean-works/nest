@@ -1642,5 +1642,8 @@
 	"platforms_status_warn_hint": "HCAs are visible, but the RDMA stack is incomplete; NCCL would likely fall back to TCP sockets.",
 	"platforms_status_unsupported_hint": "No RDMA device is visible in the container.",
 	"platforms_status_inconclusive_hint": "The check couldn’t finish: a node didn’t report in time, or a port state was unreadable.",
-	"platforms_status_skipped_hint": "Not checked: a CPU-only call, or the preflight is off."
+	"platforms_status_skipped_hint": "Not checked: a CPU-only call, or the preflight is off.",
+	"usage_load_timeout": "Nest didn’t answer the usage read in time. Try again.",
+	"usage_load_malformed": "Nest sent a usage answer this Console can’t read.",
+	"usage_figures_old": "These figures are for the range shown before. The range you picked hasn’t been read yet, or couldn’t be read."
 }
