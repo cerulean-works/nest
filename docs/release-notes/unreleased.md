@@ -245,7 +245,11 @@
   out of them). It measures what was allocated, not what the job used; a job
   without `cpu=` in its record is left out as `incomplete`, never counted as
   zero. No migration, setting or reader change. See *CPU-hours* in the GPU usage
-  docs.
+  docs. On **Platform → Usage** an owner with CPU-hours only, or with work left out
+  of them only, is in the `pairs` of the JSON and in the CSV as well, and each
+  `pairs` entry carries `cpu_uncounted`. Where either figure leaves an attempt
+  out as incomplete, the Console shows the notice for the CPU-hours beside the
+  one for the GPU-hours, since it knows only their counts.
 - **GPU usage: mixed-type allocations map each type through the inventory**
   (#458 follow-up): accounting recorded from now on keeps each typed GRES's
   logical GPU type, so a job with H100s and A100s counts under the inventory's
