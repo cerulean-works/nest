@@ -6,6 +6,7 @@ written by hand; `test_environment_checks.py` tests the check itself.
 
 import dataclasses
 import json
+from unittest import mock
 
 import grpc
 from test_detached import _DetachedBase
@@ -80,6 +81,14 @@ class CallerTests(_NoticeBase):
                 self.assertNotice(self.get(execution_id, token), names)
         # Left out of an answer the caller may see: not a refusal, as for error text.
         self.assertEqual(self.sql(denied), [before])
+
+    def test_the_names_are_never_read_for_who_may_not_see_them(self):
+        # Without the second barrier, which clears them (`withhold_output`).
+        execution_id = self.checked()
+        with mock.patch("nest.controller.withhold_output", side_effect=lambda status: status):
+            self.assertNotice(
+                self.get(execution_id, self.token(self.owner, scope="projects:read")), False
+            )
 
     def test_a_platform_admin_outside_the_project_finds_nothing(self):
         execution_id = self.checked()
