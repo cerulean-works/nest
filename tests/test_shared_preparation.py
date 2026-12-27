@@ -1056,13 +1056,16 @@ def test_an_error_during_a_download_keeps_its_slot_until_it_has_stopped(world, m
 
 def test_the_time_limits_hold_when_the_update_fails_unexpectedly(world):
     world.shared._times = Times(download=100.0)
+    # Only the timer meets the error. The download asks the same registry on its own
+    # thread, and would end with "internal" if it came first.
+    world.shared._wanted = lambda group, age: True
     with world.waiting() as member:
         world.downloading()
         world.registry.errors = [cast(Exception, ValueError("broken"))] * 1000
         world.now += 101
         world.shared.tick()
         assert state(member) == ("failed", "download_timeout")
-    world.registry.errors = []
+    world.finish_download()
     world.settled()
 
 
