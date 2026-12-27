@@ -555,10 +555,14 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   the name in the attempt's directory, which something else could change
   between them: the name is first moved, in one step, into a private directory
   created for this inside the attempt's directory (`.nest-input.<random>`),
-  and must be a regular file there before it is removed. This does not fence a
-  process running as the Controller's own cluster identity, which can change
-  anything in the attempt's directory. No other file is touched, so the result,
-  logs and source archive stay where the run left them. A live attempt is never
+  and must be a regular file there before it is removed. Only a directory of
+  exactly that shape left by an earlier try (ten characters after
+  `.nest-input.`) is put back or removed by a later try; anything else in the
+  attempt's directory is left alone, also when its name starts the same way.
+  This does not fence a process running as the Controller's own cluster
+  identity, which can change anything in the attempt's directory. No other file
+  is touched, so the result, logs and source archive stay where the run left
+  them. A live attempt is never
   touched: a retry of a failed run is a new attempt with its own directory and
   its own `input.pkl`. Slurm itself can requeue a job after a node failure or
   preemption and rerun it in the same attempt directory, so an attempt with a

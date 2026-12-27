@@ -5258,8 +5258,11 @@ class SlurmBackend:
             # A try that was cut short after its rename left the name in its
             # private directory. Put it back first: it is not known to be gone,
             # and nothing else may be removed while it is there. An empty one
-            # is removed; anything else in the way is an error.
-            "for p in .nest-input.*; do "
+            # is removed; anything else in the way is an error. Only a name of
+            # the shape `mktemp` leaves (ten characters after `.nest-input.`)
+            # is read as one of these: the run's own directory that shares the
+            # prefix is never touched.
+            "for p in .nest-input.??????????; do "
             '{ test -d "$p" && ! test -L "$p"; } || continue; '
             'if { test -e "$p/input.pkl" || test -L "$p/input.pkl"; } then '
             "{ { test -e input.pkl || test -L input.pkl; } "

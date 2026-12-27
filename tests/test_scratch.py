@@ -243,9 +243,36 @@ class DeleteInputTests(_Shell):
         self.assertTrue((left / "input.pkl").is_dir())
 
     def test_an_empty_directory_left_behind_is_removed_by_the_next_try(self):
-        (self.attempt / ".nest-input.leftover").mkdir()
+        (self.attempt / ".nest-input.zZ01234567").mkdir()
         self.assertEqual(self.backend.delete_input(EXECUTION, 1), "deleted")
         self.assertEqual(self.private(), [])
+
+    def test_a_directory_of_the_runs_own_that_shares_the_prefix_is_not_touched(self):
+        # Only a directory of the exact shape the tries leave (ten characters
+        # after `.nest-input.`) is put back or removed. A directory of the run's
+        # own whose name is shorter, longer or a word is never touched, and
+        # keeps its files, even one called `input.pkl`, though `input.pkl`
+        # itself is absent.
+        (self.attempt / "input.pkl").unlink()
+        for name in (".nest-input.cache", ".nest-input.z12345678", ".nest-input.z12345678901"):
+            with self.subTest(name=name):
+                own = self.attempt / name
+                own.mkdir()
+                (own / "input.pkl").write_bytes(b"the run's own")
+                self.assertEqual(self.backend.delete_input(EXECUTION, 1), "missing")
+                self.assertEqual((own / "input.pkl").read_bytes(), b"the run's own")
+                self.assertFalse((self.attempt / "input.pkl").exists())
+                shutil.rmtree(own)
+
+    def test_a_directory_of_the_tries_shape_that_holds_more_than_the_name_is_an_error(self):
+        left = self.attempt / ".nest-input.zZ01234567"
+        (left / "notes").mkdir(parents=True)
+        (left / "input.pkl").write_bytes(b"not known to be ours")
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+        self.assertEqual((left / "input.pkl").read_bytes(), b"not known to be ours")
+        self.assertTrue((left / "notes").is_dir())
+        self.assertEqual(self.private(), [left])
 
     def test_a_work_root_that_vanished_before_the_walk_up_is_an_error_not_a_hang(self):
         # The walk up from a missing attempt directory stops at the first
