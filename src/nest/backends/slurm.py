@@ -810,6 +810,11 @@ class SlurmConfig:
                 raise ValueError("Managed SSH (mode B) requires " + ", ".join(missing))
 
 
+def _seconds(timeout: float | None) -> dict[str, float]:
+    """The `timeout` argument of a command, or nothing for the usual limit."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
     """
     The SHA-256 ID of a Python environment, computed locally from its files.
@@ -2226,12 +2231,13 @@ class SlurmBackend:
         """
         return self.transport.check(command, input)
 
-    def _run_remote(self, command: str) -> str:
+    def _run_remote(self, command: str, *, timeout: float | None = None) -> str:
         """
         Runs a text command through the transport.
 
         Args:
             command (`str`): Shell command to execute on the login node.
+            timeout (`float`, *optional*): Seconds, instead of the transport's own.
 
         Returns:
             `str`: Standard output with leading and trailing whitespace removed.
@@ -2242,6 +2248,11 @@ class SlurmBackend:
             [`errors.SSHError`]: If SSH cannot reach or authenticate to the host.
             [`errors.RemoteCommandError`]: If the remote command exits unsuccessfully.
         """
+        if timeout is not None:
+            result = self.transport.run(command, timeout=timeout)
+            if result.returncode != 0:
+                raise self.transport.error(result)
+            return result.stdout.decode(errors="replace").strip()
         return self._ssh(command).decode(errors="replace").strip()
 
     def partition_query(self, command: str) -> str:
@@ -3168,6 +3179,15 @@ class SlurmBackend:
         file stays in its quarantine directory for an operator). A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
+        When that directory holds no file named `f`, the answer is `missing` and
+        the directory is left exactly as it is: Nest removes nothing in it, not
+        a file named `t` nor the directory when it is empty, since it knows the
+        directory by its name's shape only and nothing says Nest made it.
+        A file `t` in that directory counts as Nest's mark only when it is an
+        empty regular file that is not a link and has a link count of exactly 1,
+        read without following links. When it is there and is not that, the
+        answer is `mismatch quarantine-busy` and nothing in the directory is
+        touched.
         A marked quarantine is never restored: its file is removed when it is
         empty (the destruction finished) and otherwise kept for an operator.
         One interrupted between the `mktemp -d` of step 2 and the rename leaves
@@ -3243,8 +3263,20 @@ class SlurmBackend:
             'mv -- "$n" "$qd/f" || exit 1; '
             "else [ $c -eq 0 ] && { echo 'nest-sweep missing'; exit 0; }; "
             "[ $c -eq 1 ] || { echo 'nest-sweep mismatch quarantine-busy'; exit 0; }; "
-            'e "$qd/f" || { rm -f -- "$qd/t"; rmdir -- "$qd" 2>/dev/null; '
-            "echo 'nest-sweep missing'; exit 0; }; "
+            # No file in that directory: nothing is finished or restored, and
+            # nothing there is removed. The directory is known by its name's
+            # shape only, so Nest did not show that it made it or a `t` in it.
+            "e \"$qd/f\" || { echo 'nest-sweep missing'; exit 0; }; "
+            # Nest's mark is an empty regular file with no other hard link: the
+            # one Nest makes always has a link count of 1. A `t` that is there and
+            # is not exactly that is not shown to be Nest's, so nothing in the
+            # directory is touched: not by the marked branch below, and not by
+            # the mark the resume path makes. The link count is read without
+            # following a link (`stat` without `-L`).
+            'if e "$qd/t" && ! { test -f "$qd/t" && ! test -L "$qd/t" '
+            '&& ! test -s "$qd/t" '
+            '&& [ "$(stat -c \'%h\' -- "$qd/t")" = 1 ]; }; '
+            "then echo 'nest-sweep mismatch quarantine-busy'; exit 0; fi; "
             # Marked: an earlier sweep verified this file and began destroying
             # it. Its emptied inode is never put back under the old name.
             'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
@@ -4980,7 +5012,22 @@ class SlurmBackend:
 
         self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
-    def runtime_id(self, architecture: str | None = None) -> str:
+    def login_architecture(self) -> str:
+        """
+        The login node's `uname -m`, for a Platform whose inventory doesn't describe the
+        compute nodes' architecture.
+
+        Raises:
+            `ValueError`: If it is none of `gpu_types.ARCHITECTURES`.
+            [`errors.InfrastructureError`]: If the command fails.
+        """
+        self._require_session(Operation.PREPARE)
+        found = self._run_remote("uname -m")
+        if found not in ARCHITECTURES:
+            raise ValueError("Unknown CPU architecture of the login node")
+        return found
+
+    def runtime_id(self, architecture: str | None = None, *, timeout: float | None = None) -> str:
         """
         Hashes the remote container image checksum and the compute nodes' CPU
         architecture, exactly as `environment-smoke.sbatch` and `worker.sbatch`
@@ -4991,6 +5038,7 @@ class SlurmBackend:
                 `uname -m` reports it there (one of `gpu_types.ARCHITECTURES`), such
                 as the Platform inventory's. Unset uses the login node's `uname -m`,
                 right only when the login and compute nodes share it.
+            timeout (`float`, *optional*): Seconds, instead of `ssh_timeout`.
 
         Returns:
             `str`: SHA-256 runtime ID for `images/uv-python314.sif` and the
@@ -5020,7 +5068,7 @@ class SlurmBackend:
             "sha256sum | cut -d' ' -f1"
         )
 
-        return self._run_remote(command)
+        return self._run_remote(command, **_seconds(timeout))
 
     def runtime_digest(self) -> str:
         """
@@ -5314,7 +5362,9 @@ class SlurmBackend:
             raise ValueError("Malformed disk usage")
         return max(used)
 
-    def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
+    def environment_ready(
+        self, env_dir: str, *, architecture: str | None = None, timeout: float | None = None
+    ) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
 
@@ -5323,6 +5373,8 @@ class SlurmBackend:
                 `worker_workdir/environments`, named with its 64-character hash.
             architecture (`str`, *optional*): The compute nodes' CPU architecture;
                 see [`backends.slurm.SlurmBackend.runtime_id`].
+            timeout (`float`, *optional*): Seconds for all of it, instead of
+                `ssh_timeout` for each command.
 
         Returns:
             `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
@@ -5349,7 +5401,8 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
-        runtime_id = self.runtime_id(architecture)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        runtime_id = self.runtime_id(architecture, **_seconds(timeout))
         runtime_dir = f"{env_dir}/runtimes/{runtime_id}"
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
@@ -5368,7 +5421,8 @@ class SlurmBackend:
             "else printf missing; fi"
         )
 
-        ready = self._run_remote(command) == "ready"
+        left = None if deadline is None else max(0.1, deadline - time.monotonic())
+        ready = self._run_remote(command, **_seconds(left)) == "ready"
         logger.debug(
             "Runtime readiness environment_id=%s runtime_id=%s ready=%s",
             env_id,

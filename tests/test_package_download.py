@@ -159,9 +159,14 @@ class Run:
         return self.stop_after is None or len(self.ages) <= self.stop_after
 
     def run(self) -> Downloaded:
+        self.gains: list[tuple[str, int]] = []
         try:
             return self.downloader.run(
-                self.wheels, begin=self.begin, wanted=self.wanted, progress=self.progress.append
+                self.wheels,
+                begin=self.begin,
+                wanted=self.wanted,
+                progress=self.progress.append,
+                gained=lambda wheel, size: self.gains.append((wheel.sha256, size)),
             )
         finally:
             assert not self.turns._queue, "a turn was not given back"
@@ -184,8 +189,15 @@ def test_slices_a_check_and_the_list():
     assert store.log == ["prepare", "fetch", "fetch", "fetch", "verify", "prepare", "list"]
     assert run.begun == [(done.list_sha256, [wheel.sha256], SIZE)]
     assert done.fetched == ((wheel, 12 + SIZE),)
+    assert run.gains == [(wheel.sha256, size) for size in (5, 7, SIZE)]
     phases = [p.phase for p in run.progress]
     assert phases[0] == "waiting" and phases[-1] == "checking" and run.now == 0
+
+
+def test_the_bytes_of_a_download_that_fails_are_told_too():
+    run = Run(Script(fetch=[part(5), says("store_full")]))
+    assert run.fails() == "store_full"
+    assert run.gains == [(run.wheels[0].sha256, 5)]
 
 
 def test_a_store_that_has_everything_only_gets_the_list():

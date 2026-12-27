@@ -155,6 +155,7 @@ class PackageDownloader:
         begin: Callable[[str, Sequence[str], int | None], bool],
         wanted: Callable[[float], bool],
         progress: Callable[[DownloadProgress], None],
+        gained: Callable[[Wheel, int], None] = lambda wheel, size: None,
     ) -> Downloaded:
         """
         Downloads and checks what the store doesn't have, and writes the list.
@@ -170,12 +171,14 @@ class PackageDownloader:
                 [`package_download.PAUSE_AGE`], and the call must not raise. A step that
                 runs is never interrupted.
             progress (`Callable`): Told about every step's result. Must not block.
+            gained (`Callable`): Told how many bytes of a wheel each step downloaded, also
+                when the download then fails. Must not block.
 
         Raises:
             [`package_download.DownloadStopped`], [`package_download.DownloadFailed`]
             [`db.DatabaseError`]: If the database stays away.
         """
-        return _Run(self, wheels, wanted, progress).download(begin)
+        return _Run(self, wheels, wanted, progress, gained).download(begin)
 
 
 class _Run:
@@ -185,6 +188,7 @@ class _Run:
         wheels: Sequence[Wheel],
         wanted: Callable[[float], bool],
         progress: Callable[[DownloadProgress], None],
+        gained: Callable[[Wheel, int], None],
     ):
         self.owner = owner
         self.store = owner.store
@@ -192,6 +196,7 @@ class _Run:
         self.wheels = list({wheel.sha256: wheel for wheel in wheels}.values())
         self.wanted = wanted
         self.progress = progress
+        self.gained = gained
         self.marks: dict[str, int] = {}
         self.done: dict[str, int] = {}
         self.fetched: dict[str, tuple[Wheel, int]] = {}
@@ -343,6 +348,7 @@ class _Run:
         if found.gained:
             before = self.fetched.get(wheel.sha256, (wheel, 0))[1]
             self.fetched[wheel.sha256] = (wheel, before + found.gained)
+            self.gained(wheel, found.gained)
         self._tell("downloading", found.size)
         return found
 

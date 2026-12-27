@@ -5,6 +5,7 @@ import re
 import signal
 import threading
 import time
+from collections.abc import Callable
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from functools import wraps
@@ -168,6 +169,8 @@ from .outcome import (
     safe_worker_log,
     separates_output,
 )
+from .package_errors import PackageError
+from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
@@ -177,6 +180,8 @@ from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
 from .submission_reconcile import SubmissionReconciler
+from .wheel_selection import WheelSelector
+from .wheel_store import WheelStore
 from .worker_bundle import BundleError, WorkerBundle
 
 logger = get_logger("nest.controller")
@@ -503,6 +508,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         guard: RpcGuard | None = None,
         local_execution: bool = True,
         detached: DetachedRunner | None = None,
+        packages: PackageRuns | None = None,
     ):
         """
         Stores the optional Slurm backend and job store used by the RPC handlers.
@@ -530,6 +536,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             detached ([`detached.DetachedRunner`], *optional*): Prepares and
                 submits `SubmitExecution` calls (C03). Needs `admission`; without
                 it `SubmitExecution` is refused (`detached_unavailable`).
+            packages ([`package_runs.PackageRuns`], *optional*): Provides the packages
+                of calls with an environment on a Platform with a wheel store.
         """
         if admission is not None and access is None:
             raise ValueError("Registry-backed admission needs session authentication")
@@ -541,6 +549,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self.guard = guard
         self.local_execution = local_execution
         self.detached = detached if admission is not None else None
+        self.packages = packages if admission is not None else None
 
     def _guarded(self, context, call):
         """Runs an access check, turning a database failure into `UNAVAILABLE`."""
@@ -799,8 +808,38 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         execution and `submitting` attempt are committed. Every refusal aborts the
         RPC before anything is submitted; a database failure is `UNAVAILABLE`.
         """
-        admission = self.admission
-        assert admission is not None
+        assert self.admission is not None
+        return self._decided(
+            context, principal, attribution, request, execution_id, self.admission.admit
+        )
+
+    def _authorize_login_node(
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        attribution: dict,
+        request: SubmissionRequest,
+        execution_id: str,
+    ) -> None:
+        """
+        Aborts the RPC, as admission would, if the call may not use the Platform's login
+        node. For the commands that run there before the admission, which decides again.
+        """
+        assert self.admission is not None
+        self._decided(
+            context, principal, attribution, request, execution_id, self.admission.authorize
+        )
+
+    def _decided[T](
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        attribution: dict,
+        request: SubmissionRequest,
+        execution_id: str,
+        decide: Callable[..., T],
+    ) -> T:
+        """Asks admission, and aborts the RPC if it refuses."""
         if principal is None or "project_id" not in attribution:
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -811,7 +850,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         try:
             return self._guarded(
                 context,
-                lambda: admission.admit(principal, project_id, request, execution_id=execution_id),
+                lambda: decide(principal, project_id, request, execution_id=execution_id),
             )
         except AdmissionRefusedError as exc:
             if request.detached and exc.reason == "attempt_in_flight":
@@ -850,16 +889,37 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission_service = self.admission
         assert admission_service is not None
         submission = self._execution_submission(request, context)
+        packages = self._package_run(request, principal)
+        if packages is not None:
+            assert self.packages is not None
+            until = self.packages.blocking_deadline()
+            with packages:
+                self._authorize_login_node(
+                    context, principal, attribution, submission, execution_id
+                )
+                if not self._has_attempt(context, principal, attribution, submission):
+                    self._check_packages(context, packages, submission)
+                admission = self._admit_blocking(
+                    context, principal, attribution, submission, execution_id
+                )
+                self._acknowledge_admission(context, admission_service, admission)
+                with admission_service.waiting(admission):
+                    return self._run_registry_execution(
+                        request,
+                        context,
+                        admission_service,
+                        admission,
+                        BuildSlot(None),
+                        packages,
+                        lambda check: self._wait_for_packages(
+                            packages, admission, principal, check, until
+                        ),
+                    )
         slot = self._environment_slot(context, request)
         try:
-            try:
-                admission = self._admit(context, principal, attribution, submission, execution_id)
-            except DuplicateSubmissionError as exc:
-                context.set_trailing_metadata(
-                    ((EXECUTION_ID_METADATA, exc.execution.execution_id),)
-                )
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, str(exc))
-                raise AssertionError("context.abort raises") from None
+            admission = self._admit_blocking(
+                context, principal, attribution, submission, execution_id
+            )
             self._acknowledge_admission(context, admission_service, admission)
             with admission_service.waiting(admission):
                 return self._run_registry_execution(
@@ -867,6 +927,70 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
         finally:
             slot.release()
+
+    def _admit_blocking(self, context, principal, attribution, submission, execution_id):
+        """[`controller.ExecutionService._admit`] for a call that waits for its result."""
+        try:
+            return self._admit(context, principal, attribution, submission, execution_id)
+        except DuplicateSubmissionError as exc:
+            context.set_trailing_metadata(((EXECUTION_ID_METADATA, exc.execution.execution_id),))
+            context.abort(grpc.StatusCode.ALREADY_EXISTS, str(exc))
+            raise AssertionError("context.abort raises") from None
+
+    # A Platform with a wheel store --------------------------------------------
+
+    def _package_run(self, request, principal) -> PackageRun | None:
+        """
+        The call's place among the runs that need packages, or `None` when it has no
+        environment or the Platform has no wheel store. Only for an authorized call.
+        """
+        if self.packages is None or not request.HasField("environment"):
+            return None
+        env = request.environment
+        return self.packages.run((env.pyproject_toml, env.uv_lock), principal, request.ByteSize())
+
+    def _has_attempt(self, context, principal, attribution, submission) -> bool:
+        """
+        Whether the call repeats one that was admitted. Admission answers it, so it isn't
+        refused for its packages first.
+        """
+        if submission.idempotency_key is None:
+            return False
+        admission = self.admission
+        assert admission is not None and principal is not None
+
+        def look() -> bool:
+            found = admission.registry.find_by_key(
+                attribution["project_id"],
+                idempotency_key=submission.idempotency_key,
+                **self._owner(principal),
+            )
+            if found is None:
+                return False
+            record = admission.registry.execution_owner(found.execution_id)
+            return record is not None and record.get("attempt_id") is not None
+
+        return self._guarded(context, look)
+
+    def _check_packages(self, context, packages: PackageRun, submission) -> None:
+        """Before admission: aborts the call if its packages can't be provided now."""
+        try:
+            packages.check(submission)
+        except AdmissionRefusedError as exc:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+            context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
+        except ControllerStoppingError as exc:
+            context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
+        except PackageError as exc:
+            _abort_infrastructure(context, exc)
+        except ValueError as exc:
+            logger.exception("A call's packages could not be checked")
+            context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+
+    @staticmethod
+    def _wait_for_packages(packages: PackageRun, admission, principal, check, until) -> BuildSlot:
+        packages.admitted(admission, principal)
+        return packages.wait(check, until)
 
     def _execution_submission(self, request, context, *, detached: bool = False):
         """The [`admission.SubmissionRequest`] of an `Execute` or `SubmitExecution`."""
@@ -924,7 +1048,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             raise AssertionError("context.abort raises") from None
 
     def _prepare_and_submit(
-        self, request, admission_service, admission, slot, check
+        self, request, admission_service, admission, slot, check, packages: PackageRun | None = None
     ) -> tuple[int, str, int]:
         """
         Prepares the environment, stages the payload and submits the worker for an
@@ -934,6 +1058,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         call whose client has gone). Immediately before every `sbatch` the
         attempt's durable fence is passed ([`admission.RegistryAdmission.fence`]),
         so a cancellation or a restart recovery that got there first stops it.
+
+        `packages` is set on a Platform with a wheel store, once the run's wait for its
+        packages is over: the environment is ready, or this run builds it for all.
 
         Returns:
             `tuple[int, str, int]`: The worker's Slurm job ID, its artifact
@@ -958,8 +1085,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
             return hook
 
+        fence_build = before("the environment build's sbatch")
+
+        def before_build() -> None:
+            if packages is not None:
+                packages.before_build()
+            fence_build()
+
         build = BuildProgress(
-            before_submit=before("the environment build's sbatch"),
+            before_submit=before_build,
             observer=lambda event: admission_service.record_build(admission, event),
         )
         # A typed call never builds or runs on a runtime its partition did not verify.
@@ -1006,8 +1140,18 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # Its log goes into the attempt's own directory, never one named
                     # by a Slurm job ID alone that Slurm may hand out again.
                     log_in_attempt=(admission.execution_id, admission.attempt.attempt_number),
+                    **({} if packages is None else {"wheel_store": packages.wheel_store}),
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
+                if packages is not None:
+                    # Also when the outcome is unknown: the next run may then submit a
+                    # second job while this one still runs. That is safe, because the
+                    # build script locks the runtime and looks at `.ready` again before
+                    # it builds. Holding the group instead would let one lost answer
+                    # stop every Project with the same files.
+                    shown = packages.build_failed(exc)
+                    if shown is not exc:
+                        raise shown from exc
                 if build.may_be_running and not isinstance(exc, SlurmJobError):
                     # The build job may still hold its allocation: keep the
                     # reservation (unknown) rather than release it as failed.
@@ -1017,6 +1161,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 raise
             environment = env_dir.rsplit("/", 1)[-1]
             logger.info("Environment ready environment_id=%s", environment)
+            if packages is not None:
+                packages.built()
         # The build slot is only needed for the build itself.
         slot.release()
         check("staging the payload")
@@ -1062,7 +1208,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
 
-    def _run_registry_execution(self, request, context, admission_service, admission, slot):
+    def _run_registry_execution(
+        self,
+        request,
+        context,
+        admission_service,
+        admission,
+        slot,
+        packages: PackageRun | None = None,
+        wait: Callable[[Callable[[str], None]], BuildSlot] | None = None,
+    ):
+        """
+        Submits an admitted blocking call and waits for its result. `wait` first waits for
+        the call's `packages`, with the check for a client that is gone, and returns the
+        build slot the call then needs.
+        """
         submitted = False
 
         def check(step: str) -> None:
@@ -1077,9 +1237,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         try:
             try:
-                job_id, job_dir, protocol = self._prepare_and_submit(
-                    request, admission_service, admission, slot, check
-                )
+                if wait is not None:
+                    slot = wait(check)
+                try:
+                    job_id, job_dir, protocol = self._prepare_and_submit(
+                        request, admission_service, admission, slot, check, packages
+                    )
+                finally:
+                    if wait is not None:
+                        slot.release()
+            except ControllerStoppingError as exc:
+                # Not recorded: recovery settles the attempt, as after any restart.
+                context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+                context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
+                raise AssertionError("context.abort raises") from None
             except _BuildOutcomeUnknown as unknown:
                 exc = unknown.__cause__
                 if isinstance(exc, InfrastructureError):
@@ -1188,15 +1359,26 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission_service.failed(admission, error, submitted=False)
         _abort_infrastructure(context, error, execution_id=admission.execution_id)
 
-    def _run_detached(self, request, admission_service, admission, slot) -> None:
+    def _run_detached(
+        self,
+        request,
+        admission_service,
+        admission,
+        slot,
+        packages: PackageRun | None = None,
+        failure: Exception | None = None,
+    ) -> None:
         """
         A detached execution's staging and `sbatch`, on a [`detached.DetachedRunner`]
-        thread. Every outcome is recorded on the attempt; nothing is raised.
+        thread. Every outcome is recorded on the attempt; nothing is raised. `failure` is
+        why its wait for packages ended: only that is recorded then.
         """
         try:
             try:
+                if failure is not None:
+                    raise failure
                 job_id, _, _ = self._prepare_and_submit(
-                    request, admission_service, admission, slot, lambda step: None
+                    request, admission_service, admission, slot, lambda step: None, packages
                 )
             except _BuildOutcomeUnknown:
                 return  # Recorded unknown; the build may still hold its allocation.
@@ -2526,69 +2708,156 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         repeated = self._repeated_submission(context, principal, attribution, submission)
         if repeated is not None:
             return repeated
-        if not runner.reserve():
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, "limit_detached_preparations"),))
-            context.abort(
-                grpc.StatusCode.RESOURCE_EXHAUSTED,
-                f"This Controller is already preparing {runner.capacity} detached executions; "
-                "nothing was submitted, retry shortly [limit_detached_preparations]",
+        packages = self._package_run(request, principal)
+        if packages is not None:
+            return self._submit_with_packages(
+                request, context, principal, attribution, submission, execution_id, packages
             )
-            raise AssertionError("context.abort raises")
+        self._reserve_detached(context)
         handed_off = False
         slot: BuildSlot | None = None
         try:
             slot = self._environment_slot(context, request)
-            try:
-                admission = self._admit(context, principal, attribution, submission, execution_id)
-            except DuplicateSubmissionError as exc:
-                repeated = exc.execution.execution_id
-                logger.info("Detached submission repeated execution_id=%s", repeated)
-                context.set_trailing_metadata(((EXECUTION_ID_METADATA, repeated),))
-                record = self._guarded(
-                    context, lambda: admission_service.registry.execution_owner(repeated)
-                )
-                return self._status_for(context, principal, record)
-            except _ConcurrentRepeatError:
-                repeated_status = self._repeated_submission(
-                    context, principal, attribution, submission
-                )
-                if repeated_status is None:  # pragma: no cover - the winner has an attempt
-                    context.abort(
-                        grpc.StatusCode.ABORTED,
-                        "The same submission is being admitted concurrently; retry with the "
-                        "same key [attempt_in_flight]",
-                    )
-                return repeated_status
-            build_slot = slot
-            try:
-                runner.run(
-                    lambda: self._run_detached(request, admission_service, admission, build_slot)
-                )
-            except RuntimeError as exc:
-                # Shutting down: nothing was staged, so this is a known failure.
-                admission_service.failed(
-                    admission,
-                    DatabaseUnavailableError(f"The Controller is stopping ({exc})"),
-                    submitted=False,
-                )
-                context.abort(
-                    grpc.StatusCode.UNAVAILABLE,
-                    "The Controller is stopping; nothing was submitted",
-                )
-            handed_off = True
-            logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
-            context.set_trailing_metadata(
-                (
-                    (EXECUTION_ID_METADATA, admission.execution_id),
-                    *_network_metadata(admission.backend),
-                )
+            admission, repeated = self._admit_detached(
+                context, principal, attribution, submission, execution_id
             )
-            return execution_status(admission.execution, admission.attempt, "recorded")
+            if admission is None:
+                return repeated
+            build_slot = slot
+            self._start_detached(
+                context,
+                admission,
+                lambda: self._run_detached(request, admission_service, admission, build_slot),
+            )
+            handed_off = True
+            return self._accepted(context, admission)
         finally:
             if not handed_off:
                 if slot is not None:
                     slot.release()
                 runner.release()
+
+    def _admit_detached(self, context, principal, attribution, submission, execution_id):
+        """[`controller.ExecutionService._admit`] for a detached call: the admission and
+        `None`, or `None` and the status of the submission that this one repeats."""
+        admission_service = self.admission
+        assert admission_service is not None
+        try:
+            return self._admit(context, principal, attribution, submission, execution_id), None
+        except DuplicateSubmissionError as exc:
+            repeated = exc.execution.execution_id
+            logger.info("Detached submission repeated execution_id=%s", repeated)
+            context.set_trailing_metadata(((EXECUTION_ID_METADATA, repeated),))
+            record = self._guarded(
+                context, lambda: admission_service.registry.execution_owner(repeated)
+            )
+            return None, self._status_for(context, principal, record)
+        except _ConcurrentRepeatError:
+            repeated_status = self._repeated_submission(context, principal, attribution, submission)
+            if repeated_status is None:  # pragma: no cover - the winner has an attempt
+                context.abort(
+                    grpc.StatusCode.ABORTED,
+                    "The same submission is being admitted concurrently; retry with the "
+                    "same key [attempt_in_flight]",
+                )
+            return None, repeated_status
+
+    def _start_detached(self, context, admission, task: Callable[[], None]) -> None:
+        """Runs an admitted detached call's preparation on its reserved thread."""
+        assert self.detached is not None and self.admission is not None
+        try:
+            self.detached.run(task)
+        except RuntimeError as exc:
+            # Shutting down: nothing was staged, so this is a known failure.
+            self.admission.failed(
+                admission,
+                DatabaseUnavailableError(f"The Controller is stopping ({exc})"),
+                submitted=False,
+            )
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "The Controller is stopping; nothing was submitted",
+            )
+
+    @staticmethod
+    def _accepted(context, admission):
+        logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
+        context.set_trailing_metadata(
+            (
+                (EXECUTION_ID_METADATA, admission.execution_id),
+                *_network_metadata(admission.backend),
+            )
+        )
+        return execution_status(admission.execution, admission.attempt, "recorded")
+
+    def _reserve_detached(self, context) -> None:
+        """Reserves a preparation thread, or aborts the call when all are busy."""
+        runner = self.detached
+        assert runner is not None
+        if runner.reserve():
+            return
+        context.set_trailing_metadata(((ERROR_KIND_METADATA, "limit_detached_preparations"),))
+        context.abort(
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            f"This Controller is already preparing {runner.capacity} detached executions; "
+            "nothing was submitted, retry shortly [limit_detached_preparations]",
+        )
+        raise AssertionError("context.abort raises")
+
+    def _submit_with_packages(
+        self,
+        request,
+        context,
+        principal,
+        attribution,
+        submission,
+        execution_id,
+        packages: PackageRun,
+    ):
+        """
+        A detached call on a Platform with a wheel store. With a ready environment it takes
+        a preparation thread as on any Platform. Otherwise it waits without one, however
+        many are busy.
+        """
+        admission_service, runner, runs = self.admission, self.detached, self.packages
+        assert admission_service is not None and runner is not None and runs is not None
+        reserved = handed_off = False
+        try:
+            self._authorize_login_node(context, principal, attribution, submission, execution_id)
+            self._check_packages(context, packages, submission)
+            if packages.ready:
+                self._reserve_detached(context)
+                reserved = True
+            admission, repeated = self._admit_detached(
+                context, principal, attribution, submission, execution_id
+            )
+            if admission is None:
+                return repeated
+            try:
+                packages.admitted(admission, principal)
+            except (PackageError, ValueError) as exc:
+                logger.exception("A detached call could not wait for its packages")
+                admission_service.failed(admission, exc, submitted=False)
+                if isinstance(exc, PackageError):
+                    _abort_infrastructure(context, exc, execution_id=admission.execution_id)
+                context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+
+            def prepare(slot: BuildSlot, failure: Exception | None = None) -> None:
+                self._run_detached(request, admission_service, admission, slot, packages, failure)
+
+            if packages.ready:
+                self._start_detached(context, admission, lambda: prepare(BuildSlot(None)))
+            else:
+                runs.enqueue(packages, prepare, lambda exc: prepare(BuildSlot(None), exc))
+                if reserved:
+                    runner.release()
+            handed_off = True
+            return self._accepted(context, admission)
+        finally:
+            if not handed_off:
+                packages.leave()
+                if reserved:
+                    runner.release()
 
     @_logged_rpc
     def GetCapabilities(self, request, context):
@@ -3367,6 +3636,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         result, signalled = self._guarded(
             context, lambda: admission.cancel(principal, record["project_id"], execution_id)
         )
+        if (
+            self.packages is not None
+            and result.outcome == "cancelled"
+            and result.attempt is not None
+        ):
+            self.packages.cancelled(result.attempt.id)
         outcome = {
             "cancelled": "CANCELLED",
             "requested": "CANCEL_REQUESTED",
@@ -3870,6 +4145,30 @@ def package_times(config: ControllerConfig) -> Times:
     )
 
 
+def build_packages(
+    config: ControllerConfig,
+    admission: RegistryAdmission | None,
+    detached: DetachedRunner | None,
+) -> PackageRuns | None:
+    """
+    What provides the packages of runs on a Platform with a wheel store, or `None` for any
+    other Platform: then nothing of it exists.
+    """
+    if admission is None or admission.profile.wheel_store is None:
+        return None
+    backend = admission.backend
+    workdir = backend.config.worker_workdir
+    assert workdir is not None, "load_controller_config requires a work directory"
+    return PackageRuns(
+        admission,
+        WheelStore(backend.transport, admission.profile.wheel_store, workdir),
+        WheelSelector(),
+        downloads=config.package_downloads,
+        times=package_times(config),
+        runner=detached,
+    )
+
+
 def build_admission(
     config: ControllerConfig,
     database: Database | None,
@@ -4285,6 +4584,7 @@ def main():
     scratch = build_scratch(config, database, admission)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
+    packages = build_packages(config, admission, detached)
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
             slurm_backend,
@@ -4295,6 +4595,7 @@ def main():
             guard=guard,
             local_execution=config.rpc.local_execution,
             detached=detached,
+            packages=packages,
         ),
         server,
     )
@@ -4302,6 +4603,9 @@ def main():
     def stop_server(signum, frame):
         """Stops accepting RPCs and gives active calls ten seconds to finish."""
         logger.info("Controller stopping signal=%s", signum)
+        if packages is not None:
+            # First, so that calls that wait for packages end within the grace period.
+            packages.close()
         server.stop(grace=10)
 
     signal.signal(signal.SIGTERM, stop_server)
@@ -4325,6 +4629,8 @@ def main():
             archiver.start()
         if scratch is not None:
             scratch.start()
+        if packages is not None:
+            packages.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -4380,6 +4686,8 @@ def main():
         logger.exception("Controller stopped unexpectedly")
         raise
     finally:
+        if packages is not None:
+            packages.close()
         server.stop(grace=0)
         if detached is not None:
             # Daemon threads: an execution still preparing is settled by restart
