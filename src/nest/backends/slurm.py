@@ -52,6 +52,7 @@ from ..errors import (
 )
 from ..gpu_types import ARCHITECTURES, GpuTypeCapability, gpu_flags
 from ..slurm_options import is_allocation_flag, is_step_flag
+from ..wheel_store import BUILD_NODE_FAILED_EXIT
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
     ControllerSSHTransport,
@@ -890,6 +891,12 @@ _APPTAINER_MISSING = re.compile(
     re.MULTILINE,
 )
 
+_BUILD_NODE_FAILED = re.compile(
+    r"^error: this node can't run builds: [^\n]{1,100} on "
+    r"([A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9_-])?)\.$",
+    re.MULTILINE,
+)
+
 _USER_SIDE_BUILD_FAILURE = re.compile(r"^error: uv sync failed with exit status ", re.MULTILINE)
 
 APPTAINER_MISSING_EXIT = (4, 0)
@@ -902,24 +909,37 @@ OPERATOR_SIDE_BUILD_REASON = " (operator-side: no apptainer on the build node)"
 operator (#427), and so its recorded failure reason and error message. Written only by
 [`backends.slurm.SlurmBackend`] from Slurm's exit code, never read from the build log."""
 
+BUILD_NODE_FAILED_REASON = " (operator-side: the build node can't run builds)"
+"""The same for a build that ended with [`wheel_store.BUILD_NODE_FAILED_EXIT`] (#435)."""
+
+_OPERATOR_SIDE_BUILDS = (
+    (_APPTAINER_MISSING, APPTAINER_MISSING_EXIT, OPERATOR_SIDE_BUILD_REASON),
+    (_BUILD_NODE_FAILED, BUILD_NODE_FAILED_EXIT, BUILD_NODE_FAILED_REASON),
+)
+"""The build script's own line, the exit status it leaves with then, and how the
+Controller's message ends when both are there."""
+
 _OPERATOR_ONLY_LINE = re.compile(
     r"^(?:error: (?:apptainer|singularity) not found on .*"
+    r"|error: this node can't run builds.*"
     r"|error: (?:the wheel store\b|this job can't write to the wheel store\b).*"
     r"|.*(?:\bNEST_SLURM_|\bNEST_PLATFORM_|\bENV_BUILD_\w|\bWORKER_EXCLUDE\b).*)(?:\n|$)",
     re.MULTILINE,
 )
 """A build log line meant for operators: the script's `apptainer not found on <node>` (or
-`singularity`, when that is the program it looked for), what it says about a wheel store
-that a node can't use, and the hints naming Platform settings, or the Controller's exclude suggestion."""
+`singularity`, when that is the program it looked for), what it says about a node that
+can't run builds or a wheel store that a node can't use, and the hints naming Platform
+settings, or the Controller's exclude suggestion."""
 
 
 def operator_side_build_failure(reason: str | None) -> bool:
     """
     Whether an environment build's failure reason (or the attempt's error message) is one
     the Controller attributed to the operator ([`backends.slurm.OPERATOR_SIDE_BUILD_REASON`],
-    #427). A Project member is then shown [`backends.slurm.operator_side_build_message`].
+    #427, or [`backends.slurm.BUILD_NODE_FAILED_REASON`]). A Project member is then shown
+    [`backends.slurm.operator_side_build_message`].
     """
-    return bool(reason) and reason.endswith(OPERATOR_SIDE_BUILD_REASON)
+    return bool(reason) and reason.endswith((OPERATOR_SIDE_BUILD_REASON, BUILD_NODE_FAILED_REASON))
 
 
 def member_build_log(log_tail: str | None) -> str | None:
@@ -5203,15 +5223,18 @@ class SlurmBackend:
         """
         Marks a failed build as operator-side (#427) when Slurm accounting reports the exit
         status the build script gives a node without `apptainer`
-        ([`backends.slurm.APPTAINER_MISSING_EXIT`]), the excerpt shows that line, and no
-        `uv sync` failed: the message gains [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] and
-        the excerpt the exclude suggestion. Only that check exits 4, before any of the
-        build's own code runs, so the build cannot make the exit status. Without accounting nothing is
-        attributed; [`backends.slurm.member_build_log`] still keeps the operator's lines
-        from members.
+        ([`backends.slurm.APPTAINER_MISSING_EXIT`]) or one that can't run builds
+        ([`wheel_store.BUILD_NODE_FAILED_EXIT`]), the excerpt shows the line that belongs to
+        it, and no `uv sync` failed: the message gains
+        [`backends.slurm.OPERATOR_SIDE_BUILD_REASON`] or
+        [`backends.slurm.BUILD_NODE_FAILED_REASON`], and the excerpt the exclude suggestion.
+        The script keeps both statuses for itself, so the build's own code cannot make them.
+        Without accounting nothing is attributed; [`backends.slurm.member_build_log`] still
+        keeps the operator's lines from members.
         """
         tail = exc.log_tail or ""
-        if _APPTAINER_MISSING.search(tail) is None or _USER_SIDE_BUILD_FAILURE.search(tail):
+        shown = [end for end in _OPERATOR_SIDE_BUILDS if end[0].search(tail)]
+        if not shown or _USER_SIDE_BUILD_FAILURE.search(tail):
             return
         try:
             record = self.accounting(job_id)
@@ -5222,10 +5245,11 @@ class SlurmBackend:
                 type(error).__name__,
             )
             return
-        if record is None or parse_exit_code(record.exit_code) != APPTAINER_MISSING_EXIT:
-            return
-        exc.args = (f"{exc}{OPERATOR_SIDE_BUILD_REASON}",)
-        exc.log_tail = self._suggest_exclude(job_id, tail)
+        exit_code = parse_exit_code(record.exit_code) if record is not None else None
+        for line, status, reason in shown:
+            if exit_code == status:
+                exc.args = (f"{exc}{reason}",)
+                exc.log_tail = self._suggest_exclude(job_id, tail, line)
 
     def _attribute_offline_build(self, exc: SlurmJobError, job_id: int) -> None:
         """
@@ -5258,19 +5282,23 @@ class SlurmBackend:
         )
         exc.args = (f"{exc}: {OFFLINE_BUILD_MESSAGE}{OFFLINE_BUILD_REASON}",)
 
-    def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
+    def _suggest_exclude(
+        self, job_id: int, log_tail: str | None, line: re.Pattern[str] = _APPTAINER_MISSING
+    ) -> str | None:
         """
-        Records the node of the build script's own `apptainer not found on <node>` line in
-        the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
+        Records the node of the build script's own `line` (`apptainer not found on <node>`,
+        or that the node can't run builds) in the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
         the excerpt suggesting `ENV_BUILD_EXCLUDE`. Only for a failure
         [`backends.slurm.SlurmBackend._attribute_build_failure`] attributed to the operator,
         so the build's own output never plants a node in it.
         """
-        match = _APPTAINER_MISSING.search(log_tail or "")
-        if match is None:
+        # The last one is the script's: the build's own code may have run before it.
+        nodes = line.findall(log_tail or "")
+        if not nodes:
             return log_tail
-        node = match.group(1)
-        logger.warning("Environment build found no apptainer job_id=%s node=%s", job_id, node)
+        node = nodes[-1]
+        found = "found no apptainer" if line is _APPTAINER_MISSING else "can't run on its node"
+        logger.warning("Environment build %s job_id=%s node=%s", found, job_id, node)
         exclude = self.config.shape.env_build_exclude
         if exclude is not None and hostlist_contains(exclude, node):
             return log_tail

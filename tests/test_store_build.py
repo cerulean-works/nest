@@ -20,8 +20,10 @@ STORE, LIST = "/data/nest-store", "1" * 64
     [
         ("FAILED", (1, 0), "shared_failure", False),
         ("FAILED", (6, 0), "shared_failure", True),
-        ("FAILED", (7, 0), "shared_failure", False),
         ("FAILED", (8, 0), "shared_failure", False),
+        # Of one node, perhaps: the next run builds on another.
+        ("FAILED", (7, 0), "own_failure", False),
+        ("FAILED", (9, 0), "own_failure", False),
         ("FAILED", (4, 0), "own_failure", False),
         ("FAILED", (6, 9), "own_failure", False),
         ("FAILED", (0, 9), "own_failure", False),
