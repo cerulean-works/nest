@@ -291,7 +291,8 @@ describe('executions', () => {
 			['one file', { bytes: null, files: 1, files_done: 0 }, 'Downloading packages', '0 of 1 file'],
 			['nothing known yet', { bytes: null, files: null }, 'Waiting to download packages', ''],
 			['waiting', { phase: 'waiting' }, 'Waiting to download packages', ''],
-			['checking', { phase: 'checking' }, 'Checking the downloaded files', '']
+			['checking', { phase: 'checking' }, 'Checking the downloaded files', ''],
+			['a phase of a newer server', { phase: 'paused' }, 'Preparing packages', '']
 		])('says how far a download is: %s', (_, change, stage, progress) => {
 			const download = { ...known, ...change };
 			expect(stageText({ stage: 'downloading_packages', package_download: download })).toBe(stage);

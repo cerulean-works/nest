@@ -315,7 +315,7 @@ def notice_text(
         what = "1 package has" if total == 1 else f"{total} packages have"
         text = f"{start}{what} no usable wheel."
         if not notice.names:
-            text += " The run's submitter and the Project's Owners and Admins can see " + (
+            text += " Only the run's submitter and the Project's Owners and Admins can see " + (
                 "its name." if total == 1 else "their names."
             )
         return text

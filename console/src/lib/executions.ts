@@ -95,7 +95,8 @@ export interface ExecutionRow {
  * `files` and `bytes` are the totals, null until they are known.
  */
 export interface PackageDownload {
-	phase: 'waiting' | 'downloading' | 'checking';
+	/** `waiting`, `downloading` or `checking`; a newer server may send another. */
+	phase: string;
 	files: number | null;
 	files_done: number;
 	bytes: number | null;
@@ -399,6 +400,7 @@ export function stageText(row: Pick<ExecutionRow, 'stage' | 'package_download'>)
 	const download = row.package_download;
 	if (row.stage !== 'downloading_packages' || !download) return stageLabel(row.stage);
 	if (download.phase === 'checking') return m.exec_package_checking();
+	if (!['waiting', 'downloading'].includes(download.phase)) return m.exec_package_other();
 	if (download.phase === 'waiting' || download.files === null) return m.exec_package_waiting();
 	return stageLabel(row.stage);
 }

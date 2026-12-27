@@ -316,6 +316,7 @@
 	"exec_detail_unknown_notice": "Nest 無法判斷 Slurm 是否已接受這次執行：一直沒有收到它的回應。這次執行絕不會被重新提交，在維運人員核對處理前，它的狀態會維持未知。",
 	"exec_package_waiting": "等待下載套件",
 	"exec_package_checking": "正在檢查下載的檔案",
+	"exec_package_other": "準備套件中",
 	"exec_package_bytes": "已下載 {done}，共 {total}",
 	"exec_package_files_one": "已下載 {done} 個檔案，共 {total} 個",
 	"exec_package_files_other": "已下載 {done} 個檔案，共 {total} 個",

@@ -316,6 +316,7 @@
 	"exec_detail_unknown_notice": "Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never resubmitted, and its state stays unknown until an operator reconciles it.",
 	"exec_package_waiting": "Waiting to download packages",
 	"exec_package_checking": "Checking the downloaded files",
+	"exec_package_other": "Preparing packages",
 	"exec_package_bytes": "{done} of {total}",
 	"exec_package_files_one": "{done} of {total} file",
 	"exec_package_files_other": "{done} of {total} files",
