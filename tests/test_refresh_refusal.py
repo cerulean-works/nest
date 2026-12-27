@@ -2,15 +2,19 @@
 server that gives the answers a proxy, a rate limit or a redeployment can give."""
 
 import contextlib
+import functools
 import http.client
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.request
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -30,6 +34,7 @@ class RefreshRefusalTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = os.path.join(directory.name, "credentials.json")
         self.answer: tuple[int, object, dict[str, str]] = (200, {}, {})
+        self.page: tuple[int, object, dict[str, str]] = (200, HTML, {})  # For a GET.
         self.requests: list[str] = []
         test = self
 
@@ -43,14 +48,19 @@ class RefreshRefusalTests(unittest.TestCase):
                 self.reply(*test.answer)
 
             def do_GET(self):
-                self.reply(200, HTML, {})
+                test.requests.append(self.path)
+                self.reply(*test.page)
 
             def reply(self, status, body, headers):
                 data = (body if isinstance(body, str) else json.dumps(body)).encode()
                 self.send_response(status)
+                if "Content-Type" not in headers:
+                    kind = "text/html" if isinstance(body, str) else "application/json"
+                    self.send_header("Content-Type", kind)
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(data)))
+                if not {"Content-Length", "Transfer-Encoding"} & headers.keys():
+                    self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -65,6 +75,8 @@ class RefreshRefusalTests(unittest.TestCase):
         )
         nest_login._not_renewed.clear()
         self.addCleanup(nest_login._not_renewed.clear)
+        nest_login._in_doubt.clear()
+        self.addCleanup(nest_login._in_doubt.clear)
 
     def session(self, seconds: float) -> dict[str, object]:
         """A login whose access token ends in `seconds`: below 30 it is refreshed."""
@@ -116,7 +128,7 @@ class RefreshRefusalTests(unittest.TestCase):
             with self.subTest(name):
                 _, before = self.sign_in(-1)
                 self.answer = answer
-                status = 200 if name == "redirect to a page" else answer[0]
+                status = answer[0]
                 with self.assertRaisesRegex(NestUnavailableError, f"HTTP {status}") as raised:
                     self.ensure()
                 self.assertEqual(raised.exception.status, status)
@@ -162,6 +174,353 @@ class RefreshRefusalTests(unittest.TestCase):
                     self.assertEqual(self.stored(), before)
                     self.assertEqual(len(self.requests), 1)
 
+    @contextlib.contextmanager
+    def later(self):
+        """A minute later: every access token of these tests has expired."""
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(minutes=1)
+
+        with unittest.mock.patch.object(nest_login, "datetime", Later):
+            yield
+
+    @contextlib.contextmanager
+    def unfinished_answer(self, start: bytes | None):
+        """Another server, which answers with `start` and no more, or hangs up at once.
+        Yields the requests it got."""
+        requests: list[bytes] = []
+        connections = []
+        server = socket.create_server(("127.0.0.1", 0))
+        server.settimeout(0.05)
+        done = threading.Event()
+
+        def serve():
+            while not done.is_set():
+                try:
+                    connection, _ = server.accept()
+                except TimeoutError:
+                    continue
+                connection.settimeout(5)
+                request = b""
+                while not request.endswith(b"}"):
+                    request += connection.recv(65536)
+                requests.append(request)
+                if start is None:
+                    connection.close()
+                else:
+                    connections.append(connection)
+                    connection.sendall(start)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.getsockname()[1]}"
+        client = functools.partial(nest_login.AuthClient, timeout=0.3)
+        try:
+            with (
+                unittest.mock.patch.object(self, "config", replace(self.config, url=url)),
+                unittest.mock.patch.object(nest_login, "AuthClient", client),
+            ):
+                yield requests
+        finally:
+            done.set()
+            thread.join(10)
+            for connection in (*connections, server):
+                connection.close()
+
+    def assert_never_sent_again(self, requests: list, seconds: float) -> None:
+        """The first refresh of a token that ends in `seconds`, and what follows it."""
+        nest_login._in_doubt.clear()
+        session, before = self.sign_in(seconds)
+        requests.clear()
+        if seconds > 0:
+            for _ in range(2):
+                self.assertEqual(self.ensure(), session)
+        else:
+            with self.assertRaises(NestUnavailableError):
+                self.ensure()
+        with self.later():
+            for _ in range(2):
+                with self.assertRaisesRegex(NestUnavailableError, "Run the command again"):
+                    self.ensure()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(self.stored(), before)
+
+    def test_without_a_complete_answer_this_program_never_sends_the_secret_again(self):
+        """Nest may have used it (ruling 8118786743 on #516)."""
+        starts = {
+            "no headers": b"",
+            "half a body": b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"user_id"',
+            "hangs up": None,
+        }
+        for name, start in starts.items():
+            for seconds in (20, -1):
+                with self.subTest(name, seconds=seconds), self.unfinished_answer(start) as sent:
+                    self.assert_never_sent_again(sent, seconds)
+        answers: dict[str, tuple[int, object, dict[str, str]]] = {
+            "short": (200, "{", {"Content-Length": "500"}),
+            "over the limit": (502, " " * (nest_login._MAX_RESPONSE_BYTES + 1), {}),
+            "redirect": (302, "", {"Location": "/page"}),
+        }
+        for name, answer in answers.items():
+            for seconds in (20, -1):
+                with self.subTest(name, seconds=seconds):
+                    self.answer = answer
+                    self.assert_never_sent_again(self.requests, seconds)
+
+    def test_after_ctrl_c_this_program_does_not_send_the_secret_again(self):
+        _, before = self.sign_in(-1)
+        with (
+            unittest.mock.patch.object(nest_login._opener(), "open", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.ensure()
+        with self.assertRaisesRegex(NestUnavailableError, "Run the command again"):
+            self.ensure()
+        self.assertEqual((self.requests, self.stored()), ([], before))
+
+    def test_after_a_complete_answer_from_something_else_it_refreshes_again(self):
+        for status in (429, 404, 502, 504, 200):
+            for seconds in (20, -1):
+                with self.subTest(status=status, seconds=seconds):
+                    self.sign_in(seconds)
+                    self.answer = (status, HTML, {})
+                    with contextlib.suppress(NestUnavailableError):
+                        self.ensure()
+                    self.answer = (200, self.session(900), {})
+                    with self.later():
+                        renewed = self.ensure()
+                    self.assertEqual(self.requests, [nest_login.REFRESH_PATH] * 2)
+                    self.assertEqual(CredentialStore(self.path).load(self.config.url), renewed)
+
+    def test_without_a_connection_it_refreshes_again(self):
+        errors = {
+            "refused": ConnectionRefusedError(),
+            "no such name": socket.gaierror(),
+            "no route": TimeoutError(),
+        }
+        for name, error in errors.items():
+            for seconds in (20, -1):
+                with self.subTest(name, seconds=seconds):
+                    self.sign_in(seconds)
+                    with (
+                        unittest.mock.patch.object(socket, "create_connection", side_effect=error),
+                        contextlib.suppress(NestUnavailableError),
+                    ):
+                        self.ensure()
+                    self.assertEqual(self.requests, [])
+                    self.answer = (200, self.session(900), {})
+                    with self.later():
+                        self.ensure()
+                    self.assertEqual(self.requests, [nest_login.REFRESH_PATH])
+
+    def test_a_newer_login_is_used_after_a_refresh_in_doubt(self):
+        """One that another program renewed, or a new `nest login` in this one."""
+        for how in ("renewed elsewhere", "nest login"):
+            with self.subTest(how):
+                self.sign_in(-1)
+                self.answer = (302, "", {})
+                with self.assertRaises(NestUnavailableError):
+                    self.ensure()
+                if how == "nest login":
+                    newer = self.log_in()
+                else:
+                    newer = NestSession.from_response(self.config.url, self.session(-1))
+                    CredentialStore(self.path).save(newer)
+                self.requests.clear()
+                self.answer = (200, self.session(900), {})
+                with self.later() if how == "nest login" else contextlib.nullcontext():
+                    renewed = self.ensure()
+                self.assertNotEqual(renewed, newer)
+                self.assertEqual(self.requests, [nest_login.REFRESH_PATH])
+
+    def log_in(self) -> NestSession:
+        """`nest login`, approved at once, for a login whose access token ends soon."""
+        started = {
+            "device_code": "d" * 40,
+            "user_code": "BCDF-GHJK",
+            "verification_uri_complete": f"{self.config.url}/auth/cli/approve?code=BCDF-GHJK",
+            "expires_in": 600,
+            "interval": 1,
+        }
+        answers = {
+            nest_login.START_PATH: (200, started),
+            nest_login.TOKEN_PATH: (200, self.session(50)),
+            nest_login.LOGOUT_PATH: (200, {"signed_out": True}),
+        }
+        with unittest.mock.patch.object(
+            nest_login.AuthClient, "request", lambda _client, route, *_a, **_k: answers[route]
+        ):
+            return nest_login.login(
+                self.config, open_browser=False, out=io.StringIO(), sleep=lambda _: None
+            )
+
+    def test_a_refusal_must_say_that_it_is_json(self):
+        body = json.dumps(REFUSED)
+        for kind, refused in (
+            ("application/json", True),
+            ("Application/JSON; charset=utf-8", True),
+            ("text/html", False),
+            ("application/problem+json", False),
+            ("", False),
+        ):
+            with self.subTest(kind):
+                _, before = self.sign_in(-1)
+                self.answer = (401, body, {"Content-Type": kind})
+                if refused:
+                    with self.assertRaises(NotSignedInError):
+                        self.ensure()
+                    continue
+                with self.assertRaisesRegex(NestUnavailableError, "HTTP 401"):
+                    self.ensure()
+                self.assertEqual(self.stored(), before)
+
+    def test_an_incomplete_refusal_keeps_the_login(self):
+        """Its body reads like Nest's refusal, as far as it goes."""
+        json_type = {"Content-Type": "application/json"}
+        body = json.dumps(REFUSED)
+        chunk = f"{len(body):x}\r\n{body}\r\n"
+        chunked = {"Transfer-Encoding": "chunked", **json_type}
+        answers: dict[str, tuple[int, object, dict[str, str]]] = {
+            "short": (401, body, {"Content-Length": "1000", **json_type}),
+            "short session": (200, json.dumps(self.session(900)), {"Content-Length": "5000"}),
+            "chunked, cut in a chunk": (401, chunk[:-9], chunked),
+            "chunked, without its end": (401, chunk, chunked),
+            "one byte over the limit": (
+                401,
+                body.ljust(nest_login._MAX_RESPONSE_BYTES + 1),
+                json_type,
+            ),
+        }
+        for name, answer in answers.items():
+            for seconds in (-1, 20):
+                with self.subTest(name, seconds=seconds):
+                    session, before = self.sign_in(seconds)
+                    self.answer = answer
+                    if seconds > 0:
+                        self.assertEqual(self.ensure(), session)
+                    else:
+                        with self.assertRaisesRegex(NestUnavailableError, "broke off") as raised:
+                            self.ensure()
+                        self.assertEqual(raised.exception.status, answer[0])
+                    self.assertEqual(self.stored(), before)
+                    self.assertEqual(self.requests, [nest_login.REFRESH_PATH])
+
+    def test_a_complete_answer_at_the_limit_or_in_chunks_counts(self):
+        body = json.dumps(REFUSED)
+        padded = body.ljust(nest_login._MAX_RESPONSE_BYTES)
+        chunked = f"{len(body):x}\r\n{body}\r\n0\r\n\r\n"
+        for name, text, headers in (
+            ("at the limit", padded, {}),
+            ("chunked", chunked, {"Transfer-Encoding": "chunked"}),
+        ):
+            with self.subTest(name):
+                self.sign_in(-1)
+                self.answer = (401, text, {**headers, "Content-Type": "application/json"})
+                with self.assertRaises(NotSignedInError):
+                    self.ensure()
+                self.assertIsNone(CredentialStore(self.path).load(self.config.url))
+
+    def test_no_redirect_is_followed(self):
+        """So another server's answer never counts as Nest's."""
+        reached = []
+
+        class Other(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def refuse(self):
+                reached.append(self.command)
+                data = json.dumps(REFUSED).encode()
+                self.send_response(401)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = refuse
+
+        server = HTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        location = {"Location": f"http://127.0.0.1:{server.server_address[1]}/"}
+        client = nest_login.AuthClient(self.config.url)
+        for status in (301, 302, 303, 307, 308):
+            self.answer = (status, "", location)
+            for seconds in (-1, 20):
+                with self.subTest(status=status, seconds=seconds):
+                    session, before = self.sign_in(seconds)
+                    if seconds > 0:
+                        self.assertEqual(self.ensure(), session)
+                    else:
+                        with self.assertRaisesRegex(NestUnavailableError, f"HTTP {status}"):
+                            self.ensure()
+                    self.assertEqual(self.stored(), before)
+            with (
+                self.subTest(status=status, request="GET"),
+                unittest.mock.patch.object(self, "page", self.answer),
+                self.assertRaisesRegex(NestUnavailableError, f"HTTP {status}"),
+            ):
+                client.request("/page", bearer="example")
+        self.assertEqual(reached, [])
+
+    def test_a_redirect_says_to_check_the_address(self):
+        """It names the scheme, host and port of the target, and nothing else of it."""
+        url = self.config.url
+        cases = {
+            "https on the same host": (url.replace("http:", "https:") + "/auth/cli/refresh", True),
+            "query and user info": (
+                "https://user:hidden@nest.example:8443/a?b=hidden#hidden",
+                True,
+            ),
+            "relative": ("/elsewhere?b=hidden", True),
+            "IPv6": ("https://[::1]:8443/hidden", True),
+            "another scheme": ("ftp://hidden.example/", False),
+            "a bad port": ("https://hidden.example:x/", False),
+            "a bad host": ("https://hidden\x1b[31m.example/", False),
+            "none": (None, False),
+        }
+        origins = {
+            "https on the same host": url.replace("http:", "https:"),
+            "query and user info": "https://nest.example:8443",
+            "relative": url,
+            "IPv6": "https://[::1]:8443",
+        }
+        for name, (location, named) in cases.items():
+            with self.subTest(name):
+                self.answer = (301, "", {"Location": location} if location else {})
+                session, _ = self.sign_in(20)
+                self.assertEqual(self.ensure(), session)
+                self.sign_in(-1)
+                code, text = self.run_nest("platforms", "list")
+                self.assertEqual(code, 3)
+                target = f" to {origins[name]}" if named else ""
+                self.assertEqual(
+                    text,
+                    f"nest: The Nest address {url} answered with a redirect{target} (HTTP 301), "
+                    "which is not followed. Check the configured address\n",
+                )
+                _, text = self.run_nest("logout")
+                self.assertIn("(HTTP 301, a redirect: check the configured address)", text)
+
+    def test_requests_keep_the_proxy_and_tls_settings_of_urlopen(self):
+        proxy = {"https_proxy": "http://proxy.example:3128", "no_proxy": "localhost"}
+        with unittest.mock.patch.dict(os.environ, proxy):
+            ours = nest_login._opener.__wrapped__()
+            standard = urllib.request.build_opener()
+
+        def handlers(opener):
+            return {
+                type(handler).__name__: getattr(handler, "proxies", None)
+                for handler in opener.handlers
+                if not isinstance(handler, urllib.request.HTTPRedirectHandler)
+            }
+
+        self.assertEqual(handlers(ours), handlers(standard))
+        self.assertEqual(handlers(ours)["ProxyHandler"]["https"], proxy["https_proxy"])
+        self.assertIn("HTTPSHandler", handlers(ours))
+
     def test_only_nests_refusal_removes_the_login(self):
         for seconds in (-1, 20):
             with self.subTest(seconds=seconds):
@@ -184,7 +543,12 @@ class RefreshRefusalTests(unittest.TestCase):
         later = datetime.now(UTC) + timedelta(seconds=90)
         cases = {
             "30": "in 30 seconds",
-            "3600": "in 3600 seconds",
+            "119": "in 119 seconds",
+            "3600": "in 60 minutes",
+            "7199": "in 120 minutes",
+            "90000": "in 25 hours",
+            "9999999": "in 116 days",
+            "9" * 5000: "in [0-9]+ days",
             format_datetime(later, usegmt=True): r"in (8[0-9]|9[01]) seconds",
             "0": "shortly",
             "-5": "shortly",

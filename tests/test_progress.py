@@ -34,6 +34,7 @@ from nest.errors import (
     RemoteExecutionError,
     ResultLoadError,
 )
+from nest.login import NestUnavailableError
 from nest.progress import BUILD_LINE, Progress, duration, run_url
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.remote import Resources
@@ -488,6 +489,21 @@ def test_a_refused_poll_stops_polling_without_affecting_the_call(fast_polls, cod
     progress.finished()
     assert polls.count == 1
     assert lines(stream)[1:] == ["nest: Finished in 0s"]
+
+
+def test_a_poll_that_cannot_renew_the_login_does_not_affect_the_call(fast_polls):
+    polls = Polls(status("QUEUED", job=4), NestUnavailableError("no answer", in_doubt=True))
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    for _ in range(100):
+        if progress._lost:
+            break
+        threading.Event().wait(0.01)
+    assert progress._text == "Waiting (last seen: queued on Slurm)"
+    progress.finished()
+    assert polls.count == 2
+    assert lines(stream)[1:] == ["nest: Queued on Slurm (job 4)", "nest: Finished in 0s"]
 
 
 def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_polls):

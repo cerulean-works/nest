@@ -150,11 +150,27 @@ with the same lifetimes: a short-lived access token (`NEST_AUTH_ACCESS_TOKEN_TTL
 (`NEST_AUTH_REFRESH_TTL`, 30 days), and an end however often it is refreshed
 (`NEST_AUTH_SESSION_MAX_LIFETIME`, 30 days). The CLI refreshes it automatically.
 
-Only Nest's own refusal (`401` with `{"error": "unauthenticated"}`) removes the stored
-login. Any other answer to a refresh, such as a rate limit or a proxy's `404` while Nest is
-being upgraded, keeps it: the command goes on while its access token is still valid, and
-otherwise fails with exit status 3, the HTTP status and when to try again. It doesn't
-repeat the refresh by itself, because the refresh secret may already be used.
+Only Nest's own, complete refusal (`401` with the JSON `{"error": "unauthenticated"}`)
+removes the stored login. Any other answer to a refresh, such as a rate limit or a proxy's
+`404` while Nest is being upgraded, keeps it: the command goes on while its access token is
+still valid, and otherwise fails with exit status 3, the HTTP status and when to try again.
+It doesn't repeat the refresh by itself, because the refresh secret may already be used.
+
+A redirect counts as such an answer too, because requests that carry credentials don't
+follow redirects. If a command says that the Nest address answered with a redirect, check
+the configured address (`NEST_AUTH_URL`).
+
+A refresh can also end without a complete answer from Nest: after a timeout, a dropped
+connection, or an answer from something else, such as a proxy's `502` or `504`. The stored
+login stays, but if Nest did renew it, the next refresh sends a used secret. Nest then ends
+the login and records it as reuse (`refresh_reuse`), although nobody stole it: run
+`nest login`.
+
+- **No complete answer** (a timeout, a dropped connection, an answer that breaks off, a
+  redirect): the same command or program never sends that secret again. It goes on while its
+  access token is valid, then fails with exit status 3 and asks you to run it again.
+- **A complete answer from something else** (such as `404`, `429` or `502`), or no
+  connection at all: the same program can try again once its access token has expired.
 
 ### When a login ends
 

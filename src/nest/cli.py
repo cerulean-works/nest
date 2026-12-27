@@ -1690,7 +1690,12 @@ def _run(args) -> int:
         if args.command == "logout" or (args.command == "auth" and args.action == "logout"):
             result = logout(config, revoke=not args.local)
             unconfirmed = (
-                f"Nest did not confirm that the session ended (HTTP {result.http_status})"
+                f"Nest did not confirm that the session ended (HTTP {result.http_status}"
+                + (
+                    ", a redirect: check the configured address)"
+                    if 300 <= result.http_status < 400
+                    else ")"
+                )
                 if result.http_status
                 else "Nest could not be reached to revoke the session"
             )

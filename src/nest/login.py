@@ -21,6 +21,7 @@ credentials are configured separately.
 from __future__ import annotations
 
 import contextlib
+import functools
 import http.client
 import json
 import math
@@ -34,6 +35,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Generator, Iterable, Mapping
@@ -106,11 +108,14 @@ class NestUnavailableError(AuthError):
 
     Attributes:
         status (`int | None`): The HTTP status, when there was an answer.
+        in_doubt (`bool`): Whether Nest may have done what was asked: the request was
+            sent, but no complete answer came, or a redirect did.
     """
 
-    def __init__(self, message: str, *, status: int | None = None):
+    def __init__(self, message: str, *, status: int | None = None, in_doubt: bool = False):
         super().__init__(message)
         self.status = status
+        self.in_doubt = in_doubt
 
 
 class CredentialsFileError(AuthError):
@@ -667,9 +672,48 @@ class CredentialStore:
                     self._delete_temporary(path, READ_LIMIT)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Makes a redirect an answer like any other status."""
+
+    def http_error_302(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any) -> None:
+        return None  # Not handled here, so it is raised as an `HTTPError`.
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _redirect_origin(auth_url: str, location: str | None) -> str | None:
+    """The scheme, host and port that a redirect of `auth_url` names, and nothing else
+    of it: the rest can hold secrets. `None` when it names no usable ones."""
+    if not location:
+        return None
+    with contextlib.suppress(ValueError):
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(auth_url, location))
+        host = target.hostname or ""
+        if target.scheme in ("http", "https") and re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host):
+            host = f"[{host}]" if ":" in host else host
+            return f"{target.scheme}://{host}" + (f":{target.port}" if target.port else "")
+    return None
+
+
+def _never_sent(error: Exception) -> bool:
+    """Whether a request failed before it was sent: no connection could be made.
+    `urllib` wraps the errors of connecting and sending, not those of the answer."""
+    return isinstance(error, urllib.error.URLError) and not isinstance(
+        error.reason, ConnectionResetError | ConnectionAbortedError | BrokenPipeError
+    )
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    """What `urllib.request.urlopen` uses, with the same proxy and TLS settings, but
+    without following redirects."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
 class AuthClient:
     """
     Talks to Nest's CLI sign-in routes over HTTPS (`http://` only for localhost).
+    Follows no redirect, so only Nest's own answer counts.
 
     Args:
         auth_url (`str`): Nest origin, such as `https://nest.example.com`.
@@ -683,6 +727,8 @@ class AuthClient:
         """Called as soon as Nest answers a request, before the answer is read."""
         self.retry_after: str | None = None
         """The `Retry-After` header of the last answer."""
+        self.is_json = False
+        """Whether the last answer said that it is JSON."""
 
     def request(
         self,
@@ -706,24 +752,40 @@ class AuthClient:
             headers=headers,
         )
         try:
-            response = urllib.request.urlopen(request, timeout=self.timeout)
+            response = _opener().open(request, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             response = exc
         except (OSError, ValueError, http.client.HTTPException) as exc:
             raise NestUnavailableError(
-                f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}"
+                f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}",
+                in_doubt=not _never_sent(exc),
             ) from None
         self.on_answer()
         with response:
             status = int(response.status or 0)
+            if 300 <= status < 400:
+                origin = _redirect_origin(self.auth_url, response.headers.get("Location"))
+                raise NestUnavailableError(
+                    f"The Nest address {self.auth_url} answered with a redirect"
+                    + (f" to {origin}" if origin else "")
+                    + f" (HTTP {status}), which is not followed. Check the configured address",
+                    status=status,
+                    in_doubt=True,
+                )
             try:
-                raw = response.read(_MAX_RESPONSE_BYTES)
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                # What `Content-Length` promised but the bounded read did not get, which
+                # raises nothing. A broken chunked answer does raise.
+                if getattr(response, "length", None) or len(raw) > _MAX_RESPONSE_BYTES:
+                    raise http.client.IncompleteRead(raw)
             except (OSError, http.client.HTTPException) as exc:
                 raise NestUnavailableError(
                     f"The answer of Nest at {self.auth_url} broke off: {type(exc).__name__}",
                     status=status,
+                    in_doubt=True,
                 ) from None
             self.retry_after = response.headers.get("Retry-After")
+            self.is_json = response.headers.get_content_type() == "application/json"
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -878,17 +940,23 @@ def not_deleted(files: Iterable[str]) -> str:
 
 
 def _when(retry_after: str | None) -> str:
-    """When to try again, from a `Retry-After` header: seconds or an HTTP date."""
+    """When to try again, from a `Retry-After` header: seconds or an HTTP date. Rounded
+    up, so never too early."""
     value = (retry_after or "").strip()
     seconds = None
-    if re.fullmatch(r"[0-9]{1,6}", value):
-        seconds = int(value)
+    if re.fullmatch(r"[0-9]+", value):
+        seconds = int(value[:15])  # Enough for any real one.
     elif value:
         with contextlib.suppress(ValueError, OverflowError):
             moment = parsedate_to_datetime(value)
             if moment.tzinfo is not None:
                 seconds = math.ceil((moment - datetime.now(UTC)).total_seconds())
-    return f"in {seconds} seconds" if seconds is not None and seconds > 1 else "shortly"
+    if seconds is None or seconds < 2:
+        return "shortly"
+    for unit, size, limit in (("seconds", 1, 120), ("minutes", 60, 7200), ("hours", 3600, 172800)):
+        if seconds < limit:
+            return f"in {math.ceil(seconds / size)} {unit}"
+    return f"in {math.ceil(seconds / 86400)} days"
 
 
 def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
@@ -900,7 +968,7 @@ def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
             or a rate limit. It says nothing about the login, which may go on.
     """
     status, answer = client.request(REFRESH_PATH, {"refresh_token": session.refresh_token})
-    if status == 401 and answer.get("error") == "unauthenticated":
+    if status == 401 and client.is_json and answer.get("error") == "unauthenticated":
         return None
     if status == 200:
         with contextlib.suppress(AuthError):
@@ -916,6 +984,11 @@ def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
 _not_renewed: dict[tuple[str, str], UUID] = {}
 """Sessions this process could not renew, by credentials file and origin. Their secret
 may be used, so it is not sent again while the access token lasts."""
+
+_in_doubt: dict[tuple[str, str], UUID] = {}
+"""Sessions whose refresh this process sent without getting a complete answer, by
+credentials file and origin. Nest may have used their secret, so this process never sends
+it again. After a complete answer from something else, or without a connection, it may."""
 
 
 _unsaved: dict[tuple[str, str], tuple[UUID, NestSession]] = {}
@@ -1082,16 +1155,28 @@ def ensure_session(
                 raise problem
             key = (store.path, config.url)
             unexpired = session.access_expires_at > datetime.now(UTC)
+            # Such a token is inside `ACCESS_MARGIN` and can end during the next request.
+            # Nest then refuses that request only, which is better than failing now.
             if unexpired and _not_renewed.get(key) == session.session_id:
                 return session
+            if _in_doubt.get(key) == session.session_id:
+                raise NestUnavailableError(
+                    f"The last attempt to renew the login at {config.url} got no complete "
+                    "answer, so this program doesn't repeat it. Run the command again",
+                    in_doubt=True,
+                )
             client = AuthClient(config.url)
             stored, saved = newest.session.session_id, False
             try:
                 with _interrupts_held() as client.on_answer:
+                    _in_doubt[key] = session.session_id  # Also after a Ctrl-C.
                     refreshed = _refresh(client, session)
+                    del _in_doubt[key]
                     if refreshed is not None:
                         saved = _save_at_once(store, stored, refreshed)
-            except NestUnavailableError:
+            except NestUnavailableError as exc:
+                if not exc.in_doubt:
+                    _in_doubt.pop(key, None)
                 if session.access_expires_at <= datetime.now(UTC):
                     raise
                 _not_renewed[key] = session.session_id

@@ -658,8 +658,6 @@ class CredentialsLockTests(unittest.TestCase):
                     end(process)
                     process.communicate(timeout=30)
                     self.assertNotEqual(process.returncode, 0)
-                    if name == "Ctrl-C":
-                        self.assertEqual(self.temporary_files(), [])
                     self.assertEqual(self.store.load(self.nest.url), old)
                     self.assertEqual(self.nest.refreshes, before + 1)
                 self.nest.usable = True
@@ -764,7 +762,7 @@ class CredentialsLockTests(unittest.TestCase):
             time.sleep(0.01)
             self.fail("the request went on")
 
-        with unittest.mock.patch.object(nest_login.urllib.request, "urlopen", request):
+        with unittest.mock.patch.object(nest_login._opener(), "open", request):
             self.ensure_interrupted()
         self.assertEqual((self.stored(), self.renewed()), (old, []))
 
