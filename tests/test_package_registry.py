@@ -9,13 +9,14 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
+from typing import cast
 
 import psycopg
 from postgres_fixture import connect
 from test_executions import _Base
 from test_wheel_store import DATA, SYSTEM, LocalShell, _wheel
 
-from nest.db import ExecutionNotFoundError
+from nest.db import DatabaseError, ExecutionNotFoundError
 from nest.db.packages import DownloadProgress, PackageRegistry
 from nest.package_download import PackageDownloader, Turns
 from nest.shared_preparation import DownloadSlots, Key, Outcome, Preparations
@@ -615,3 +616,51 @@ class SharedPreparationTests(_PackagesBase):
         shared.close()
         timer.join(20)
         self.assertEqual(slots.held(), 0)
+
+    def test_a_real_deadlock_is_tried_again_at_once(self):
+        """Recovery updates the same rows in another order, and PostgreSQL ends the
+        update of the waiting runs."""
+        low, high = self.attempt(), self.attempt()
+        name = self.one("SELECT current_database()")[0]
+        # Whoever has waited this long looks for a deadlock and is ended by it.
+        self.conn.execute(f"ALTER DATABASE \"{name}\" SET deadlock_timeout = '3s'")
+        states: list[str | None] = []
+
+        class Watched(PackageRegistry):
+            def keep_waiting(self, waiting):
+                try:
+                    kept = super().keep_waiting(waiting)
+                except DatabaseError as error:
+                    states.append(error.sqlstate)
+                    raise
+                states.append(None)
+                return kept
+
+        registry = Watched(self.open_database())
+        shared = Preparations(
+            lambda key, timeout: False,
+            lambda files, architecture, principal: (),
+            cast(PackageDownloader, None),  # Nothing is downloaded: no timer runs.
+            registry,
+            self.alpha.id,
+            DownloadSlots(4),
+        )
+        self.addCleanup(shared.close)
+        members = [shared.join(Key(ENV, "x86_64"), (b"", b""), n, size=1) for n in ("a", "b")]
+        for member, attempt in zip(members, (low, high), strict=True):
+            member.admitted(attempt)
+        self.age(low, high)
+        states.clear()
+        update = "UPDATE execution_attempts SET error_message = error_message WHERE id = %s"
+        with connect(self.url) as recovery:
+            recovery.execute("SET deadlock_timeout = '60s'")
+            with recovery.transaction():
+                recovery.execute(update, (high,))
+                finish = self.when_blocked(recovery, shared.tick)
+                recovery.execute(update, (low,))
+            finish()
+        self.assertEqual(states, ["40P01", None])
+        self.assertTrue(self.fresh(low) and self.fresh(high))
+        self.assertEqual([member.wait(0) for member in members], [None, None])
+        for member in members:
+            member.leave()
