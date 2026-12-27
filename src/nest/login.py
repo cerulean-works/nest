@@ -23,9 +23,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +35,7 @@ import webbrowser
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import FrameType
 from typing import IO, Any
 from uuid import UUID
 
@@ -43,9 +46,10 @@ from .config import DEFAULT_CLI_SCOPE, CLIAuthConfig, load_cli_auth_config
 logger = get_logger("nest.login")
 
 CREDENTIALS_KIND = "nest-cli-session"
+"""Marks a credentials file as holding a Nest session, never HPC credentials."""
+
 RENEWED_KIND = "nest-cli-renewed-session"
 """Marks a file that holds one renewed session, beside the credentials file."""
-"""Marks a credentials file as holding a Nest session, never HPC credentials."""
 
 CREDENTIALS_VERSION = 1
 """Version of one stored session's record."""
@@ -240,6 +244,18 @@ class CredentialStore:
     def __init__(self, path: str):
         self.path = path
         self.replace_limit = REPLACE_LIMIT
+        self.read_limit = READ_LIMIT
+        self._temporary: list[str] = []
+
+    @contextlib.contextmanager
+    def without_waiting(self) -> Generator[None]:
+        """Tries everything once, also while another program has a file open."""
+        limits = self.replace_limit, self.read_limit
+        self.replace_limit = self.read_limit = 0.0
+        try:
+            yield
+        finally:
+            self.replace_limit, self.read_limit = limits
 
     def _read(self, path: str) -> object:
         """
@@ -252,7 +268,7 @@ class CredentialStore:
         try:
             # Non-blocking, so a FIFO in its place cannot hang the command.
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            fd = file_lock.retry_open_file(lambda: os.open(path, flags), READ_LIMIT)
+            fd = file_lock.retry_open_file(lambda: os.open(path, flags), self.read_limit)
         except FileNotFoundError:
             raise
         except OSError as exc:
@@ -450,6 +466,7 @@ class CredentialStore:
         Stores `session` in a file of its own, as the one that replaced the session
         `replaces`. Needs the lock. When that fails, leaves an empty file if it can,
         which stops every command from sending the used secret, and returns `False`.
+        So does an interrupt, which goes on.
         """
         path = self._next_path(replaces)
         try:
@@ -463,10 +480,12 @@ class CredentialStore:
                     "session": session.to_json(),
                 },
             )
-        except OSError, CredentialsBusyError:
+        except BaseException as exc:
             with contextlib.suppress(OSError):
                 os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            return False
+            if isinstance(exc, OSError | CredentialsBusyError):
+                return False
+            raise
         return True
 
     def _write(self, entries: Mapping[str, Mapping[str, Any]]) -> None:
@@ -496,9 +515,17 @@ class CredentialStore:
                 os.fsync(handle.fileno())
             self._change(lambda: os.replace(temporary, path))
         except BaseException:
-            with contextlib.suppress(FileNotFoundError):
-                file_lock.retry_open_file(lambda: os.unlink(temporary), READ_LIMIT)
+            self._delete_temporary(temporary, self.read_limit)
             raise
+
+    def _delete_temporary(self, path: str, limit: float) -> None:
+        """Deletes an unfinished file, or leaves that to the end of the lock."""
+        try:
+            file_lock.retry_open_file(lambda: os.unlink(path), limit)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self._temporary.append(path)
 
     def _change(self, action: Callable[[], None]) -> None:
         """Replaces or deletes the file, waiting on Windows until no one has it open."""
@@ -571,7 +598,12 @@ class CredentialStore:
                         "renewed safely; run nest login"
                     ) from None
             self.clean()
-            yield
+            try:
+                yield
+            finally:
+                temporary, self._temporary = self._temporary, []
+                for path in temporary:
+                    self._delete_temporary(path, READ_LIMIT)
 
 
 class AuthClient:
@@ -586,6 +618,8 @@ class AuthClient:
     def __init__(self, auth_url: str, *, timeout: float = 30.0):
         self.auth_url = auth_url
         self.timeout = timeout
+        self.on_answer: Callable[[], None] = lambda: None
+        """Called as soon as Nest answers a request, before the answer is read."""
 
     def request(
         self,
@@ -616,6 +650,7 @@ class AuthClient:
             raise NestUnavailableError(
                 f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}"
             ) from None
+        self.on_answer()
         with response:
             raw = response.read(_MAX_RESPONSE_BYTES)
             status = int(response.status or 0)
@@ -797,27 +832,84 @@ def has_unsaved_login() -> bool:
     return bool(_unsaved)
 
 
-def _save_refreshed(store: CredentialStore, stored: UUID, refreshed: NestSession) -> None:
+@contextlib.contextmanager
+def _interrupts_held() -> Generator[Callable[[], None]]:
     """
-    Stores a refreshed session: in the credentials file, else in a file of its own,
-    else only in this process, with one warning. `stored` is the ID of the newest
-    session stored so far.
+    Yields a function. A Ctrl-C after it is called takes effect at the end of the
+    block. Before that, and in threads other than the main one, which never get a
+    Ctrl-C, nothing changes.
+    """
+    previous = signal.getsignal(signal.SIGINT)
+    if threading.current_thread() is not threading.main_thread() or not callable(previous):
+        yield lambda: None
+        return
+    holding = False
+    held: list[tuple[int, FrameType | None]] = []
+
+    def hold() -> None:
+        nonlocal holding
+        holding = True
+
+    def handle(number: int, frame: FrameType | None) -> None:
+        if holding:
+            held.append((number, frame))
+        else:
+            previous(number, frame)
+
+    signal.signal(signal.SIGINT, handle)
+    try:
+        yield hold
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if held:
+            previous(*held[0])
+
+
+def _save_at_once(store: CredentialStore, stored: UUID, refreshed: NestSession) -> bool:
+    """
+    Stores a refreshed session, whose secret exists only here, without any wait or
+    output: in the credentials file, else in a file of its own, else in this process.
+    `stored` is the ID of the newest session stored so far. Returns whether the
+    credentials file has it.
+    """
+    key = (store.path, refreshed.auth_url)
+    with store.without_waiting():
+        try:
+            store.save(refreshed)
+        except BaseException as exc:
+            _unsaved[key] = (stored, refreshed)
+            if store.save_next(stored, refreshed):
+                del _unsaved[key]
+            if not isinstance(exc, OSError | CredentialsBusyError):
+                raise
+            return False
+    _unsaved.pop(key, None)
+    return True
+
+
+def _finish_saving(
+    store: CredentialStore, stored: UUID, refreshed: NestSession, *, saved: bool, warn: bool
+) -> None:
+    """
+    After [`login._save_at_once`], which returned `saved`: moves the session to the
+    credentials file, now waiting for a program that has it open, and deletes the files
+    it no longer needs. With `warn`, logs when it is stored nowhere.
     """
     key = (store.path, refreshed.auth_url)
     try:
-        store.save(refreshed)
+        if not saved:
+            store.save(refreshed)
     except (OSError, CredentialsBusyError) as exc:
+        if key not in _unsaved:
+            return  # It has a file of its own.
         if store.save_next(stored, refreshed):
-            _unsaved.pop(key, None)
-            return
-        known, _unsaved[key] = key in _unsaved, (stored, refreshed)
-        if known:
-            return
-        logger.warning(
-            "The renewed Nest login could not be saved, so the next program may need a new "
-            "sign-in (nest login). %s",
-            exc,
-        )
+            del _unsaved[key]
+        elif warn:
+            logger.warning(
+                "The renewed Nest login could not be saved, so the next program may need a new "
+                "sign-in (nest login). %s",
+                exc,
+            )
     else:
         _unsaved.pop(key, None)
         store.clean()
@@ -869,10 +961,11 @@ def ensure_session(
         problem = None if unsaved else newest.problem
         if session is not None and session.access_usable():
             # Try to store it again, without another wait on every call.
-            store.replace_limit = 0
-            with contextlib.suppress(OSError, CredentialsBusyError):
+            with store.without_waiting(), contextlib.suppress(OSError, CredentialsBusyError):
                 if unsaved is not None and newest.session is not None:
-                    _save_refreshed(store, newest.session.session_id, unsaved)
+                    stored = newest.session.session_id
+                    saved = _save_at_once(store, stored, unsaved)
+                    _finish_saving(store, stored, unsaved, saved=saved, warn=False)
                 elif newest.files and problem is None:
                     store.save(session)
                     store.clean()
@@ -880,9 +973,14 @@ def ensure_session(
         if session is not None and newest.session is not None and session.refreshable():
             if problem is not None:
                 raise problem
-            refreshed = _refresh(AuthClient(config.url), session)
+            client = AuthClient(config.url)
+            stored, saved = newest.session.session_id, False
+            with _interrupts_held() as client.on_answer:
+                refreshed = _refresh(client, session)
+                if refreshed is not None:
+                    saved = _save_at_once(store, stored, refreshed)
             if refreshed is not None:
-                _save_refreshed(store, newest.session.session_id, refreshed)
+                _finish_saving(store, stored, refreshed, saved=saved, warn=unsaved is None)
                 return refreshed
             logger.info("The stored Nest session has ended")
         if session is not None:

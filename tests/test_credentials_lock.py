@@ -11,6 +11,7 @@ import io
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,7 @@ class FakeNest:
         self.secrets = ["refresh-0-" + "r" * 40]
         self.revoked: str | None = None
         self.refreshes = 0
+        self.sent: list[str] = []
         self.logouts: list[str] = []
         self.delay = 0.0
         self.usable = True  # Whether new access tokens outlive the command.
@@ -95,6 +97,7 @@ class FakeNest:
         time.sleep(self.delay)
         with self.lock:
             self.refreshes += 1
+            self.sent.append(secret)
             if self.revoked is None and secret == self.secrets[-1]:
                 self.secrets.append(f"refresh-{len(self.secrets)}-" + "r" * 40)
                 return 200, self.session(usable=self.usable)
@@ -148,15 +151,16 @@ def _claim(lock: str, path: str, now: datetime, barrier, results) -> None:
         results.put(NoticeStore(path).claim(OTHER, now))
 
 
-def refuse_changes(path: str) -> contextlib.ExitStack:
-    """Makes changing `path` fail in this process as on Windows while it is open."""
+def refuse_changes(path: str, held: str | None = None) -> contextlib.ExitStack:
+    """Makes changing `path` fail in this process as on Windows while it is open: always,
+    or as long as the file `held` exists."""
     stack = contextlib.ExitStack()
     stack.enter_context(unittest.mock.patch.object(file_lock, "WINDOWS", True))
     for name in ("replace", "unlink"):
         real = getattr(os, name)
 
         def change(source, *args, real=real):
-            if path in (source, *args):
+            if path in (source, *args) and (held is None or os.path.exists(held)):
                 raise PermissionError(13, "Access is denied")
             return real(source, *args)
 
@@ -191,13 +195,32 @@ def disk_full() -> contextlib.AbstractContextManager:
     return unittest.mock.patch.object(os, "fsync", side_effect=OSError(28, "No space left"))
 
 
+def never_delete_renewed_files(path: str) -> contextlib.AbstractContextManager:
+    """Says so in a file and then waits to be killed, instead of deleting one."""
+    real = os.unlink
+
+    def unlink(name, *args, **kwargs):
+        if ".next-" in str(name):
+            with open(path + ".deleting", "w"):
+                time.sleep(120)
+        real(name, *args, **kwargs)
+
+    return unittest.mock.patch.object(os, "unlink", unlink)
+
+
 def cli_with_the_file_open(*argv: str) -> int:
     """Runs `nest` in a process of its own, whose test keeps the file open."""
-    nest_login.REPLACE_LIMIT = 0.3
+    # As in a terminal, also when the tests themselves run with Ctrl-C switched off.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    if os.name == "nt":
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    nest_login.REPLACE_LIMIT = float(os.environ.get("TEST_REPLACE_LIMIT", "0.3"))
     path = os.environ["NEST_CLI_CREDENTIALS_FILE"]
     with contextlib.ExitStack() as stack:
         if os.name != "nt" and not os.environ.get("TEST_FILE_CLOSED"):
-            stack.enter_context(refuse_changes(path))
+            stack.enter_context(refuse_changes(path, os.environ.get("TEST_HELD_WHILE")))
+        if os.environ.get("TEST_NEVER_DELETES"):
+            stack.enter_context(never_delete_renewed_files(path))
         if os.environ.get("TEST_NO_RENEWED_FILE"):
             stack.enter_context(refuse_renewed_files())
         if os.environ.get("TEST_NOTHING_WRITABLE"):
@@ -559,11 +582,16 @@ class CredentialsLockTests(unittest.TestCase):
 
     def platforms(self, stderr, *argv: str, **env: str) -> subprocess.CompletedProcess:
         """`nest platforms list` in a real process. `stderr` `None` starts it closed."""
+        process = self.start_platforms(stderr, *argv, **env)
+        out, err = process.communicate(timeout=60)
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+    def start_platforms(self, stderr, *argv: str, **env: str) -> subprocess.Popen:
         script = (
             "import sys, test_credentials_lock as t; "
             "sys.exit(t.cli_with_the_file_open('platforms', 'list', *sys.argv[1:]))"
         )
-        return subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, "-c", script, *argv],
             env={
                 **os.environ,
@@ -574,10 +602,205 @@ class CredentialsLockTests(unittest.TestCase):
             },
             stdout=subprocess.PIPE,
             stderr=stderr,
-            preexec_fn=(lambda: os.close(2)) if stderr is None else None,
-            timeout=60,
-            check=False,
+            preexec_fn=(lambda: os.close(2)) if stderr is None else None,  # noqa: PLW1509
+            # For Ctrl-Break, which goes to a whole process group.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
+        self.addCleanup(process.wait, 60)
+        self.addCleanup(process.kill)
+        return process
+
+    def temporary_files(self) -> list[str]:
+        names = os.listdir(os.path.dirname(self.path))
+        return [name for name in names if name.startswith(".credentials-")]
+
+    def wait_until(self, condition) -> None:
+        deadline = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "waited too long")
+            time.sleep(0.02)
+
+    def no_secret_was_sent_twice(self) -> None:
+        self.assertIsNone(self.nest.revoked)
+        self.assertEqual(len(set(self.nest.sent)), len(self.nest.sent))
+
+    def interrupt(self, process: subprocess.Popen) -> None:
+        """Ctrl-C, or on Windows Ctrl-Break, which alone reaches one process group:
+        that of the command, never the test runner."""
+        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+
+    def test_a_command_ended_while_it_waits_for_the_file_loses_nothing(self):
+        """The second case of the review of #510."""
+        for name, end in (("Ctrl-C", self.interrupt), ("kill", subprocess.Popen.kill)):
+            with self.subTest(name):
+                old = self.sign_in()
+                before = self.nest.refreshes
+                self.nest.usable = False
+                with open(self.path):
+                    process = self.start_platforms(subprocess.PIPE, TEST_REPLACE_LIMIT="60")
+                    self.wait_until(self.renewed)
+                    self.assertIsNone(process.poll())
+                    end(process)
+                    process.communicate(timeout=30)
+                    self.assertNotEqual(process.returncode, 0)
+                    if name == "Ctrl-C":
+                        self.assertEqual(self.temporary_files(), [])
+                    self.assertEqual(self.store.load(self.nest.url), old)
+                    self.assertEqual(self.nest.refreshes, before + 1)
+                self.nest.usable = True
+                result = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1")
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+                self.assertEqual(self.nest.refreshes, before + 2)
+                stored = self.stored()
+                assert stored is not None
+                self.assertEqual(stored.refresh_token, self.nest.secrets[-1])
+                self.assertEqual(self.renewed(), [])
+                self.no_secret_was_sent_twice()
+
+    def test_a_command_killed_before_it_deletes_the_second_file(self):
+        old = self.sign_in()
+        self.nest.usable = False
+        held = self.path + ".held"
+        with open(held, "w"), open(self.path):
+            process = self.start_platforms(
+                subprocess.PIPE,
+                TEST_REPLACE_LIMIT="60",
+                TEST_HELD_WHILE=held,
+                TEST_NEVER_DELETES="1",
+            )
+            self.wait_until(self.renewed)
+        os.unlink(held)
+        self.wait_until(lambda: os.path.exists(self.path + ".deleting"))
+        process.kill()
+        process.communicate(timeout=30)
+        leftover = [f"{self.path}.next-{old.session_id}"]
+        self.assertEqual(self.renewed(), leftover)
+        stored = self.stored()
+        assert stored is not None
+        self.assertEqual(stored.refresh_token, self.nest.secrets[-1])
+        self.nest.usable = True
+        result = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1")
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual((self.nest.refreshes, self.renewed()), (2, []))
+        self.no_secret_was_sent_twice()
+
+    def ctrl_c(self, *_args, **_kwargs) -> None:
+        signal.raise_signal(signal.SIGINT)
+
+    def ensure_interrupted(self) -> None:
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.ensure()
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_ctrl_c_after_the_answer_waits_for_the_first_write(self):
+        real_replace, real_read = os.replace, NestSession.from_response
+        for moment in ("answer", "credentials file", "second file", "nothing but empty"):
+            with self.subTest(moment):
+                old = self.sign_in()
+                before = self.nest.refreshes
+
+                def answered(url, data, moment=moment, old=old):
+                    session = real_read(url, data)
+                    if moment == "answer" and session.session_id != old.session_id:
+                        self.ctrl_c()
+                    return session
+
+                def change(source, target, moment=moment):
+                    second = ".next-" in target
+                    if moment != "answer":
+                        if second == (moment != "credentials file"):
+                            self.ctrl_c()
+                        if not second or moment == "nothing but empty":
+                            raise OSError(28, "No space left on device")
+                    real_replace(source, target)
+
+                with (
+                    unittest.mock.patch.object(os, "replace", change),
+                    unittest.mock.patch.object(NestSession, "from_response", answered),
+                ):
+                    self.ensure_interrupted()
+                self.assertEqual(self.nest.refreshes, before + 1)
+                self.assertEqual(self.temporary_files(), [])
+                newest = self.stored() if moment == "answer" else None
+                if moment == "nothing but empty":
+                    self.assertEqual([os.path.getsize(path) for path in self.renewed()], [0])
+                    # This process still has it.
+                    self.assertTrue(nest_login.has_unsaved_login())
+                    nest_login._unsaved.clear()
+                    with self.assertRaises(NotSignedInError):
+                        self.ensure()
+                    self.assertEqual(self.nest.refreshes, before + 1)
+                    continue
+                newest = newest or self.newest()
+                assert newest is not None
+                self.assertEqual(newest.refresh_token, self.nest.secrets[-1])
+                self.ensure()
+                self.no_secret_was_sent_twice()
+
+    def test_ctrl_c_before_the_answer_takes_effect_at_once(self):
+        old = self.sign_in()
+
+        def request(*_args, **_kwargs):
+            self.ctrl_c()
+            time.sleep(0.01)
+            self.fail("the request went on")
+
+        with unittest.mock.patch.object(nest_login.urllib.request, "urlopen", request):
+            self.ensure_interrupted()
+        self.assertEqual((self.stored(), self.renewed()), (old, []))
+
+    def test_another_exception_in_a_write_still_leaves_a_second_file(self):
+        """Such as from the handler of another signal."""
+        real = os.replace
+        for failing in ("credentials file", "second file"):
+            with self.subTest(failing):
+                self.sign_in()
+
+                def change(source, target, failing=failing):
+                    if target == self.path and failing == "second file":
+                        raise OSError(28, "No space left on device")
+                    if (target == self.path) == (failing == "credentials file"):
+                        raise SystemExit(143)
+                    real(source, target)
+
+                with (
+                    unittest.mock.patch.object(os, "replace", change),
+                    self.assertRaises(SystemExit),
+                ):
+                    self.ensure()
+                [path] = self.renewed()
+                self.assertEqual(os.path.getsize(path) > 0, failing == "credentials file")
+                nest_login._unsaved.clear()
+
+    def test_nothing_waits_before_the_second_file(self):
+        """Not even deleting the unfinished file, when that is open elsewhere too."""
+        self.sign_in()
+        real_unlink, real_sleep = os.unlink, time.sleep
+        refused, early = [], []
+
+        def unlink(path, *args, **kwargs):
+            if ".credentials-" in str(path) and len(refused) < 3:
+                refused.append(path)
+                raise PermissionError(13, "Access is denied")
+            real_unlink(path, *args, **kwargs)
+
+        def sleep(seconds):
+            if seconds and not self.renewed():  # The fake Nest sleeps for 0.
+                early.append(seconds)
+            real_sleep(seconds)
+
+        with (
+            self.file_is_open(),
+            unittest.mock.patch.object(os, "unlink", unlink),
+            unittest.mock.patch.object(file_lock.time, "sleep", sleep),
+        ):
+            self.ensure()
+        self.assertEqual((len(refused), early), (3, []))
+        self.assertEqual(self.temporary_files(), [])
 
     def test_the_command_line_says_that_the_login_was_not_saved(self):
         self.sign_in(usable=True)
@@ -609,8 +832,7 @@ class CredentialsLockTests(unittest.TestCase):
         self.assertEqual(self.store.load(self.nest.url), old)
         self.assertEqual([os.path.getsize(path) for path in self.renewed()], [0])
         # No temporary file with the secret is left.
-        names = os.listdir(os.path.dirname(self.path))
-        self.assertEqual([name for name in names if name.startswith(".credentials-")], [])
+        self.assertEqual(self.temporary_files(), [])
         result = self.platforms(subprocess.PIPE, TEST_FILE_CLOSED="1")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(b"run nest login", result.stderr)
