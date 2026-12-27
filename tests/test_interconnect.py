@@ -938,7 +938,27 @@ def test_a_cpu_only_distributed_call_records_skipped(start, hpc):
     assert cpu_only.remote() == "ok"
     report = _report(hpc, _worker(hpc))
     assert (report["status"], report["reason"]) == ("SKIPPED", "CPU-only call")
+    assert report["platform_id"] == "default"
+    normalized = interconnect.parse_report(report)
+    assert normalized["platform_id"] == "default"
+    assert normalized["dropped_values"] == 0
     assert len(hpc.calls("srun")) == 1  # the ranks only
+
+
+def test_a_single_process_cpu_only_call_records_skipped_without_dropped_values(start, hpc):
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+
+    @nest.remote(cpu=1)
+    def cpu_only():
+        return "ok"
+
+    assert cpu_only.remote() == "ok"
+    report = _report(hpc, _worker(hpc))
+    assert (report["status"], report["reason"]) == ("SKIPPED", "CPU-only call")
+    assert "platform_id" not in report
+    normalized = interconnect.parse_report(report)
+    assert normalized["platform_id"] is None
+    assert normalized["dropped_values"] == 0
 
 
 def test_off_records_skipped_and_runs_no_probe(start, hpc):

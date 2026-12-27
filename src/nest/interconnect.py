@@ -340,6 +340,9 @@ TEXT_FORMATS: dict[str, Callable[[Any], str | None]] = {
 }
 """The only formats retained report text fields may have; all other values are dropped."""
 
+_EMPTY_AS_MISSING = frozenset({"report.platform_id", "report.slurm_job_id"})
+"""Optional provenance fields whose empty string means absent, not a dropped value."""
+
 
 class _Drops:
     """Counts text values dropped by the format table (fits the report's integer field)."""
@@ -355,7 +358,7 @@ class _Drops:
 
 def _clean_text(value: Any, field: str, drops: _Drops) -> str | None:
     """A retained text value in `field`'s format, or None when dropped and counted."""
-    if value is None:
+    if value is None or (field in _EMPTY_AS_MISSING and value == ""):
         return None
     clean = TEXT_FORMATS[field](value)
     if clean is None:

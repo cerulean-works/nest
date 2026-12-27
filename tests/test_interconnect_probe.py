@@ -828,6 +828,40 @@ def test_parse_report_normalizes_skipped_reports(raw_reason, code):
     assert "secret" not in normalized
 
 
+@pytest.mark.parametrize("provenance", [{}, {"platform_id": "", "slurm_job_id": ""}])
+def test_parse_report_treats_missing_or_empty_optional_provenance_as_missing(provenance):
+    normalized = interconnect.parse_report(
+        {
+            "nest_interconnect": interconnect.REPORT_VERSION,
+            "status": interconnect.SKIPPED,
+            "reason": "CPU-only call",
+            "recorded_at": "2026-01-02T03:04:05Z",
+            **provenance,
+        }
+    )
+    assert normalized["status"] == interconnect.SKIPPED
+    assert normalized["platform_id"] is None
+    assert normalized["slurm_job_id"] is None
+    assert normalized["dropped_values"] == 0
+
+
+def test_parse_report_counts_a_malformed_platform_id_as_dropped():
+    normalized = interconnect.parse_report(
+        {
+            "nest_interconnect": interconnect.REPORT_VERSION,
+            "status": interconnect.SKIPPED,
+            "reason": "CPU-only call",
+            "platform_id": "Bad/Platform",
+            "slurm_job_id": "12",
+            "recorded_at": "2026-01-02T03:04:05Z",
+        }
+    )
+    assert normalized["status"] == interconnect.SKIPPED
+    assert normalized["platform_id"] is None
+    assert normalized["slurm_job_id"] == "12"
+    assert normalized["dropped_values"] == 1
+
+
 @pytest.mark.parametrize("raw", [b"", b"{", b"[]", b'{"nest_interconnect": NaN}', b"\xff\xfe"])
 def test_parse_report_rejects_malformed_json(raw):
     with pytest.raises(interconnect.InvalidInterconnectReport):

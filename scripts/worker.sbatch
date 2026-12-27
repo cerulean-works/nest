@@ -503,8 +503,16 @@ run_rank() {
 # Records that the interconnect preflight did not run, and why (a constant phrase).
 skip_preflight() {
     local report="$BASE/jobs/$JOB_PATH/interconnect.json"
-    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s","platform_id":"%s","slurm_job_id":"%s","recorded_at":"%s"}\n' \
-        "$1" "$PLATFORM_ID" "${SLURM_JOB_ID:-}" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$report.tmp"
+    local platform_id=""
+    if [[ -n "$PLATFORM_ID" ]]; then
+        platform_id=",\"platform_id\":\"$PLATFORM_ID\""
+    fi
+    local slurm_job_id=""
+    if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+        slurm_job_id=",\"slurm_job_id\":\"${SLURM_JOB_ID}\""
+    fi
+    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s"%s%s,"recorded_at":"%s"}\n' \
+        "$1" "$platform_id" "$slurm_job_id" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$report.tmp"
     mv -f "$report.tmp" "$report"
     echo "Interconnect preflight status=SKIPPED: $1"
 }
