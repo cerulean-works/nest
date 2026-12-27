@@ -634,7 +634,9 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   others back. With GC on, every cache hit renews the use mark, so the
   Controller's identity needs write access to `environments/` and each
   environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
-  only reads, as before. GC needs `flock` with locks that exclude across login nodes, as the
+  only reads, as before. A Controller with `NEST_ENV_GC_DAYS` off does not
+  renew the use mark `.last-used` on its cache hits.
+  GC needs `flock` with locks that exclude across login nodes, as the
   sweep does. **Do not enable it on a work directory that another deployment
   also serves** (a Controller older than this release, or one with GC off,
   does not renew the use mark, and one with its own database has runs this

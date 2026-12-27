@@ -524,11 +524,12 @@ class EnvironmentGcShellTests(_Shell):
         )
         audit = mock.Mock()
         maintainer = self.maintainer(index, audit)
-        # Both expired environments were moved; only the first line arrived
-        # whole.
+        # The maintainer answers the environments in sorted order, so the line
+        # answered last is the one of the greater ID. Both expired environments
+        # were moved; only the line answered before the last arrived whole.
         real = self.backend._ssh_bounded
         self.backend._ssh_bounded = self.lost_after(
-            real, SSHTimeoutError, b"nest-gc removed " + second.name.encode()
+            real, SSHTimeoutError, b"nest-gc removed " + max(first.name, second.name).encode()
         )
         with (
             self.assertLogs("nest.signal", logging.INFO) as logs,
