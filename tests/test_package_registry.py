@@ -622,6 +622,7 @@ class SharedPreparationTests(_PackagesBase):
             LocalShell(),
             str(root / "fs/store"),
             str(root / "work"),
+            self.alpha.id,
             tools=f"{curl.parent}:{SYSTEM}",
         )
         wheel, slots = _wheel(), DownloadSlots(4)

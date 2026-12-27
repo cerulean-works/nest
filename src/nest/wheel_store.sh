@@ -88,6 +88,66 @@ check_store() {
     for name in wheels partial lists builds; do
         check_directory "$name" "$STORE/$name"
     done
+    check_marker
+}
+
+# A store belongs to one Platform of one deployment: only its database knows which files
+# are in use. `.nest-store` is a directory, and that Platform's ID is the name of the only
+# directory in it. Every step checks that.
+#
+# No step removes a name: only a person knows which deployment uses the store.
+check_marker() {
+    local marker="$STORE/.nest-store" names=""
+    if describe "$marker"; then
+        require_directory marker
+        names=$(marker_names) || result tool_failed tool=find
+    fi
+    if [[ -z "$names" ]]; then
+        [[ "$OP" == prepare ]] || result missing what=marker
+        claim_store
+        # Whoever won it: its name decides, as in every step.
+        describe "$marker" || result tool_failed tool=mv
+        require_directory marker
+        names=$(marker_names) || result tool_failed tool=find
+        [[ -n "$names" ]] || result tool_failed tool=mv
+    fi
+    [[ "$names" == "$PLATFORM/" ]] || result unsafe rule=platform what=marker
+    describe "$marker/$PLATFORM" || result missing what=marker
+    require_directory marker
+}
+
+# Gives the store this Platform's name, unless it has one. The complete marker is made
+# under a private name and then renamed. A directory can only be renamed to one that is
+# empty or not there, and the filesystem's server decides that, whatever this node's cache
+# shows. So of several deployments that start at once, one wins. When another login node of
+# this Platform wins, that is just as good.
+#
+# A `prepare` that was killed leaves its private directory. It is never used again: its age
+# would not be that of the claim.
+claim_store() {
+    local new="$STORE/.nest-store.$NODE.$$.$RANDOM$RANDOM$RANDOM" file
+    mkdir -m 700 -- "$new" || result tool_failed tool=mkdir
+    if ! mkdir -m 700 -- "$new/$PLATFORM"; then
+        rmdir -- "$new"
+        result tool_failed tool=mkdir
+    fi
+    file=$(inode "$new") || result tool_failed tool=find
+    if mv -T -- "$new" "$STORE/.nest-store"; then
+        # Where a directory can't be renamed, mv makes a new one and copies, which another
+        # deployment could do at the same time.
+        [[ "$(inode "$STORE/.nest-store")" == "$file" ]] || result tool_failed tool=mv
+    else
+        rmdir -- "$new/$PLATFORM" "$new"
+    fi
+}
+
+inode() {
+    find "$1" -maxdepth 0 -printf '%D:%i'
+}
+
+# Every name in the marker, each with a slash behind it, which no name can contain.
+marker_names() {
+    find "$STORE/.nest-store" -mindepth 1 -maxdepth 1 -printf '%f/'
 }
 
 # One step at a time. Held until this shell and everything it started have ended, so an
@@ -167,34 +227,129 @@ await_file() {
     return 1
 }
 
-# Which of the run's wheels are there, and the store's size.
+# When a name was last added to, removed from or renamed in these directories.
+changed_at() {
+    find "$@" -maxdepth 0 -printf '%T@ '
+}
+
+# Sets FOUND to the type, owner and size of the entries of directory $1 whose whole name
+# matches $2.
+#
+# One look can miss a file that is only renamed meanwhile, and -ignore_readdir_race then
+# hides that. So it looks again while names change, and half of the step's time isn't over.
+# When they never stop, what any look found counts: a file that was deleted since can still
+# be in FOUND. For a wheel that is rare, and the environment build then ends because the
+# wheel is missing. The other way round, a run that has everything could be refused.
+list_names() {
+    local try before after entries kind owner size name
+    FOUND=()
+    for (( try = 0; try < TRIES; try++ )); do
+        before=$(changed_at "$1") || result tool_failed tool=find
+        entries=$(find "$1" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+            -regextype posix-extended -regex ".*/$2" -printf '%y %U %s %f\n') ||
+            result tool_failed tool=find
+        after=$(changed_at "$1") || result tool_failed tool=find
+        [[ "$before" != "$after" ]] || FOUND=()
+        while read -r kind owner size name; do
+            [[ -z "$name" ]] || FOUND[$name]="$kind $owner $size"
+        done < <(printf '%s\n' "$entries")
+        [[ "$before" != "$after" ]] && (( SECONDS < WAIT_SECONDS )) || return 0
+    done
+}
+
+# Sets USED to the bytes the store takes on the disk, or to `-` when there was no time to
+# find out. A file with several links counts once.
+#
+# Files come and go meanwhile: build jobs and other login nodes take no lock. A file that
+# was deleted is passed over by -ignore_readdir_race; any other error still fails. But a
+# look can miss a file that is only renamed, which happens in `wheels`, `partial` and
+# `lists`. These are flat, so they are listed again until no name changed meanwhile.
+# Everything seen counts, once: too much, never too little. If names changed during the
+# only listing there was time for, the size isn't known.
+#
+# The rest, which is `builds` above all, is slow to walk, and nothing in it is renamed. So
+# it is walked once. Half of the step's time is for all of this (WAIT_SECONDS).
+measure() {
+    local try before after settled=0 count=0 blocks sum=0
+    local -a flat=("$STORE/wheels" "$STORE/partial" "$STORE/lists")
+    local -A seen=()
+    USED=-
+    add_sizes "$STORE" -ignore_readdir_race \( -samefile "${flat[0]}" -o \
+        -samefile "${flat[1]}" -o -samefile "${flat[2]}" \) -prune -o || return 0
+    before=$(changed_at "${flat[@]}") || result tool_failed tool=find
+    for (( try = 0; try < TRIES && ! settled; try++ )); do
+        add_sizes "${flat[@]}" -ignore_readdir_race || break
+        count=$(( count + 1 ))
+        after=$(changed_at "${flat[@]}") || result tool_failed tool=find
+        [[ "$before" != "$after" ]] || settled=1
+        before=$after
+    done
+    (( settled || count > 1 )) || return 0
+    for blocks in "${seen[@]}"; do sum=$(( sum + blocks )); done
+    USED=$(( sum * 512 ))
+}
+
+# Adds the files that `find "$@"` finds to `seen`, which belongs to `measure`. Fails when
+# the time is over first; then what was found until there doesn't count.
+add_sizes() {
+    local left=$(( WAIT_SECONDS - SECONDS )) lines status=0 inode blocks
+    (( left > 0 )) || return 1
+    lines=$(timeout -k 5 "$left" find "$@" -printf '%D:%i %b\n') || status=$?
+    if (( status == 124 || status == 137 )) && (( SECONDS >= WAIT_SECONDS )); then
+        return 1
+    fi
+    (( status == 0 )) || result tool_failed tool=find
+    while read -r inode blocks; do
+        [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$blocks" =~ ^[0-9]+$ ]] ||
+            result tool_failed tool=find
+        # A file can grow or start again meanwhile: the larger size.
+        (( blocks <= ${seen[$inode]:--1} )) || seen[$inode]=$blocks
+    done < <(printf '%s\n' "$lines")
+}
+
+# Which of the run's wheels are there, how much of each other one, and the store's size.
 prepare() {
-    local entries kind owner size name have="" used free wanted
-    local -A there=()
+    local name wanted tag kind owner size have="" parts="" free index=0 count=0 missing=0
+    local -A FOUND=() there=()
     check_store
-    entries=$(find "$STORE/wheels" -mindepth 1 -maxdepth 1 -regextype posix-extended \
-        -regex '.*/[0-9a-f]{64}' -printf '%y %U %s %f\n') || result tool_failed tool=find
-    while read -r kind owner size name; do
-        [[ -z "$name" ]] || there[$name]="$kind $owner $size"
-    done < <(printf '%s\n' "$entries")
-    while read -r name wanted; do
+    list_names "$STORE/wheels" '[0-9a-f]{64}'
+    # Bash 4.2 calls an empty array unset.
+    if (( ${#FOUND[@]} )); then
+        for name in "${!FOUND[@]}"; do there[$name]=${FOUND[$name]}; done
+    fi
+    # This node's partial files. NODE has only letters, digits, - and _.
+    list_names "$STORE/partial" "[0-9a-f]{64}\\.[0-9a-f]{32}\\.$NODE"
+    while read -r name wanted tag; do
         [[ -n "$name" ]] || continue
-        if [[ -z "${there[$name]:-}" ]]; then
-            have+=0
-            continue
+        index=$(( index + 1 ))
+        if [[ -n "${there[$name]:-}" ]]; then
+            read -r KIND OWNER SIZE < <(printf '%s\n' "${there[$name]}")
+            require_file wheel
+            if [[ "$wanted" == - || "$wanted" == "$SIZE" ]]; then
+                have+=1
+                continue
+            fi
         fi
-        read -r KIND OWNER SIZE < <(printf '%s\n' "${there[$name]}")
-        require_file wheel
-        if [[ "$wanted" == - || "$wanted" == "$SIZE" ]]; then have+=1; else have+=0; fi
+        have+=0 missing=1
+        name="$name.$tag.$NODE"
+        # Left out: what `fetch` won't continue. The answer has room for the first 2,000.
+        [[ -n "${FOUND[$name]:-}" ]] && (( count < 2000 )) || continue
+        read -r kind owner size < <(printf '%s\n' "${FOUND[$name]}")
+        [[ "$kind $owner" == "f $EUID" ]] && (( size > 0 )) || continue
+        [[ "$wanted" == - ]] || (( size <= wanted )) || continue
+        parts+="${parts:+-}$(( index - 1 ))_$size"
+        count=$(( count + 1 ))
     done < <(printf '%s\n' "$WANTED")
-    # Counts a file with several links once.
-    used=$(du -s -B1 -- "$STORE") || result tool_failed tool=du
-    used=${used%%[[:space:]]*}
+    # Nothing is added to a store that has everything, so its size doesn't matter.
+    USED=-
+    (( ! missing )) || measure
     free=$(df -B1 --output=avail -- "$STORE") || result tool_failed tool=df
     free=${free##*[[:space:]]}
-    [[ "$used" =~ ^[0-9]+$ ]] || result tool_failed tool=du
     [[ "$free" =~ ^[0-9]+$ ]] || result tool_failed tool=df
-    result ok "used=$used" "free=$free" "have=${have:--}"
+    # An empty request, and no partial files.
+    [[ -n "$have" ]] || have=-
+    [[ -n "$parts" ]] || parts=-
+    result ok "used=$USED" "free=$free" "have=$have" "parts=$parts"
 }
 
 # Sets PART to the run's partial file. Its name has TAG, made of the size and URL in the

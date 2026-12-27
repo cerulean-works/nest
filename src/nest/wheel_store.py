@@ -6,7 +6,7 @@ directory. Nothing uses it yet: a later change connects it to runs.
 [`wheel_store.WheelStore`] runs one short step at a time over the Platform's SSH
 connection:
 
-- `prepare` creates the store and says which wheels it has.
+- `prepare` creates the store and says which wheels it has, and how full it is.
 - `fetch` continues one download for some seconds, with the login node's own `curl`.
 - `verify` checks a complete file and gives it its final name.
 - `write_list` writes the run's list, whose SHA-256 the build job gets as an argument.
@@ -25,6 +25,11 @@ user, whose batch scripts can change the store at any time. The checks find acci
 earlier changes, not a change made between a check and the use. Only separate HPC users
 prevent that.
 
+**A store belongs to one Platform of one deployment.** Only that deployment's database
+knows which files are in use. `prepare` writes the Platform's ID into the store, and every
+step refuses a store with another one. A copy of a database has the same ID and isn't
+noticed.
+
 The compute nodes that build environments must see the store and be able to write to it.
 """
 
@@ -38,6 +43,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from ._logging import get_logger
 from .backends.transport import SlurmTransport
@@ -65,6 +71,9 @@ logger = get_logger(__name__)
 MAX_WHEEL_BYTES = 5 * 1000**3
 """Largest wheel fetched unless the operator allows more."""
 
+MAX_STORE_BYTES = 50 * 1000**3
+"""Most a store takes unless the operator allows more. [`package_download`] keeps it."""
+
 SLICE_SECONDS = 25
 """How long one `fetch` downloads, or less when the transport's timeout is short."""
 
@@ -74,6 +83,10 @@ script and its checks, so that curl has always ended before SSH is given up."""
 
 VERIFY_SECONDS = 600.0
 """Time for `verify`, which reads the whole file."""
+
+PREPARE_SECONDS = 600.0
+"""Time for `prepare`, which looks at every file of the store. Half of it is for measuring
+the store; when that isn't enough, the answer says that the size isn't known."""
 
 BUILD_WHEELS_CHANGED_EXIT = (6, 0)
 """The `ExitCode` of a build whose list or wheel is missing or damaged in the store."""
@@ -123,11 +136,14 @@ _RULES = {
     "realpath": "a parent directory is a symbolic link; set the path `realpath` prints",
     "workdir": "it is, contains or lies inside the work directory, which every function "
     "can change; choose a directory beside it",
+    "platform": "`.nest-store` in it names another Platform or deployment, or several; "
+    "every Platform of every deployment needs a store of its own. If there are several, "
+    "make sure which of them uses this one, then remove the other names",
 }
 """What the operator reads in the log about a store that is refused."""
 
 _SUCCESS = {
-    "prepare": {"used", "free", "have"},
+    "prepare": {"used", "free", "have", "parts"},
     "fetch": {"state", "size", "gained"},
     "verify": {"state", "size"},
     "list": set(),
@@ -151,11 +167,12 @@ _REFUSAL = {
 
 _NUMBER = r"[0-9]{1,18}"
 _VALUES = {
-    "used": _NUMBER,
+    "used": rf"-|{_NUMBER}",
     "free": _NUMBER,
     "size": _NUMBER,
     "gained": _NUMBER,
     "have": r"-|[01]+",
+    "parts": r"-|[0-9]{1,5}_[0-9]{1,18}(-[0-9]{1,5}_[0-9]{1,18})*",
     "curl": r"[0-9]{1,3}",
     "code": r"[0-9]{3}",
     "what": r"[a-z]+",
@@ -191,15 +208,20 @@ class StoreState:
     The store as `prepare` found it.
 
     Attributes:
-        used, free (`int`): Bytes in the store, partial files included, and bytes
-            `df` calls available. A quota may not show in `free`.
+        used (`int | None`): Bytes in the store, with partial files, builds and what a
+            killed step left. A file that moved meanwhile isn't missed; one that was
+            deleted meanwhile may count. `None` when every wheel is there, or when there
+            was no time to be sure.
+        free (`int`): Bytes `df` calls available. A quota may not show in it.
         present (`tuple[bool, ...]`): For each wheel asked about, whether a file with
             its name and size is there. Its hash is not checked.
+        partial (`tuple[int, ...]`): For each wheel, the bytes that `fetch` would continue.
     """
 
-    used: int
+    used: int | None
     free: int
     present: tuple[bool, ...]
+    partial: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -298,7 +320,10 @@ class WheelStore:
         path (`str`): The store's directory. Its parent must exist.
         work_dir (`str`): The Platform's work directory. Every function's container
             mounts it, so a store that is, contains or lies inside it is refused.
+        platform_id (`UUID`): The catalog Platform, which the store then belongs to.
         max_wheel_bytes (`int`): Largest wheel accepted, whatever the lock says.
+        max_store_bytes (`int`): Most the store may take. No step enforces it: see
+            [`package_download.PackageDownloader`].
         tools (`str`): Where the login node's programs are. Only tests change it: it is
             no setting, and the script ignores the login node's own `PATH`.
     """
@@ -308,8 +333,10 @@ class WheelStore:
         transport: SlurmTransport,
         path: str,
         work_dir: str,
+        platform_id: UUID,
         *,
         max_wheel_bytes: int = MAX_WHEEL_BYTES,
+        max_store_bytes: int = MAX_STORE_BYTES,
         tools: str = _TOOLS,
     ):
         self.path = check_store_path(path)
@@ -317,7 +344,9 @@ class WheelStore:
             raise ValueError("The work directory is not an absolute path")
         self._work_dir = work_dir
         self._transport = transport
+        self._platform = str(platform_id)
         self.max_wheel_bytes = max_wheel_bytes
+        self.max_store_bytes = max_store_bytes
         self._tools = tools
 
     def prepare(self, wheels: Sequence[Wheel]) -> StoreState:
@@ -331,13 +360,24 @@ class WheelStore:
         """
         if len(wheels) > _MAX_WHEELS:
             raise ValueError("Too many wheels")
-        wanted = "\n".join(f"{_sha256(w.sha256)} {_size(w.size)}" for w in wheels)
-        fields = self._step("prepare", {"WANTED": wanted})
+        wanted = "\n".join(f"{_sha256(w.sha256)} {_size(w.size)} {_tag(w)}" for w in wheels)
+        fields = self._step("prepare", {"WANTED": wanted}, timeout=PREPARE_SECONDS)
         # `-` only stands for an empty request.
         have = fields["have"] if wheels else fields["have"].removeprefix("-")
         if len(have) != len(wheels) or "-" in have:
             raise WheelStoreError("no_answer")
-        return StoreState(int(fields["used"]), int(fields["free"]), tuple(c == "1" for c in have))
+        partial = [0] * len(wheels)
+        for part in fields["parts"].split("-") if fields["parts"] != "-" else ():
+            index, size = map(int, part.split("_"))
+            if index >= len(wheels) or have[index] == "1" or partial[index]:
+                raise WheelStoreError("no_answer")
+            partial[index] = size
+        return StoreState(
+            None if fields["used"] == "-" else int(fields["used"]),
+            int(fields["free"]),
+            tuple(c == "1" for c in have),
+            tuple(partial),
+        )
 
     def fetch(self, wheel: Wheel, *, seconds: int | None = None) -> FetchResult:
         """
@@ -406,13 +446,10 @@ class WheelStore:
         return digest
 
     def _wheel(self, wheel: Wheel) -> dict[str, str]:
-        size = _size(wheel.size)
         return {
             "SHA": _sha256(wheel.sha256),
-            "WANTED_SIZE": size,
-            # In the partial file's name: only runs whose locks give the same size and
-            # URL continue each other's download.
-            "TAG": hashlib.sha256(f"{size} {wheel.url}".encode()).hexdigest()[:32],
+            "WANTED_SIZE": _size(wheel.size),
+            "TAG": _tag(wheel),
             "MAX_BYTES": str(self.max_wheel_bytes),
         }
 
@@ -421,6 +458,7 @@ class WheelStore:
     ) -> dict[str, str]:
         nonce = secrets.token_hex(8)
         fixed = {"OP": op, "STORE": self.path, "WORK_DIR": self._work_dir, "NONCE": nonce}
+        fixed["PLATFORM"] = self._platform
         # The other half is for hashing the file that the step waited for.
         fixed["WAIT_SECONDS"] = str(int((timeout or self._transport.timeout) / 2))
         values = {**fixed, **values}
@@ -521,3 +559,9 @@ def _size(value: int | None) -> str:
     if value < 0:
         raise ValueError("Not a size")
     return str(value)
+
+
+def _tag(wheel: Wheel) -> str:
+    """In the partial file's name: only runs whose locks give the same size and URL
+    continue each other's download."""
+    return hashlib.sha256(f"{_size(wheel.size)} {wheel.url}".encode()).hexdigest()[:32]
