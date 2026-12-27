@@ -22,6 +22,7 @@ attempts, because nothing updates them any more.
 from __future__ import annotations
 
 import queue
+import secrets
 import threading
 import time
 from collections import Counter
@@ -34,8 +35,11 @@ from ._logging import get_logger
 from .config import PACKAGE_SLOT_SECONDS
 from .db.connection import DatabaseError
 from .db.packages import DownloadProgress, PackageRegistry
+from .errors import InfrastructureError
+from .package_audit import DownloadAudit, Requester
 from .package_download import Downloaded, DownloadFailed, DownloadStopped, PackageDownloader
 from .wheel_selection import Refusal, SelectionError, UnsupportedPackagesError, Wheel
+from .wheel_store import download_record
 
 __all__ = [
     "Check",
@@ -47,6 +51,7 @@ __all__ = [
     "Outcome",
     "Preparations",
     "Times",
+    "TooManyStarts",
     "WaitingFull",
 ]
 
@@ -66,6 +71,10 @@ _DEADLOCK_TRIES = 3
 class MemberDropped(Exception):
     """The member is no longer part of the preparation, for example because its run was
     not admitted in time. Join again; there is no slot for it."""
+
+
+class TooManyStarts(Exception):
+    """The caller may not start another shared preparation now. Joining one is no start."""
 
 
 class WaitingFull(Exception):
@@ -122,7 +131,8 @@ class Outcome:
         reason (`str | None`): For `failed`: a code of
             [`package_download.DownloadFailed`], or `unsupported`, `build_failed`
             (another run's build), `database`, `internal`, or a time limit:
-            `download_timeout`, `slot_timeout`, `build_wait_timeout`.
+            `download_timeout`, `slot_timeout`, `build_wait_timeout`, or `no_answer` (the
+            login node gave none until the run's time was over).
         wheels (`tuple[str, ...]`): For `failed`: the SHA-256 of the wheels concerned.
         list_sha256 (`str | None`): For `build`: the build's list.
         check ([`shared_preparation.Check`] | `None`): For `unsupported`: the same object
@@ -307,6 +317,7 @@ class Member:
         self._slot_wait: float | None = None
         self._updated = 0.0
         self._recorded = self._listed = self._ended = False
+        self._who: Requester | None = None
         self._gone = False
         self._outcome: Outcome | None = None
         self._callback: Callable[[Outcome], None] | None = None
@@ -329,16 +340,21 @@ class Member:
         """
         return self._owner._check(self, timeout)
 
-    def admitted(self, attempt_id: int) -> None:
+    def admitted(self, attempt_id: int, who: Requester | None = None) -> None:
         """
         The run is admitted and waits from now on.
+
+        Args:
+            attempt_id (`int`): Its attempt.
+            who ([`package_audit.Requester`]): For its audit records. Needed when the
+                preparations have an audit log.
 
         Raises:
             [`shared_preparation.MemberDropped`]: If it was dropped before. It has no
                 part in any download: join again and call this on the new member, which
                 then waits for a slot like any admitted run.
         """
-        self._owner._admitted(self, attempt_id)
+        self._owner._admitted(self, attempt_id, who)
 
     def progress(self) -> DownloadProgress | None:
         """How far the download is, or `None` when there is none."""
@@ -355,6 +371,26 @@ class Member:
         with self._owner._changed:
             self._owner._changed.wait_for(lambda: self._outcome is not None, timeout)
             return self._outcome
+
+    @property
+    def outcome(self) -> Outcome | None:
+        """How the wait ended, or `None` while it goes on."""
+        with self._owner._lock:
+            return self._outcome
+
+    @property
+    def gone(self) -> bool:
+        """Whether the member has left, for example because its run was cancelled."""
+        with self._owner._lock:
+            return self._gone
+
+    def confirm(self) -> bool | None:
+        """
+        Asks the database whether the run may go on after its wait: its attempt is still
+        `submitting` and nobody cancelled it. `None` when the database doesn't answer now;
+        ask again. After five minutes without an answer it is `False`.
+        """
+        return self._owner._confirm(self)
 
     def notify(self, callback: Callable[[Outcome], None]) -> None:
         """
@@ -400,6 +436,8 @@ class _Group:
     # A thread asks, selects or downloads now. Only one does at a time.
     working: bool = False
     unanswered: bool = False
+    # The last selection had to ask the login node for something, and got no answer.
+    unreachable: bool = False
     retry_at: float = 0.0
     slot: Slot | None = None
     lead: Member | None = None
@@ -410,7 +448,17 @@ class _Group:
     downloaded_at: float = 0.0
     builder: Member | None = None
     asked_at: float = float("-inf")
+    # The download was told that nobody waits, and will stop. Its next answer from
+    # `_wanted`, also in the next download, says it anew.
+    stopping: bool = False
     final: Outcome | None = None
+    # The audit records: the download's random ID, whether it runs, whose record is open,
+    # which runs have one, and what was downloaded since the last one was closed.
+    download_id: str | None = None
+    auditing: bool = False
+    audited: Requester | None = None
+    noted: list[Requester] = field(default_factory=list)
+    gained: dict[str, tuple[Wheel, int]] = field(default_factory=dict)
     # Held while rows of this group's runs are written, so that none is added after the
     # rows were ended. Taken before the state's lock, never while holding it.
     recording: threading.Lock = field(default_factory=threading.Lock)
@@ -434,6 +482,8 @@ class Preparations:
         registry ([`db.packages.PackageRegistry`]): Updates and records waiting attempts.
         platform_id (`UUID`): The catalog Platform.
         slots ([`shared_preparation.DownloadSlots`]): The download slots.
+        audit ([`package_audit.DownloadAudit`], *optional*): Gets a record before the first
+            byte, or nothing is downloaded. Without it nothing is recorded.
         times ([`shared_preparation.Times`], *optional*): The limits.
         max_waiting_bytes (`int`): Most bytes of waiting requests.
         clock (`Callable`): Replaced only in tests.
@@ -449,6 +499,7 @@ class Preparations:
         slots: DownloadSlots,
         times: Times | None = None,
         *,
+        audit: DownloadAudit | None = None,
         max_waiting_bytes: int = MAX_WAITING_BYTES,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -459,12 +510,15 @@ class Preparations:
         self._platform_id = platform_id
         self._slots = slots
         self._times = times or Times()
+        self._audit = audit
         self._max_bytes = max_waiting_bytes
         self._clock = clock
         self._lock = threading.RLock()
         self._changed = threading.Condition(self._lock)
         self._wake = threading.Event()
         self._groups: dict[Key, _Group] = {}
+        # Ended, but with runs that haven't gone on yet: their attempts are still updated.
+        self._ended: set[_Group] = set()
         self._bytes = 0
         self._closed = False
         self._later = _Threads(LATER_CHECKS, "nest-package-check")
@@ -477,8 +531,18 @@ class Preparations:
 
     # Members ------------------------------------------------------------------------
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def join(
-        self, key: Key, files: tuple[bytes, bytes], principal: Hashable, *, size: int
+        self,
+        key: Key,
+        files: tuple[bytes, bytes],
+        principal: Hashable,
+        *,
+        size: int,
+        may_start: Callable[[Hashable], bool] | None = None,
     ) -> Member:
         """
         Joins the preparation of this environment, or starts one. No SSH command runs.
@@ -487,8 +551,11 @@ class Preparations:
             files (`tuple[bytes, bytes]`): `pyproject.toml` and `uv.lock`.
             principal (`Hashable`): The authenticated user or service principal.
             size (`int`): Bytes of the request that is kept while the run waits.
+            may_start (`Callable`, *optional*): Asked only when no preparation of this
+                environment exists. It must not block.
 
         Raises:
+            [`shared_preparation.TooManyStarts`]: If `may_start` says no.
             `ValueError`: If the files aren't those of the runs with the same key. Runs of
                 different Projects share a preparation only because their files are
                 identical, so this doesn't depend on how the key was made. The message
@@ -503,6 +570,8 @@ class Preparations:
             if self._bytes + size > self._max_bytes:
                 raise WaitingFull
             if group is None:
+                if may_start is not None and not self._closed and not may_start(principal):
+                    raise TooManyStarts
                 group = _Group(key, files)
                 if not self._closed:
                     self._groups[key] = group
@@ -571,6 +640,7 @@ class Preparations:
             return group.waiting()
 
     def _forget(self, group: _Group) -> None:
+        self._ended.discard(group)
         if self._groups.get(group.key) is group:
             del self._groups[group.key]
 
@@ -588,6 +658,8 @@ class Preparations:
         """Ends the group for every member. A call that comes later starts a new one."""
         group.final = outcome
         self._forget(group)
+        if group.members:
+            self._ended.add(group)
         self._free_slot(group)
         for member in group.members:
             if member._attempt is not None:
@@ -667,13 +739,13 @@ class Preparations:
             with self._lock:
                 group.ready = answer
                 group.unanswered = answer is None
-                group.retry_at = self._clock() + self._times.update
+                group.retry_at = self._clock() + (self._times.update if answer is None else 0)
                 self._worked(group)
             self._wake.set()
 
     def _choose(self, group: _Group, principal: Hashable) -> None:
         """Selects the wheels. The caller has set `working`."""
-        wheels, refused = None, None
+        wheels, refused, unreachable = None, None, False
         try:
             wheels = self._select(group.files, group.key.architecture, principal)
         except UnsupportedPackagesError as error:
@@ -681,11 +753,15 @@ class Preparations:
         except SelectionError as error:
             # A busy selector says nothing about the lock.
             refused = None if error.retryable else Check("unsupported", (), error.reason)
+        except InfrastructureError as error:
+            unreachable = True
+            logger.warning("Wheel selection got no answer error=%s", type(error).__name__)
         except Exception as error:  # noqa: BLE001 - as no answer; the type only
             logger.error("Wheel selection failed error=%s", type(error).__name__)
         finally:
             with self._lock:
                 group.wheels, group.unsupported = wheels, refused
+                group.unreachable = unreachable
                 group.unanswered = wheels is None and refused is None
                 group.retry_at = self._clock() + (self._times.update if group.unanswered else 0)
                 if wheels is None:
@@ -696,10 +772,13 @@ class Preparations:
                 self._worked(group)
             self._wake.set()
 
-    def _admitted(self, member: Member, attempt_id: int) -> None:
+    def _admitted(self, member: Member, attempt_id: int, who: Requester | None) -> None:
+        if who is None and self._audit is not None:
+            raise ValueError("The audit log needs to know whose run it is")
         with self._lock:
             if member._gone:
                 raise MemberDropped
+            member._who = who
             now = self._clock()
             member._attempt = attempt_id
             member._admitted_at = member._updated = now
@@ -708,6 +787,18 @@ class Preparations:
             if member._group.final is not None:
                 self._end(member, member._group.final)
         self._wake.set()
+
+    def _confirm(self, member: Member) -> bool | None:
+        attempt, started = member._attempt, self._clock()
+        assert attempt is not None
+        try:
+            alive = attempt in self._keep({attempt: None})
+        except DatabaseError:
+            return None if started - member._updated <= self._times.stale else False
+        with self._lock:
+            if alive:
+                member._updated = started
+            return alive and not member._gone and not self._closed
 
     # The build --------------------------------------------------------------------------
 
@@ -747,7 +838,7 @@ class Preparations:
         """One round of the timer: updates every waiting attempt in one statement, drops
         the lost ones and those out of time, then does what [`pump`] does."""
         with self._lock:
-            groups = list(self._groups.values())
+            groups = [*self._groups.values(), *self._ended]
             waiting = {
                 m._attempt: group.progress if m._listed else None
                 for group in groups
@@ -849,14 +940,13 @@ class Preparations:
                     if now - since > times.build:
                         late.append((member, Outcome("failed", "build_wait_timeout")))
                 elif now - member._admitted_at > times.download:
-                    late.append((member, Outcome("failed", "download_timeout")))
+                    late.append((member, self._too_late(member)))
                 elif (
                     group.slot is None
                     and member._slot_wait is not None
                     and now - member._slot_wait > times.slot
                 ):
-                    full = self._slots.full_for(member._principal)
-                    late.append((member, Outcome("failed", "slot_timeout", limit=full)))
+                    late.append((member, self._no_slot(member)))
         for member, outcome in late:
             with group.recording:
                 self._record_end([member], outcome.reason)
@@ -864,6 +954,26 @@ class Preparations:
                     self._end(member, outcome)
                     if group.lead is member:
                         group.lead = None
+
+    def _too_late(self, member: Member) -> Outcome:
+        """
+        What the run waited for when its whole time was over. Only a download that really
+        started leaves files behind, and stays the reason if the login node stops
+        answering later. The lock is held.
+        """
+        group = member._group
+        if group.progress is not None:  # Told once the store has answered.
+            return Outcome("failed", "download_timeout")
+        if group.ready is not None and group.wheels is None:
+            # The selection never succeeded.
+            return Outcome("failed", "no_answer" if group.unreachable else "internal")
+        if group.slot is None and member._slot_wait is not None:
+            return self._no_slot(member)
+        return Outcome("failed", "no_answer")
+
+    def _no_slot(self, member: Member) -> Outcome:
+        full = self._slots.full_for(member._principal)
+        return Outcome("failed", "slot_timeout", limit=full)
 
     def _advance(self, group: _Group) -> None:
         with self._lock:
@@ -984,6 +1094,7 @@ class Preparations:
                 begin=lambda *listed: self._begin(group, *listed),
                 wanted=lambda age: self._wanted(group, age),
                 progress=lambda progress: self._progress(group, progress),
+                gained=lambda wheel, size: self._gained(group, wheel, size),
             )
             # The timer ends the rows, also of runs that join from now on.
             with self._lock:
@@ -1002,6 +1113,8 @@ class Preparations:
             outcome = Outcome("failed", "internal")
         finally:
             try:
+                reason = "finished" if group.downloaded is not None else "stopped"
+                self._end_audit(group, reason if outcome is None else outcome.reason or "internal")
                 if outcome is not None:
                     self._fail(group, outcome)
             finally:
@@ -1026,11 +1139,14 @@ class Preparations:
             group.progress = progress
 
     def _wanted(self, group: _Group, age: float) -> bool:
+        """
+        Whether an admitted run still waits. Nothing is downloaded for runs that aren't
+        admitted yet: they keep the group's slot, and the download goes on once one is.
+        """
         with self._lock:
             if self._closed:
                 return False
             attempts = {m._attempt: None for m in group.waiting() if m._attempt is not None}
-            undecided = any(m._attempt is None for m in group.members)
             old = self._clock() - group.asked_at
         if attempts and old >= age:
             try:
@@ -1039,12 +1155,19 @@ class Preparations:
                 if age <= 0:
                     raise
         with self._lock:
-            return not self._closed and (bool(group.waiting()) or undecided)
+            group.stopping = self._closed or not group.waiting()
+            return not group.stopping
 
     def _begin(self, group: _Group, digest: str, hashes: list[str], total: int | None) -> bool:
-        self._record(group, listing=(digest, hashes, total))
-        with self._lock:
-            return any(m._listed for m in group.waiting())
+        with group.recording:
+            self._write_rows(group, (digest, hashes, total))
+            with self._lock:
+                listed = [m for m in group.waiting() if m._listed]
+                lead = group.lead if group.lead in listed else next(iter(listed), None)
+            if lead is not None and self._audit is not None:
+                self._lead_audit(group, lead)
+                self._join_audit(group)
+            return lead is not None
 
     def _record(
         self, group: _Group, listing: tuple[str, list[str], int | None] | None = None
@@ -1053,6 +1176,75 @@ class Preparations:
         end once the download is over."""
         with group.recording:
             self._write_rows(group, listing)
+            if self._audit is None or group.download_id is None:
+                return
+            if group.stopping or (not group.auditing and group.downloaded is None):
+                return  # It stops, or has stopped. The next one has its own record.
+            with self._lock:
+                lead = group.lead if group.lead in group.waiting() else None
+            if group.auditing and lead is not None:
+                self._lead_audit(group, lead)
+            self._join_audit(group)
+
+    # The audit records. Only with the group's `recording` held.
+
+    def _lead_audit(self, group: _Group, lead: Member) -> None:
+        """Closes the record of the run that led before, also if that run is gone, and
+        opens this one's. It raises if the new record can't be written."""
+        assert self._audit is not None
+        if lead._who is None or group.audited == lead._who:
+            return
+        if group.audited is not None:
+            self._close_audit(group, "handed_over")
+        elif not group.auditing:
+            group.download_id = secrets.token_hex(16)
+            group.auditing = True
+            group.noted.clear()
+        wheels = group.wheels or ()
+        assert group.download_id is not None
+        self._audit.started(
+            group.download_id,
+            lead._who,
+            files=len({wheel.sha256 for wheel in wheels}),
+            size=group.listing[2] if group.listing is not None else None,
+            hosts=(wheel.host for wheel in wheels),
+        )
+        group.audited = lead._who
+        group.noted.append(lead._who)
+
+    def _join_audit(self, group: _Group) -> None:
+        assert self._audit is not None and group.download_id is not None
+        with self._lock:
+            new = [m._who for m in group.waiting() if m._listed and m._who is not None]
+        for who in new:
+            if who not in group.noted:
+                self._audit.joined(group.download_id, who)
+                group.noted.append(who)
+
+    def _close_audit(self, group: _Group, reason: str) -> None:
+        assert self._audit is not None and group.download_id is not None
+        assert group.audited is not None
+        with self._lock:
+            record = download_record(group.gained.values())
+            group.gained = {}
+        self._audit.ended(group.download_id, group.audited, reason, record)
+        group.audited = None
+
+    def _end_audit(self, group: _Group, reason: str) -> None:
+        """Closes the open record. Never stops the runs."""
+        with group.recording:
+            try:
+                if group.audited is not None:
+                    self._close_audit(group, reason)
+            except Exception:
+                logger.exception("Cannot record the end of a package download")
+                group.audited = None
+            group.auditing = False
+
+    def _gained(self, group: _Group, wheel: Wheel, size: int) -> None:
+        with self._lock:
+            before = group.gained.get(wheel.sha256, (wheel, 0))[1]
+            group.gained[wheel.sha256] = (wheel, before + size)
 
     def _write_rows(self, group: _Group, listing: tuple[str, list[str], int | None] | None) -> None:
         with self._lock:

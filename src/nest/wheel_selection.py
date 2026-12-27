@@ -465,12 +465,24 @@ _CHILD_LIMITS = frozenset(
 )
 
 
-def _read_landlock_status(fd: int) -> str:
-    """Reads at most 16 bytes from the child's status pipe; anything unexpected fails."""
+def _read_landlock_status(fd: int) -> str | None:
+    """
+    Reads at most 16 bytes from the child's status pipe.
+
+    Returns None when no bytes arrived, a known status word, or `failed` for anything
+    unexpected.
+    """
     try:
         raw = os.read(fd, _LANDLOCK_STATUS_BYTES)
+    except BlockingIOError:
+        return None
+    except OSError:
+        return _LANDLOCK_FAILED
+    if not raw:
+        return None
+    try:
         status = raw.decode("ascii")
-    except OSError, UnicodeError:
+    except UnicodeError:
         return _LANDLOCK_FAILED
     return status if status in _LANDLOCK_STATUSES else _LANDLOCK_FAILED
 
@@ -566,6 +578,7 @@ def _run_group(
     if write_fd is not None:
         os.close(write_fd)
     lock_status = None
+    status: int | None = None
     try:
         # The child stops itself at `seconds`; the rest covers a child that can't.
         output = _read_output(process, limits, wanted, time.monotonic() + limits.seconds + 2)
@@ -578,7 +591,10 @@ def _run_group(
                     lock_status = _read_landlock_status(read_fd)
                 finally:
                     os.close(read_fd)
-                _report_landlock(lock_status)
+                if lock_status is not None:
+                    _report_landlock(lock_status)
+                elif status == 0:
+                    _report_landlock(_LANDLOCK_FAILED)
     if status == -signal.SIGXCPU:
         raise SelectionError("time_limit")
     if status != 0:

@@ -21,8 +21,10 @@ from nest.config import (
     load_controller_config,
 )
 from nest.controller import package_times, recovery_threshold
+from nest.errors import SSHError
 from nest.package_errors import outcome_error
 from nest.shared_preparation import Times
+from nest.wheel_selection import SelectionError
 
 
 def _profile(**changes) -> PlatformProfile:
@@ -213,3 +215,92 @@ def test_no_setting_changes_the_ten_minutes_for_a_download_slot():
         member.leave()
     world.settled()
     assert package_times(load_controller_config({})) == Times(download=7200.0, build=3600.0)
+
+
+_DOWNLOAD = (
+    "package_download_timeout",
+    (
+        "Downloading the packages took longer than 20 minutes. The downloaded files are kept: "
+        "run it again to continue."
+    ),
+)
+_SLOT = (
+    "limit_package_downloads",
+    "This Platform is already running 1 package download; nothing was submitted, retry shortly",
+)
+_NO_ANSWER = (
+    "package_download_timeout",
+    (
+        "The cluster didn't answer in time, so Nest couldn't prepare the packages. Nothing was "
+        "submitted: try again later."
+    ),
+)
+_INTERNAL = (
+    "package_download_failed",
+    "Nest couldn't prepare the packages. Run it again to continue where it stopped.",
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("the download runs", _DOWNLOAD),
+        ("the download began late and hangs", _DOWNLOAD),
+        ("the slot wait began late", _SLOT),
+        ("the login node never answers", _NO_ANSWER),
+        ("the store never answers", _NO_ANSWER),
+        ("the selection never succeeds", _INTERNAL),
+        ("the selection never reaches the login node", _NO_ANSWER),
+    ],
+)
+def test_a_run_whose_whole_time_is_over_is_told_what_it_waited_for(case, expected):
+    """With the smallest total. Files are only kept if a download really started."""
+    settings = {
+        "NEST_LIMIT_PACKAGE_DOWNLOADS": "1",
+        "NEST_PACKAGE_DOWNLOAD_TIMEOUT": f"{MIN_PACKAGE_DOWNLOAD_TIMEOUT:g}",
+    }
+    times = package_times(load_controller_config(settings))
+    assert times.download == 1200
+    world = World(total=1)
+    world.shared._times = times
+    holder = None
+    if case == "the slot wait began late":
+        holder = world.waiting("alice", OTHER)
+        world.downloading()
+    if case == "the login node never answers":
+        world.answers = [None] * 1000
+    elif case == "the selection never succeeds":
+        world.selections = [SelectionError("busy")] * 1000
+    elif case == "the selection never reaches the login node":
+        world.selections = [SSHError("no route")] * 1000
+    elif case.endswith(("late", "hangs")):
+        world.answers = [None] * 45
+    world.downloads.silent = case == "the store never answers"
+    run = world.waiting("bob")
+    group, start = run._group, world.now
+    while world.now + 15 < start + 1200:
+        world.now += 15
+        world.shared.tick()
+        assert run.wait(0) is None
+        # The answer to this question, before the clock goes on.
+        world.until(lambda: not group.working or group.slot is not None)
+    if case.endswith(("runs", "hangs")):
+        world.until(lambda: group.progress is not None)
+    world.now = start + 1199
+    world.shared.tick()
+    assert run.wait(0) is None
+    if case.endswith(("late", "hangs")):
+        assert run._slot_wait is not None and run._slot_wait > start + 600
+    world.now = start + 1201
+    world.shared.tick()
+    outcome = run.wait(0)
+    assert outcome is not None
+    error = outcome_error(outcome, (), download_timeout=times.download)
+    assert (error.kind, str(error)) == expected
+    if run._attempt in world.registry.joined:
+        assert world.registry.ends[run._attempt] == outcome.reason
+    for member in (run, holder):
+        if member is not None:
+            member.leave()
+    world.settled()
+    world.shared.close()

@@ -116,7 +116,7 @@ from .authz.accounts import (
     HPCIdentity,
     resolve_account,
 )
-from .authz.hpc_access import AuthorityRefusedError, AuthorityResolver
+from .authz.hpc_access import AuthorityDecision, AuthorityRefusedError, AuthorityResolver
 from .authz.platforms import (
     PlatformCatalog,
     PlatformResolutionError,
@@ -925,6 +925,20 @@ class ControllerIdentitySource:
 
 
 @dataclass(frozen=True)
+class _Authorized:
+    """What [`admission.RegistryAdmission._authorize`] decided for one submission."""
+
+    selection: PlatformSelection
+    decision: AuthorityDecision
+    mode: str
+    endpoint: LoginEndpoint
+    trusted: TrustedHPCIdentity
+    resolution: AccountResolution
+    account: str
+    backend: SlurmBackend
+
+
+@dataclass(frozen=True)
 class Admission:
     """
     A submission the registry admitted: its execution and attempt are committed.
@@ -1132,9 +1146,43 @@ class RegistryAdmission:
             [`authz.AccessDeniedError`]: If the session may not use Platforms.
             [`db.DatabaseError`]: If the database is unavailable.
         """
+        with self._recorded(principal, project_id, request, execution_id):
+            return self._admit(principal, project_id, request, execution_id)
+
+    def authorize(
+        self,
+        principal: Principal | ServiceCaller,
+        project_id: UUID,
+        request: SubmissionRequest,
+        *,
+        execution_id: str,
+    ) -> None:
+        """
+        Refuses `request` if its caller may not use this Platform's login node for it, by
+        the rules and with the audit records of [`admission.RegistryAdmission.admit`].
+        For work on the login node before the admission. It gives nothing back, because
+        the admission decides all of it again: a permission may be withdrawn meanwhile.
+
+        Reads the database only, and records nothing for a permitted request.
+
+        Raises:
+            As [`admission.RegistryAdmission.admit`].
+        """
+        with self._recorded(principal, project_id, request, execution_id):
+            self._authorize(principal, project_id, request)
+
+    @contextmanager
+    def _recorded(
+        self,
+        principal: Principal | ServiceCaller,
+        project_id: UUID,
+        request: SubmissionRequest,
+        execution_id: str,
+    ) -> Generator[None]:
+        """Records a refusal of the submission in the security audit log."""
         actor = actor_fields(principal)
         try:
-            return self._admit(principal, project_id, request, execution_id)
+            yield
         except AdmissionRefusedError as exc:
             logger.warning(
                 "Submission refused user_id=%s service_principal_id=%s project_id=%s kind=%s "
@@ -1228,13 +1276,16 @@ class RegistryAdmission:
             )
             raise
 
-    def _admit(
+    def _authorize(
         self,
         principal: Principal | ServiceCaller,
         project_id: UUID,
         request: SubmissionRequest,
-        execution_id: str,
-    ) -> Admission:
+    ) -> _Authorized:
+        """
+        Everything that decides whether the caller may use the Platform's login node for
+        `request`, and as whom. No command runs there before this has passed (D01).
+        """
         service = principal if isinstance(principal, ServiceCaller) else None
         user = principal if isinstance(principal, Principal) else None
         if (service is None) == (user is None):
@@ -1364,6 +1415,24 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "native_default_unsupported", "The native Slurm default cannot be used here"
             )
+        account = resolution.account_name
+        return _Authorized(
+            selection, decision, mode, endpoint, trusted, resolution, account, backend
+        )
+
+    def _admit(
+        self,
+        principal: Principal | ServiceCaller,
+        project_id: UUID,
+        request: SubmissionRequest,
+        execution_id: str,
+    ) -> Admission:
+        granted = self._authorize(principal, project_id, request)
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        selection, decision, mode = granted.selection, granted.decision, granted.mode
+        endpoint, trusted, resolution = granted.endpoint, granted.trusted, granted.resolution
+        platform, backend = selection.platform, granted.backend
         time_limit = request.time or self.profile.time
         placement: PlacementDecision | None = None
         effective = request
@@ -1689,7 +1758,7 @@ class RegistryAdmission:
             execution,
             attempt,
             backend,
-            resolution.account_name,
+            granted.account,
             submitted_partition,
             time_limit,
             selection,
@@ -3222,6 +3291,23 @@ class RegistryAdmission:
         if passed:
             return
         raise self._fenced(admission, self.registry.get_attempt(admission.attempt.id), step)
+
+    def stopped(self, admission: Admission, step: str) -> SubmissionFencedError | None:
+        """
+        Why an attempt that waited may not go on: it was cancelled, or recovery settled it.
+        `None` if its row says neither.
+
+        Raises:
+            [`db.DatabaseError`]: If the row can't be read.
+        """
+        current = self.registry.get_attempt(admission.attempt.id)
+        if (
+            current is not None
+            and current.status == "submitting"
+            and current.cancel_requested_at is None
+        ):
+            return None
+        return self._fenced(admission, current, step)
 
     @staticmethod
     def _fenced(admission: Admission, current: Attempt | None, step: str) -> SubmissionFencedError:

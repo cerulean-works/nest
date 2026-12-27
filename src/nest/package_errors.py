@@ -23,7 +23,14 @@ from .wheel_store import (
     BUILD_WHEELS_CHANGED_EXIT,
 )
 
-__all__ = ["PackageError", "build_error", "check_error", "outcome_error", "waiting_full_error"]
+__all__ = [
+    "PackageError",
+    "build_error",
+    "check_error",
+    "outcome_error",
+    "waited_error",
+    "waiting_full_error",
+]
 
 _UNSUPPORTED = "unsupported_packages"
 _FAILED = "package_download_failed"
@@ -92,6 +99,13 @@ _MESSAGES = {
         (
             "Downloading the packages took longer than {limit}. The downloaded files are kept: "
             "run it again to continue."
+        ),
+    ),
+    "no_answer": (
+        _TIMEOUT,
+        (
+            "The cluster didn't answer in time, so Nest couldn't prepare the packages. Nothing "
+            "was submitted: try again later."
         ),
     ),
     "build_wait_timeout": (
@@ -211,6 +225,18 @@ def waiting_full_error() -> PackageError:
         _WAITING,
         "Too many runs are waiting for packages on this Platform; nothing was submitted, "
         "retry shortly",
+    )
+
+
+def waited_error(seconds: float, *, kept: bool) -> PackageError:
+    """For a blocking call whose own time to wait is over. `kept` if a download started."""
+    again = (
+        "The downloaded files are kept: run it again to continue, or submit it detached."
+        if kept
+        else "Run it again later, or submit it detached."
+    )
+    return PackageError(
+        _TIMEOUT, f"This call waited {_duration(seconds)} for its packages. {again}"
     )
 
 

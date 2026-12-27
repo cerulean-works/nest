@@ -12,13 +12,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, _kill_hung_commands
 
 from nest.backends.slurm import RUNTIME_READY_MARK, SlurmAccounting, SlurmBackend, SlurmConfig
 from nest.backends.transport import (
@@ -191,6 +192,54 @@ class _FakeHpcContract(_ContractBase):
         for architecture in ("arm64", "x86_64; touch /tmp/pwned", ""):
             with self.subTest(architecture=architecture), self.assertRaises(ValueError):
                 self.backend.runtime_id(architecture)
+
+
+@unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
+class HungCommandCleanupTests(unittest.TestCase):
+    """`FakeHpc` ends the hung commands it started, and no other process."""
+
+    def start(self, argv, **options) -> subprocess.Popen:
+        process = subprocess.Popen(argv, start_new_session=True, **options)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_only_a_shell_of_this_fakes_own_commands_is_killed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hpc = FakeHpc(Path(directory) / "hpc", nvidia_driver=False)
+            hpc.hang_ssh("exec sleep 60", after=True)
+            self.start(
+                ["ssh", hpc.host, "exec sleep 60"],
+                env={**os.environ, **hpc.controller_settings()},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 20
+            while not (markers := list(hpc.state.glob("after-*.running"))):
+                self.assertLess(time.monotonic(), deadline, "the command never started")
+                time.sleep(0.02)
+            [marker] = markers
+            hung = Path("/proc", marker.name.removeprefix("after-").removesuffix(".running"))
+            self.assertTrue(hung.exists())
+
+            # The PIDs of stale files: another program, and the shell of another fake.
+            # (It waits in a builtin, so killing it leaves no child behind.)
+            hang = ["bash", "-c", "read -r _; :", "remote", "command", "fifo"]
+            waits, held = os.pipe()
+            self.addCleanup(os.close, held)
+            self.addCleanup(os.close, waits)
+            others = [
+                self.start(["sleep", "60"]),
+                self.start([*hang, str(hpc.state.with_name("other"))], stdin=waits),
+            ]
+            for other in others:
+                (hpc.state / f"after-{other.pid}.running").touch()
+            _kill_hung_commands(hpc.state)
+            while hung.exists():
+                self.assertLess(time.monotonic(), deadline, "the hung command still runs")
+                time.sleep(0.02)
+            for other in others:
+                self.assertIsNone(other.poll(), other.args)
 
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):

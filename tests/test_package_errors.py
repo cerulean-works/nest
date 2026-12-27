@@ -83,6 +83,14 @@ def _error(reason: str, *wheels: str, **fields) -> PackageError:
             ),
         ),
         (
+            "no_answer",
+            "package_download_timeout",
+            (
+                "The cluster didn't answer in time, so Nest couldn't prepare the packages. "
+                "Nothing was submitted: try again later."
+            ),
+        ),
+        (
             "build_wait_timeout",
             "package_download_timeout",
             (
