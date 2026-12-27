@@ -207,6 +207,35 @@ class PassTests(_Observing):
         self.assertEqual(self.commands("sacct"), [[job_id]])
         self.assertEqual(self.states(), [("succeeded", "COMPLETED")])
 
+    def test_a_requeued_job_that_ended_badly_fails_its_attempt(self):
+        (job_id,) = self.held_jobs()
+        self.hpc.accounting_from_request()
+        self.hpc.requeue(job_id, state="PREEMPTED")
+        self.hpc.set_job_state(job_id, "FAILED")
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.states(), [("failed", "FAILED")])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["error_kind"], "slurm_job_failed")
+        # Queued for the accounting collector, as every final attempt with a job.
+        [queued] = self.sql("SELECT status FROM execution_attempt_accounting")
+        self.assertEqual(queued["status"], "pending")
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=ok observed=few changed=some"
+        )
+
+    def test_a_pending_job_leaves_its_attempt_submitted(self):
+        self.hpc.hold_jobs("PENDING", reason="Priority")
+        self.submit()
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("sacct"), [])
+        # Reported, but not a state that moves an attempt.
+        self.assertEqual(self.states(), [("submitted", None)])
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=ok observed=few changed=none"
+        )
+
     def test_the_per_job_query_and_the_pass_agree_on_a_requeued_job(self):
         (job_id,) = self.held_jobs()
         self.hpc.accounting_from_request()
