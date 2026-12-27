@@ -46,10 +46,23 @@ STATUSES = ("PASS ", "FAIL ", "SKIP ")
 class Deployment:
     """A deployment whose containers have `mounted` while `.env` says `configured`."""
 
-    def __init__(self, configured, mounted, stopped=(), disabled=(), unreadable=(), absent=()):
+    def __init__(
+        self,
+        configured,
+        mounted,
+        stopped=(),
+        disabled=(),
+        unreadable=(),
+        absent=(),
+        oneoff=None,
+    ):
         self.configured, self.mounted = configured, mounted
         self.stopped, self.disabled = stopped, disabled
         self.unreadable, self.absent = unreadable, absent
+        # Maps a service to the value of the `com.docker.compose.oneoff` label of a
+        # second, running container of it, started by `docker compose run` before the
+        # secrets changed: it holds `old` and what the service had then.
+        self.oneoff = oneoff or {}
         self.argv = []
         self.overrides = []
         self.rendering: bytes | None = json.dumps(
@@ -59,17 +72,24 @@ class Deployment:
             }
         ).encode()
 
-    def container(self, service):
+    def container(self, name):
+        """`<service>-run` is the one-off container of `service`."""
+        run = name.endswith("-run")
+        service = name.removesuffix("-run")
+        running = run or service not in self.stopped
         return {
-            "Id": f"id-{service}",
+            "Id": f"id-{name}",
             "Name": f"/nest-{service}-1",
-            "State": {
-                "Running": service not in self.stopped,
-                "Status": "exited" if service in self.stopped else "running",
-            },
+            "State": {"Running": running, "Status": "running" if running else "exited"},
             "Config": {
-                "Labels": {"com.docker.compose.service": service},
-                "Env": [f"{k}={self.mounted[k]}" for k in doctor.ENVIRONMENT_SECRETS]
+                "Labels": {
+                    "com.docker.compose.service": service,
+                    **({"com.docker.compose.oneoff": self.oneoff[service]} if run else {}),
+                },
+                "Env": [
+                    f"{k}={'old' if run else ''}{self.mounted[k]}"
+                    for k in doctor.ENVIRONMENT_SECRETS
+                ]
                 if service == "controller"
                 else [],
             },
@@ -83,7 +103,8 @@ class Deployment:
         self.argv.append(list(argv))
         if argv[:2] == ["docker", "ps"]:
             service = next(a.rsplit("=", 1)[1] for a in argv if "compose.service=" in a)
-            return f"id-{service}\n".encode()
+            ids = [f"id-{service}"] + ([f"id-{service}-run"] if service in self.oneoff else [])
+            return "".join(f"{key}\n" for key in ids).encode()
         if argv[:3] == ["docker", "container", "inspect"]:
             found = [self.container(key.removeprefix("id-")) for key in argv[3:]]
             return json.dumps(found).encode()
@@ -96,7 +117,9 @@ class Deployment:
             return b"" if (argv[2].removeprefix("id-"), argv[6]) in absent else None
         assert argv[:2] == ["docker", "exec"] and argv[3] == "cat", argv
         for name, (service, target) in MOUNTED.items():
-            if (argv[2], argv[4]) == (f"id-{service}", target):
+            if (argv[2].removesuffix("-run"), argv[4]) == (f"id-{service}", target):
+                if argv[2].endswith("-run"):
+                    return ("old" + self.mounted[name]).encode()
                 return (
                     None
                     if name in (*self.unreadable, *self.absent)
@@ -224,6 +247,73 @@ class SecretsRuntimeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("SKIP secret_current: grpc-certificates is not in this deployment", out)
         self.assertNotIn(name, out)
+
+    def test_containers_of_docker_compose_run_are_left_out(self):
+        """#501: a container that `docker compose run` started (label oneoff=True) is
+        not the service's, so it is not looked at: one that is still up from before a
+        secret changed must not turn every secret into a "no"."""
+        values = fakes("a")
+        every = len(MOUNTED) + len(doctor.ENVIRONMENT_SECRETS)
+
+        def old(label):
+            return dict.fromkeys(SERVICES, label)
+
+        # Counted on the printed lines, not on one line per subject: when the one-off
+        # is checked too, every subject is printed twice.
+        # The service's own container and an older one-off both run.
+        code, out, _ = Deployment(values, values, oneoff=old("True")).check()
+        self.assertEqual((code, len(out.splitlines())), (0, every), out)
+        self.assertEqual(out.count(": yes"), every, out)
+        self.assertNotIn("FAIL ", out)
+
+        # Only the one-off runs: the service is not running, so nothing is checked.
+        code, out, _ = Deployment(values, values, stopped=SERVICES, oneoff=old("True")).check()
+        self.assertEqual(code, 1)
+        self.assertEqual(len(out.splitlines()), len(SERVICES), out)
+        self.assertEqual(out.count(": not checked, it is not running"), len(SERVICES))
+        self.assertNotIn(": yes", out)
+        self.assertNotIn(": no;", out)
+
+        # Any other label value is a container of the service itself, and is checked:
+        # the service's container says yes to every secret, the one-off no.
+        code, out, _ = Deployment(values, values, oneoff=old("False")).check()
+        self.assertEqual(code, 1)
+        self.assertEqual(len(out.splitlines()), 2 * every, out)
+        self.assertEqual((out.count(": yes"), out.count(": no;")), (every, every), out)
+
+    def test_the_file_is_asked_to_be_absent_only_after_cat_failed_with_an_exit_code(self):
+        """#501: `test ! -e` runs after `cat` exited with a code, which is how Compose
+        v5 leaves an empty secret without a file. After `cat` did not answer, or
+        could not be started, the secret is "not checked": the file is not asked."""
+        name = "NEST_TAILSCALE_AUTHKEY"
+        service, target = MOUNTED[name]
+        same = {**fakes("a"), name: ""}
+        failures = {
+            "exit code 1": "SKIP",
+            f"no answer in {doctor.SECRET_STEP_TIMEOUT:g} s": "FAIL",
+            "it could not be started": "FAIL",
+        }
+        for failure, status in failures.items():
+            with self.subTest(failure):
+                deployment = Deployment(same, same, absent=(name,))
+
+                def capture(argv, deployment=deployment, failure=failure):
+                    if argv[:2] == ["docker", "exec"] and argv[3:5] == ["cat", target]:
+                        return doctor.Captured(None, failure)
+                    return deployment.capture(argv)
+
+                code, out, _ = deployment.check(capture=capture)
+                probes = [a for a in deployment.argv if a[3:6] == ["test", "!", "-e"]]
+                self.assertEqual(code, status != "SKIP", out)
+                self.assertRegex(
+                    out, rf"{status} secret_current: {service} has the configured {name}: .+"
+                )
+                if status == "SKIP":
+                    self.assertIn("not set, there or here", out)
+                    self.assertEqual(len(probes), 1)
+                else:
+                    self.assertIn(f"not checked, docker exec failed: {failure}", out)
+                    self.assertEqual(probes, [])
 
     def test_unreadable_renderings_are_not_checked(self):
         values = fakes("a")
