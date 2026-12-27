@@ -29,7 +29,7 @@ from test_registry_admission import _Base
 from nest import observation
 from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend, latest_job_state
-from nest.config import ConfigError, load_controller_config
+from nest.config import MAX_OBSERVE_INTERVAL, ConfigError, load_controller_config
 from nest.controller import build_observer
 from nest.observation import OUTCOME_READS_PER_PASS, AttemptObserver
 from nest.proto import execution_pb2
@@ -672,6 +672,20 @@ class SettingsTests(unittest.TestCase):
                 load_controller_config({**registry, "NEST_OBSERVE_INTERVAL": value})
             self.assertIn("NEST_OBSERVE_INTERVAL", str(caught.exception))
             self.assertIn("at least 10", str(caught.exception))
+
+    def test_the_interval_is_at_most_a_day(self):
+        registry = {**self.BASE, "NEST_EXECUTION_REGISTRY": "required"}
+        top = str(MAX_OBSERVE_INTERVAL)
+        self.assertEqual(
+            load_controller_config({**registry, "NEST_OBSERVE_INTERVAL": top}).observe_interval,
+            MAX_OBSERVE_INTERVAL,
+        )
+        above = str(MAX_OBSERVE_INTERVAL + 1)
+        for value in (above, "9" * 400):
+            with self.subTest(value=value[:12]), self.assertRaises(ConfigError) as caught:
+                load_controller_config({**registry, "NEST_OBSERVE_INTERVAL": value})
+            self.assertIn("at most 86400", str(caught.exception))
+        self.assertEqual(MAX_OBSERVE_INTERVAL, 86400)
 
     def test_the_pass_needs_the_execution_registry_and_its_database(self):
         enabled = {**self.BASE, "NEST_OBSERVE_INTERVAL": "60"}
