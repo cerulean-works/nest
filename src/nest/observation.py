@@ -212,7 +212,7 @@ class AttemptObserver:
         except DatabaseError as exc:
             logger.error(
                 "Slurm observation pass could not renew its turn platform=%s: %s; it stops "
-                "here and applies nothing it read",
+                "here and applies nothing more of what it read",
                 self.admission.platform_id,
                 exc,
             )
@@ -220,7 +220,7 @@ class AttemptObserver:
         if not held:
             logger.warning(
                 "Slurm observation pass gave up its turn platform=%s before %s: another "
-                "Controller took the pass over; nothing it read is applied",
+                "Controller took the pass over; nothing more of what it read is applied",
                 self.admission.platform_id,
                 before,
             )

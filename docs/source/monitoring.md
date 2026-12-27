@@ -169,10 +169,11 @@ Each pass writes two kinds of signal, with no job, run or Platform ID:
 
 - `nest_slurm_observes_total{outcome,observed,changed}`: one line per pass.
   `outcome` is `ok`, or `failed` when a command did not answer or its answer could
-  not be read. `observed` is how many attempts Slurm reported a state for (`none`,
-  `few` for 1 to 9, `many` for 10 or more); `changed` is `some` when at least one
-  of them moved to another status (or was first marked `remote_outcome_pending`),
-  else `none`.
+  not be read, or when the pass gave up its turn to another Controller before it
+  ended; it then applies nothing more of what it had read. `observed` is how many
+  attempts Slurm reported a state for (`none`, `few` for 1 to 9, `many` for 10 or
+  more); `changed` is `some` when at least one of them moved to another status (or
+  was first marked `remote_outcome_pending`), else `none`.
 - `nest_slurm_commands_total{command}`: one line per Slurm command the pass ran:
   `squeue` or `sacct` when it answered, `squeue_failed` or `sacct_failed` when it
   did not. A Platform with more live attempts than one command names runs one
