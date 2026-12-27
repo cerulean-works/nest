@@ -587,6 +587,8 @@ def parse_tres(value: str | None) -> AllocatedTres:
     return AllocatedTres(cpus, memory_mb, gpus if gpus is not None else typed, gpu_type)
 
 
+BUILD_EXIT_SECONDS = 12.0
+BUILD_EXIT_PAUSE = 3.0
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
 """Slurm states after which a job's `ExitCode` no longer changes."""
 
@@ -4789,20 +4791,30 @@ class SlurmBackend:
         )
 
     def _build_exit(self, job_id: int) -> tuple[int, int] | None:
-        """A failed build's exit status and signal from Slurm's accounting. `None` if it
-        can't be read, or accounting doesn't know yet that the job failed."""
-        try:
-            record = self.accounting(job_id)
-        except (InfrastructureError, ValueError) as error:
-            logger.warning(
-                "Environment build exit status not read job_id=%s error=%s",
-                job_id,
-                type(error).__name__,
-            )
-            return None
-        if record is None or record.state.split()[0] != "FAILED":
-            return None
-        return parse_exit_code(record.exit_code)
+        """
+        A failed build's exit status and signal from Slurm's accounting, or `None` if it
+        stays unknown.
+
+        The queue can report the failure a few seconds before accounting does, so a missing
+        or unfinished record and a failed query are asked for again, every
+        [`backends.slurm.BUILD_EXIT_PAUSE`] seconds. No query starts later than
+        [`backends.slurm.BUILD_EXIT_SECONDS`] after the first.
+        """
+        last = time.monotonic() + BUILD_EXIT_SECONDS
+        while True:
+            try:
+                record = self.accounting(job_id)
+                state = record.state.split()[0] if record is not None else "no record"
+                if record is not None and state in FINAL_JOB_STATES:
+                    return parse_exit_code(record.exit_code) if state == "FAILED" else None
+            except (InfrastructureError, ValueError) as error:
+                state = type(error).__name__
+            if time.monotonic() + BUILD_EXIT_PAUSE > last:
+                logger.warning(
+                    "Environment build exit status not known job_id=%s last=%s", job_id, state
+                )
+                return None
+            time.sleep(BUILD_EXIT_PAUSE)
 
     def _attribute_build_failure(self, exc: SlurmJobError, job_id: int) -> None:
         """
@@ -5477,7 +5489,8 @@ class SlurmBackend:
                 in_attempt=log_in_attempt,
                 store=wheel_store[0] if wheel_store is not None else None,
             )
-            if wheel_store is not None:
+            # Any other end says nothing about the packages or the store.
+            if wheel_store is not None and exc.slurm_state == "FAILED":
                 exc.exit_code = self._build_exit(job_id)
             self._attribute_build_failure(exc, job_id)
             self._attribute_offline_build(exc, job_id)
