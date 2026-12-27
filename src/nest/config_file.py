@@ -161,6 +161,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("accounting_interval", "NEST_ACCOUNTING_INTERVAL", "number"),
         ("accounting_batch", "NEST_ACCOUNTING_BATCH", "integer"),
         ("accounting_deadline", "NEST_ACCOUNTING_DEADLINE", "number"),
+        ("observe_interval", "NEST_OBSERVE_INTERVAL", "integer"),
         ("submission_reconcile", "NEST_SUBMISSION_RECONCILE", "boolean"),
         ("admission_abandon_after", "NEST_ADMISSION_ABANDON_AFTER", "number"),
     ),

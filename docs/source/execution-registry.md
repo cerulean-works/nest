@@ -291,7 +291,8 @@ settle sweep, so none of them overwrites another's record:
 A missing record is never a success for a protocol 2 attempt: its worker always
 writes one, so a missing record means the shared filesystem has not caught up,
 or the file was removed. `Execute` and `GetJobStatus` only mark such an attempt
-`remote_outcome_pending`. The settle sweep reads it again once the attempt has
+`remote_outcome_pending`. The settle sweep (or, with `NEST_OBSERVE_INTERVAL`
+set, its batched observation pass) reads it again once the attempt has
 been unchanged for a full settle threshold after that, and fails it
 (`remote_outcome_missing`) only if the record is still missing then; a record
 that appears in the meantime settles the attempt as usual. That wait is checked

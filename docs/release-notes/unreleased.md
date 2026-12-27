@@ -97,6 +97,50 @@
   close to the cleanup time, and never remove a stack's containers while its
   volumes are still needed (#494).
 
+- **The Controller observes finished runs without a client poll (#462, item 3).**
+  With `NEST_OBSERVE_INTERVAL=<seconds>` (unset, so off, by default; also
+  `controller.observe_interval` in `nest.toml`), the Controller asks Slurm for
+  every live attempt of its Platform in one batched pass per interval: one
+  `squeue`, then one `sacct` for the jobs that left the queue, each naming at
+  most 200 jobs. A run that finished while no client asked for its status is then
+  recorded within one interval, where the recovery sweep alone takes at least 13
+  minutes and up to two commands per attempt. One pass per interval is shared by
+  all replicas of a Platform through new database migration `0054_slurm_observers`
+  (additive, empty while the setting is off), and one pass runs at a time: the
+  Controller that starts one keeps the Platform's turn until it ends, and a pass
+  that lasts longer than the interval is followed at once by the next one. A
+  Controller that stops in the middle of a pass loses the turn once it has gone
+  twice `NEST_SSH_TIMEOUT` without renewing it (120 seconds with the default
+  timeout); another replica then takes the pass over. Only a state Slurm reports
+  settles an attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  never asked for with the Controller's credentials. New signals
+  `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
+  `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
+  The per-job state query now also reads every run of a requeued job (`sacct -D`),
+  as the accounting collector does, and reports the state of its newest record.
+  When that record says Slurm requeued the job, nothing is applied until its next
+  run has a record. A pass counts no accounting record dated before the second in
+  which the attempt's own submission began (Slurm may give a job ID to a newer
+  job), with no margin for a clock difference: if the cluster's clock runs behind
+  the database's, the recovery sweep, not the pass, settles the job. If the
+  cluster's clock runs ahead of the database's, a record of an older job with
+  the same ID can fall into the time since the submission and cannot be told
+  apart by its date. Slurm does not give an ID out again while it still holds
+  the ended job's record, for at least `MinJobAge` (300 seconds by default), so
+  this needs a clock that is ahead by more than that, or a controller that lost
+  its state. Turn the setting on only when `MinJobAge` is not set below 60
+  seconds (`0` is fine) and the two clocks differ by much less than it:
+  `scontrol show config | grep MinJobAge` shows the first, and the time on the
+  login node (`date -u`) next to `SELECT now()` on the database shows the second.
+  A `squeue` answer that
+  failed without saying which job it no
+  longer knows fails its whole batch instead of reading every job of it as
+  finished.
+  Choosing that run relies on `sacct` printing a job's records oldest first (found
+  in the Slurm source for 22.05 and master); it was not checked on a cluster.
+  Sites may limit `squeue`/`sacct` rates, so agree on the interval with the
+  Platform's operator.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**

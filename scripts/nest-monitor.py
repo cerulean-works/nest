@@ -41,10 +41,11 @@ controller
     Reads new lines of the Controller's log and counts its `RPC refused` and
     `RPC rate-limited scope=user|address` warnings, and its `nest.signal` lines
     (src/nest/signals.py): sign-ins, `nest login` approvals, hosted pilot approval
-    checks, remote-call outcomes and environment build outcomes, each by values from
-    fixed lists. Only the kind, scope and those values are kept: the client address,
-    request ID and the rest of the line are dropped. A signal line outside the lists
-    is counted as unparsed.
+    checks, remote-call outcomes, environment build outcomes, run archive and
+    scratch maintenance outcomes, disk checks and the batched Slurm observation of
+    live attempts, each by values from fixed lists. Only the kind, scope and those
+    values are kept: the client address, request ID and the rest of the line are
+    dropped. A signal line outside the lists is counted as unparsed.
 
 migration
     Classifies the last migration of this deployment, read-only, as one of
@@ -548,6 +549,12 @@ SIGNALS = {
     "input_delete": {"outcome": ("deleted", "missing", "refused", "retry")},
     "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
     "disk": {"level": ("ok", "high", "critical", "unknown")},
+    "slurm_command": {"command": ("squeue", "squeue_failed", "sacct", "sacct_failed")},
+    "observe": {
+        "outcome": ("ok", "failed"),
+        "observed": ("none", "few", "many"),
+        "changed": ("none", "some"),
+    },
 }
 SIGNAL_METRICS = {
     "sign_in": (
@@ -590,6 +597,21 @@ SIGNAL_METRICS = {
         "nest_disk_checks_total",
         "Disk checks of the work file systems, by the fullest one's level.",
     ),
+    "slurm_command": (
+        "nest_slurm_commands_total",
+        (
+            "Slurm commands of the batched observation of live attempts, by command "
+            "(a _failed command did not answer)."
+        ),
+    ),
+    "observe": (
+        "nest_slurm_observes_total",
+        (
+            "Passes of the batched observation of live attempts, by outcome, how many "
+            "attempts Slurm reported a state for (none, few: 1 to 9, many: 10 or more) "
+            "and how many of them moved (none, some)."
+        ),
+    ),
 }
 FAILED_OUTCOMES = ("failed",)
 
@@ -617,6 +639,12 @@ def signal_seeds(name: str) -> list[tuple[tuple[str, str], ...]]:
     keys = list(spec)
     if len(keys) == 1:
         return [((keys[0], v),) for v in spec[keys[0]]]
+    if len(keys) > 2:
+        # More than an outcome and its reason: every combination is a real one.
+        combinations = [[]]
+        for key in keys:
+            combinations = [found + [(key, value)] for found in combinations for value in spec[key]]
+        return [tuple(found) for found in combinations]
     outcome, detail = keys
     seeds = []
     for value in spec[outcome]:
