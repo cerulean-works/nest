@@ -21,7 +21,7 @@ from typing import Any, cast
 
 import pytest
 
-from nest import environment_checks, wheel_selection
+from nest import environment_checks, selection_child, wheel_selection
 from nest.db.connection import DatabaseError
 from nest.environment_checks import EnvironmentChecks
 from nest.errors import SSHError
@@ -353,13 +353,40 @@ def test_the_policy_changes_with_everything_an_answer_depends_on(tmp_path, monke
     assert len(first) == 64
     assert WheelSelector(["b.example", "a.example"], uv=program).policy() == first
     seen = {first, WheelSelector(["a.example"], uv=program).policy()}
-    for name, value in (("RULES", 0), ("TARGET_PYTHON", (3, 15)), ("TARGET_GLIBC", (2, 99))):
+    for module, name, value in (
+        (wheel_selection, "RULES", 0),
+        (selection_child, "TARGET_PYTHON", (3, 15)),
+        (selection_child, "TARGET_GLIBC", (2, 99)),
+        (wheel_selection.packaging, "__version__", "27.0"),
+    ):
         with monkeypatch.context() as patch:
-            patch.setattr(wheel_selection, name, value)
+            patch.setattr(module, name, value)
             seen.add(WheelSelector(["a.example", "b.example"], uv=program).policy())
     uv(tmp_path, "echo 'uv 1.2.4'")
     seen.add(WheelSelector(["a.example", "b.example"], uv=program).policy())
-    assert len(seen) == 6
+    assert len(seen) == 7
+
+
+def test_a_controller_with_an_older_packaging_starts_and_has_no_policy():
+    # `packaging.pylock` came with 26.0; `pyproject.toml` allows older versions.
+    code = """
+import logging, sys
+logging.basicConfig()
+sys.modules["packaging.pylock"] = None
+import packaging
+packaging.__version__ = "25.0"
+import nest.controller
+from nest.wheel_selection import SelectionError, WheelSelector
+try:
+    WheelSelector(uv="/bin/true").policy()
+except SelectionError as exc:
+    print(exc.reason)
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, timeout=60
+    )
+    assert done.stdout == "unavailable\n", done.stderr
+    assert "needs packaging>=26.3, and this Controller has 25.0" in done.stderr
 
 
 @pytest.mark.parametrize("text", ["exit 1", "echo nonsense", "true"])
