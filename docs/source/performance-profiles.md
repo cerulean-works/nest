@@ -693,7 +693,10 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
    [Runtime proof](#runtime-proof)): `proof.jobs[<job>].matches` must be `true`
    with `ranks` equal to the job's task count, and `proof.approved` must name the
    image file and lock the request named. A report whose jobs proved another
-   runtime is not evidence, whatever its measurements say.
+   runtime is not evidence, whatever its measurements say. `verdict: ok` does not
+   cover a workload record whose attestation was edited after the run, so read
+   the `status` of each variant on its own too: a variant that is `failed` is not
+   evidence, whatever the verdict says.
 
    The full report, with host names, node lists, job IDs, `AllocTRES` and paths,
    stays operator-only. Post a sanitized summary on the issue: report, plan and
