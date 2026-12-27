@@ -915,6 +915,23 @@ class CLISessionLifecycleTests(_Flow):
             self.api(CLI_LOGOUT_PATH, {"refresh_token": "x" * 40}), (200, {"signed_out": False})
         )
 
+    def test_logout_without_the_lock_ends_a_login_refreshed_meanwhile(self):
+        """On Windows, when another command keeps the credentials file locked (#509)."""
+        session = self.signed_in()
+        # That command has refreshed, so the stored secret is a used one.
+        status, body = self.api(CLI_REFRESH_PATH, {"refresh_token": session.refresh_token})
+        self.assertEqual(status, 200, body)
+        refreshed = NestSession.from_response(self.base, body)
+        with unittest.mock.patch.object(
+            nest_login.file_lock, "hold", side_effect=nest_login.file_lock.LockTimeoutError
+        ):
+            result = nest_login.logout(self.client_config)
+        self.assertEqual((result.removed, result.revoked, result.busy), (False, True, True))
+        self.assertEqual(CredentialStore(self.credentials).load(self.base), session)
+        self.assertEqual(self.get_json(CLI_SESSION_PATH, refreshed.access_token)[0], 401)
+        status, body = self.api(CLI_REFRESH_PATH, {"refresh_token": refreshed.refresh_token})
+        self.assertEqual((status, body), (401, {"error": "unauthenticated"}))
+
     def test_logout_without_reaching_nest_still_clears(self):
         self.signed_in()
         self.service.stop()
