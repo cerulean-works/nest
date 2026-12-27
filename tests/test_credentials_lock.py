@@ -11,6 +11,8 @@ import io
 import json
 import multiprocessing
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,6 +32,7 @@ from nest.login import CredentialsBusyError, CredentialStore, NestSession
 from nest.login_notice import NoticeStore
 
 OTHER = "https://other.example.com"
+PLATFORM = {"id": str(uuid.UUID(int=1)), "slug": "example", "display_name": "Example"}
 
 
 class FakeNest:
@@ -49,11 +52,16 @@ class FakeNest:
             def log_message(self, format, *args):
                 pass
 
+            def do_GET(self):
+                self.answer(200, {"platforms": [PLATFORM]})
+
             def do_POST(self):
                 length = int(self.headers["Content-Length"])
                 secret = json.loads(self.rfile.read(length)).get("refresh_token")
                 answer = nest.logout if self.path == nest_login.LOGOUT_PATH else nest.refresh
-                status, body = answer(secret)
+                self.answer(*answer(secret))
+
+            def answer(self, status, body):
                 data = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
@@ -138,6 +146,30 @@ def _claim(lock: str, path: str, now: datetime, barrier, results) -> None:
         results.put(NoticeStore(path).claim(OTHER, now))
 
 
+def refuse_changes(path: str) -> contextlib.ExitStack:
+    """Makes changing `path` fail in this process as on Windows while it is open."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(unittest.mock.patch.object(file_lock, "WINDOWS", True))
+    for name in ("replace", "unlink"):
+        real = getattr(os, name)
+
+        def change(source, *args, real=real):
+            if path in (source, *args):
+                raise PermissionError(13, "Access is denied")
+            return real(source, *args)
+
+        stack.enter_context(unittest.mock.patch.object(os, name, change))
+    return stack
+
+
+def cli_with_the_file_open(*argv: str) -> int:
+    """Runs `nest` in a process of its own, whose test keeps the file open."""
+    nest_login.REPLACE_LIMIT = 0.3
+    path = os.environ["NEST_CLI_CREDENTIALS_FILE"]
+    with contextlib.nullcontext() if os.name == "nt" else refuse_changes(path):
+        return nest_cli.main(list(argv))
+
+
 class CredentialsLockTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -206,21 +238,7 @@ class CredentialsLockTests(unittest.TestCase):
         """While this lasts, the credentials file cannot be replaced or deleted."""
         self.patch(nest_login, REPLACE_LIMIT=0.5)
         self.store = CredentialStore(self.path)
-        if os.name != "nt":
-            self.patch(file_lock, WINDOWS=True)
-            refused = PermissionError(13, "Access is denied")
-            stack = contextlib.ExitStack()
-            for name in ("replace", "unlink"):
-                real = getattr(os, name)
-
-                def change(path, *args, real=real):
-                    if self.path in (path, *args):
-                        raise refused
-                    return real(path, *args)
-
-                stack.enter_context(unittest.mock.patch.object(os, name, change))
-            return stack
-        return open(self.path)
+        return open(self.path) if os.name == "nt" else refuse_changes(self.path)
 
     # Refreshing --------------------------------------------------------------
 
@@ -310,6 +328,69 @@ class CredentialsLockTests(unittest.TestCase):
         self.assertEqual(self.store.load(OTHER), other)
         self.assertIsNone(self.nest.revoked)
         self.assertEqual(nest_login._unsaved, {})
+
+    def platforms(self, stderr, *argv: str) -> subprocess.CompletedProcess:
+        """`nest platforms list` in a real process. `stderr` `None` starts it closed."""
+        script = (
+            "import sys, test_credentials_lock as t; "
+            "sys.exit(t.cli_with_the_file_open('platforms', 'list', *sys.argv[1:]))"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", script, *argv],
+            env={
+                **os.environ,
+                "PYTHONPATH": os.path.dirname(os.path.abspath(__file__)),
+                "NEST_CLI_CREDENTIALS_FILE": self.path,
+                "NEST_AUTH_URL": self.nest.url,
+            },
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            preexec_fn=(lambda: os.close(2)) if stderr is None else None,
+            timeout=60,
+            check=False,
+        )
+
+    def test_the_command_line_says_that_the_login_was_not_saved(self):
+        self.sign_in(usable=True)
+        quiet = self.platforms(subprocess.PIPE)
+        self.assertEqual((quiet.returncode, quiet.stderr), (0, b""))
+        warning = (
+            "nest: the renewed login could not be saved, because another program has the "
+            "credentials file open. You may have to run nest login again."
+        )
+        for argv in ([], ["--json"]):
+            with self.subTest(argv=argv):
+                self.sign_in()
+                before = self.nest.refreshes
+                with open(self.path):
+                    result = self.platforms(subprocess.PIPE, *argv)
+                self.assertEqual(self.nest.refreshes, before + 1)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.decode().splitlines(), [warning])
+                self.assertIn(b"example", result.stdout)
+                self.assertNotIn(b"renewed login", result.stdout)
+
+    def test_an_unusable_stderr_changes_neither_stdout_nor_the_exit_status(self):
+        self.sign_in(usable=True)
+        expected = self.platforms(subprocess.PIPE).stdout
+        reader, broken = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, broken)
+        cases: dict[str, int | None] = {"broken pipe": broken}
+        if os.name == "posix":
+            cases["closed"] = None
+        if os.path.exists("/dev/full"):
+            full = os.open("/dev/full", os.O_WRONLY)
+            self.addCleanup(os.close, full)
+            cases["full"] = full
+        for name, stderr in cases.items():
+            with self.subTest(stderr=name):
+                self.sign_in()
+                before = self.nest.refreshes
+                with open(self.path):
+                    result = self.platforms(stderr)
+                self.assertEqual(self.nest.refreshes, before + 1)
+                self.assertEqual((result.returncode, result.stdout), (0, expected))
 
     def test_an_unsaved_login_gives_way_to_a_newer_stored_one(self):
         self.sign_in()

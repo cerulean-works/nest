@@ -211,8 +211,10 @@ it open, which a command retries for up to 10 seconds. When that time is over:
 - **No turn:** a command whose access token is still valid goes on with it. Otherwise it
   fails with exit status 1 and sends no refresh, so the login stays valid: try again, or
   end the other command.
-- **A refreshed login can't be saved:** the command goes on with it and warns on standard
-  error. The file still holds the old login, so you may have to run `nest login` again.
+- **A refreshed login can't be saved:** the command goes on with it and, at its end,
+  prints one line on standard error, also with `--json`. The SDK logs a warning on the
+  `nest.login` logger instead. The file still holds the old login, so you may have to
+  run `nest login` again.
 - **`nest login`** ends the new login again and fails with exit status 1.
 - **`nest logout`** still ends the login at Nest and says that the ended login is still in
   the file. With `--local`, or when Nest can't be reached or refuses to answer, it

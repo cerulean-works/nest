@@ -96,6 +96,7 @@ execution `SUCCEEDED`, 4 when it ended otherwise (`FAILED`, `CANCELLED` or
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -128,11 +129,12 @@ from .login import (
     LoginExpiredError,
     NestUnavailableError,
     SessionRefusedError,
+    has_unsaved_login,
     login,
     logout,
     status,
 )
-from .login_notice import remaining_text, show_login_warning
+from .login_notice import remaining_text, show_login_warning, write_line
 from .platforms import (
     PlatformInfo,
     PlatformNotAvailableError,
@@ -1732,10 +1734,29 @@ def _run(args) -> int:
         return 130
 
 
+def _warn_login_unsaved() -> None:
+    """
+    Prints one line on standard error when this command renewed the login but could
+    not store it, whatever the command's result or output format. Never changes the
+    exit status, and writes nowhere else when standard error cannot be used.
+    """
+    if sys.stderr is None or not has_unsaved_login():
+        return
+    with contextlib.suppress(OSError, ValueError):
+        write_line(
+            sys.stderr,
+            "nest: the renewed login could not be saved, because another program has the "
+            "credentials file open. You may have to run nest login again.",
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
-    code = _run(args)
+    try:
+        code = _run(args)
+    finally:
+        _warn_login_unsaved()
     _warn_login_ends(args, code)
     return code
 

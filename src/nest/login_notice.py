@@ -194,7 +194,7 @@ def _store(config: CLIAuthConfig) -> NoticeStore:
     return NoticeStore(config.credentials_file + ".notices.json")
 
 
-def _write_line(stream: IO[str], line: str) -> None:
+def write_line(stream: IO[str], line: str) -> None:
     """
     Writes `line` straight to the stream's file descriptor. Text left in a buffer
     after a failed write would fail again when Python exits, and change the exit
@@ -222,7 +222,7 @@ def show_login_warning(config: CLIAuthConfig, stream: IO[str] | None) -> None:
     if warning is None:
         return
     try:
-        _write_line(stream, warning)
+        write_line(stream, warning)
     except OSError, ValueError:
         _store(config).release(config.url, now)
 

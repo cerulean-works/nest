@@ -597,6 +597,12 @@ def _load_current(store: CredentialStore, auth_url: str) -> NestSession | None:
     return session
 
 
+def has_unsaved_login() -> bool:
+    """Whether this process still holds a refreshed session that it could not store,
+    for the command line, which shows no log messages."""
+    return bool(_unsaved)
+
+
 def _save_refreshed(store: CredentialStore, stored: UUID, refreshed: NestSession) -> None:
     """Stores a refreshed session, or keeps it for this process when the file cannot
     be replaced. `stored` is the ID of the session the file holds. Warns once."""
