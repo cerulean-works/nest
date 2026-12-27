@@ -300,6 +300,9 @@ describe('executions', () => {
 
 		it('shows another stage, and an older server’s run, as before', () => {
 			expect(stageText({ stage: 'staging', package_download: null })).toBe('Staging the call');
+			expect(
+				stageText({ stage: 'staging', package_download: { ...known, phase: 'waiting' } })
+			).toBe('Staging the call');
 			expect(stageText({ stage: 'downloading_packages' })).toBe('Downloading packages');
 			expect(packageProgress(undefined)).toBe('');
 			expect(packageProgress(null)).toBe('');
@@ -341,6 +344,10 @@ describe('executions', () => {
 			expect(text(5)).toBe(`${start}a, b, c, d, e have no usable wheel.`);
 			expect(text(6)).toBe(`${start}a, b, c, d, e and 1 more have no usable wheel.`);
 			expect(text(7)).toBe(`${start}a, b, c, d, e and 2 more have no usable wheel.`);
+			// A name the server left out still counts.
+			expect(rebuildText(notice(3, ['a', 'b']), true)).toBe(
+				`${start}a, b and 1 more have no usable wheel.`
+			);
 			expect(text(7, true)).toBe(`${start}a, b, c, d, e, f, g have no usable wheel.`);
 		});
 	});
