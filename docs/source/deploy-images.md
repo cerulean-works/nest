@@ -223,8 +223,9 @@ the reviewed image.
 
 `--allow-unpinned-images` turns these five into warnings, for development stacks
 only; never use it for Main or Release. It does not lower the Compose version: only
-a version that cannot be read becomes a warning, and v2.26 stays the minimum. Preflight cannot see a save Dokploy has
-not made yet, so run it on exactly the lines you are about to save.
+a version that cannot be read becomes a warning, and v2.26 stays the minimum.
+Preflight cannot see a save Dokploy has not made yet, so run it on exactly the lines
+you are about to save.
 
 ### Required Dokploy deploy command
 
