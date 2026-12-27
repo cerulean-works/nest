@@ -26,7 +26,6 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Protocol, Self
 from uuid import UUID
@@ -127,6 +126,8 @@ class Outcome:
         list_sha256 (`str | None`): For `build`: the build's list.
         check ([`shared_preparation.Check`] | `None`): For `unsupported`: the same object
             that a check before admission returns.
+        limit ([`shared_preparation.LimitReached`] | `None`): For `slot_timeout`: the limit
+            that is reached now, if one still is.
     """
 
     state: str
@@ -134,6 +135,7 @@ class Outcome:
     wheels: tuple[str, ...] = ()
     list_sha256: str | None = None
     check: Check | None = None
+    limit: LimitReached | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +228,57 @@ class DownloadSlots:
             return self._held.total()
 
 
+class _Threads:
+    """
+    Up to `count` daemon threads that work off a queue. A `ThreadPoolExecutor`'s threads
+    are no daemons: the process can't end before their work has, and a store step can take
+    minutes. What a thread leaves behind when the process ends needs no cleaning up here:
+    slots are only in memory, and recovery settles the attempts.
+    """
+
+    def __init__(self, count: int, name: str):
+        self._count = count
+        self._name = name
+        self._lock = threading.Lock()
+        self._work: queue.SimpleQueue[Callable[[], None] | None] = queue.SimpleQueue()
+        self._threads = 0
+        self._pending = 0  # Queued or running.
+        self._closed = False
+
+    def submit(self, work: Callable[[], None]) -> None:
+        """Queues `work`, which must not raise. Does nothing after [`close`]."""
+        with self._lock:
+            if self._closed:
+                return
+            self._pending += 1
+            self._work.put(work)
+            if self._threads < min(self._count, self._pending):
+                threading.Thread(
+                    target=self._run, name=f"{self._name}-{self._threads}", daemon=True
+                ).start()
+                self._threads += 1
+
+    def _run(self) -> None:
+        while (work := self._work.get()) is not None:
+            try:
+                # Queued before the end, but not begun.
+                if not self._closed:
+                    work()
+            except Exception:
+                logger.exception("The work of a shared preparation failed")
+            finally:
+                with self._lock:
+                    self._pending -= 1
+
+    def close(self) -> None:
+        """Begins no more work. What runs is not waited for."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                for _ in range(self._threads):
+                    self._work.put(None)
+
+
 class _Ready(Protocol):
     def __call__(self, key: Key, timeout: float | None) -> bool | None: ...
 
@@ -290,6 +343,11 @@ class Member:
         """How far the download is, or `None` when there is none."""
         with self._owner._lock:
             return self._group.progress if not self._gone else None
+
+    def wheels(self) -> tuple[Wheel, ...]:
+        """The wheels chosen from this run's lock, as far as they are known."""
+        with self._owner._lock:
+            return self._group.wheels or ()
 
     def wait(self, timeout: float | None = None) -> Outcome | None:
         """Blocks until the wait ends. `None` after `timeout` seconds."""
@@ -408,8 +466,8 @@ class Preparations:
         self._groups: dict[Key, _Group] = {}
         self._bytes = 0
         self._closed = False
-        self._later = ThreadPoolExecutor(LATER_CHECKS, thread_name_prefix="nest-package-check")
-        self._downloads = ThreadPoolExecutor(slots.total, thread_name_prefix="nest-packages")
+        self._later = _Threads(LATER_CHECKS, "nest-package-check")
+        self._downloads = _Threads(slots.total, "nest-packages")
         self._callbacks: queue.SimpleQueue[tuple[Callable[[Outcome], None], Outcome]] = (
             queue.SimpleQueue()
         )
@@ -773,7 +831,7 @@ class Preparations:
 
     def _drop_late(self, group: _Group) -> None:
         now, times = self._clock(), self._times
-        late: list[tuple[Member, str]] = []
+        late: list[tuple[Member, Outcome]] = []
         with self._lock:
             for member in list(group.members):
                 if member._attempt is None:
@@ -788,20 +846,21 @@ class Preparations:
                 elif group.downloaded is not None:
                     since = max(group.downloaded_at, member._admitted_at)
                     if now - since > times.build:
-                        late.append((member, "build_wait_timeout"))
+                        late.append((member, Outcome("failed", "build_wait_timeout")))
                 elif now - member._admitted_at > times.download:
-                    late.append((member, "download_timeout"))
+                    late.append((member, Outcome("failed", "download_timeout")))
                 elif (
                     group.slot is None
                     and member._slot_wait is not None
                     and now - member._slot_wait > times.slot
                 ):
-                    late.append((member, "slot_timeout"))
-        for member, reason in late:
+                    full = self._slots.full_for(member._principal)
+                    late.append((member, Outcome("failed", "slot_timeout", limit=full)))
+        for member, outcome in late:
             with group.recording:
-                self._record_end([member], reason)
+                self._record_end([member], outcome.reason)
                 with self._lock:
-                    self._end(member, Outcome("failed", reason))
+                    self._end(member, outcome)
                     if group.lead is member:
                         group.lead = None
 
@@ -821,7 +880,8 @@ class Preparations:
                 if not group.working and self._clock() >= group.retry_at:
                     group.working = True
                     group.unanswered = False
-                    self._later.submit(self._check_later, group, group.waiting()[0]._principal)
+                    principal = group.waiting()[0]._principal
+                    self._later.submit(lambda: self._check_later(group, principal))
                 return
         if unsupported is not None:
             with self._lock:
@@ -842,7 +902,7 @@ class Preparations:
             if self._clock() < group.retry_at:
                 return
             group.working = True
-            self._downloads.submit(self._download, group)
+            self._downloads.submit(lambda: self._download(group))
 
     def _check_later(self, group: _Group, principal: Hashable) -> None:
         """The check for runs that were admitted without an answer."""
@@ -1067,8 +1127,9 @@ class Preparations:
 
     def close(self) -> None:
         """
-        Ends every wait with `closed` and starts nothing more. A store step that runs
-        finishes by itself. The attempts stay `submitting`, and recovery settles them.
+        Ends every wait with `closed` and starts nothing more. A store step that runs is
+        not waited for, not even by the process when it ends. The attempts stay
+        `submitting`, and recovery settles them.
         """
         with self._lock:
             if self._closed:
@@ -1078,5 +1139,5 @@ class Preparations:
                 self._finish(group, Outcome("closed"))
             self._changed.notify_all()
         self._wake.set()
-        self._later.shutdown(wait=False, cancel_futures=True)
-        self._downloads.shutdown(wait=False, cancel_futures=True)
+        self._later.close()
+        self._downloads.close()
