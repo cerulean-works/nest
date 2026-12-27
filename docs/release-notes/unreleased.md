@@ -374,6 +374,27 @@
   `0049_scratch_maintenance` adds `attempt_input_deletions` and
   `platform_disk_reports`.
 
+- **Scratch maintenance review findings (#454).** No setting changes; both
+  tasks stay off and behind `NEST_MAINTENANCE_ALLOW_UNSAFE`.
+  - Input deletion: the walk that decides whether an absent attempt directory
+    is `missing` stops at the work directory, so it cannot run without end
+    when the work directory has disappeared. The removal of `input.pkl` keeps
+    an accepted limit: between the check that it is a regular file and its
+    removal, another writer of the attempt's directory can change what has
+    that name. The removal never follows a link and never leaves the attempt's
+    directory.
+  - Environment GC records (signals and the audit count) what each command
+    removed as soon as its answer arrives, so a later command that fails does
+    not lose the record of what was removed before it. One command now removes
+    at most 16 stale runtimes of an environment and leaves the rest for a later
+    pass, so its answer cannot overflow on runtime lines, where it overflowed
+    before when an environment had more. When a command fails or times out,
+    the removals whose lines arrived whole are still recorded.
+  - Stated limits, to be fixed in later changes: removals whose lines never
+    reached the Controller cannot be audited; the listing of environments
+    stops at 20,000 names without saying so; and `environments/.gc-trash` can
+    be replaced after its check.
+
 ## Platforms
 
 - **SingularityCE (#485).** A new per-Platform setting,

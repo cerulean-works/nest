@@ -217,28 +217,25 @@ class ScratchMaintainer:
         result = EnvironmentCollection(done=True)
         for i in range(0, len(considered), MAX_GC_CHUNK):
             chunk = considered[i : i + MAX_GC_CHUNK]
-            part = self.backend.collect_environments(
-                expired=[env for env in chunk if env in expired],
-                idle=chunk,
-                days=self.env_gc_days,
-            )
+            try:
+                part = self.backend.collect_environments(
+                    expired=[env for env in chunk if env in expired],
+                    idle=chunk,
+                    days=self.env_gc_days,
+                )
+            except InfrastructureError as exc:
+                # What the login node said it removed before it stopped answering
+                # is recorded, then the failure is raised.
+                self._record_gc(self.backend.arrived(exc))
+                raise
             self._gc_cursor = chunk[-1]
             result.removed += part.removed
             result.runtimes += part.runtimes
             result.kept.update(part.kept)
             result.image_unreadable = result.image_unreadable or part.image_unreadable
-        for _ in result.removed:
-            signals.emit("env_gc", outcome="removed")
-        for _ in result.runtimes:
-            signals.emit("env_gc", outcome="runtime_removed")
-        if self.audit is not None and (result.removed or result.runtimes):
-            self.audit.record(
-                "environment.collected",
-                "succeeded",
-                resource_type="platform",
-                resource_id=str(self.platform_id),
-                details={"environments": len(result.removed), "runtimes": len(result.runtimes)},
-            )
+            # As soon as the chunk has answered: a later chunk that fails must not
+            # lose the record of what this one removed.
+            self._record_gc(part)
         logger.info(
             "Environment GC found=%s idle=%s considered=%s expired=%s removed=%s "
             "runtimes_removed=%s kept_unmarked=%s kept_recent=%s image=%s",
@@ -253,6 +250,21 @@ class ScratchMaintainer:
             "skipped" if result.image_unreadable else "checked",
         )
         return len(result.removed) + len(result.runtimes)
+
+    def _record_gc(self, part: EnvironmentCollection) -> None:
+        """Signals and audits what one command of environment GC removed."""
+        for _ in part.removed:
+            signals.emit("env_gc", outcome="removed")
+        for _ in part.runtimes:
+            signals.emit("env_gc", outcome="runtime_removed")
+        if self.audit is not None and (part.removed or part.runtimes):
+            self.audit.record(
+                "environment.collected",
+                "succeeded",
+                resource_type="platform",
+                resource_id=str(self.platform_id),
+                details={"environments": len(part.removed), "runtimes": len(part.runtimes)},
+            )
 
     # Disk --------------------------------------------------------------------
 
