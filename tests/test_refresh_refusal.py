@@ -2,6 +2,7 @@
 server that gives the answers a proxy, a rate limit or a redeployment can give."""
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -142,6 +143,24 @@ class RefreshRefusalTests(unittest.TestCase):
             with self.assertRaisesRegex(NestUnavailableError, "down"):
                 self.ensure()
         self.assertEqual(self.stored(), before)
+
+    def test_an_answer_that_breaks_off_keeps_the_login(self):
+        """It has a status, but the rest never comes."""
+        self.answer = (200, self.session(900), {})
+        for error in (TimeoutError("timed out"), http.client.IncompleteRead(b"")):
+            for seconds in (-1, 10):
+                with (
+                    self.subTest(type(error).__name__, seconds=seconds),
+                    unittest.mock.patch.object(http.client.HTTPResponse, "read", side_effect=error),
+                ):
+                    session, before = self.sign_in(seconds)
+                    if seconds > 0:
+                        self.assertEqual(self.ensure(), session)
+                    else:
+                        with self.assertRaisesRegex(NestUnavailableError, "broke off"):
+                            self.ensure()
+                    self.assertEqual(self.stored(), before)
+                    self.assertEqual(len(self.requests), 1)
 
     def test_only_nests_refusal_removes_the_login(self):
         for seconds in (-1, 20):

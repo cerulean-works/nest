@@ -21,6 +21,7 @@ credentials are configured separately.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -708,14 +709,20 @@ class AuthClient:
             response = urllib.request.urlopen(request, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             response = exc
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise NestUnavailableError(
                 f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}"
             ) from None
         self.on_answer()
         with response:
-            raw = response.read(_MAX_RESPONSE_BYTES)
             status = int(response.status or 0)
+            try:
+                raw = response.read(_MAX_RESPONSE_BYTES)
+            except (OSError, http.client.HTTPException) as exc:
+                raise NestUnavailableError(
+                    f"The answer of Nest at {self.auth_url} broke off: {type(exc).__name__}",
+                    status=status,
+                ) from None
             self.retry_after = response.headers.get("Retry-After")
         try:
             body = json.loads(raw) if raw else {}
