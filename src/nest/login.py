@@ -21,20 +21,27 @@ credentials are configured separately.
 from __future__ import annotations
 
 import contextlib
+import functools
+import http.client
 import json
+import math
 import os
+import re
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from types import FrameType
 from typing import IO, Any
 from uuid import UUID
@@ -97,7 +104,18 @@ class LoginExpiredError(AuthError):
 
 
 class NestUnavailableError(AuthError):
-    """Nest's sign-in service could not be reached."""
+    """Nest's sign-in service could not be reached, or gave no usable answer.
+
+    Attributes:
+        status (`int | None`): The HTTP status, when there was an answer.
+        in_doubt (`bool`): Whether Nest may have done what was asked: the request was
+            sent, but no complete answer came, or a redirect did.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None, in_doubt: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.in_doubt = in_doubt
 
 
 class CredentialsFileError(AuthError):
@@ -506,7 +524,7 @@ class CredentialStore:
         directory = os.path.dirname(path)
         os.makedirs(directory, mode=0o700, exist_ok=True)
         # mkstemp creates the file with mode 0600.
-        fd, temporary = tempfile.mkstemp(prefix=".credentials-", dir=directory)
+        fd, temporary = tempfile.mkstemp(prefix=self._temporary_prefix(), dir=directory)
         try:
             with os.fdopen(fd, "w") as handle:
                 json.dump(content, handle, indent=2)
@@ -517,6 +535,50 @@ class CredentialStore:
         except BaseException:
             self._delete_temporary(temporary, self.read_limit)
             raise
+
+    def _temporary_prefix(self) -> str:
+        # Names the credentials file: another one in the same directory has its own
+        # lock, so its unfinished files must be told from the leftovers of this one.
+        return f".{os.path.basename(self.path)}.tmp-"
+
+    def temporary_files(self) -> list[str]:
+        """
+        The unfinished files for this credentials file: regular files of this user,
+        named exactly as [`login.CredentialStore`] names them. Under the lock, those
+        that commands left when they were killed.
+        """
+        directory = os.path.dirname(self.path)
+        # The part that `tempfile.mkstemp` adds.
+        name = re.compile(re.escape(self._temporary_prefix()) + "[a-z0-9_]{8}")
+        found = []
+        with contextlib.suppress(OSError):
+            for entry in sorted(os.listdir(directory)):
+                if not name.fullmatch(entry):
+                    continue
+                path = os.path.join(directory, entry)
+                with contextlib.suppress(OSError):
+                    info = os.lstat(path)
+                    if stat.S_ISREG(info.st_mode) and (
+                        os.name != "posix" or info.st_uid == os.getuid()
+                    ):
+                        found.append(path)
+        return found
+
+    def clean_temporary(self, *, limit: float = 0.0) -> list[str]:
+        """
+        Deletes the unfinished files that killed commands left. They may hold a
+        secret, but nothing ever reads them. Needs the lock: without it, another
+        command may be writing one. Returns those that could not be deleted.
+        """
+        left = []
+        for path in self.temporary_files():
+            try:
+                file_lock.retry_open_file(lambda path=path: os.unlink(path), limit)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(path)
+        return left
 
     def _delete_temporary(self, path: str, limit: float) -> None:
         """Deletes an unfinished file, or leaves that to the end of the lock."""
@@ -567,13 +629,13 @@ class CredentialStore:
         return True
 
     @contextlib.contextmanager
-    def locked(self, *, required: bool = True) -> Generator[None]:
+    def locked(self, *, required: bool = True) -> Generator[bool]:
         """
         Holds an exclusive lock beside the file, so concurrent Nest commands refresh
         one at a time. Without it, two refreshes of one secret would look like a
         replayed secret and end the session. On Windows the wait is limited to
         [`file_lock.WINDOWS_WAIT_LIMIT`]. First deletes leftover files of renewed
-        sessions.
+        sessions and, with the lock, unfinished files. Yields whether it has the lock.
 
         Args:
             required (`bool`): Refuse a system without file locks. Otherwise go on
@@ -583,9 +645,11 @@ class CredentialStore:
             [`login.CredentialsBusyError`]: If the lock cannot be had.
         """
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        held = False
         with contextlib.ExitStack() as stack:
             try:
                 stack.enter_context(file_lock.hold(self.path + ".lock", wait=True))
+                held = True
             except file_lock.LockTimeoutError:
                 raise CredentialsBusyError(
                     "Another Nest command has been using the stored login for "
@@ -598,17 +662,58 @@ class CredentialStore:
                         "renewed safely; run nest login"
                     ) from None
             self.clean()
+            if held:
+                self.clean_temporary()
             try:
-                yield
+                yield held
             finally:
                 temporary, self._temporary = self._temporary, []
                 for path in temporary:
                     self._delete_temporary(path, READ_LIMIT)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Makes a redirect an answer like any other status."""
+
+    def http_error_302(self, req: Any, fp: Any, code: Any, msg: Any, headers: Any) -> None:
+        return None  # Not handled here, so it is raised as an `HTTPError`.
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _redirect_origin(auth_url: str, location: str | None) -> str | None:
+    """The scheme, host and port that a redirect of `auth_url` names, and nothing else
+    of it: the rest can hold secrets. `None` when it names no usable ones."""
+    if not location:
+        return None
+    with contextlib.suppress(ValueError):
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(auth_url, location))
+        host = target.hostname or ""
+        if target.scheme in ("http", "https") and re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host):
+            host = f"[{host}]" if ":" in host else host
+            return f"{target.scheme}://{host}" + (f":{target.port}" if target.port else "")
+    return None
+
+
+def _never_sent(error: Exception) -> bool:
+    """Whether a request failed before it was sent: no connection could be made.
+    `urllib` wraps the errors of connecting and sending, not those of the answer."""
+    return isinstance(error, urllib.error.URLError) and not isinstance(
+        error.reason, ConnectionResetError | ConnectionAbortedError | BrokenPipeError
+    )
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    """What `urllib.request.urlopen` uses, with the same proxy and TLS settings, but
+    without following redirects."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
 class AuthClient:
     """
     Talks to Nest's CLI sign-in routes over HTTPS (`http://` only for localhost).
+    Follows no redirect, so only Nest's own answer counts.
 
     Args:
         auth_url (`str`): Nest origin, such as `https://nest.example.com`.
@@ -620,6 +725,10 @@ class AuthClient:
         self.timeout = timeout
         self.on_answer: Callable[[], None] = lambda: None
         """Called as soon as Nest answers a request, before the answer is read."""
+        self.retry_after: str | None = None
+        """The `Retry-After` header of the last answer."""
+        self.is_json = False
+        """Whether the last answer said that it is JSON."""
 
     def request(
         self,
@@ -643,17 +752,40 @@ class AuthClient:
             headers=headers,
         )
         try:
-            response = urllib.request.urlopen(request, timeout=self.timeout)
+            response = _opener().open(request, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             response = exc
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise NestUnavailableError(
-                f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}"
+                f"Cannot reach Nest at {self.auth_url}: {type(exc).__name__}",
+                in_doubt=not _never_sent(exc),
             ) from None
         self.on_answer()
         with response:
-            raw = response.read(_MAX_RESPONSE_BYTES)
             status = int(response.status or 0)
+            if 300 <= status < 400:
+                origin = _redirect_origin(self.auth_url, response.headers.get("Location"))
+                raise NestUnavailableError(
+                    f"The Nest address {self.auth_url} answered with a redirect"
+                    + (f" to {origin}" if origin else "")
+                    + f" (HTTP {status}), which is not followed. Check the configured address",
+                    status=status,
+                    in_doubt=True,
+                )
+            try:
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                # What `Content-Length` promised but the bounded read did not get, which
+                # raises nothing. A broken chunked answer does raise.
+                if getattr(response, "length", None) or len(raw) > _MAX_RESPONSE_BYTES:
+                    raise http.client.IncompleteRead(raw)
+            except (OSError, http.client.HTTPException) as exc:
+                raise NestUnavailableError(
+                    f"The answer of Nest at {self.auth_url} broke off: {type(exc).__name__}",
+                    status=status,
+                    in_doubt=True,
+                ) from None
+            self.retry_after = response.headers.get("Retry-After")
+            self.is_json = response.headers.get_content_type() == "application/json"
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -661,7 +793,9 @@ class AuthClient:
         if not isinstance(body, dict):
             body = {}
         if status >= 500:
-            raise NestUnavailableError(f"Nest at {self.auth_url} is unavailable (HTTP {status})")
+            raise NestUnavailableError(
+                f"Nest at {self.auth_url} is unavailable (HTTP {status})", status=status
+            )
         return status, body
 
 
@@ -801,16 +935,60 @@ def not_deleted(files: Iterable[str]) -> str:
     """Tells the User which files of renewed sessions are left."""
     return (
         f"nest: could not delete {', '.join(files)}, which holds a login secret. "
-        "The next Nest command tries again, or delete it yourself."
+        "Delete it yourself if it is still there after the next Nest command."
     )
 
 
+def _when(retry_after: str | None) -> str:
+    """When to try again, from a `Retry-After` header: seconds or an HTTP date. Rounded
+    up, so never too early."""
+    value = (retry_after or "").strip()
+    seconds = None
+    if re.fullmatch(r"[0-9]+", value):
+        seconds = int(value[:15])  # Enough for any real one.
+    elif value:
+        with contextlib.suppress(ValueError, OverflowError):
+            moment = parsedate_to_datetime(value)
+            if moment.tzinfo is not None:
+                seconds = math.ceil((moment - datetime.now(UTC)).total_seconds())
+    if seconds is None or seconds < 2:
+        return "shortly"
+    for unit, size, limit in (("seconds", 1, 120), ("minutes", 60, 7200), ("hours", 3600, 172800)):
+        if seconds < limit:
+            return f"in {math.ceil(seconds / size)} {unit}"
+    return f"in {math.ceil(seconds / 86400)} days"
+
+
 def _refresh(client: AuthClient, session: NestSession) -> NestSession | None:
-    """Rotates the session; `None` when Nest refuses it (expired or revoked)."""
+    """
+    Rotates the session; `None` when Nest itself refuses it (expired or revoked).
+
+    Raises:
+        [`login.NestUnavailableError`]: On any other answer, such as one from a proxy
+            or a rate limit. It says nothing about the login, which may go on.
+    """
     status, answer = client.request(REFRESH_PATH, {"refresh_token": session.refresh_token})
-    if status != 200:
+    if status == 401 and client.is_json and answer.get("error") == "unauthenticated":
         return None
-    return NestSession.from_response(session.auth_url, answer)
+    if status == 200:
+        with contextlib.suppress(AuthError):
+            return NestSession.from_response(session.auth_url, answer)
+    detail = f"HTTP {status}, without a session" if status == 200 else f"HTTP {status}"
+    raise NestUnavailableError(
+        f"Nest at {session.auth_url} could not renew the login ({detail}); "
+        f"try again {_when(client.retry_after if status == 429 else None)}",
+        status=status,
+    )
+
+
+_not_renewed: dict[tuple[str, str], UUID] = {}
+"""Sessions this process could not renew, by credentials file and origin. Their secret
+may be used, so it is not sent again while the access token lasts."""
+
+_in_doubt: dict[tuple[str, str], UUID] = {}
+"""Sessions whose refresh this process sent without getting a complete answer, by
+credentials file and origin. Nest may have used their secret, so this process never sends
+it again. After a complete answer from something else, or without a connection, it may."""
 
 
 _unsaved: dict[tuple[str, str], tuple[UUID, NestSession]] = {}
@@ -938,6 +1116,8 @@ def ensure_session(
             damaged.
         [`login.CredentialsBusyError`]: If the session must be refreshed and the
             credentials file cannot be locked.
+        [`login.NestUnavailableError`]: If the access token has expired and Nest gives
+            no usable answer to the refresh. The stored session stays.
         [`login.AuthError`]: If signing in fails.
     """
     config = config or load_cli_auth_config()
@@ -973,12 +1153,34 @@ def ensure_session(
         if session is not None and newest.session is not None and session.refreshable():
             if problem is not None:
                 raise problem
+            key = (store.path, config.url)
+            unexpired = session.access_expires_at > datetime.now(UTC)
+            # Such a token is inside `ACCESS_MARGIN` and can end during the next request.
+            # Nest then refuses that request only, which is better than failing now.
+            if unexpired and _not_renewed.get(key) == session.session_id:
+                return session
+            if _in_doubt.get(key) == session.session_id:
+                raise NestUnavailableError(
+                    f"The last attempt to renew the login at {config.url} got no complete "
+                    "answer, so this program doesn't repeat it. Run the command again",
+                    in_doubt=True,
+                )
             client = AuthClient(config.url)
             stored, saved = newest.session.session_id, False
-            with _interrupts_held() as client.on_answer:
-                refreshed = _refresh(client, session)
-                if refreshed is not None:
-                    saved = _save_at_once(store, stored, refreshed)
+            try:
+                with _interrupts_held() as client.on_answer:
+                    _in_doubt[key] = session.session_id  # Also after a Ctrl-C.
+                    refreshed = _refresh(client, session)
+                    del _in_doubt[key]
+                    if refreshed is not None:
+                        saved = _save_at_once(store, stored, refreshed)
+            except NestUnavailableError as exc:
+                if not exc.in_doubt:
+                    _in_doubt.pop(key, None)
+                if session.access_expires_at <= datetime.now(UTC):
+                    raise
+                _not_renewed[key] = session.session_id
+                return session
             if refreshed is not None:
                 _finish_saving(store, stored, refreshed, saved=saved, warn=unsaved is None)
                 return refreshed
@@ -1006,13 +1208,17 @@ class LogoutResult:
         busy (`bool`): Whether the session is still stored, because another program
             was using the credentials file (Windows only).
         left (`tuple[str, ...]`): Files beside the credentials file that may still
-            hold a renewed session, because they could not be deleted.
+            hold a renewed session, because they could not be deleted: its own files
+            and unfinished ones.
+        http_status (`int | None`): The HTTP status of Nest's answer, when it did not
+            say whether the session has ended.
     """
 
     removed: bool
     revoked: bool | None
     busy: bool = False
     left: tuple[str, ...] = ()
+    http_status: int | None = None
 
 
 def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> LogoutResult:
@@ -1028,9 +1234,9 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
     config = config or load_cli_auth_config()
     store = CredentialStore(config.credentials_file)
     with contextlib.ExitStack() as stack:
-        busy = False
+        busy = locked = False
         try:
-            stack.enter_context(store.locked(required=False))
+            locked = stack.enter_context(store.locked(required=False))
         except CredentialsBusyError:
             # Changing the file without the lock could undo another command's refresh.
             # Revoking needs no lock: any secret of the sign-in, rotated or not, ends it.
@@ -1042,7 +1248,7 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
             # Not trusted, so its sessions are not sent anywhere; deleting it is
             # the advertised way out.
             session, unsafe = None, True
-        revoked = None
+        revoked = http_status = None
         if session is not None and revoke:
             try:
                 status, answer = AuthClient(config.url).request(
@@ -1050,10 +1256,13 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 )
                 if status == 200 and isinstance(answer.get("signed_out"), bool):
                     revoked = answer["signed_out"]
-            except NestUnavailableError:
-                revoked = None
+                else:
+                    http_status = status
+            except NestUnavailableError as exc:
+                http_status = exc.status
         removed = False
         if busy:
+            # Unfinished files are not named: the other command may be writing one.
             left = store.renewed_files()
         else:
             try:
@@ -1065,10 +1274,11 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 left = store.renewed_files()
             else:
                 left = store.clean(ended=config.url, limit=READ_LIMIT)
+            left += store.clean_temporary(limit=READ_LIMIT) if locked else store.temporary_files()
     if session is not None:
         logger.info("Signed out of Nest session_id=%s", session.session_id)
     busy = busy and (session is not None or unsafe)
-    return LogoutResult(removed, revoked, busy=busy, left=tuple(left))
+    return LogoutResult(removed, revoked, busy=busy, left=tuple(left), http_status=http_status)
 
 
 def status(config: CLIAuthConfig | None = None, *, check: bool = False) -> dict[str, object]:
