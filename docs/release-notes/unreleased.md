@@ -334,8 +334,9 @@
   that Nest made them. An operator looks at what such a directory holds and
   removes it by hand when nothing there is needed. A file `t` in
   such a directory counts as Nest's mark only when it is an empty regular
-  file; when it is there and is not, the sweep refuses the run and touches
-  nothing in the directory. The sweep removes no name once it has checked a
+  file that is not a link and has a link count of exactly 1, read without
+  following links; when it is there and is not, the sweep refuses the run and
+  touches nothing in the directory. The sweep removes no name once it has checked a
   file: the bytes are destroyed through the opened descriptor alone. A
   deleted file leaves its private directory with the emptied file and the
   empty mark, and every later sweep of that file answers `deleted` again. A
