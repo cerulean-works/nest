@@ -2844,7 +2844,6 @@ def job_proofs(plan: dict, results: Path, index: int | None = None) -> tuple[lis
         elif not own:
             own = environment_problems(found["installed"], runner["packages"])
             own += target_problems(runner["target"], found)
-        own += target_problems(runner["target"], found)
         own += recorded_import_problems(found, bound)
         if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
