@@ -110,6 +110,48 @@ export interface InterconnectReport {
 	nodes: InterconnectNode[];
 }
 
+/**
+ * The Controller's constant preflight reason phrases, said in the page's language. The server
+ * stores only these phrases (never free text); one this Console doesn't know stays as sent.
+ */
+const REASONS: Record<string, () => string> = {
+	'all applicable checks passed': m.interconnect_reason_all_passed,
+	'disabled by the Platform': m.interconnect_reason_skipped_off,
+	'CPU-only call': m.interconnect_reason_skipped_cpu_only,
+	'preflight skipped': m.interconnect_reason_skipped_other,
+	'no usable GPU is visible in the container': m.interconnect_reason_gpu_not_visible,
+	'the NVIDIA driver library libcuda.so.1 is not available':
+		m.interconnect_reason_gpu_driver_missing,
+	'the CUDA driver reported an error': m.interconnect_reason_gpu_driver_error,
+	'the GPUs visible to CUDA do not match the Slurm allocation':
+		m.interconnect_reason_gpu_count_mismatch,
+	'GPU model and driver details could not be read': m.interconnect_reason_gpu_details_unreadable,
+	'some GPU details could not be read': m.interconnect_reason_gpu_details_partial,
+	'uncorrected ECC errors are reported': m.interconnect_reason_ecc_uncorrected,
+	'XID errors are recorded in the kernel log': m.interconnect_reason_xid_errors,
+	'some NVLink links are inactive': m.interconnect_reason_nvlink_inactive,
+	'nvidia_peermem is not loaded': m.interconnect_reason_peermem_missing,
+	'no RDMA device is visible in the container': m.interconnect_reason_no_rdma,
+	'the RDMA verbs library is unavailable': m.interconnect_reason_verbs_unavailable,
+	'the RDMA verbs library lists no device': m.interconnect_reason_verbs_no_device,
+	'no RDMA user verbs device is visible': m.interconnect_reason_no_uverbs,
+	'HCA port states are unreadable': m.interconnect_reason_ports_unreadable,
+	'no RDMA port is active': m.interconnect_reason_no_active_port,
+	'the RDMA stack is incomplete': m.interconnect_reason_fabric_warn,
+	'RDMA fabric check passed': m.interconnect_reason_rdma_passed,
+	'one or more nodes did not report within the preflight time limit':
+		m.interconnect_reason_nodes_missing_timeout,
+	'one or more nodes did not report': m.interconnect_reason_nodes_missing,
+	'the interconnect preflight could not finish': m.interconnect_reason_inconclusive_generic,
+	'a required interconnect capability is unavailable': m.interconnect_reason_unsupported_generic,
+	'the interconnect preflight reported a warning': m.interconnect_reason_warning_generic
+};
+
+/** A stored preflight reason in words; a phrase this Console doesn't know stays as sent. */
+export function interconnectReason(reason: string): string {
+	return Object.hasOwn(REASONS, reason) ? REASONS[reason]() : reason;
+}
+
 /** The status dot and colour: pass finished, warning amber, unsupported failed, else quiet. */
 export function interconnectTone(status: string): StateTone {
 	if (status === 'PASS') return 'finished';

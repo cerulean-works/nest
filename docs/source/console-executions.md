@@ -178,8 +178,10 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   multiple attempts shows a section per attempt that has a stored report. The
   report is metadata: every role that can open the run sees it, including a
   Viewer who cannot read the output, and it never contains user output or log
-  text. Attempts from before Nest stored the report, or whose worker wrote none,
-  show nothing for it. See [Interconnect preflight](multinode#interconnect-preflight).
+  text. Reasons are the Controller's constant phrases, shown in the page's
+  language; a phrase this Console doesn't know stays as sent. Attempts from
+  before Nest stored the report, or whose worker wrote none, show nothing for
+  it. See [Interconnect preflight](multinode#interconnect-preflight).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build
   failed, with the HPC system's work and home directories, Slurm accounts and

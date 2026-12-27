@@ -2,6 +2,7 @@
 	import { EmptyState, hint, StateMark, type StateTone } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Table, { type Column } from '#lib/components/Table.svelte';
+	import { interconnectReason } from '#lib/interconnect.ts';
 	import { short, when } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import {
@@ -61,7 +62,11 @@
 		[interconnectLabel(r.status), r.project_name, when(r.recorded_at)].join(' · ');
 
 	const pointHint = (r: InterconnectResult) =>
-		[pointLabel(r), m.platforms_nodes({ count: countText(r.node_count) }), r.reason]
+		[
+			pointLabel(r),
+			m.platforms_nodes({ count: countText(r.node_count) }),
+			r.reason && interconnectReason(r.reason)
+		]
 			.filter((line): line is string => !!line)
 			.join('\n');
 </script>
@@ -97,7 +102,9 @@
 
 {#snippet reasonCell(r: InterconnectResult)}
 	{#if r.reason}
-		<span class="min-w-0 truncate text-muted-foreground" data-cell-hint>{r.reason}</span>
+		<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
+			>{interconnectReason(r.reason)}</span
+		>
 	{:else}
 		<span class="text-faint">–</span>
 	{/if}

@@ -9,6 +9,7 @@ import {
 	interconnectNcclEnv,
 	interconnectNvlinkValue,
 	interconnectPeermemValue,
+	interconnectReason,
 	interconnectTone,
 	interconnectVerbsValue,
 	interconnectXidValue,
@@ -33,6 +34,13 @@ describe('interconnect', () => {
 		expect(interconnectTone('UNSUPPORTED')).toBe('failed');
 		expect(interconnectTone('INCONCLUSIVE')).toBe('idle');
 		expect(interconnectTone('SKIPPED')).toBe('idle');
+	});
+
+	it('leaves a reason phrase this Console does not know as the server sent it', () => {
+		expect(interconnectReason('all applicable checks passed')).toBe('all applicable checks passed');
+		expect(interconnectReason('a phrase from a newer Controller')).toBe(
+			'a phrase from a newer Controller'
+		);
 	});
 
 	it('says what GPUs the container sees beside the Slurm assignment', () => {

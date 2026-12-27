@@ -1,7 +1,49 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import type { InterconnectNode, InterconnectReport } from '#lib/interconnect.ts';
+import '#lib/i18n.ts';
+import {
+	interconnectReason,
+	type InterconnectNode,
+	type InterconnectReport
+} from '#lib/interconnect.ts';
 import InterconnectPreflight from './InterconnectPreflight.svelte';
+
+function page(lang: string, locales: string) {
+	document.documentElement.lang = lang;
+	document.documentElement.dataset.locales = locales;
+}
+
+afterEach(() => page('en', 'en'));
+
+const REASON_PHRASES = [
+	'all applicable checks passed',
+	'disabled by the Platform',
+	'CPU-only call',
+	'preflight skipped',
+	'no usable GPU is visible in the container',
+	'the NVIDIA driver library libcuda.so.1 is not available',
+	'the CUDA driver reported an error',
+	'the GPUs visible to CUDA do not match the Slurm allocation',
+	'GPU model and driver details could not be read',
+	'some GPU details could not be read',
+	'uncorrected ECC errors are reported',
+	'XID errors are recorded in the kernel log',
+	'some NVLink links are inactive',
+	'nvidia_peermem is not loaded',
+	'no RDMA device is visible in the container',
+	'the RDMA verbs library is unavailable',
+	'the RDMA verbs library lists no device',
+	'no RDMA user verbs device is visible',
+	'HCA port states are unreadable',
+	'no RDMA port is active',
+	'the RDMA stack is incomplete',
+	'RDMA fabric check passed',
+	'one or more nodes did not report within the preflight time limit',
+	'one or more nodes did not report',
+	'the interconnect preflight could not finish',
+	'a required interconnect capability is unavailable',
+	'the interconnect preflight reported a warning'
+];
 
 function node(overrides: Partial<InterconnectNode> = {}): InterconnectNode {
 	return {
@@ -161,6 +203,35 @@ describe('InterconnectPreflight', () => {
 		expect(text).toContain('CPU-only call');
 		expect(view.container.querySelector('details')).toBeNull();
 		expect(text).not.toContain('No per-node details were recorded.');
+	});
+
+	it('says every stored reason in the page language, leaving unknown phrases as sent', () => {
+		page('zh-TW', 'en zh-TW');
+		for (const phrase of REASON_PHRASES) {
+			const shown = interconnectReason(phrase);
+			expect(shown, phrase).not.toBe(phrase);
+			expect(shown, phrase).toMatch(/[\u4e00-\u9fff]/);
+		}
+		expect(interconnectReason('a phrase from a newer Controller')).toBe(
+			'a phrase from a newer Controller'
+		);
+		const view = render(InterconnectPreflight, {
+			attempts: [
+				{
+					attempt: 1,
+					interconnect: report({
+						status: 'SKIPPED',
+						reason: 'CPU-only call',
+						mode: null,
+						node_count: 0,
+						nodes: []
+					})
+				}
+			]
+		});
+		const text = view.container.textContent ?? '';
+		expect(text).toContain('僅 CPU 的呼叫');
+		expect(text).not.toContain('CPU-only call');
 	});
 
 	it('says plainly when a report has no per-node details', () => {

@@ -2113,7 +2113,13 @@ class InterconnectPersistenceTests(_Base):
             ["PASS", "PASS"],
         )
         self.assertTrue(all(node["checks"]["fabric"] == "PASS" for node in report["nodes"]))
-        self.assertIn("rdma", report["reason"].lower())
+        self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
+        self.assertTrue(
+            all(
+                node["reason"] == interconnect.REASON_PHRASES["all_passed"]
+                for node in report["nodes"]
+            )
+        )
 
     def test_fail_mode_refusal_stores_the_report_and_starts_no_function(self):
         self.configure(preflight="fail")
@@ -2237,7 +2243,7 @@ class InterconnectPersistenceTests(_Base):
         report = self.assert_recorded(attempt, "PASS", 1, "all_passed")
         self.assertEqual(report["reason"], interconnect.REASON_PHRASES["all_passed"])
         self.assertEqual(report["nodes"][0]["reason"], interconnect.REASON_PHRASES["all_passed"])
-        self.assertNotIn("SECRET-SENTINEL", json.dumps(attempt))
+        self.assertNotIn("SECRET-SENTINEL", json.dumps(attempt, default=str))
 
 
 if __name__ == "__main__":

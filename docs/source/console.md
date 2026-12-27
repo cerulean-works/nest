@@ -335,9 +335,10 @@ The **Interconnect preflight** section reads `GET /api/admin/platforms/<slug>/in
 the Platform's most recent preflight results, newest first, with counts by status over the
 returned set, the latest result time, a compact oldest-first status strip and a table of status,
 run (execution ID and Project), node count, recorded time and reason. Statuses and their hints
-come from the preflight contract (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`, `SKIPPED`); the
-table keeps its required columns and fits a 320 px-wide page. When no results have been recorded
-the section says so; an empty list is not shown for a malformed answer.
+come from the preflight contract (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`, `SKIPPED`), and
+the constant reason phrases are shown in the page's language (an unknown phrase stays as sent);
+the table keeps its required columns and fits a 320 px-wide page. When no results have been
+recorded the section says so; an empty list is not shown for a malformed answer.
 
 The Console checks each answer before showing it. For storage, every field it uses must be present
 with the expected type (non-negative integer counts; `disk` null or a level, an integer percentage
