@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import os
+import signal
 import stat
 import subprocess
 import tempfile
@@ -727,9 +728,11 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.root, ignore_errors=True))
         self.backend = object.__new__(SlurmBackend)
+        self.env = None  # The remote shell's environment; a stand-in is put first on its PATH.
         self.backend._ssh_bounded = lambda command, limit: subprocess.run(
-            ["sh", "-c", command], capture_output=True, check=False
+            ["sh", "-c", command], capture_output=True, check=False, env=self.env
         ).stdout[:limit]
+        self.plain = self.backend._ssh_bounded
         self.backend._require_session = lambda operation, job_id=None: None
         os.makedirs(os.path.join(self.root, "e", "attempts", "1"))
         self.path = os.path.join(self.root, "e", "attempts", "1", "user.out")
@@ -756,8 +759,9 @@ class DeleteVerifiedFileTests(unittest.TestCase):
     def attempt(self) -> str:
         return os.path.join(self.root, "e", "attempts", "1")
 
-    def quarantines(self) -> list[str]:
-        return sorted(n for n in os.listdir(self.attempt) if n.startswith(".nest-sweep-"))
+    def quarantines(self, prefix: str = ".nest-sweep-") -> list[str]:
+        """The names below `prefix` in the attempt's directory, sorted."""
+        return sorted(n for n in os.listdir(self.attempt) if n.startswith(prefix))
 
     def test_the_archived_file_is_deleted(self):
         self.assertEqual(self.delete(), "deleted")
@@ -825,6 +829,272 @@ class DeleteVerifiedFileTests(unittest.TestCase):
             return real(command.replace(f": {marker};", f"{step};"), limit)
 
         self.backend._ssh_bounded = run
+
+    def drop(self, text: str) -> None:
+        """Stops the remote shell just before `text`, as if the connection dropped there."""
+
+        def run(command, limit):
+            assert text in command
+            return self.plain(command.replace(text, f"exit 1; {text}"), limit)
+
+        self.backend._ssh_bounded = run
+
+    def empty_directory(self, name: str = ".nest-sweep-user.out.aBcD1234") -> str:
+        """An empty directory of the shape `mktemp -d` leaves beside the intact file."""
+        path = os.path.join(self.attempt, name)
+        os.mkdir(path, 0o700)
+        return path
+
+    def assert_empty_directories(self, *paths: str) -> None:
+        for path in paths:
+            self.assertTrue(os.path.isdir(path) and not os.path.islink(path), path)
+            self.assertEqual(os.listdir(path), [])
+
+    def test_a_try_that_stopped_between_mktemp_and_the_rename_does_not_refuse_the_next(self):
+        # The try stops after `mktemp -d` and before the rename: an empty directory
+        # of the shape `mktemp` leaves beside the intact file. Nothing says that
+        # Nest made it, so it is left there; it is no quarantine.
+        self.drop('mv -- "$n" "$qd/f"')
+        with self.assertRaises(InfrastructureError):
+            self.delete(generation=1)
+        self.backend._ssh_bounded = self.plain
+        (leftover,) = self.quarantines(".nest-sweep-user.out.")
+        # The shape `mktemp -d "./${p}XXXXXXXX"` leaves: eight characters.
+        self.assertEqual(len(leftover), len(".nest-sweep-user.out.") + 8)
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        # The next claim (a newer generation) goes on and deletes the file.
+        self.assertEqual(self.delete(generation=2), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), [leftover])
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
+        self.assertEqual(self.delete(generation=2), "missing")
+        self.assertEqual(self.quarantines(), [leftover])
+
+    def test_a_retry_that_stopped_the_same_way_is_also_retried(self):
+        leftovers = []
+        for generation in (1, 2):
+            self.drop('mv -- "$n" "$qd/f"')
+            with self.assertRaises(InfrastructureError):
+                self.delete(generation=generation)
+            self.backend._ssh_bounded = self.plain
+            (made,) = set(self.quarantines(".nest-sweep-user.out.")) - set(leftovers)
+            leftovers.append(made)
+        self.assertEqual(len(leftovers), 2)
+        self.assertEqual(self.delete(generation=3), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.quarantines(), sorted(leftovers))
+        self.assert_empty_directories(*(os.path.join(self.attempt, n) for n in leftovers))
+
+    def test_a_stopped_try_with_a_file_that_does_not_match_still_restores_it(self):
+        self.drop('mv -- "$n" "$qd/f"')
+        with self.assertRaises(InfrastructureError):
+            self.delete()
+        self.backend._ssh_bounded = self.plain
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        (leftover,) = self.quarantines(".nest-sweep-user.out.")
+        self.assertEqual(self.quarantines(), [leftover])
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
+
+    def test_empty_directories_beside_the_file_are_left_alone_and_do_not_refuse_it(self):
+        # Made by anything that runs as the HPC identity, for its own use: a name of
+        # the shape `mktemp` leaves does not say who made the directory.
+        paths = [
+            self.empty_directory(name)
+            for name in (
+                ".nest-sweep-user.out.aBcD1234",
+                ".nest-sweep-user.out.EfGh5678",
+                ".nest-sweep-user.out.other-name",
+            )
+        ]
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assert_empty_directories(*paths)
+        self.assertEqual(self.delete(), "missing")
+        self.assert_empty_directories(*paths)
+
+    def test_a_directory_beside_the_file_that_holds_a_file_still_refuses(self):
+        directory = self.empty_directory()
+        kept = os.path.join(directory, "keep")
+        with open(kept, "wb") as f:
+            f.write(b"not ours")
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.isfile(self.path))
+        with open(kept, "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
+
+    def test_a_directory_beside_the_file_that_holds_the_marker_still_refuses(self):
+        directory = self.empty_directory()
+        with open(os.path.join(directory, "t"), "wb"):
+            pass
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertEqual(os.listdir(directory), ["t"])
+        self.assertTrue(os.path.isfile(self.path))
+
+    @unittest.skipIf(os.geteuid() == 0, "root lists any directory")
+    def test_a_directory_whose_content_cannot_be_read_still_refuses(self):
+        # Whether it holds anything is unknown, so it counts as holding something.
+        directory = self.empty_directory()
+        with open(os.path.join(directory, "keep"), "wb"):
+            pass
+        os.chmod(directory, 0)
+        self.addCleanup(os.chmod, directory, 0o700)
+        self.assertEqual(self.delete(), "mismatch quarantine-busy")
+        self.assertTrue(os.path.isfile(self.path))
+
+    def test_a_directory_with_an_entry_named_with_newlines_only_still_refuses(self):
+        # The name of an entry cannot make the directory look empty.
+        for name in ("\n", "\n\n", "a\nb"):
+            with open(self.path, "wb") as f:
+                f.write(b"the output\n")
+            directory = self.empty_directory()
+            entry = os.path.join(directory, name)
+            try:
+                with open(entry, "wb"):
+                    pass
+                with self.subTest(length=len(name)):
+                    self.assertEqual(self.delete(), "mismatch quarantine-busy", repr(name))
+                    self.assertTrue(os.path.isfile(self.path))
+            finally:
+                if os.path.lexists(entry):
+                    os.unlink(entry)
+                os.rmdir(directory)
+
+    KILLED_LS = """#!/bin/sh
+# Stands in for `ls` in the sweep's listing and ends its own process only.
+# `$$` here is the shell that runs this script. The sweep's shell started it,
+# and the test started the sweep's shell. No other process is named.
+kill -s KILL "$$"
+# Not reached unless the signal did not end the script.
+echo "stand-in for ls is still running"
+exit 99
+"""
+    """A stand-in for `ls` that is killed. It ends its own shell and no other process."""
+
+    LISTINGS_THAT_DO_NOT_LIST: ClassVar[dict[str, str]] = {
+        "fails before printing": "exit 2",
+        "prints what an error prints and fails": 'echo "ls: cannot read" >&2; exit 2',
+        "lists, then fails": 'command -p ls -A -- "$@"; exit 2',
+        "is killed": KILLED_LS,
+    }
+    """Stand-ins for `ls`, in the text of their script. The first three exit or print only."""
+
+    def stand_in(self, text: str) -> str:
+        """Puts a stand-in for `ls`, a script with this text, first on the remote
+        shell's PATH. Returns the script's path."""
+        tools = os.path.join(self.root, "tools")
+        if os.path.isdir(tools):
+            os.unlink(os.path.join(tools, "ls"))
+            os.rmdir(tools)
+        os.mkdir(tools)
+        ls = os.path.join(tools, "ls")
+        with open(ls, "w") as f:
+            f.write(text if text.startswith("#!") else f"#!/bin/sh\n{text}\n")
+        os.chmod(ls, 0o755)
+        self.env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+        return ls
+
+    def test_the_stand_in_that_is_killed_ends_its_own_shell_and_prints_nothing(self):
+        ls = self.stand_in(self.KILLED_LS)
+        # Started here by the test and by nothing else: its end is read back.
+        ended = subprocess.run(["sh", ls], capture_output=True, check=False)
+        self.assertEqual(ended.returncode, -signal.SIGKILL)
+        self.assertEqual((ended.stdout, ended.stderr), (b"", b""))
+
+    def test_a_directory_holding_a_file_refuses_however_the_listing_ends(self):
+        # What the sweep reads is the listing's output and whether it ended
+        # well. Each stand-in here leaves at least one of the two wrong.
+        for how, script in self.LISTINGS_THAT_DO_NOT_LIST.items():
+            with self.subTest(ls=how):
+                directory = self.empty_directory()
+                kept = os.path.join(directory, "keep")
+                with open(kept, "wb") as f:
+                    f.write(b"not ours")
+                self.stand_in(script)
+                self.assertEqual(self.delete(), "mismatch quarantine-busy", how)
+                self.assertTrue(os.path.isfile(self.path), how)
+                with open(kept, "rb") as f:
+                    self.assertEqual(f.read(), b"not ours")
+                os.unlink(kept)
+                os.rmdir(directory)
+
+    def test_a_stopped_try_with_its_file_quarantined_is_finished_however_the_listing_ends(self):
+        # A listing that does not say empty must not make a quarantined file
+        # look absent.
+        for how, script in self.LISTINGS_THAT_DO_NOT_LIST.items():
+            with self.subTest(ls=how):
+                os.unlink(self.path)
+                quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+                os.mkdir(quarantine)
+                with open(os.path.join(quarantine, "f"), "wb") as f:
+                    f.write(b"the output\n")
+                self.stand_in(script)
+                self.assertEqual(self.delete(), "deleted", how)
+                self.assertFalse(os.path.lexists(self.path), how)
+                self.assertEqual(self.quarantines(), [], how)
+                with open(self.path, "wb") as f:
+                    f.write(b"the output\n")
+
+    def test_with_the_file_absent_an_empty_directory_beside_it_is_passed_over_and_stays(self):
+        # On `dev` this directory counted as a quarantine: its empty self was
+        # removed and the answer was `missing`. It is no quarantine, so it is
+        # not touched, and the answer is still `missing`.
+        os.unlink(self.path)
+        directory = self.empty_directory()
+        self.assertEqual(self.delete(), "missing")
+        self.assert_empty_directories(directory)
+        self.assertEqual(self.quarantines(), [os.path.basename(directory)])
+
+    def test_with_the_file_absent_a_directory_beside_it_that_holds_something_stays(self):
+        # Nothing there is a quarantined file, so nothing is finished or restored.
+        for made in ("keep", "the marker t"):
+            with self.subTest(made=made):
+                os.unlink(self.path)
+                directory = self.empty_directory()
+                with open(os.path.join(directory, made), "wb") as f:
+                    f.write(b"not ours")
+                self.assertEqual(self.delete(), "missing", made)
+                self.assertEqual(os.listdir(directory), [made], made)
+                os.unlink(os.path.join(directory, made))
+                os.rmdir(directory)
+                with open(self.path, "wb") as f:
+                    f.write(b"the output\n")
+
+    def test_a_directory_holding_only_a_dotfile_a_subdirectory_or_a_dangling_link_refuses(self):
+        for made in ("dotfile", "subdirectory", "dangling link"):
+            with self.subTest(made=made):
+                directory = self.empty_directory()
+                entry = os.path.join(
+                    directory,
+                    {"dotfile": ".x", "subdirectory": "d", "dangling link": "nowhere"}[made],
+                )
+                if made == "dotfile":
+                    with open(entry, "wb"):
+                        pass
+                elif made == "subdirectory":
+                    os.mkdir(entry)
+                else:
+                    os.symlink(os.path.join(self.root, "not-there"), entry)
+                self.assertEqual(self.delete(), "mismatch quarantine-busy", made)
+                self.assertTrue(os.path.isfile(self.path), made)
+                os.rmdir(entry) if made == "subdirectory" else os.unlink(entry)
+                os.rmdir(directory)
+
+    def test_a_link_of_that_shape_is_left_alone(self):
+        elsewhere = os.path.join(self.root, "elsewhere")
+        os.makedirs(elsewhere)
+        with open(os.path.join(elsewhere, "keep"), "wb") as f:
+            f.write(b"not ours")
+        link = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+        os.symlink(elsewhere, link)
+        self.assertEqual(self.delete(), "deleted")
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(os.readlink(link), elsewhere)
+        with open(os.path.join(elsewhere, "keep"), "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
 
     def test_a_file_put_at_the_old_name_after_the_rename_is_kept(self):
         self.race("nest-sweep-quarantined", f"printf other > {self.path}")
@@ -909,17 +1179,24 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
         self.assertEqual(self.quarantines(), [])
 
-    def test_an_empty_quarantine_directory_is_cleaned_up(self):
+    def test_an_empty_quarantine_directory_is_left_alone(self):
+        # The file is gone and an empty directory of the quarantine's shape is left:
+        # nothing says that Nest made it, so it is left there.
         quarantine = self.interrupt()
         os.unlink(os.path.join(quarantine, "f"))
+        self.assert_empty_directories(quarantine)
         self.assertEqual(self.delete(), "missing")
-        self.assertEqual(self.quarantines(), [])
+        self.assert_empty_directories(quarantine)
 
     def test_more_than_one_quarantine_is_refused(self):
         first = self.interrupt()
-        os.mkdir(first.replace("AbCd1234", "EfGh5678"))
+        second = first.replace("AbCd1234", "EfGh5678")
+        os.mkdir(second)
+        with open(os.path.join(second, "keep"), "wb") as f:
+            f.write(b"not ours")
         self.assertEqual(self.delete(), "mismatch quarantine-busy")
         self.assertTrue(os.path.exists(os.path.join(first, "f")))
+        self.assertTrue(os.path.exists(os.path.join(second, "keep")))
 
     def test_a_file_beside_a_leftover_quarantine_keeps_both(self):
         quarantine = self.interrupt()

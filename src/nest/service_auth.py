@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import no_redirect
 from ._logging import get_logger
 from .config import ClientConfig
 from .errors import AuthenticationRequiredError
@@ -62,9 +63,10 @@ class ServiceCredential:
     user_id: None = None
 
 
-def _read_json(request: urllib.request.Request, timeout: float, what: str) -> dict:
+def _read_json(request: urllib.request.Request, timeout: float, what: str, setting: str) -> dict:
+    """The JSON answer of `what`, whose address comes from `setting`. Follows no redirect."""
     try:
-        response = urllib.request.urlopen(request, timeout=timeout)
+        response = no_redirect.opener().open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         response = exc
     except (OSError, ValueError) as exc:
@@ -72,8 +74,13 @@ def _read_json(request: urllib.request.Request, timeout: float, what: str) -> di
             f"Cannot reach {what} for the CI service session: {type(exc).__name__}"
         ) from None
     with response:
-        raw = response.read(_MAX_RESPONSE_BYTES)
         status = int(response.status or 0)
+        if 300 <= status < 400:
+            raise AuthenticationRequiredError(
+                f"{what} answered the CI service session request with a redirect "
+                f"(HTTP {status}), which is not followed. Check the address in {setting}."
+            )
+        raw = response.read(_MAX_RESPONSE_BYTES)
     try:
         body = json.loads(raw) if raw else {}
     except ValueError:
@@ -101,7 +108,9 @@ def _exchange(config: ClientConfig, timeout: float) -> tuple[str, float]:
         url + separator + urllib.parse.urlencode({"audience": config.workload_audience}),
         headers={"Authorization": f"bearer {request_token}", "Accept": "application/json"},
     )
-    oidc = _read_json(oidc_request, timeout, "GitHub Actions").get("value")
+    oidc = _read_json(oidc_request, timeout, "GitHub Actions", "ACTIONS_ID_TOKEN_REQUEST_URL").get(
+        "value"
+    )
     if not isinstance(oidc, str) or not oidc:
         raise AuthenticationRequiredError("GitHub Actions returned no OIDC token")
     exchange_request = urllib.request.Request(
@@ -116,7 +125,7 @@ def _exchange(config: ClientConfig, timeout: float) -> tuple[str, float]:
             "User-Agent": "nest-sdk",
         },
     )
-    body = _read_json(exchange_request, timeout, f"Nest at {config.auth_url}")
+    body = _read_json(exchange_request, timeout, f"Nest at {config.auth_url}", "NEST_AUTH_URL")
     token = body.get("access_token")
     lifetime = body.get("expires_in")
     if not isinstance(token, str) or not token.startswith("nest_svc_"):
