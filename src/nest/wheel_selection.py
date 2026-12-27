@@ -3,8 +3,7 @@ Which wheels a run needs on a Platform whose compute nodes have no network (#435
 Phase 2), worked out from its `pyproject.toml` and `uv.lock` without the cluster.
 
 [`wheel_selection.WheelSelector`] answers with the exact wheels, or refuses and names
-every package Nest can't serve. Nothing calls it yet: a later change connects it to
-admission.
+every package Nest can't serve.
 
 **The lock is a user's file, and the Controller holds secrets**, so the Controller
 never parses it. A child process (`selection_child.py`) runs `uv export` and chooses
@@ -44,6 +43,7 @@ What this does not do:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -71,6 +71,7 @@ from packaging.utils import (
 from packaging.version import InvalidVersion, Version
 
 from ._logging import get_logger
+from .selection_child import TARGET_GLIBC, TARGET_PYTHON
 
 __all__ = [
     "DEFAULT_ALLOWED_HOSTS",
@@ -86,6 +87,17 @@ logger = get_logger(__name__)
 
 DEFAULT_ALLOWED_HOSTS = frozenset({"files.pythonhosted.org"})
 """Hosts wheels may come from when the operator lists none."""
+
+RULES = 1
+"""
+Which version of our own rules chooses the wheels. Raise it with every change after which
+the same lock could be refused or accepted differently: here, in `selection_child.py`
+(`UV_ARGUMENTS`, the tags, the markers), or through a new version of `packaging`. Stored
+results of the background check ([`environment_checks.EnvironmentChecks`]) are final, so
+without a new number an environment keeps an answer that is no longer right. The Python
+and glibc targets, uv's version and the allowed hosts are part of
+[`wheel_selection.WheelSelector.policy`] by themselves.
+"""
 
 MIN_PACKAGING = "26.3"
 """The oldest `packaging` the child works with: 26.0 lacks functions it needs, and 26.1 and
@@ -315,6 +327,42 @@ class WheelSelector:
         self.limits = limits or SelectionLimits()
         self._uv = uv or shutil.which("uv")
         self._slots = _Slots(self.limits.slots)
+
+    def policy(self) -> str:
+        """
+        A SHA-256 over what an answer depends on besides the files and the architecture.
+        Runs `uv --version`.
+
+        Raises:
+            [`wheel_selection.SelectionError`]: `unavailable`, if uv doesn't answer.
+        """
+        try:
+            if self._uv is None:
+                raise FileNotFoundError
+            answer = subprocess.run(
+                [self._uv, "--version"],
+                env={},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.error("uv did not tell its version error=%s", type(exc).__name__)
+            raise SelectionError("unavailable") from None
+        version = re.match(rb"uv (\d+\.\d+\.\d+\S*)", answer)
+        if version is None:
+            logger.error("uv gave no version")
+            raise SelectionError("unavailable")
+        parts = {
+            "rules": RULES,
+            "python": TARGET_PYTHON,
+            "glibc": TARGET_GLIBC,
+            "uv": version[1].decode("ascii", "replace"),
+            "hosts": sorted(self.allowed_hosts),
+        }
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
     def select(
         self,
