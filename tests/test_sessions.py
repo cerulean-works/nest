@@ -721,7 +721,9 @@ class PinnedCursor(PausingCursor):
         if self._owner.pin is not None and not self._owner.pinned:
             # The first statement of the transaction reads its own time, which
             # then holds for the whole transaction; the pin runs in it.
-            now = self._cursor.execute("SELECT now()").fetchone()
+            # A cursor of its own, with plain rows.
+            with self._cursor.connection.cursor() as time:
+                now = time.execute("SELECT now()").fetchone()
             assert now is not None
             self._owner.pinned = True
             self._owner.pin(self, now[0])
