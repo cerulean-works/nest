@@ -589,6 +589,9 @@ def test_calls_at_the_same_time_start_no_more_than_the_limit():
     groups = world.shared._groups
     assert len(groups) == 3 and len(joined) + len(refused) == 16
     assert len(asked) == len(refused) + 3  # Whoever found an environment wasn't counted.
+    # Whichever three they are, another call for one of them is free.
+    joined += [world.shared.join(k, FILES, "bob", size=1, may_start=may_start) for k in groups]
+    assert len(asked) == len(refused) + 3
     assert sum(len(g.members) for g in groups.values()) == world.shared._bytes == len(joined)
     assert world.asked == [] and world.slots.held() == 0
     for member in joined:
@@ -1767,6 +1770,57 @@ def test_a_run_admitted_while_a_download_ends_joins_it_once(audited, when):
         ("exec-2", "joined"),
     ]
     assert len({r["details"]["download_id"] for r in log.records}) == 1
+    a.leave()
+    b.leave()
+
+
+def test_a_run_never_joins_the_old_record_before_the_next_download_begins(audited):
+    world, log = audited
+    a, b, c = world.waiting("alice"), world.join("bob"), world.join("carol")
+    world.until(lambda: len(log.records) == 1)
+    a.leave()
+    world.until(lambda: len(log.records) == 2 and not b._group.working)
+    run, entered, go_on = world.downloads.run, threading.Event(), threading.Event()
+
+    def late(*args, **values):
+        entered.set()
+        assert go_on.wait(WAIT)
+        return run(*args, **values)
+
+    world.downloads.run = late
+    world.admit(b)
+    world.now += 2
+    world.until(entered.is_set)
+    world.admit(c)
+    for _ in range(3):
+        world.shared.pump()
+    assert log.told() == [("exec-1", "started"), ("exec-1", "stopped")]
+    go_on.set()
+    world.until(lambda: len(log.records) == 4)
+    assert log.told()[2:] == [("exec-2", "started"), ("exec-3", "joined")]
+    ids = [r["details"]["download_id"] for r in log.records]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+    b.leave()
+    c.leave()
+
+
+def test_a_run_admitted_after_a_download_failed_joins_no_record(audited):
+    """Its record is closed, but the runs haven't been told yet."""
+    world, log = audited
+    end = world.shared._end_audit
+    a, b = world.waiting("alice"), world.join("bob")
+
+    def ending(group, reason):
+        end(group, reason)
+        world.admit(b)
+        world.shared.pump()
+
+    world.shared._end_audit = ending
+    world.downloads.error = DownloadFailed("store_full")
+    world.until(lambda: len(log.records) == 1)
+    world.finish_download()
+    world.until(lambda: state(a) == state(b) == ("failed", "store_full"))
+    assert log.told() == [("exec-1", "started"), ("exec-1", "store_full")]
     a.leave()
     b.leave()
 

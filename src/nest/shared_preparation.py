@@ -445,7 +445,9 @@ class _Group:
     downloaded_at: float = 0.0
     builder: Member | None = None
     asked_at: float = float("-inf")
-    stopping: bool = False  # The download was told that nobody waits, and will stop.
+    # The download was told that nobody waits, and will stop. Its next answer from
+    # `_wanted`, also in the next download, says it anew.
+    stopping: bool = False
     final: Outcome | None = None
     # The audit records: the download's random ID, whether it runs, whose record is open,
     # which runs have one, and what was downloaded since the last one was closed.
@@ -1002,7 +1004,7 @@ class Preparations:
                 return
             if self._clock() < group.retry_at:
                 return
-            group.working, group.stopping = True, False
+            group.working = True
             self._downloads.submit(lambda: self._download(group))
 
     def _check_later(self, group: _Group, principal: Hashable) -> None:
