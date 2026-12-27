@@ -211,7 +211,7 @@ _VALUES = {
     "more": "[01]",
     "other": _NUMBER,
     "taken": "-|[01]+",
-    "ended": "-|[dbg]+",
+    "ended": "-|[dbgs]+",
     "removed": _NUMBER,
     "bytes": _NUMBER,
 }
@@ -594,8 +594,9 @@ class WheelStore:
                 and whether to delete that file. One with another link goes back even so.
 
         Returns:
-            `tuple[str, ...]`: For each, `deleted`, `back`, or `gone` when it isn't there.
-                `back` also when another file has its name by now, and stays instead.
+            `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
+                `aside` when that failed and it still is. `back` also when another file has
+                its name by now, and stays instead.
         """
         if not 0 < len(asides) <= SURVEY_FILES:
             raise ValueError("Too many files, or none")
@@ -603,7 +604,8 @@ class WheelStore:
         fields = self._step("settle", {"SETTLE": "\n".join(lines)}, timeout=SETTLE_SECONDS)
         if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
             raise WheelStoreError("no_answer")
-        return tuple({"d": "deleted", "b": "back", "g": "gone"}[c] for c in fields["ended"])
+        ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
+        return tuple(ends[letter] for letter in fields["ended"])
 
     def sweep(self, age: timedelta = SWEEP_AGE) -> tuple[int, int]:
         """

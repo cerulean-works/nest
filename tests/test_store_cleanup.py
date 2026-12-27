@@ -413,6 +413,69 @@ class FailureTests(_CleanupBase):
         marker.write_text(ours)
         self.assertEqual(len(self.leftovers().deleted), 2)
 
+    def stuck(self, sha256: str) -> None:
+        """Neither `ln`, `mv` nor `rm` works for this file once it is aside."""
+        for name in ("ln", "mv", "rm"):
+            real = shutil.which(name, path=SYSTEM)
+            tool = self.root / "tools" / name
+            tool.write_text(
+                f'#!/bin/bash\n[[ "$*" != *.gc.*{sha256}* ]] || exit 1\nexec {real} "$@"\n'
+            )
+            tool.chmod(0o755)
+
+    def test_one_file_that_stays_aside_is_said_after_the_others_are_settled(self):
+        self.store.after["take"] = lambda: self.stuck(WHEEL.sha256)
+        with self.assertRaises(UnsettledError) as caught:
+            self.collect()
+        done = caught.exception.collected
+        assert done is not None
+        self.assertEqual([file.sha256 for file in done.deleted], [OTHER.sha256])
+        self.assertIsNone(caught.exception.__cause__)
+        [left] = self.files("aside")
+        self.assertEqual(left.sha256, WHEEL.sha256)
+        # The next cleanup meets it again, and settles the others all the same.
+        self.put(sha256=OTHER.sha256)
+        self.assertEqual(self.store.set_aside(self.files(), "7" * 32), (True,))
+        with self.assertRaises(UnsettledError) as caught:
+            self.leftovers()
+        done = caught.exception.collected
+        assert done is not None
+        self.assertEqual([file.sha256 for file in done.deleted], [OTHER.sha256])
+        shutil.rmtree(self.root / "tools")
+        self.assertEqual(len(self.leftovers().deleted), 1)
+
+    def test_a_file_that_stays_aside_after_an_error_does_not_hide_the_error(self):
+        first = RuntimeError("no audit")
+
+        def before(files):
+            self.stuck(WHEEL.sha256)
+            raise first
+
+        with self.assertRaises(UnsettledError) as caught:
+            self.collect(before=before)
+        self.assertIs(caught.exception.__cause__, first)
+        self.assertEqual(caught.exception.collected, Collected((), 1))
+
+    def test_a_step_that_goes_on_after_its_answer_was_lost(self):
+        """It sets files aside after they were put back. The next cleanup ends that."""
+        files, token = self.files(), "7" * 32
+        real = self.store.set_aside
+
+        def late(*args):
+            raise SSHTimeoutError("cut off")
+
+        with (
+            mock.patch.object(self.store, "set_aside", side_effect=late),
+            mock.patch.object(store_cleanup, "new_token", return_value=token),
+            self.assertRaises(SSHTimeoutError),
+        ):
+            self.collect(files=files)
+        self.assertEqual(real(files, token), (True, True))
+        self.lists(self.joined(), "3" * 64)
+        done = self.leftovers()
+        self.assertEqual(([file.sha256 for file in done.deleted], done.back), ([OTHER.sha256], 1))
+        self.assert_back(self.wheel)
+
     def test_a_lost_end_is_said_and_can_be_repeated(self):
         def cut_off():
             raise SSHTimeoutError("cut off")

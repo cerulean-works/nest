@@ -15,7 +15,10 @@ the list, and the file goes back, or the run looks after step 2, doesn't find th
 and downloads it.
 
 **Without a proof, nothing is deleted.** If anything fails before step 4, everything goes
-back.
+back. One case remains: when step 2 is cut off, it may go on for a while on its login node,
+at most for half of [`wheel_store.SETTLE_SECONDS`], and set files aside after they were put
+back. So [`store_cleanup.settle_leftovers`] comes before every cleanup, however the last
+one ended.
 """
 
 from __future__ import annotations
@@ -46,14 +49,6 @@ IDLE = timedelta(hours=24)
 """How long no run may have used a wheel or a list before it is deleted."""
 
 
-class UnsettledError(Exception):
-    """
-    Files may still be set aside, because the step that ends that failed. Its cause is
-    what failed first. Set nothing more aside before
-    [`store_cleanup.settle_leftovers`] has succeeded.
-    """
-
-
 @dataclass(frozen=True)
 class Collected:
     """
@@ -66,6 +61,21 @@ class Collected:
 
     deleted: tuple[StoreFile, ...] = ()
     back: int = 0
+
+
+class UnsettledError(Exception):
+    """
+    Files are still set aside, or may be, because the step that ends that failed. Its
+    cause is what failed first, if anything else did.
+
+    Attributes:
+        collected ([`store_cleanup.Collected`] | None): What became of the others, or
+            `None` when nobody knows.
+    """
+
+    def __init__(self, collected: Collected | None = None):
+        super().__init__("Files may still be set aside")
+        self.collected = collected
 
 
 def collect(
@@ -87,7 +97,9 @@ def collect(
 
     Raises:
         [`store_cleanup.UnsettledError`]: If files may still be set aside.
-        `Exception`: Whatever else failed. Then everything is back.
+        `Exception`: Whatever else failed. Nothing was deleted, and everything was put back.
+            But when `set_aside` got no answer, it may still be running and set files aside
+            again.
     """
     kinds = {file.kind for file in files}
     if len(files) > ASIDE_FILES or len(kinds) > 1 or not kinds <= _QUESTIONS.keys():
@@ -112,14 +124,12 @@ def collect(
     except BaseException as error:
         if not (isinstance(error, WheelStoreError) and error.reason == "busy"):
             # Also those that were not said to be aside: there may be no answer at all.
-            _settle(store, [(aside_path(file.path, token), False) for file in chosen], error)
+            back = [(aside_path(file.path, token), False) for file in chosen]
+            _settle(store, chosen, back, error)
         raise
     paths = {file.path for file in doomed}
-    ends = _settle(store, [(aside_path(f.path, token), f.path in paths) for f in aside], None)
-    return Collected(
-        tuple(file for file, end in zip(aside, ends, strict=True) if end == "deleted"),
-        ends.count("back"),
-    )
+    asides = [(aside_path(file.path, token), file.path in paths) for file in aside]
+    return _settle(store, aside, asides)
 
 
 def settle_leftovers(
@@ -136,6 +146,9 @@ def settle_leftovers(
 
     The files were set aside before they are seen here, so one reading of the database is
     enough: it is the second one.
+
+    Raises:
+        [`store_cleanup.UnsettledError`]: If some are still aside. The others are settled.
     """
     found: Survey = store.survey("aside")
     if not found.files:
@@ -145,11 +158,7 @@ def settle_leftovers(
     if doomed:
         before_delete(doomed)
     paths = {file.path for file in doomed}
-    ends = _settle(store, [(file.path, file.path in paths) for file in found.files], None)
-    return Collected(
-        tuple(file for file, end in zip(found.files, ends, strict=True) if end == "deleted"),
-        ends.count("back"),
-    )
+    return _settle(store, found.files, [(file.path, file.path in paths) for file in found.files])
 
 
 def _unused(
@@ -186,10 +195,22 @@ _QUESTIONS = {
 
 
 def _settle(
-    store: WheelStore, asides: list[tuple[str, bool]], error: BaseException | None
-) -> tuple[str, ...]:
+    store: WheelStore,
+    files: Sequence[StoreFile],
+    asides: list[tuple[str, bool]],
+    error: BaseException | None = None,
+) -> Collected:
+    """`asides` says for each of `files` where it is and whether to delete it."""
     try:
-        return store.settle(asides)
+        ends = store.settle(asides)
     except InfrastructureError as failure:
         logger.error("Files of the wheel store may still be set aside files=%s", len(asides))
-        raise UnsettledError("Files may still be set aside") from (error or failure)
+        raise UnsettledError from (error or failure)
+    done = Collected(
+        tuple(file for file, end in zip(files, ends, strict=True) if end == "deleted"),
+        ends.count("back"),
+    )
+    if "aside" in ends:
+        logger.error("Files of the wheel store are still set aside files=%s", ends.count("aside"))
+        raise UnsettledError(done) from error
+    return done

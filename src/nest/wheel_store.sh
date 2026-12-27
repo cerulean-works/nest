@@ -730,16 +730,14 @@ split_path() {
 }
 
 # Gives a file that was set aside its name back. Never replaces one that has it now: then
-# only that one stays. Fails when nothing could be done.
+# only that one stays. Fails when the private name is still there.
 put_back() {
-    if ln -T -- "$1" "$2" || [[ -e "$2" || -L "$2" ]]; then
-        remove "$1"
-        return 0
+    if ! ln -T -- "$1" "$2" && [[ ! -e "$2" && ! -L "$2" ]]; then
+        mv -nT -- "$1" "$2"
+        [[ -e "$1" || -L "$1" ]] || return 0
+        [[ -e "$2" || -L "$2" ]] || return 1
     fi
-    mv -nT -- "$1" "$2"
-    [[ -e "$1" || -L "$1" ]] || return 0
-    [[ -e "$2" || -L "$2" ]] || return 1
-    remove "$1"
+    rm -f -- "$1"
 }
 
 # Sets files aside, each only if it is still the one that `survey` saw. TAKE has a line
@@ -782,8 +780,9 @@ take() {
 }
 
 # Ends what `take` began. SETTLE has a line for each file: `delete` or `back`, and the
-# path of the private file. The answer has a letter for each: d(eleted), b(ack), or
-# g(one), when another Controller has settled it or it was never set aside.
+# path of the private file. The answer has a letter for each: d(eleted), b(ack), g(one),
+# when another Controller has settled it or it was never set aside, or s(till there), when
+# that failed. One such file must not keep the others from being settled.
 settle() {
     local what path name ended=""
     WHAT=aside
@@ -803,11 +802,9 @@ settle() {
         [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] || what=back
         check_marker
         if [[ "$what" == delete ]]; then
-            remove "$DIR/$NAME"
-            ended+=d
+            if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
         else
-            put_back "$DIR/$NAME" "$DIR/$name" || result tool_failed tool=mv
-            ended+=b
+            if put_back "$DIR/$NAME" "$DIR/$name"; then ended+=b; else ended+=s; fi
         fi
     done < <(printf '%s\n' "$SETTLE")
     result ok "ended=${ended:--}"

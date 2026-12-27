@@ -1206,12 +1206,41 @@ def test_a_file_that_cannot_go_back_stays_aside(cleaned):
     for name in ("ln", "mv"):
         cleaned.tool(name, "exit 1")
     item = (_below(cleaned, private), False)
-    with pytest.raises(WheelStoreError) as caught:
-        cleaned.store.settle([item])
-    assert caught.value.fields == {"tool": "mv"} and private.exists()
+    assert cleaned.store.settle([item]) == ("aside",)
+    assert private.exists() and not path.exists()
     for name in ("ln", "mv"):
         (cleaned.tools / name).unlink()
     assert cleaned.store.settle([item]) == ("back",) and path.exists()
+
+
+@pytest.mark.parametrize("delete", [True, False])
+def test_one_file_that_cannot_be_settled_does_not_stop_the_others(cleaned, delete):
+    paths = [_stored(cleaned, "wheels", sha256) for sha256 in (A, B, C)]
+    private = _aside(cleaned, *paths)
+    for name in ("ln", "mv", "rm"):
+        real = shutil.which(name, path=SYSTEM)
+        cleaned.tool(name, f'[[ "$*" != *"{private[0]}"* ]] || exit 1\nexec {real} "$@"')
+    items = [(_below(cleaned, path), delete) for path in private]
+    end = "deleted" if delete else "back"
+    assert cleaned.store.settle(items) == ("aside", end, end)
+    assert [path.exists() for path in private] == [True, False, False]
+    assert [path.exists() for path in paths] == [False, not delete, not delete]
+    for name in ("ln", "mv", "rm"):
+        (cleaned.tools / name).unlink()
+    assert cleaned.store.settle(items) == (end, "gone", "gone")
+
+
+def test_a_private_name_that_cannot_be_removed_is_not_settled(cleaned):
+    """The file has its own name back, and the other one stays."""
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    cleaned.tool("rm", "exit 1")
+    item = (_below(cleaned, private), False)
+    assert cleaned.store.settle([item]) == ("aside",)
+    assert path.samefile(private)
+    (cleaned.tools / "rm").unlink()
+    assert cleaned.store.settle([item]) == ("back",)
+    assert path.stat().st_nlink == 1 and not private.exists()
 
 
 def test_a_step_killed_between_the_two_names_is_finished_by_the_next(cleaned):
