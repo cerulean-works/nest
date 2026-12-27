@@ -405,8 +405,9 @@ Create a dedicated role and database. The role that runs `nest-db upgrade` needs
 create tables in the target schema; the Controller then needs only `SELECT`,
 `INSERT` and `UPDATE` on the Nest tables, plus `DELETE` on `project_memberships`,
 `organization_memberships` and `platform_role_assignments` (removing a member or a
-role deletes its row) and on `oidc_login_flows` (a finished or expired sign-in
-deletes its row). For example:
+role deletes its row), on `oidc_login_flows` (a finished or expired sign-in
+deletes its row) and, when `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set, on
+`user_sessions` (the clean-up of ended logins deletes their sessions). For example:
 
 ```sql
 CREATE ROLE nest LOGIN PASSWORD '...';
@@ -514,9 +515,10 @@ of the command line keep their rows: the columns that named a deleted session
 become NULL.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
-migration. An older Controller runs on this schema and reads no new table, but
-only the restored backup brings back deleted sessions; nothing reads them once
-their login has ended.
+migration. An older Controller runs on this schema but reads no new table: it
+takes "last active" from the sessions, so after sessions of ended logins were
+deleted it shows an older time for those Users, until they sign in or refresh
+again. Only the restored backup brings back the deleted sessions.
 
 #### 0053: Package downloads
 
