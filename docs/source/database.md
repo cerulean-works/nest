@@ -499,16 +499,29 @@ revoking a Project's grant removes its account links and default Platform.
 
 #### 0054: Sessions of ended logins
 
-**Upgrade.** `nest-db upgrade` creates `user_last_active` and the trigger that
-keeps it up to date, fills it from the existing sessions (for each User, the
-latest sign-in or refresh of any session they ever had), and creates four
-indexes on `user_sessions` and two on `cli_login_requests`. Migrations run in a
-transaction: from the trigger on, sign-ins, refreshes and sign-outs wait until
-the migration commits, and they wait first behind any open transaction that has
-written to `user_sessions`. How long depends on the size of the tables. The
-review of this migration built the indexes in 0.58 seconds on 725,000 sessions,
-on a test server with `fsync` off, which is a lower bound. No existing row
-changes, and nothing is deleted by the upgrade.
+**Upgrade.** `nest-db upgrade` first takes a lock on `users`, then creates
+`user_last_active` and the trigger that keeps it up to date, fills it from the
+existing sessions (for each User, the latest sign-in or refresh of any session
+they ever had), and creates four indexes on `user_sessions` and two on
+`cli_login_requests`. Migrations run in a transaction. From the start of the
+migration until it commits, the index builds included, every statement that
+locks a row of `users` waits, and so does every insert of a row that references
+a User: the sign-in of a new User, a sign-in, a refresh, a submission's check of
+its submitter, a change of status or of the Console language, a deletion. From
+the trigger on, writes to `user_sessions` wait as well. A write also waits
+behind any open transaction that has already locked the same table. Plain reads
+go on.
+
+The lock on `users` is taken first, in a mode that `SELECT ... FOR UPDATE` does
+not pass, on purpose. The fill inserts rows that reference Users, and a
+disabling, a deletion or a sign-out-everywhere locks the User's row before it
+updates that User's sessions. Without that lock the migration and such a
+transaction can wait for each other, and PostgreSQL then aborts one of them.
+
+How long the writes wait depends on the size of the tables. The review of this
+migration built the indexes in 0.58 seconds on 725,000 sessions, on a test
+server with `fsync` off, which is a lower bound. No existing row changes, and
+nothing is deleted by the upgrade.
 
 **What is deleted.** Nothing unless `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is set.
 Then the Controller deletes the sessions of a login once every session of that

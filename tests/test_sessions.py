@@ -1304,6 +1304,165 @@ class SessionMigrationTests(PostgresTestCase):
             ).fetchone()
         self.assertEqual(stored, now)
 
+    # Each of these locks the User's row FOR UPDATE first and updates the User's
+    # sessions second: the order that could make the migration wait for it while
+    # it waits for the migration.
+    # (name, the change, what it leaves the User's status as)
+    USER_CHANGES = (
+        (
+            "disable",
+            lambda store, user, conn: store.set_user_status(user, "disabled", conn=conn),
+            "disabled",
+        ),
+        ("delete", lambda store, user, conn: store.delete_user(user, conn=conn), "deleted"),
+        (
+            "sign_out_everywhere",
+            lambda store, user, conn: store.revoke_user_sessions(user, conn=conn),
+            "active",
+        ),
+    )
+
+    def user_with_sessions(self, url):
+        """(User, the "last active" the back-fill must store) on the schema before 0054."""
+        upgrade_to = [m for m in load_migrations() if m.version < 54]
+        day = timedelta(days=1)
+        now = datetime.now(UTC).replace(microsecond=0)
+        with connect(url) as conn:
+            upgrade(conn, upgrade_to)
+            user = conn.execute("INSERT INTO users DEFAULT VALUES RETURNING id").fetchone()[0]
+            for index, (created, last_used) in enumerate(
+                ((now - 20 * day, None), (now - 9 * day, now - 8 * day))
+            ):
+                conn.execute(
+                    "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
+                    "created_at, last_used_at) VALUES (%s, 'browser', sha256(%s), %s, %s, %s)",
+                    (user, f"session-{index}", now + 30 * day, created, last_used),
+                )
+        return user, now - 8 * day
+
+    def assert_stored(self, conn, user, expected, status):
+        """After the upgrade: the change's effect is there and the fill holds the User's time."""
+        self.assertEqual(
+            conn.execute("SELECT status FROM users WHERE id = %s", (user,)).fetchone(),
+            (status,),
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT count(*) FROM user_sessions WHERE user_id = %s AND revoked_at IS NULL",
+                (user,),
+            ).fetchone(),
+            (0,),
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT last_active_at FROM user_last_active WHERE user_id = %s", (user,)
+            ).fetchone(),
+            (expected,),
+        )
+
+    def wait_for_lock_wait(self, conn):
+        """Waits until a connection of this database waits for a lock."""
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            # A transaction keeps its first snapshot of the activity statistics.
+            conn.execute("SELECT pg_stat_clear_snapshot()")
+            [waiting] = conn.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ).fetchone()
+            if waiting:
+                return
+            time.sleep(0.05)
+        self.fail("no connection waited for a lock")
+
+    def migrate_in_thread(self, url):
+        """A thread that applies migration 0054 in one transaction, as the upgrade does."""
+        failures = []
+
+        def migrate():
+            try:
+                with connect(url) as migrating, migrating.transaction():
+                    migrating.execute(
+                        next(m for m in load_migrations() if m.version == 54).sql.encode()
+                    )
+            except psycopg.Error as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=migrate, daemon=True)
+        thread.start()
+        return thread, failures
+
+    def test_the_upgrade_waits_for_a_transaction_that_locked_a_user_first(self):
+        """The upgrade holds nothing on user_sessions while it waits for a User row."""
+        for name, change, status in self.USER_CHANGES:
+            with self.subTest(change=name):
+                url = self.database()
+                user, expected = self.user_with_sessions(url)
+                store = IdentityStore(Database(load_database_config({"NEST_DATABASE_URL": url})))
+                held = psycopg.connect(url, autocommit=False)
+                self.addCleanup(held.close)
+                held.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", (user,))
+                thread, failures = self.migrate_in_thread(url)
+                # The upgrade waits for the lock on users and, holding nothing on
+                # user_sessions, is not in the way of the transaction.
+                self.wait_for_lock_wait(held)
+                # Only this database: other test databases have their own table.
+                session_locks = held.execute(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                    "WHERE c.relname = 'user_sessions' AND l.database = (SELECT oid "
+                    "FROM pg_database WHERE datname = current_database())"
+                ).fetchone()
+                assert session_locks is not None
+                self.assertEqual(session_locks[0], 0)
+                # The transaction goes on to the User's sessions and commits.
+                change(store, user, held)
+                held.commit()
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+                self.assert_stored(held, user, expected, status)
+
+    def test_a_transaction_that_locked_a_user_after_the_upgrade_started_waits_for_it(self):
+        """The real changes wait for the upgrade's lock on users, then go through."""
+        for name, change, status in self.USER_CHANGES:
+            with self.subTest(change=name):
+                url = self.database()
+                user, expected = self.user_with_sessions(url)
+                migration = next(m for m in load_migrations() if m.version == 54)
+                lock = "LOCK TABLE users IN EXCLUSIVE MODE;"
+                end = migration.sql.index(lock) + len(lock)
+                with_lock, after_the_lock = migration.sql[:end], migration.sql[end:]
+                other = Database(load_database_config({"NEST_DATABASE_URL": url}))
+                other.open()
+                self.addCleanup(other.close)
+                results, failures = [], []
+                changing = IdentityStore(other)
+
+                def change_user(
+                    change=change, store=changing, user=user, results=results, failures=failures
+                ):
+                    try:
+                        results.append(change(store, user, None))
+                    except DatabaseError as exc:
+                        failures.append(exc)
+
+                with connect(url) as upgrading, upgrading.transaction():
+                    upgrading.execute(with_lock.encode())
+                    thread = threading.Thread(target=change_user, daemon=True)
+                    thread.start()
+                    # The change waits for its User's row: it needs a lock on users.
+                    self.wait_for_lock_wait(upgrading)
+                    self.assertEqual(results, [])
+                    upgrading.execute(after_the_lock.encode())
+                # The upgrade committed: the change goes through, and neither was
+                # aborted as the deadlocked transaction.
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+                self.assertEqual(len(results), 1)
+                with connect(url) as conn:
+                    self.assert_stored(conn, user, expected, status)
+
 
 class BrowserSessionHTTPTests(PostgresTestCase):
     def setUp(self):
