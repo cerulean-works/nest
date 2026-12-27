@@ -411,7 +411,7 @@ class GoogleSignInFlowTests(PostgresTestCase):
         self.assertEqual(path, "/auth/session")
         self.assertEqual(attrs["httponly"], "True")
         self.assertEqual(attrs["samesite"], "Strict")
-        self.assertEqual(attrs["max-age"], str(24 * 3600))
+        self.assertEqual(attrs["max-age"], str(30 * 24 * 3600))
 
         user = self.identities.find_user(issuer=GOOGLE_ISSUER, subject=self.fake.account.sub)
         assert user is not None
