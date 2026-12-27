@@ -1027,6 +1027,42 @@ class SessionCleanUpTests(_StoreBase):
         self.assertEqual(cleaner.run_once(), (1, False))
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
 
+    def test_the_next_pass_follows_at_once_while_a_backlog_waits(self):
+        # Three hundred ended logins of one session each: a batch leaves a backlog
+        # until the last one, so the next pass must not wait for the interval.
+        alice = self.user()
+        self.sql(
+            "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, revoked_at, "
+            "revoked_reason) SELECT %s, 'browser', decode(md5('ended ' || g) || md5('ended ' || g), 'hex'), "
+            "now() + interval '1 day', now() - interval '1 minute', 'logout' FROM generate_series(1, 300) AS g",
+            alice,
+        )
+        clean_up = SessionStore.clean_up
+        starts = []
+
+        def timed(store, **kwargs):
+            starts.append(time.monotonic())
+            return clean_up(store, **kwargs)
+
+        # One batch a pass, an interval far longer than the test: only a backlog
+        # can start the second pass.
+        cleaner = SessionCleaner(self.db, interval=600, batches=1)
+        cleaner._wait = 0
+        self.addCleanup(cleaner.stop)
+        with mock.patch.object(SessionStore, "clean_up", autospec=True, side_effect=timed):
+            cleaner.start()
+            self.assertTrue(self.wait_for(lambda: len(starts) >= 3, seconds=30))
+            self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+            # 128 + 128 + 44 logins: each pass with a backlog was followed within
+            # a second, not after the interval.
+            for before, after in pairwise(starts):
+                self.assertLess(after - before, 5)
+            # The last pass found no backlog, so no further pass follows at once.
+            self.assertFalse(self.wait_for(lambda: len(starts) >= 4, seconds=3))
+            cleaner.stop()
+            cleaner._thread.join(timeout=30)
+            self.assertFalse(cleaner._thread.is_alive())
+
     def test_cleaner_arguments_are_checked(self):
         for interval, batches in ((0, 1), (-1, 1), (1, 0), (60, -2)):
             with self.subTest(interval=interval, batches=batches), self.assertRaises(ValueError):
