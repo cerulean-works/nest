@@ -786,7 +786,8 @@ def install(environment: Path, packages: dict) -> None:
     """Puts into the environment at `environment` one distribution per name: version."""
     import site
 
-    [site_packages] = site.getsitepackages(prefixes=[str(environment)])
+    # An interpreter may name more than one place; the proof reads them all.
+    site_packages = site.getsitepackages(prefixes=[str(environment)])[0]
     for name, version in packages.items():
         info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
         info.mkdir(parents=True)
@@ -856,6 +857,39 @@ def test_installed_packages_read_the_environment_not_sys_path(tmp_path):
     installed, problems = bench.installed_packages(tmp_path / "two")
     assert problems == ["the environment holds two distributions named demo-math"]
     assert installed["demo-math"] in ("1.2.3", "1.2.4")
+
+
+def test_installed_packages_are_read_from_every_place_the_interpreter_names(tmp_path, monkeypatch):
+    """One interpreter (CI's, on 3.14) names four site directories for a prefix; what is
+    installed in any of them is in the environment. (`importlib.metadata` lists a
+    directory once per process, so each case has its own directories.)"""
+    import site
+
+    def named(*places):
+        places = [tmp_path / place for place in places]
+        paths = [str(path) for path in places]
+        monkeypatch.setattr(site, "getsitepackages", lambda *, prefixes, paths=paths: list(paths))
+        return places
+
+    def metadata(path, name="demo-math", version="1.2.3"):
+        path.mkdir(parents=True)
+        (path / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+
+    second = named("elsewhere/lib/site-packages", "env/lib/site-packages")
+    metadata(second[1] / "demo_math-1.2.3.dist-info")
+    assert bench.installed_packages("env") == ({"demo-math": "1.2.3"}, [])
+
+    first = named("env/lib64/site-packages", "env/lib/dist-packages")
+    metadata(first[0] / "demo_math-1.2.3.dist-info")
+    assert bench.installed_packages("env") == ({"demo-math": "1.2.3"}, [])
+
+    # A distribution without its metadata is named, not passed over.
+    broken = named("third/lib/site-packages")[0]
+    (broken / "demo_math-1.2.3.dist-info").mkdir(parents=True)
+    assert bench.installed_packages("env") == (
+        {},
+        ["the environment holds a distribution without a name or version"],
+    )
 
 
 def test_environment_problems_name_each_difference():

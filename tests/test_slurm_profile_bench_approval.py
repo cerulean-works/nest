@@ -72,7 +72,8 @@ def install(environment, packages):
     """Puts into the venv at `environment` one distribution per name: version."""
     import site
 
-    [site_packages] = site.getsitepackages(prefixes=[str(environment)])
+    # An interpreter may name more than one place; the proof reads them all.
+    site_packages = site.getsitepackages(prefixes=[str(environment)])[0]
     for name, version in packages.items():
         info = Path(site_packages) / f"{name.replace('-', '_')}-{version}.dist-info"
         info.mkdir(parents=True)
