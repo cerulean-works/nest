@@ -1001,6 +1001,40 @@ def test_a_job_whose_environment_is_not_the_locks_cannot_prove_it(tmp_path, hpc,
     assert json.loads(report_of(plan_dir).stdout)["verdict"] == "failed"
 
 
+def test_ranks_that_find_no_environment_at_the_same_time_make_it_once(tmp_path, hpc):
+    """The ranks of a proof step start together. With no environment each asks uv for
+    one: every rank then runs in the same, empty environment, and none of them fails."""
+    _, runner = make_candidate(tmp_path / "candidate")
+    project = Path(runner["environment_lock"]["path"]).parent
+    environment = project / ".venv"
+    shutil.rmtree(environment)
+    env = {**os.environ, **hpc.controller_settings()}
+    runs = [
+        subprocess.Popen(
+            [
+                str(hpc.bin / "uv"),
+                "run",
+                "--frozen",
+                "--no-sync",
+                "--project",
+                str(project),
+                "python",
+                "-c",
+                "import sys; print(sys.prefix)",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    answers = [(run.communicate(), run.returncode) for run in runs]
+    assert [status for _, status in answers] == [0] * 8, answers
+    assert {out.strip() for (out, _), _ in answers} == {str(environment)}, answers
+    assert (environment / "pyvenv.cfg").is_file() and not list(environment.glob("*.lock"))
+
+
 def runtime_of(tmp_path, container="apptainer"):
     """A candidate whose runner starts `container`, and its image file and lock."""
     candidate, runner = make_candidate(tmp_path / "candidate")

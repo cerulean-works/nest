@@ -49,6 +49,9 @@ then run unmodified:
   and with `SINGULARITY_NO_COMPAT`, a one-path `--home` fails, since OCI mode would
   mount the host home there.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
+  `uv run --project <dir> python` runs `<dir>/.venv`'s interpreter and, as uv does
+  when that environment is missing, creates an empty one first (nothing installed;
+  starts that find it missing together make it once, under a lock);
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. With
   `UV_OFFLINE=1` it fails, as uv does, unless the uv cache already holds the
   package it installs (from an earlier build). Each
@@ -873,11 +876,18 @@ if args[0] == "run":
         interpreter = os.path.join(target, "bin", "python")
         if not Path(interpreter).is_file():
             # Like uv, which with a missing environment makes one and, without a sync,
-            # installs nothing into it: an empty environment, not a refusal.
-            subprocess.run(
-                [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target],
-                check=True,
-            )
+            # installs nothing into it: an empty environment, not a refusal. The ranks of
+            # a step start together and each finds none: one makes it under a lock, and
+            # the others then find it made.
+            with open(STATE / "uv-environment.lock", "w") as lock_file:
+                import fcntl
+
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                if not Path(interpreter).is_file():
+                    subprocess.run(
+                        [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target],
+                        check=True,
+                    )
         os.execv(interpreter, [interpreter, *args[python + 1:]])
     os.execv(os.environ["FAKE_HPC_PYTHON"], [os.environ["FAKE_HPC_PYTHON"], *args[python + 1:]])
 if args[0] == "sync":
