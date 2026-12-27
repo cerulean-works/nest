@@ -440,7 +440,7 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
 | Interpreter | The real file behind `sys.executable`, hashed inside the container | The runner's `interpreter_sha256`; and the file is not below a directory the job binds from the host |
 | Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library (`stdlib` and `platstdlib` below its base prefix) and the environment's site directories; `include-system-site-packages = false`; and every entry of a site directory is a file that an installed distribution's `RECORD` lists |
-| Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages the plan names for the job's platform: nothing missing, nothing extra, nothing at another version |
+| Environment | The directory of the process's `sys.executable` and its `pyvenv.cfg`, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages the plan names for the job's platform: nothing missing, nothing extra, nothing at another version |
 | Interpreter and machine | `platform.python_version()`, `platform.machine()` and `platform.system()` inside the container | The runner's `target`: its `python` (as many parts as it names) and the machine and the system its `platform` names |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
