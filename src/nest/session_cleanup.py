@@ -115,8 +115,10 @@ class SessionCleaner:
         while not self._stop.wait(self._wait):
             try:
                 deleted, more = self.run_once()
-            except DatabaseError as exc:
-                logger.error("Session clean-up pass stopped: %s", exc)
+            except Exception:
+                # The thread must outlive one bad pass, whatever raised in it: the
+                # pass is logged and the next one starts after the interval.
+                logger.exception("Session clean-up pass failed")
                 self._wait = self.interval
                 continue
             if deleted:

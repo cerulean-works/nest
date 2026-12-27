@@ -9,12 +9,15 @@ listener over real HTTP.
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import unittest
 import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from unittest import mock
@@ -54,6 +57,7 @@ from nest.db import (
     load_migrations,
     upgrade,
 )
+from nest.db.sessions import lock_session_family
 from nest.session_cleanup import BATCHES_PER_PASS, SessionCleaner
 
 GOOGLE = "https://accounts.google.com"
@@ -607,6 +611,141 @@ class SessionCleanUpConfigTests(unittest.TestCase):
             self.assertIn("session_cleanup_interval", str(caught.exception).lower())
 
 
+# A statement that locks a row of one of the three tables of a sign-in, or writes
+# to one of them.
+LOCKING_STATEMENT = re.compile(
+    r"\bFOR (?:UPDATE|SHARE)\b"
+    r"|^\s*(?:INSERT INTO|UPDATE|DELETE FROM) (?:users|user_sessions|cli_login_requests)\b"
+)
+
+
+class PausingDatabase(Database):
+    """
+    A [`db.Database`] for one store method, run in a thread: its connection lets
+    the method take its locks, and pauses it after the lock number `after`, until
+    [`PausingDatabase.go`] is set. So a test can start something else while the
+    method holds exactly those locks and nothing more.
+
+    [`SessionCleanUpTests.paused`] starts one for a store method.
+    """
+
+    def __init__(
+        self,
+        database: Database,
+        work: Callable[[Database], object] | None,
+        *,
+        after: int,
+        pin: Callable[[PausingCursor, datetime], None] | None = None,
+    ):
+        # No Database of its own: every attribute but the connection comes from
+        # `database` (see __getattr__).
+        self.database = database
+        self.work = work
+        self.after = after
+        self.locks = 0
+        self.pin = pin
+        self.pinned = False
+        self.paused = threading.Event()
+        self.go = threading.Event()
+        self.failures: list[BaseException] = []
+        self.results: list[object] = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def __getattr__(self, name):
+        return getattr(self.database, name)
+
+    def start(self) -> PausingDatabase:
+        self.thread.start()
+        return self
+
+    def _run(self):
+        try:
+            if self.work is not None:
+                self.results.append(self.work(self))
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            self.failures.append(exc)
+
+    @contextmanager
+    def connection(self) -> Generator[PausingConnection]:
+        with self.database.connection() as owned:
+            yield PausingConnection(owned, self)
+
+
+class PausingConnection:
+    def __init__(self, connection: psycopg.Connection, owner: PausingDatabase):
+        self._connection = connection
+        self._owner = owner
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def cursor(self, *args, **kwargs):
+        return PausingCursor(self._connection.cursor(*args, **kwargs), self._owner, self)
+
+
+class PausingCursor:
+    def __init__(
+        self, cursor: psycopg.Cursor, owner: PausingDatabase, connection: PausingConnection
+    ):
+        self._cursor = cursor
+        self._owner = owner
+        self._connection = connection
+
+    # Dunder names are looked up on the class, so they cannot come from
+    # __getattr__.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._cursor.__exit__(*exc_info)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+    @property
+    def connection(self):
+        return self._connection
+
+    def execute(self, query, *args, **kwargs):
+        self._cursor.execute(query, *args, **kwargs)
+        if isinstance(query, str) and LOCKING_STATEMENT.search(query):
+            self._owner.locks += 1
+            if self._owner.locks == self._owner.after:
+                self._owner.paused.set()
+                self._owner.go.wait(60)
+        return self
+
+
+class PinnedCursor(PausingCursor):
+    def execute(self, query, *args, **kwargs):
+        if self._owner.pin is not None and not self._owner.pinned:
+            # The first statement of the transaction reads its own time, which
+            # then holds for the whole transaction; the pin runs in it.
+            now = self._cursor.execute("SELECT now()").fetchone()
+            assert now is not None
+            self._owner.pinned = True
+            self._owner.pin(self, now[0])
+        return super().execute(query, *args, **kwargs)
+
+
+class PinnedConnection(PausingConnection):
+    def cursor(self, *args, **kwargs):
+        return PinnedCursor(self._connection.cursor(*args, **kwargs), self._owner, self)
+
+
+class PinnedDatabase(PausingDatabase):
+    """
+    A database for one clean-up batch whose time is pinned: the first statement
+    of the batch's transaction reads `now()`, and `pin(cursor, now)` runs in
+    that transaction before it, so a test can set rows to exactly that time.
+    """
+
+    @contextmanager
+    def connection(self) -> Generator[PinnedConnection]:
+        with self.database.connection() as owned:
+            yield PinnedConnection(owned, self)
+
+
 class SessionCleanUpTests(_StoreBase):
     """The sessions of ended logins are deleted whole; a live login keeps them all (#508)."""
 
@@ -656,6 +795,386 @@ class SessionCleanUpTests(_StoreBase):
         while not condition() and time.monotonic() < deadline:
             time.sleep(0.05)
         return condition()
+
+    def lock_waiters(self, *words):
+        """The statements of this database's connections that wait for a lock now
+        and contain every one of `words`."""
+        return [
+            query
+            for query in (
+                row[0]
+                for row in self.sql(
+                    "SELECT query FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock'"
+                )
+            )
+            if all(word in query for word in words)
+        ]
+
+    def in_thread(self, work):
+        """`work()` in a thread; (the thread, its results, its failures)."""
+        results, failures = [], []
+
+        def run():
+            try:
+                results.append(work())
+            except Exception as exc:  # noqa: BLE001 - the test reads it
+                failures.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, results, failures
+
+    def paused(self, work, *, after):
+        """`work(database)` in a thread, paused after its lock number `after`."""
+        return PausingDatabase(self.db, work, after=after).start()
+
+    def redeem(self, db, device_code="device-code"):
+        return CLILoginStore(db).redeem(
+            hash_token(device_code),
+            refresh_hash=hash_token("cli-refresh"),
+            access_hash=hash_token("cli-access"),
+            poll_interval=0,
+            refresh_ttl=3600,
+            access_ttl=600,
+            max_lifetime=3600,
+        )
+
+    def approved_request(self, user, session, device_code="device-code"):
+        """A CLI sign-in request approved in `session`, and that login ended."""
+        logins = CLILoginStore(self.db)
+        request = logins.create(
+            device_code_hash=hash_token(device_code),
+            user_code_hash=hash_token(device_code.upper()),
+            scope="jobs:run",
+            client_name="test",
+            ttl_seconds=600,
+            max_pending=10,
+        )
+        logins.decide(request.id, approve=True, user_id=user, session_id=session.id)
+        # The login that decided has ended; its request stays approved until it expires.
+        self.identities.revoke_session(session.id)
+        return request
+
+    def check_batch_waits_for_the_user(self, change, status):
+        user = self.user()
+        sessions, _, _ = self.login(user, refreshes=1)
+        # An ended login of the User, and a live one the change ends as well.
+        self.identities.revoke_session(sessions[0].id)
+        [live], _, _ = self.login(user, refreshes=0)
+        revoking = self.paused(lambda db: change(IdentityStore(db), user), after=1)
+        self.assertTrue(revoking.paused.wait(30))
+        batch, results, failures = self.in_thread(self.sessions.clean_up)
+        # The batch holds the ended login's lock only, and waits for the User.
+        self.assertTrue(self.wait_for(lambda: self.lock_waiters("FROM users", "FOR SHARE")))
+        self.assertEqual(len(self.family(sessions[0].family_id)), 2)
+        revoking.go.set()
+        revoking.thread.join(timeout=30)
+        batch.join(timeout=30)
+        self.assertFalse(revoking.thread.is_alive() or batch.is_alive())
+        # The revocation is never the transaction aborted: neither was.
+        self.assertEqual(revoking.failures + failures, [])
+        self.assertEqual(results, [CleanUp(deleted=2, logins=2, after=None)])
+        self.assertEqual(self.family(sessions[0].family_id), set())
+        # The live login was not a candidate of that batch; the next deletes it.
+        self.assertEqual(self.family(live.family_id), {live.id})
+        self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=1, logins=1, after=None))
+        self.assertEqual(self.sql("SELECT status FROM users WHERE id = %s", user), [(status,)])
+
+    def test_a_batch_waits_for_a_user_being_signed_out_everywhere(self):
+        """A sign-out everywhere holds the User FOR UPDATE, then updates the
+        sessions. A batch that deletes a login of that User takes the User FOR
+        SHARE first, so it waits for the change."""
+        self.check_batch_waits_for_the_user(
+            lambda identities, user: identities.revoke_user_sessions(user), "active"
+        )
+
+    def test_a_batch_waits_for_a_user_being_disabled(self):
+        self.check_batch_waits_for_the_user(
+            lambda identities, user: identities.set_user_status(user, "disabled"), "disabled"
+        )
+
+    def test_a_batch_waits_for_a_user_being_deleted(self):
+        self.check_batch_waits_for_the_user(
+            lambda identities, user: identities.delete_user(user), "deleted"
+        )
+
+    def test_a_revocation_and_a_cli_sign_in_wait_for_a_batch_that_holds_its_locks(self):
+        """The other order: the batch holds its locks until it commits. A sign-out
+        everywhere and a redeem that arrive then wait for it and go on."""
+        for name, device_code, arriving, words in (
+            (
+                "sign_out_everywhere",
+                "device-one",
+                lambda db, user: IdentityStore(db).revoke_user_sessions(user),
+                ("FROM users", "FOR UPDATE"),
+            ),
+            (
+                "redeem",
+                "device-two",
+                lambda db, user: self.redeem(db, "device-two"),
+                ("FROM cli_login_requests", "FOR UPDATE"),
+            ),
+        ):
+            with self.subTest(arriving=name):
+                user = self.user(name)
+                [browser], _, _ = self.login(user, refreshes=0)
+                self.approved_request(user, browser, device_code)
+                # The batch holds the User, the request row and the sessions it deleted.
+                batch = self.paused(lambda db: SessionStore(db).clean_up(), after=3)
+                self.assertTrue(batch.paused.wait(30))
+                thread, results, failures = self.in_thread(
+                    lambda arriving=arriving, user=user: arriving(self.db, user)
+                )
+                self.assertTrue(self.wait_for(lambda words=words: self.lock_waiters(*words)))
+                self.assertEqual(results, [])
+                batch.go.set()
+                thread.join(timeout=30)
+                batch.thread.join(timeout=30)
+                self.assertFalse(thread.is_alive() or batch.thread.is_alive())
+                self.assertEqual(failures + batch.failures, [])
+                self.assertEqual(len(results), 1)
+                self.assertEqual(self.family(browser.family_id), set())
+                # The sign-out everywhere finds nothing left to revoke; the redeem
+                # issues its session, and the request names that one alone.
+                self.assertEqual(
+                    self.sql(
+                        "SELECT status, decided_by_session_id, session_id FROM cli_login_requests "
+                        "WHERE device_code_hash = %s",
+                        hash_token(device_code),
+                    ),
+                    [("consumed", None, results[0].session.id)]
+                    if name == "redeem"
+                    else [("approved", None, None)],
+                )
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(1,)])
+
+    def test_a_batch_waits_for_a_cli_sign_in_redeem_that_holds_its_request(self):
+        """
+        A redeem holds its request row, then goes on to its tokens. The batch
+        locks the requests that name a session before it deletes, so it waits for
+        the redeem instead of holding the tokens the redeem deletes.
+        """
+        user = self.user()
+        [browser], _, _ = self.login(user, refreshes=0)
+        self.approved_request(user, browser)
+        signing_in = self.paused(lambda db: self.redeem(db), after=1)
+        self.assertTrue(signing_in.paused.wait(30))
+        batch, results, failures = self.in_thread(self.sessions.clean_up)
+        # The batch waits for the request row the redeem holds.
+        self.assertTrue(
+            self.wait_for(lambda: self.lock_waiters("FROM cli_login_requests", "FOR UPDATE"))
+        )
+        signing_in.go.set()
+        signing_in.thread.join(timeout=30)
+        batch.join(timeout=30)
+        self.assertFalse(signing_in.thread.is_alive() or batch.is_alive())
+        self.assertEqual(signing_in.failures + failures, [])
+        # Neither was aborted: the redeem issued its session, the batch deleted
+        # the ended login and cleared the request's reference to it.
+        [poll] = signing_in.results
+        self.assertEqual(poll.outcome, "issued")
+        assert poll.session is not None
+        self.assertEqual(results, [CleanUp(deleted=1, logins=1, after=None)])
+        self.assertEqual(self.family(browser.family_id), set())
+        self.assertEqual(self.family(poll.session.family_id), {poll.session.id})
+        self.assertEqual(
+            self.sql(
+                "SELECT status, user_id, decided_by_session_id, session_id FROM cli_login_requests"
+            ),
+            [("consumed", user, None, poll.session.id)],
+        )
+
+    def test_a_login_that_can_still_be_refreshed_is_not_locked_by_a_batch(self):
+        """Only the logins that look ended are locked: a refresh in progress, which
+        holds its login's lock, does not make a batch wait."""
+        user = self.user()
+        sessions, secrets, _ = self.login(user, refreshes=1)
+        with self.db.connection() as refreshing:
+            # A refresh of the login, uncommitted: it holds the login's lock.
+            self.sessions.rotate(
+                hash_token(secrets[-1]),
+                new_refresh_hash=hash_token("refresh-in-progress"),
+                new_access_hash=hash_token("access-in-progress"),
+                refresh_ttl=3600,
+                access_ttl=900,
+                conn=refreshing,
+            )
+            batch, results, failures = self.in_thread(self.sessions.clean_up)
+            batch.join(timeout=30)
+            self.assertFalse(batch.is_alive(), "the batch waited for a live login")
+            self.assertEqual(results, [CleanUp(deleted=0, logins=1, after=None)])
+            self.assertEqual(failures, [])
+            refreshing.commit()
+        self.assertEqual(len(self.family(sessions[0].family_id)), 3)
+
+    def test_a_login_that_can_be_refreshed_again_after_the_choice_is_not_deleted(self):
+        """A candidate is checked again under its lock, with new statements."""
+        user = self.user()
+        [session], _, _ = self.login(user, refreshes=0)
+        self.identities.revoke_session(session.id)
+
+        def session_appears_before_the_lock(cursor, family_id):
+            # Between the choice, read without locks, and the lock: a statement
+            # that commits a session which can still be refreshed.
+            self.sql(
+                "INSERT INTO user_sessions (user_id, family_id, kind, token_hash, expires_at, "
+                "family_expires_at) VALUES (%s, %s, 'browser', sha256('later'), "
+                "now() + interval '1 day', now() + interval '1 day')",
+                user,
+                family_id,
+            )
+            lock_session_family(cursor, family_id)
+
+        with mock.patch("nest.db.sessions.lock_session_family", session_appears_before_the_lock):
+            result = self.sessions.clean_up()
+        self.assertEqual(result, CleanUp(deleted=0, logins=1, after=None))
+        self.assertEqual(len(self.family(session.family_id)), 2)
+
+    def test_a_login_that_expires_in_a_few_seconds_keeps_every_row_and_can_be_refreshed(self):
+        user = self.user()
+        sessions, secrets, _ = self.login(user, refreshes=2)
+        self.sql(
+            "UPDATE user_sessions SET expires_at = now() + interval '20 seconds' WHERE id = %s",
+            sessions[-1].id,
+        )
+        # Not ended, so neither locked nor deleted.
+        with mock.patch("nest.db.sessions.lock_session_family") as lock:
+            self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=0, logins=1, after=None))
+        lock.assert_not_called()
+        self.assertEqual(self.family(sessions[0].family_id), {s.id for s in sessions})
+        # The login can still be refreshed.
+        _, _, refreshed = self.rotate(secrets[-1])
+        self.assertEqual(self.authenticated(refreshed), True)
+
+    def test_a_login_that_expired_a_moment_ago_is_deleted(self):
+        user = self.user()
+        sessions, _, _ = self.login(user, refreshes=2)
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 minutes', "
+            "expires_at = now() - interval '1 second' WHERE id = %s",
+            sessions[-1].id,
+        )
+        self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=3, logins=1, after=None))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+    def test_a_session_that_expires_exactly_at_the_time_of_the_batch_counts_as_ended(self):
+        """`expires_at` equal to the `now()` of the batch's own transaction: ended."""
+        user = self.user()
+        [exact], _, _ = self.login(user, refreshes=0)
+        [later], _, _ = self.login(user, refreshes=0)
+
+        def pin(cursor, now):
+            # Two logins end at the time of the batch, one of them a microsecond later.
+            cursor.execute(
+                "UPDATE user_sessions SET expires_at = %s WHERE id = %s", (now, exact.id)
+            )
+            cursor.execute(
+                "UPDATE user_sessions SET expires_at = %s + interval '1 microsecond' WHERE id = %s",
+                (now, later.id),
+            )
+
+        result = SessionStore(PinnedDatabase(self.db, None, after=0, pin=pin)).clean_up()
+        self.assertEqual(result, CleanUp(deleted=1, logins=2, after=None))
+        self.assertEqual(self.family(exact.family_id), set())
+        self.assertEqual(self.family(later.family_id), {later.id})
+
+    def test_a_cut_batch_at_the_end_of_the_table_goes_on_behind_the_login_it_took(self):
+        """The logins a cut batch left are the next a call examines."""
+        user = self.user()
+        for number in range(1, 5):
+            ended = number > 2
+            self.sql(
+                "INSERT INTO user_sessions (id, family_id, user_id, kind, token_hash, expires_at, "
+                "family_expires_at, revoked_at, revoked_reason) VALUES (%s, %s, %s, 'browser', "
+                "decode(md5(%s) || md5(%s), 'hex'), now() + interval '1 day', "
+                "now() + interval '7 days', %s, %s)",
+                uuid.UUID(int=number),
+                uuid.UUID(int=number),
+                user,
+                f"login-{number}",
+                f"login-{number}",
+                datetime.now(UTC) - timedelta(minutes=1) if ended else None,
+                "logout" if ended else None,
+            )
+        # One session a batch: the third login fills it and the fourth is cut,
+        # at the end of the table.
+        self.assertEqual(
+            self.sessions.clean_up(batch=1),
+            CleanUp(deleted=1, logins=4, after=uuid.UUID(int=3), pending=True),
+        )
+        # The next call goes on behind the third: it examines the fourth alone.
+        self.assertEqual(
+            self.sessions.clean_up(after=uuid.UUID(int=3), batch=1),
+            CleanUp(deleted=1, logins=1, after=None),
+        )
+        self.assertEqual(
+            self.sql("SELECT family_id FROM user_sessions ORDER BY 1"),
+            [(uuid.UUID(int=1),), (uuid.UUID(int=2),)],
+        )
+
+    def test_last_active_does_not_move_back_when_the_refresh_started_first_commits_last(self):
+        """
+        Two connections, two refreshes of one User. A session write of a User
+        waits for another one that is not committed, so the one that commits
+        last always sees the other's time: the transaction that started first,
+        whose time is the earlier one, commits last here.
+        """
+        user = self.user()
+        _, earlier_secrets, _ = self.login(user, refreshes=0)
+        _, later_secrets, _ = self.login(user, refreshes=0)
+
+        def earlier(db):
+            return SessionStore(db).rotate(
+                hash_token(earlier_secrets[-1]),
+                new_refresh_hash=hash_token("earlier-refresh"),
+                new_access_hash=hash_token("earlier-access"),
+                refresh_ttl=3600,
+                access_ttl=900,
+            )
+
+        # The first refresh has its transaction's time and holds the User.
+        first = self.paused(earlier, after=1)
+        self.assertTrue(first.paused.wait(30))
+        later = self.sessions.rotate(
+            hash_token(later_secrets[-1]),
+            new_refresh_hash=hash_token("later-refresh"),
+            new_access_hash=hash_token("later-access"),
+            refresh_ttl=3600,
+            access_ttl=900,
+        )
+        self.assertEqual(self.stored_last_active(user), later.replaced.last_used_at)
+        # The first refresh goes on from its earlier time and commits after the second.
+        first.go.set()
+        first.thread.join(timeout=30)
+        self.assertFalse(first.thread.is_alive())
+        self.assertEqual(first.failures, [])
+        [rotation] = first.results
+        self.assertLess(rotation.replaced.last_used_at, later.replaced.last_used_at)
+        # The stored time did not move back.
+        self.assertEqual(self.stored_last_active(user), later.replaced.last_used_at)
+        self.assertEqual(self.identities.last_active([user])[user], later.replaced.last_used_at)
+
+    def test_the_cleaner_thread_survives_an_error_that_is_not_a_database_error(self):
+        [session], _, _ = self.login(self.user(), refreshes=0)
+        self.identities.revoke_session(session.id)
+        cleaner = SessionCleaner(self.db, interval=0.05)
+        self.addCleanup(cleaner.stop)
+        with (
+            mock.patch.object(
+                SessionStore, "clean_up", side_effect=RuntimeError("stopped")
+            ) as batch,
+            self.assertLogs("nest.session_cleanup", level="ERROR") as logs,
+        ):
+            cleaner.start()
+            self.assertTrue(self.wait_for(lambda: batch.call_count >= 2))
+        self.assertTrue(any("Session clean-up pass failed" in line for line in logs.output))
+        self.assertTrue(cleaner._thread.is_alive())
+        # The thread went on: a later pass cleans the login.
+        self.assertTrue(self.wait_for(lambda: not self.family(session.family_id)))
+        cleaner.stop()
+        cleaner._thread.join(timeout=30)
+        self.assertFalse(cleaner._thread.is_alive())
 
     def test_an_ended_login_is_deleted_whole_and_other_logins_keep_their_sessions(self):
         alice = self.user("alice")
@@ -800,11 +1319,11 @@ class SessionCleanUpTests(_StoreBase):
 
         # Ended logins are deleted in order until the batch has its fill; a login
         # is never split, so the batch may be passed. This batch looked at every
-        # login there is, so the one it left is reported: the next call starts
-        # again at the first and deletes it.
+        # login there is, so the one it left is reported, and the next call goes on
+        # behind the login the batch took: it examines the two that are left.
         result = self.sessions.clean_up(batch=1)
         size = 10 if first_ended == many[0].family_id else 1
-        self.assertEqual(result, CleanUp(deleted=size, logins=3, after=None, pending=True))
+        self.assertEqual(result, CleanUp(deleted=size, logins=3, after=first_ended, pending=True))
         self.assertEqual(self.family(live.family_id), {live.id})
         self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=11 - size, logins=2, after=None))
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(1,)])
@@ -828,7 +1347,7 @@ class SessionCleanUpTests(_StoreBase):
         deleted, more = cleaner.run_once()
         self.assertIn(deleted, (1, 10))
         self.assertTrue(more)
-        # So the next pass follows at once and deletes it, from the first login.
+        # So the next pass follows at once and deletes it, behind the taken login.
         deleted, more = cleaner.run_once()
         self.assertIn(deleted, (1, 10))
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
@@ -930,13 +1449,16 @@ class SessionCleanUpTests(_StoreBase):
         self.assertGreater(stored(), session.created_at)
         self.assertGreaterEqual(stored(), rotation.replaced.last_used_at)
 
-    def test_clean_up_waits_for_a_login_that_is_being_refreshed(self):
+    def test_a_batch_does_not_wait_for_a_login_whose_revocation_is_not_committed(self):
+        """Only a login that looks ended is locked. A refresh secret used twice
+        revokes its login, but until that commits the login looks live: a batch
+        does not wait for it, and deletes nothing of it; the next batch does."""
         alice = self.user()
         sessions, secrets, _ = self.login(alice, refreshes=1)
         stolen = secrets[0]  # rotated away: presenting it again ends the login
-        results: list[CleanUp] = []
         with self.db.connection() as rotating:
-            # The reuse revokes every session of the login, uncommitted.
+            # The reuse revokes every session of the login, uncommitted, and holds
+            # the login's lock.
             with self.assertRaises(SessionRefreshError) as caught:
                 self.sessions.rotate(
                     hash_token(stolen),
@@ -947,15 +1469,12 @@ class SessionCleanUpTests(_StoreBase):
                     conn=rotating,
                 )
             self.assertEqual(caught.exception.reason, "reused")
-            cleaner = threading.Thread(target=lambda: results.append(self.sessions.clean_up()))
-            cleaner.start()
-            time.sleep(0.5)
-            self.assertTrue(cleaner.is_alive(), "the clean-up should wait for the family lock")
+            self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=0, logins=1, after=None))
             rotating.commit()
-        cleaner.join(timeout=30)
-        self.assertFalse(cleaner.is_alive())
-        # It saw the login as it is after the refresh: ended, with both sessions.
-        self.assertEqual(results, [CleanUp(deleted=len(sessions), logins=1, after=None)])
+        # The login is ended once that is committed, with all of its sessions.
+        self.assertEqual(
+            self.sessions.clean_up(), CleanUp(deleted=len(sessions), logins=1, after=None)
+        )
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
 
     def test_cleaner_resumes_where_it_stopped_and_reports_a_backlog(self):
@@ -1113,11 +1632,18 @@ class SessionCleanUpTests(_StoreBase):
         self.addCleanup(cleaner.stop)
         with mock.patch.object(SessionStore, "clean_up", autospec=True, side_effect=timed):
             cleaner.start()
-            self.assertTrue(self.wait_for(lambda: len(starts) >= 3, seconds=30))
-            self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
-            # 128 + 128 + 44 logins: each pass with a backlog was followed within
-            # a second, not after the interval.
-            for before, after in pairwise(starts):
+            # Wait for the third batch to finish: its start alone says nothing
+            # about the rows it has deleted yet. 128 + 128 + 44 logins.
+            self.assertTrue(
+                self.wait_for(
+                    lambda: self.sql("SELECT count(*) FROM user_sessions") == [(0,)],
+                    seconds=30,
+                )
+            )
+            self.assertGreaterEqual(len(starts), 3)
+            # Each pass with a backlog was followed within a second, not after
+            # the interval.
+            for before, after in pairwise(starts[:3]):
                 self.assertLess(after - before, 5)
             # The last pass found no backlog, so no further pass follows at once.
             self.assertFalse(self.wait_for(lambda: len(starts) >= 4, seconds=3))
@@ -1322,6 +1848,132 @@ class SessionMigrationTests(PostgresTestCase):
         ),
     )
 
+    # The order in which migration 0054 takes its locks on these tables, and the
+    # transactions of the application that touch them.
+    TABLES = ("users", "user_sessions", "cli_login_requests")
+    # Where the upgrade also waits first: the lock a new sign-in request takes
+    # before it writes `cli_login_requests`.
+    WAITING_ELSEWHERE = ("an advisory lock",)
+    TRANSACTIONS = (
+        "sign_out_everywhere",
+        "disable",
+        "delete",
+        "redeem",
+        "decide",
+        "new_request",
+        "refresh",
+    )
+
+    def opened(self, url) -> Database:
+        """An open database pool on `url`, closed with the test."""
+        database = Database(load_database_config({"NEST_DATABASE_URL": url}))
+        database.open()
+        self.addCleanup(database.close)
+        return database
+
+    def transactions(self, database, user):
+        """
+        For a User on the schema before 0054, each transaction that locks or
+        writes one of `TABLES`, as the store method runs it: (the method; what
+        it leaves, as a query with parameters and the row it must answer).
+        """
+        browser = IdentityStore(database).create_session(
+            user,
+            kind="browser",
+            token_hash=hash_token("refresh"),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        logins = CLILoginStore(database)
+
+        def request(device_code):
+            return logins.create(
+                device_code_hash=hash_token(device_code),
+                user_code_hash=hash_token(device_code.upper()),
+                scope="jobs:run",
+                client_name="test",
+                ttl_seconds=600,
+                max_pending=10,
+            )
+
+        approved = request("approved")
+        logins.decide(approved.id, approve=True, user_id=user, session_id=browser.id)
+        pending = request("pending")
+
+        def redeem(db):
+            return CLILoginStore(db).redeem(
+                hash_token("approved"),
+                refresh_hash=hash_token("cli-refresh"),
+                access_hash=hash_token("cli-access"),
+                poll_interval=0,
+                refresh_ttl=3600,
+                access_ttl=600,
+                max_lifetime=3600,
+            )
+
+        def refresh(db):
+            return SessionStore(db).rotate(
+                hash_token("refresh"),
+                new_refresh_hash=hash_token("new-refresh"),
+                new_access_hash=hash_token("new-access"),
+                refresh_ttl=3600,
+                access_ttl=900,
+            )
+
+        def create_request(db):
+            return CLILoginStore(db).create(
+                device_code_hash=hash_token("new"),
+                user_code_hash=hash_token("NEW"),
+                scope="jobs:run",
+                client_name="test",
+                ttl_seconds=600,
+                max_pending=10,
+            )
+
+        def decide(db):
+            return CLILoginStore(db).decide(
+                pending.id, approve=True, user_id=user, session_id=browser.id
+            )
+
+        return {
+            "sign_out_everywhere": (
+                lambda db: IdentityStore(db).revoke_user_sessions(user),
+                "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL",
+                (),
+                (0,),
+            ),
+            "disable": (
+                lambda db: IdentityStore(db).set_user_status(user, "disabled"),
+                "SELECT status FROM users WHERE id = %s",
+                (user,),
+                ("disabled",),
+            ),
+            "delete": (
+                lambda db: IdentityStore(db).delete_user(user),
+                "SELECT status FROM users WHERE id = %s",
+                (user,),
+                ("deleted",),
+            ),
+            "redeem": (
+                redeem,
+                "SELECT status FROM cli_login_requests WHERE id = %s",
+                (approved.id,),
+                ("consumed",),
+            ),
+            "decide": (
+                decide,
+                "SELECT status FROM cli_login_requests WHERE id = %s",
+                (pending.id,),
+                ("approved",),
+            ),
+            "new_request": (
+                create_request,
+                "SELECT count(*) FROM cli_login_requests",
+                (),
+                (3,),
+            ),
+            "refresh": (refresh, "SELECT count(*) FROM user_sessions", (), (4,)),
+        }
+
     def user_with_sessions(self, url):
         """(User, the "last active" the back-fill must store) on the schema before 0054."""
         upgrade_to = [m for m in load_migrations() if m.version < 54]
@@ -1375,13 +2027,29 @@ class SessionMigrationTests(PostgresTestCase):
             time.sleep(0.05)
         self.fail("no connection waited for a lock")
 
+    def wait_for(self, condition, seconds=30.0):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return condition()
+
+    def ended_or_waiting(self, url, thread, state):
+        """Whether the upgrade in `thread` ended, or waits at a table."""
+        return not thread.is_alive() or (
+            "pid" in state and self.locks_of(url, state["pid"])[1] is not None
+        )
+
     def migrate_in_thread(self, url):
-        """A thread that applies migration 0054 in one transaction, as the upgrade does."""
-        failures = []
+        """
+        A thread that applies migration 0054 in one transaction, as the upgrade
+        does: (the thread, its errors, a dict that then holds its `pid`).
+        """
+        failures, state = [], {}
 
         def migrate():
             try:
                 with connect(url) as migrating, migrating.transaction():
+                    state["pid"] = migrating.info.backend_pid
                     migrating.execute(
                         next(m for m in load_migrations() if m.version == 54).sql.encode()
                     )
@@ -1390,51 +2058,90 @@ class SessionMigrationTests(PostgresTestCase):
 
         thread = threading.Thread(target=migrate, daemon=True)
         thread.start()
-        return thread, failures
+        return thread, failures, state
 
-    def test_the_upgrade_waits_for_a_transaction_that_locked_a_user_first(self):
-        """The upgrade holds nothing on user_sessions while it waits for a User row."""
+    def locks_of(self, url, pid):
+        """
+        The table locks of one connection of the database at `url`: (the tables
+        it holds a lock on, the table it waits for or `None`).
+        """
+        with connect(url) as conn:
+            rows = conn.execute(
+                "SELECT l.granted, coalesce(c.relname, 'an advisory lock') FROM pg_locks l "
+                "LEFT JOIN pg_class c ON c.oid = l.relation WHERE l.pid = %s "
+                "AND l.locktype IN ('relation', 'advisory') "
+                "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                (pid,),
+            ).fetchall()
+        held = {name for granted, name in rows if granted and name != "an advisory lock"}
+        waiting = [name for granted, name in rows if not granted]
+        return held, waiting[0] if waiting else None
+
+    def test_a_transaction_started_before_the_upgrade_is_never_the_one_aborted(self):
+        """
+        Each transaction that touches one of the three tables is started
+        before the upgrade and paused after one of its locks, each lock in turn:
+        the upgrade waits for it or goes on, and neither is aborted.
+        """
+        for name in self.TRANSACTIONS:
+            for after in range(1, 6):
+                with self.subTest(transaction=name, paused_after=after):
+                    url = self.database()
+                    user, _ = self.user_with_sessions(url)
+                    database = self.opened(url)
+                    work, query, params, expected = self.transactions(database, user)[name]
+                    pausing = PausingDatabase(database, work, after=after).start()
+                    self.assertTrue(
+                        self.wait_for(
+                            lambda pausing=pausing: (
+                                not pausing.thread.is_alive() or pausing.paused.is_set()
+                            )
+                        )
+                    )
+                    if not pausing.paused.is_set():
+                        # The method took fewer locks than this: each was run.
+                        self.assertEqual(pausing.failures, [])
+                        break
+                    migration, failures, state = self.migrate_in_thread(url)
+                    # The upgrade ends while the transaction is paused, or waits
+                    # for it at one table.
+                    self.assertTrue(
+                        self.wait_for(
+                            lambda url=url, migration=migration, state=state: self.ended_or_waiting(
+                                url, migration, state
+                            )
+                        )
+                    )
+                    if migration.is_alive():
+                        held, waiting = self.locks_of(url, state["pid"])
+                        self.assertIn(waiting, self.TABLES + self.WAITING_ELSEWHERE)
+                        # It holds no table behind the one it waits at.
+                        before = self.TABLES.index(waiting) if waiting in self.TABLES else 0
+                        self.assertLessEqual(held, set(self.TABLES[:before]))
+                    pausing.go.set()
+                    pausing.thread.join(timeout=30)
+                    migration.join(timeout=30)
+                    self.assertFalse(pausing.thread.is_alive() or migration.is_alive())
+                    self.assertEqual(pausing.failures + failures, [])
+                    with connect(url) as conn:
+                        self.assertEqual(conn.execute(query, params).fetchone(), expected)
+
+    def test_a_transaction_started_after_the_upgrade_took_its_locks_waits_for_it(self):
+        """A change of a User started while the upgrade holds its three locks
+        waits for the whole upgrade, then goes through; neither is aborted."""
+        migration = next(m for m in load_migrations() if m.version == 54)
+        end = 0
+        for table in self.TABLES:
+            end = migration.sql.index(f"LOCK TABLE {table} IN", end)
+            end = migration.sql.index(";", end) + 1
+        with_locks, after_the_locks = migration.sql[:end], migration.sql[end:]
+        self.assertNotIn("LOCK TABLE", after_the_locks)
+        self.assertIn("CREATE TABLE", after_the_locks)
         for name, change, status in self.USER_CHANGES:
             with self.subTest(change=name):
                 url = self.database()
                 user, expected = self.user_with_sessions(url)
-                store = IdentityStore(Database(load_database_config({"NEST_DATABASE_URL": url})))
-                held = psycopg.connect(url, autocommit=False)
-                self.addCleanup(held.close)
-                held.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", (user,))
-                thread, failures = self.migrate_in_thread(url)
-                # The upgrade waits for the lock on users and, holding nothing on
-                # user_sessions, is not in the way of the transaction.
-                self.wait_for_lock_wait(held)
-                # Only this database: other test databases have their own table.
-                session_locks = held.execute(
-                    "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                    "WHERE c.relname = 'user_sessions' AND l.database = (SELECT oid "
-                    "FROM pg_database WHERE datname = current_database())"
-                ).fetchone()
-                assert session_locks is not None
-                self.assertEqual(session_locks[0], 0)
-                # The transaction goes on to the User's sessions and commits.
-                change(store, user, held)
-                held.commit()
-                thread.join(timeout=30)
-                self.assertFalse(thread.is_alive())
-                self.assertEqual(failures, [])
-                self.assert_stored(held, user, expected, status)
-
-    def test_a_transaction_that_locked_a_user_after_the_upgrade_started_waits_for_it(self):
-        """The real changes wait for the upgrade's lock on users, then go through."""
-        for name, change, status in self.USER_CHANGES:
-            with self.subTest(change=name):
-                url = self.database()
-                user, expected = self.user_with_sessions(url)
-                migration = next(m for m in load_migrations() if m.version == 54)
-                lock = "LOCK TABLE users IN EXCLUSIVE MODE;"
-                end = migration.sql.index(lock) + len(lock)
-                with_lock, after_the_lock = migration.sql[:end], migration.sql[end:]
-                other = Database(load_database_config({"NEST_DATABASE_URL": url}))
-                other.open()
-                self.addCleanup(other.close)
+                other = self.opened(url)
                 results, failures = [], []
                 changing = IdentityStore(other)
 
@@ -1447,13 +2154,13 @@ class SessionMigrationTests(PostgresTestCase):
                         failures.append(exc)
 
                 with connect(url) as upgrading, upgrading.transaction():
-                    upgrading.execute(with_lock.encode())
+                    upgrading.execute(with_locks.encode())
                     thread = threading.Thread(target=change_user, daemon=True)
                     thread.start()
                     # The change waits for its User's row: it needs a lock on users.
                     self.wait_for_lock_wait(upgrading)
                     self.assertEqual(results, [])
-                    upgrading.execute(after_the_lock.encode())
+                    upgrading.execute(after_the_locks.encode())
                 # The upgrade committed: the change goes through, and neither was
                 # aborted as the deadlocked transaction.
                 thread.join(timeout=30)
