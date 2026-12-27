@@ -180,8 +180,11 @@ Each pass writes two kinds of signal, with no job, run or Platform ID:
 
 The rate of `nest_slurm_observes_total` is the pass rate of the deployment (one
 per interval over all replicas), and `nest_slurm_commands_total` next to it is the
-Slurm query rate: compare both with what the site allows. Nothing is written
-while the setting is off.
+rate of the `squeue` and `sacct` queries: compare both with what the site allows.
+Not counted there are the reads of the outcome records of completed `execution`
+attempts, which are plain file reads on the login node and not Slurm queries: up
+to 20 per pass, one SSH command each. Nothing is written while the setting is
+off.
 
 ## Public probe
 

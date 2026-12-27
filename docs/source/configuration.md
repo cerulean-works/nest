@@ -936,6 +936,11 @@ What it costs:
   outcome record on the cluster, read with one more command per attempt. A pass
   reads at most 20 such records, starting again where the previous pass stopped,
   so a run beyond the 20th is recorded by the next pass.
+- **Replicas.** Every Controller replica of a Platform must have the same
+  `NEST_OBSERVE_INTERVAL`: the replicas share one pass per interval through the
+  database, so a replica with a shorter interval would ask Slurm as soon as the
+  others' interval allows, and not sooner.
+
 - **Earlier side effects.** An attempt nobody polls becomes final sooner, so its
   admission reservation is released and its Slurm accounting is queued within an
   interval. The accounting figures themselves do not change: they come from
