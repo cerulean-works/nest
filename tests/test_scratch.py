@@ -121,7 +121,11 @@ class DeleteInputTests(_Shell):
 
     def private(self) -> list[Path]:
         """What a try left in the attempt's directory: none of it is the run's."""
-        return [p for p in self.attempt.iterdir() if p.name.startswith(".nest-input.")]
+        return self.private_of(self.attempt)
+
+    @staticmethod
+    def private_of(directory: Path) -> list[Path]:
+        return [p for p in directory.iterdir() if p.name.startswith(".nest-input.")]
 
     def shim(self, name: str, body: str) -> None:
         """Puts `body`'s shell ahead of the real `name` on the login node's `PATH`."""
@@ -286,6 +290,42 @@ class DeleteInputTests(_Shell):
             with self.assertRaises(InfrastructureError):
                 self.backend.delete_input(EXECUTION, attempt)
         self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"input.pkl")
+
+    def test_a_directory_moved_out_between_the_path_check_and_the_move_removes_nothing(self):
+        # The working directory follows the attempt's directory when it is moved
+        # out of the work directory, so relative names still work there. The
+        # physical path is checked again at the move, and then by the removal.
+        others = self.others()
+        moved, fresh = self.root / "moved", self.root / "replacement"
+        fresh.mkdir()
+        (fresh / "input.pkl").write_bytes(b"another run's input")
+        move = shlex.quote(cast(str, shutil.which("mv")))
+        here = shlex.quote(str(self.attempt))
+        self.shim(
+            "mktemp",
+            f'[ "$1" = -d ] && {move} {here} {shlex.quote(str(moved))} '
+            f'&& {move} {shlex.quote(str(fresh))} {here}; exec "$REAL" "$@"',
+        )
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+        self.assertEqual((moved / "input.pkl").read_bytes(), b"input.pkl")
+        self.assertEqual({p.name for p in moved.iterdir()}, others | {"input.pkl"})
+        self.assertEqual((self.attempt / "input.pkl").read_bytes(), b"another run's input")
+        self.assertEqual([p.name for p in self.attempt.iterdir()], ["input.pkl"])
+
+    def test_a_directory_moved_out_between_the_move_and_the_removal_removes_nothing(self):
+        # `mv` is the move into the private directory. Right after it, before
+        # the removal, the attempt's directory is moved out of the work
+        # directory: the removal is not made.
+        others, moved = self.others(), self.root / "moved"
+        here, there = shlex.quote(str(self.attempt)), shlex.quote(str(moved))
+        self.shim("mv", f'"$REAL" "$@"; rc=$?; "$REAL" {here} {there} 2>/dev/null; exit $rc')
+        with self.assertRaises(InfrastructureError):
+            self.backend.delete_input(EXECUTION, 1)
+        [left] = self.private_of(moved)
+        self.assertEqual((left / "input.pkl").read_bytes(), b"input.pkl")
+        self.assertFalse((moved / "input.pkl").exists())
+        self.assertEqual({p.name for p in moved.iterdir()}, others | {left.name})
 
     def test_an_attempt_directory_reached_through_a_link_is_refused(self):
         real = self.root / "real"
