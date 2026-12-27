@@ -204,7 +204,9 @@ changed_at() {
 #
 # One look can miss a file that is only renamed meanwhile, and -ignore_readdir_race then
 # hides that. So it looks again while names change, and half of the step's time isn't over.
-# When they never stop, what any look found counts.
+# When they never stop, what any look found counts: a file that was deleted since can still
+# be in FOUND. For a wheel that is rare, and the environment build then ends because the
+# wheel is missing. The other way round, a run that has everything could be refused.
 list_names() {
     local try before after entries kind owner size name
     FOUND=()

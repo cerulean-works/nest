@@ -876,7 +876,8 @@ The store that is being built for this has requirements to check with the site e
   make where the filesystem has no hard links. A run whose downloads don't fit fails
   before they start. A wheel whose size `uv.lock` doesn't give is stopped once the limit
   is passed. Two Controllers that download at the same moment can go over it together.
-  When the store is too slow to be measured in five minutes, the Controller logs
+  Measuring a slow store can take up to five minutes, and the Controller's other
+  downloads on that Platform wait meanwhile. When that isn't enough, the Controller logs
   `Wheel store's size is not known`, and only the free space and the run's own packages
   are compared with their limits.
 - **The compute nodes that build environments must see the store and be able to write to

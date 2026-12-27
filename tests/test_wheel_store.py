@@ -63,9 +63,16 @@ class LocalShell(SlurmTransport):
         self.processes: list[subprocess.Popen[bytes]] = []
         # Where to write the PID of each shell started, if a test needs it.
         self.record: Path | None = None
+        # The seconds since the script's start, if a test sets them. See `Node.clock`.
+        self.clock: Path | None = None
 
     def run(self, command, input=None, *, timeout=None):
         self.timeouts.append(timeout)
+        if self.clock is not None:
+            # Bash counts SECONDS itself until it is unset. Read before every command.
+            assert input is not None and input.endswith(b"\nmain\n")
+            clock = f"unset SECONDS\nset -T\ntrap 'read -r SECONDS < {self.clock}' DEBUG\n"
+            input = input.removesuffix(b"main\n") + clock.encode() + b"main\n"
         process = subprocess.Popen(
             ["/bin/bash", "-c", self.profile + command],
             stdin=subprocess.PIPE,
@@ -211,6 +218,13 @@ class Node:
             f"{{ read -r shell < {self.shell.record} && [[ $shell =~ ^[1-9][0-9]{{0,9}}$ ]] && "
             '(( shell > 1 && shell == $(ps -o sid= -p $$) )) && kill -KILL "$shell"; }'
         )
+
+    def clock(self) -> Callable[[int], str]:
+        """The script's time stands still from here on, however slow this machine is. The
+        shell that this returns, for a fake tool, lets so many seconds pass."""
+        path = self.shell.clock = self.tools.parent / "clock"
+        path.write_text("0\n")
+        return lambda seconds: f"echo $(( $(< {path}) + {seconds} )) > {path}"
 
     def serve(self, wheel: Wheel, data: bytes = DATA) -> Wheel:
         self.server.files[f"/{wheel.filename}"] = data
@@ -777,8 +791,20 @@ def test_of_two_deployments_that_start_at_once_one_is_refused(node, how):
 
 
 def test_a_kill_before_the_marker_has_its_name_leaves_none(node):
-    node.tool("ln", f"{node.kill_shell()}; exit 1")
-    assert node.reason(node.store.prepare, []) == "no_answer"
+    naming, go = node.tools / "naming", node.tools / "go"
+    node.tool("ln", f"touch {naming}\n{_wait(go)}\nexit 1")
+    reasons: list[str] = []
+    step = threading.Thread(target=lambda: reasons.append(node.reason(node.store.prepare, [])))
+    step.start()
+    try:
+        _wait_for(naming)
+        node.shell.processes[-1].kill()
+        node.shell.processes[-1].wait(30)
+    finally:
+        # The fake `ln` has the step's output open, so the step ends with it.
+        go.touch()
+        step.join()
+    assert reasons == ["no_answer"]
     [left] = node.path.glob(".nest-store*")
     assert left.name != ".nest-store"
     (node.tools / "ln").unlink()
@@ -923,38 +949,62 @@ def test_a_file_deleted_between_two_walks_does_not_count(node):
     assert walks() == 2
 
 
-def _measuring(monkeypatch, seconds: int) -> None:
-    """How long the store may be measured."""
-    monkeypatch.setattr(wheel_store, "PREPARE_SECONDS", 2.0 * seconds)
+HALF = int(wheel_store.PREPARE_SECONDS / 2)  # How long the store may be measured.
 
 
-def test_a_store_that_is_too_slow_to_measure_has_no_size(node, monkeypatch):
-    _measuring(monkeypatch, 2)
+def _limits(node: Node, body: str) -> Callable[[], list[str]]:
+    """Runs `body` instead of `timeout`; `$call` counts from 1, and `real` is the login
+    node's own. Returns the options that each call got."""
+    log = node.tools.parent / "limits"
+    node.tool(
+        "timeout",
+        f'real() {{ {shutil.which("timeout", path=SYSTEM)} "$@"; }}\n'
+        f'echo "$1 $2 $3" >> {log}; call=$(wc -l < {log})\n{body}',
+    )
+    return lambda: log.read_text().splitlines()
+
+
+def test_a_store_that_is_too_slow_to_measure_has_no_size(node):
+    """The real `timeout` ends the walk, when one second is left."""
     node.store.prepare([])
-    # What it printed until then is no size.
-    walks = _walks(node, 'real "$@"; exec sleep 30')
-    began = time.monotonic()
+    passes = node.clock()
+    # Before the walk, while the script looks at the names.
+    _names(node, "partial", f'real "$@"; {passes(HALF - 1)}')
+    find = node.tools / "find"
+    names = find.read_text().removesuffix("\n").split("\n", 1)[1]
+    # What the walk printed until then is no size. It would end well after half a minute.
+    find.write_text(
+        f'#!/bin/bash\nif [[ "$1" == {node.path} && "$2" != -maxdepth ]]; then\n'
+        f"echo 1:1 8; exec sleep 30\nfi\n{names}\n"
+    )
+    limits = _limits(node, f'real "$@"; status=$?; {passes(1)}; exit $status')
     state = node.store.prepare([_absent()])
     assert state.used is None and state.present == (False,) and state.free > 0
-    assert walks() == 1 and time.monotonic() - began < 20
+    assert limits() == ["-k 5 1"]
 
 
-def test_when_the_time_is_over_the_finished_walks_count(node, monkeypatch):
-    _measuring(monkeypatch, 3)
+def test_when_the_time_is_over_the_finished_walks_count(node):
     node.store.prepare([])
     path = node.path / "wheels" / "file"
     path.write_bytes(DATA)
-    walks = _walks(node, f'(( walk == 1 )) || exec sleep 30\nreal "$@"; mv {path} {path}.x; exit 0')
+    passes = node.clock()
+    walks = _walks(node, f'real "$@"; mv {path} {path}.x; {passes(100)}')
+    # The second walk is cut off after a line that must not count.
+    limits = _limits(
+        node, f'(( call == 1 )) || {{ echo 1:1 99999; {passes(HALF)}; exit 124; }}; real "$@"'
+    )
     used = node.store.prepare([_absent()]).used
-    assert walks() == 2 and used == _du(node)
+    assert walks() == 1 and used == _du(node)
+    assert limits() == [f"-k 5 {HALF}", f"-k 5 {HALF - 100}"]
 
 
-def test_no_walk_begins_that_cannot_end_in_time(node, monkeypatch):
-    _measuring(monkeypatch, 5)
+@pytest.mark.parametrize(("seconds", "count"), [(HALF // 2 + 1, 1), (HALF // 2 - 1, 2)])
+def test_no_walk_begins_that_cannot_end_in_time(node, seconds, count):
     node.store.prepare([])
-    walks = _walks(node, f'real "$@"; sleep 3; touch {node.path}/wheels/x$walk; exit 0')
+    passes = node.clock()
+    walks = _walks(node, f'real "$@"; touch {node.path}/wheels/x$walk; {passes(seconds)}')
     assert node.store.prepare([_absent()]).used is not None
-    assert walks() == 1
+    assert walks() == count
 
 
 @pytest.mark.parametrize("status", [124, 137])
@@ -998,12 +1048,11 @@ def test_a_wheel_that_is_renamed_during_the_look_is_there(node):
     assert node.store.prepare([wheel]).present == (True,)
 
 
-def test_slow_looks_at_the_names_leave_time_for_the_answer(node, monkeypatch):
-    _measuring(monkeypatch, 3)
+def test_slow_looks_at_the_names_leave_time_for_the_answer(node):
     wheel = node.serve(_wheel())
     node.download(wheel)
-    looks = node.tools.parent / "looks"
-    _names(node, "wheels", f'real "$@"; sleep 2; touch {node.path}/wheels/x$look')
+    looks, passes = node.tools.parent / "looks", node.clock()
+    _names(node, "wheels", f'real "$@"; touch {node.path}/wheels/x$look; {passes(HALF // 2 + 1)}')
     state = node.store.prepare([wheel, _absent()])
     assert state.present == (True, False) and state.used is None
     assert len(looks.read_text().split()) == 2
