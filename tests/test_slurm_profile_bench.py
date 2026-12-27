@@ -1461,9 +1461,9 @@ def test_the_proof_records_the_interpreter_and_holds_it_to_the_target(tmp_path, 
     other_machine = "aarch64" if platform.machine().lower() == "x86_64" else "x86_64"
     for change in (
         {"python": other_version},
+        # The only targets planning takes name Linux and this machine or the other one.
         {"platform": f"{other_machine}-manylinux_2_39"},
-        {"platform": f"{platform.machine().lower()}-pc-windows-msvc"},
-        {"platform": f"{platform.machine().lower()}-apple-darwin"},
+        {"platform": f"{other_machine}-unknown-linux-gnu"},
         {"python": f"{sys.version_info.major}.{sys.version_info.minor}.0"},
     ):
         plan = plan_for(
@@ -1482,19 +1482,34 @@ def test_the_proof_records_the_interpreter_and_holds_it_to_the_target(tmp_path, 
         ], record["problems"]
         proofs, problems = bench.job_proofs(plan, results)
         assert proofs == [] and any(p.startswith("rank 0: " + expected) for p in problems)
-    # A target that names neither a machine nor a system leaves both unchecked.
-    loose = tmp_path / "loose"
-    runner = runner_on(loose, target=target_of(platform="linux"))
-    lock = Path(runner["environment_lock"]["path"])
-    lock.write_text(lock_text(*[("demo-math", "1.2.3", REGISTRY)]))
-    runner["environment_lock"]["sha256"] = sha256_of(lock)
-    environment = loose / ".venv"
-    environment.mkdir()
-    install(environment, {"demo-math": "1.2.3"})
-    plan = plan_for(matrix(runner=runner), packages={"demo-math": "1.2.3"})
+
+
+@pytest.mark.parametrize(
+    "platform_name",
+    ["linux", "ppc64le-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "x86_64-unknown"],
+)
+def test_a_proof_against_a_target_the_harness_cannot_name_fails(
+    tmp_path, monkeypatch, platform_name
+):
+    """Planning refuses a target other than a Linux one on x86_64 or aarch64 that
+    names its machine first. A plan that holds one anyway (put here into the plan
+    by hand) is proved against, and the proof fails: a machine or a system the
+    target does not name is never left unchecked."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    del plan["digest"]
+    plan["runner"]["target"]["platform"] = platform_name
+    plan["digest"] = bench.digest(plan)
     prove_as(monkeypatch, str(environment))
-    record, status = prove(plan, results, env=proving_env(plan))
-    assert status == 0, record["problems"]
+    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
+    assert status == 1 and record["matches"] is False, record["problems"]
+    assert record["problems"] == [
+        (
+            f"the interpreter is Python {platform.python_version()} on "
+            f"{platform.machine().lower()} ({platform.system()}), but the plan's target is "
+            f"{platform_name} with Python {TARGET['python']}"
+        )
+    ], record["problems"]
+
     # The record's shape is exact: each of the three is a text.
     plan, _, _ = environment_of(tmp_path / "shape", {"demo-math": "1.2.3"})
     record = proof_of(plan)
@@ -1951,8 +1966,12 @@ def test_no_uv_variable_of_the_operator_s_shell_reaches_uv(tmp_path, monkeypatch
 
 def test_a_runner_names_the_target_it_reads_the_packages_for():
     for target, message in [
-        ({"platform": "auto", "python": "3.14"}, "not auto or native"),
-        ({"platform": "native", "python": "3.14"}, "not auto or native"),
+        ({"platform": "auto", "python": "3.14"}, "target.platform must name"),
+        ({"platform": "native", "python": "3.14"}, "target.platform must name"),
+        (
+            {"platform": "x86_64-manylinux_2_39", "python": "3.14", "extra": 1},
+            "object with the keys",
+        ),
         ({"platform": "x86_64 Manylinux", "python": "3.14"}, "target.platform must name"),
         ({"platform": "x86_64-manylinux_2_39", "python": "3"}, "target.python must name"),
         ({"platform": "x86_64-manylinux_2_39", "python": "three"}, "target.python must name"),
@@ -1966,8 +1985,58 @@ def test_a_runner_names_the_target_it_reads_the_packages_for():
     target = bench._runner(RUNNER)["target"]
     assert target == {"platform": "x86_64-manylinux_2_39", "python": "3.14"}
     assert bench._runner(
-        {**RUNNER, "target": {"platform": "x86_64-pc-windows-msvc", "python": "3.14.3"}}
-    )["target"] == {"platform": "x86_64-pc-windows-msvc", "python": "3.14.3"}
+        {**RUNNER, "target": {"platform": "aarch64-unknown-linux-gnu", "python": "3.14.3"}}
+    )["target"] == {"platform": "aarch64-unknown-linux-gnu", "python": "3.14.3"}
+
+
+LINUX_TARGETS = [
+    f"{machine}-{system}"
+    for machine in ("x86_64", "aarch64")
+    for system in (
+        "unknown-linux-gnu",
+        "unknown-linux-musl",
+        "manylinux2014",
+        *[f"manylinux_2_{minor}" for minor in range(17, 41)],
+    )
+]
+"""Every target uv 0.13.0 names for Linux on `x86_64` or `aarch64` with the machine
+first: the targets planning takes."""
+OTHER_TARGETS = [
+    # uv's short names: each names a machine and a system, but not in its words.
+    "windows",
+    "linux",
+    "macos",
+    # Other machines and systems.
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "i686-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "riscv64-unknown-linux",
+    "s390x-manylinux_2_40",
+    "powerpc64le-unknown-linux-gnu",
+    "loongarch64-manylinux_2_40",
+    "aarch64-linux-android",
+    "wasm32-pyodide2025",
+    "arm64-apple-ios-simulator",
+    # Names uv takes as aliases, with the machine last or in another spelling.
+    "manylinux_2_17_x86_64",
+    "x8664-unknown-linux-gnu",
+]
+
+
+@pytest.mark.parametrize("name", LINUX_TARGETS)
+def test_planning_takes_a_linux_target_that_names_its_machine_first(name):
+    assert bench._runner({**RUNNER, "target": {"platform": name, "python": "3.14"}})["target"] == {
+        "platform": name,
+        "python": "3.14",
+    }
+
+
+@pytest.mark.parametrize("name", OTHER_TARGETS)
+def test_planning_refuses_every_other_target_uv_names(name):
+    with pytest.raises(bench.BenchError, match="must name a Linux target on x86_64 or aarch64"):
+        bench._runner({**RUNNER, "target": {"platform": name, "python": "3.14"}})
 
 
 def test_the_plan_holds_the_packages_and_their_shape_is_checked(tmp_path):

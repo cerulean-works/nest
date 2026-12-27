@@ -134,9 +134,14 @@ ENVIRONMENT_NAME = ".venv"
 IMAGE_VARIABLES = ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER")
 """Where Apptainer and SingularityCE tell a process which image file they started it
 from."""
-_TARGET_PLATFORM = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
-"""A value `uv pip compile --python-platform` names, as `x86_64-manylinux_2_39`: a
-platform's own name, never one that leaves the choice to the machine planning."""
+_TARGET_PLATFORM = re.compile(
+    r"(?:x86_64|aarch64)-(?:unknown-linux-(?:gnu|musl)|manylinux(?:2014|_[0-9]+_[0-9]+))"
+)
+"""A value `uv pip compile --python-platform` names for Linux on `x86_64` or
+`aarch64`, with the machine first, as `x86_64-manylinux_2_39`: the two machines
+the proof can name on `platform.machine()`. Nothing else is taken: a name without
+a machine (`linux`) cannot be proved, and `auto` and `native` would let the
+machine that plans choose."""
 _TARGET_PYTHON = re.compile(r"[1-9][0-9]*\.[1-9]?[0-9](?:\.[0-9]+)?")
 """A Python version as `uv pip compile --python-version` names it: `3.14` or `3.14.3`."""
 _EXPORT = (
@@ -1318,12 +1323,12 @@ def _runner(value: Any) -> dict:
         not isinstance(platform_name, str)
         or len(platform_name) > 64
         or not _TARGET_PLATFORM.fullmatch(platform_name)
-        or platform_name in ("auto", "native")
     ):
         raise _fail(
-            "matrix.runner.target.platform must name the job's platform as uv names it "
-            "for --python-platform, such as x86_64-manylinux_2_39; not auto or native, "
-            "which would name the machine planning"
+            "matrix.runner.target.platform must name a Linux target on x86_64 or "
+            "aarch64 as uv names it for --python-platform, with the machine first, "
+            "such as x86_64-manylinux_2_39 or aarch64-unknown-linux-gnu: another "
+            "target cannot be proved"
         )
     if not isinstance(python_version, str) or not _TARGET_PYTHON.fullmatch(python_version):
         raise _fail(
@@ -2353,18 +2358,18 @@ def recorded_import_problems(found: dict, host_directories: list[Path]) -> list[
     return problems
 
 
-_MACHINES = ("x86_64", "aarch64", "i686", "riscv64")
-"""The words of a `--python-platform` value that name a machine, as its first."""
 _SYSTEMS = (
     ("windows", "Windows"),
     ("darwin", "Darwin"),
     ("apple", "Darwin"),
     ("macos", "Darwin"),
     ("linux", "Linux"),
+    ("manylinux", "Linux"),
     ("musl", "Linux"),
 )
-"""The words of a `--python-platform` value that name an operating system, and how
-`platform.system()` names it."""
+"""The words of a `--python-platform` value that name an operating system (`linux`
+of `unknown-linux-gnu`, `manylinux` of `manylinux_2_39`), and how `platform.system()`
+names it."""
 
 
 def target_problems(target: dict, found: dict) -> list[str]:
@@ -2379,11 +2384,14 @@ def target_problems(target: dict, found: dict) -> list[str]:
     if ".".join(found["python_version"].split(".")[:length]) != target["python"]:
         problems.append(f"{found_text}, but {planned_text}")
     words = target["platform"].split("-")
-    machine = words[0] if words[0] in _MACHINES else None
-    system = next((named for word, named in _SYSTEMS if word in words), None)
-    if machine and found["machine"] != machine:
+    # A machine or a system the target does not name is not the interpreter's: the
+    # check is never skipped.
+    machine = words[0]
+    names = [part for word in words for part in word.split("_")]
+    system = next((named for word, named in _SYSTEMS if word in names), None)
+    if found["machine"] != machine:
         problems.append(f"{found_text}, but {planned_text}")
-    if system and found["system"] != system:
+    if found["system"] != system:
         problems.append(f"{found_text}, but {planned_text}")
     return problems
 

@@ -176,11 +176,13 @@ environment into use; the harness renders the container command from it:
   Each rank's proof then hashes that file again inside the job and fails when
   the digest differs or when the file lies below a directory the job binds from
   the host ([Runtime proof](#runtime-proof)).- `target` names the platform and Python version of the image's Python, as uv
-  names them: `platform` is a value `uv pip compile --python-platform` takes
-  for a platform of its own (for example `x86_64-manylinux_2_39`, as a Linux
-  image on x86-64 with glibc 2.39 is named; `aarch64-manylinux_2_39` for Linux
-  on arm64; `x86_64-pc-windows-msvc` for Windows), never `auto` or `native`,
-  which would let the machine that plans choose. `python` is the interpreter's
+  names them: `platform` is a Linux target on x86-64 or arm64 as `uv pip compile
+  --python-platform` names it, with the machine first: `x86_64-manylinux_2_39`
+  for a Linux image on x86-64 with glibc 2.39, `aarch64-manylinux_2_39` for
+  Linux on arm64, or `x86_64-unknown-linux-gnu`. Every other target is refused
+  when the matrix is read, as one the proof cannot check: uv's short names
+  (`linux`, `windows`, `macos`) do not name their machine, and `auto` and
+  `native` would let the machine that plans choose. `python` is the interpreter's
   version, `3.14` or `3.14.3`. To read both, start a container from the
   approved image and run there
   `python -I -c "import platform, sys; print(platform.platform(), sys.version)"`:
@@ -437,7 +439,7 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | Interpreter | The real file behind `sys.executable`, hashed inside the container | The runner's `interpreter_sha256`; and the file is not below a directory the job binds from the host |
 | Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library (`stdlib` and `platstdlib` below its base prefix) and the environment's site directories; `include-system-site-packages = false`; and every entry of a site directory is a file that an installed distribution's `RECORD` lists |
 | Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages the plan names for the job's platform: nothing missing, nothing extra, nothing at another version |
-| Interpreter and machine | `platform.python_version()`, `platform.machine()` and `platform.system()` inside the container | The runner's `target`: its `python` (as many parts as it names) and, when its `platform` names one, its machine and its system |
+| Interpreter and machine | `platform.python_version()`, `platform.machine()` and `platform.system()` inside the container | The runner's `target`: its `python` (as many parts as it names) and the machine and the system its `platform` names |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
 still binds the image file and lock by path and SHA-256, and the approval still
