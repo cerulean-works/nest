@@ -107,6 +107,11 @@ ASIDE_FILES = 20
 SWEEP_AGE = timedelta(hours=24)
 """How long nothing changed in a file that a killed step left, before it is deleted."""
 
+MARKER_AGE = timedelta(hours=24)
+"""How old the Platform's name in the store's marker must be before the cleanup sets
+anything aside or deletes it. On a network filesystem, a login node may see only later that
+another deployment has put its name there too."""
+
 BUILD_WHEELS_CHANGED_EXIT = (6, 0)
 """The `ExitCode` of a build whose list or wheel is missing or damaged in the store."""
 
@@ -144,6 +149,7 @@ _STATUS = {
     "store_full": 18,
     "changed": 19,
     "wrong_size": 20,
+    "too_young": 21,
 }
 """Every reason of `wheel_store.sh` and its exit status. Both must agree."""
 
@@ -185,6 +191,7 @@ _REFUSAL = {
     "store_full": set(),
     "changed": set(),
     "wrong_size": set(),
+    "too_young": set(),
 }
 """The fields of every other reason."""
 
@@ -573,13 +580,19 @@ class WheelStore:
 
         Args:
             token (`str`): From [`wheel_store.new_token`], a new one for each call.
+
+        Raises:
+            [`wheel_store.WheelStoreError`]: `too_young` before the store has been this
+                Platform's for [`wheel_store.MARKER_AGE`]. Then nothing was set aside.
         """
         [what] = {file.kind for file in files}
         if len(files) > ASIDE_FILES or any("/.gc." in file.path for file in files):
             raise ValueError("These files can't be set aside together")
         lines = [f"{file.path} {file.inode} {file.modified} {file.size}" for file in files]
         fields = self._step(
-            "take", {"WHAT": what, "TOKEN": token, "TAKE": "\n".join(lines)}, timeout=SETTLE_SECONDS
+            "take",
+            {"WHAT": what, "TOKEN": token, "TAKE": "\n".join(lines)} | _marker_age(),
+            timeout=SETTLE_SECONDS,
         )
         if len(fields["taken"]) != len(files) or "-" in fields["taken"]:
             raise WheelStoreError("no_answer")
@@ -591,7 +604,8 @@ class WheelStore:
 
         Args:
             asides (`Sequence[tuple[str, bool]]`): Paths from [`wheel_store.aside_path`],
-                and whether to delete that file. One with another link goes back even so.
+                and whether to delete that file. One with another link goes back even so,
+                and all do before [`wheel_store.MARKER_AGE`].
 
         Returns:
             `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
@@ -601,7 +615,8 @@ class WheelStore:
         if not 0 < len(asides) <= SURVEY_FILES:
             raise ValueError("Too many files, or none")
         lines = [f"{'delete' if delete else 'back'} {path}" for path, delete in asides]
-        fields = self._step("settle", {"SETTLE": "\n".join(lines)}, timeout=SETTLE_SECONDS)
+        values = {"SETTLE": "\n".join(lines)} | _marker_age()
+        fields = self._step("settle", values, timeout=SETTLE_SECONDS)
         if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
             raise WheelStoreError("no_answer")
         ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
@@ -614,8 +629,12 @@ class WheelStore:
 
         Returns:
             `tuple[int, int]`: How many files, and their bytes.
+
+        Raises:
+            [`wheel_store.WheelStoreError`]: `too_young`, as for `set_aside`.
         """
-        fields = self._step("sweep", {"AGE": str(int(age.total_seconds()))}, timeout=SETTLE_SECONDS)
+        values = {"AGE": str(int(age.total_seconds()))} | _marker_age()
+        fields = self._step("sweep", values, timeout=SETTLE_SECONDS)
         return int(fields["removed"]), int(fields["bytes"])
 
     def _wheel(self, wheel: Wheel) -> dict[str, str]:
@@ -732,6 +751,10 @@ def _size(value: int | None) -> str:
     if value < 0:
         raise ValueError("Not a size")
     return str(value)
+
+
+def _marker_age() -> dict[str, str]:
+    return {"MARKER_AGE": str(int(MARKER_AGE.total_seconds()))}
 
 
 def _tag(wheel: Wheel) -> str:

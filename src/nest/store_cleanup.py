@@ -98,6 +98,8 @@ def collect(
     Raises:
         [`store_cleanup.UnsettledError`]: If files may still be set aside.
         `Exception`: Whatever else failed. Nothing was deleted, and everything was put back.
+            A [`wheel_store.WheelStoreError`] with the reason `too_young` says that the
+            store hasn't been this Platform's for long enough to delete anything.
             But when `set_aside` got no answer, it may still be running and set files aside
             again.
     """
@@ -122,7 +124,7 @@ def collect(
         if doomed:
             before_delete(doomed)
     except BaseException as error:
-        if not (isinstance(error, WheelStoreError) and error.reason == "busy"):
+        if not (isinstance(error, WheelStoreError) and error.reason in _NOTHING_DONE):
             # Also those that were not said to be aside: there may be no answer at all.
             back = [(aside_path(file.path, token), False) for file in chosen]
             _settle(store, chosen, back, error)
@@ -192,6 +194,10 @@ _QUESTIONS = {
     "lists": (PackageRegistry.list_use, _old),
     "partial": (PackageRegistry.wheel_use, _unprotected),
 }
+
+
+_NOTHING_DONE = ("busy", "too_young")
+"""Answers of `set_aside` that say it hasn't begun."""
 
 
 def _settle(

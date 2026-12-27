@@ -874,7 +874,9 @@ The store that is being built for this has requirements to check with the site e
   runs. If two deployments start on one new store at the same moment, one gets it and
   the other is refused. Two names can only be there when something else put one there, and
   then every deployment is refused. Nest never removes a name: make sure which deployment
-  uses the store, then remove the other name with `rmdir`. A copy of a database has the same
+  uses the store, then remove the other name with `rmdir`. Nest doesn't clean up a store
+  before its name has been there for 24 hours. A new store that fills up earlier refuses
+  further downloads until then. A copy of a database has the same
   ID: Nest can't notice that two deployments then share a store.
 - It takes 50 GB at most: wheels, unfinished downloads, and the copies that build jobs
   make where the filesystem has no hard links. A run whose downloads don't fit fails

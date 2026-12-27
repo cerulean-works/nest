@@ -23,6 +23,7 @@ result() {
         store_full) exit 18 ;;
         changed) exit 19 ;;
         wrong_size) exit 20 ;;
+        too_young) exit 21 ;;
     esac
     exit 1
 }
@@ -659,6 +660,10 @@ write_list() {
 # Each of them checks the store's marker again right before it renames or deletes a file.
 # Another deployment that started at the same time can have added its name meanwhile, and
 # then nobody knows whose files these are.
+#
+# A network filesystem can go on showing a node an old listing without that name. So
+# nothing is set aside or deleted before this Platform's own name is MARKER_AGE old: no
+# such cache lives that long.
 
 # Sets ENTRIES to the regular expression for the paths, below the store, of what the
 # cleanup handles in $WHAT. `aside` stands for everything `take` has set aside. PRIVATE is
@@ -684,6 +689,23 @@ read_clock() {
     NOW=$(find "$STORE/lock" -maxdepth 0 -printf '%T@') || result tool_failed tool=find
     NOW=${NOW%%.*}
     [[ "$NOW" =~ ^[0-9]+$ ]] || result tool_failed tool=find
+}
+
+# Whether this Platform's name is in the marker for long enough. Needs NOW.
+marker_is_old() {
+    local times
+    times=$(find "$STORE/.nest-store/$PLATFORM" -maxdepth 0 -printf '%T@ %C@') ||
+        result tool_failed tool=find
+    set_changed "$times"
+    (( NOW - CHANGED >= MARKER_AGE ))
+}
+
+# Sets CHANGED to the later one of "<modification time> <change time>". A rename or a
+# restored copy doesn't show in the first.
+set_changed() {
+    local time='([0-9]+)(\.[0-9]*)?'
+    [[ "$1" =~ ^$time\ $time$ ]] || result tool_failed tool=find
+    CHANGED=$(( BASH_REMATCH[1] > BASH_REMATCH[3] ? BASH_REMATCH[1] : BASH_REMATCH[3] ))
 }
 
 # Which files of one kind are there: at most LIMIT, by name, after the one called AFTER.
@@ -747,6 +769,8 @@ take() {
     [[ "$WHAT" != aside && "$TOKEN" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
     check_store
     take_lock
+    read_clock
+    marker_is_old || result too_young
     while read -r path inode time size; do
         [[ -n "$path" ]] || continue
         split_path "$path"
@@ -783,11 +807,16 @@ take() {
 # when another Controller has settled it or it was never set aside, or s(till there), when
 # that failed. One such file must not keep the others from being settled.
 settle() {
-    local what path name ended=""
+    local what path name old=0 ended=""
     WHAT=aside
     name_entries
     check_store
     take_lock
+    # Only a deletion needs the time.
+    if [[ "$SETTLE" == *"delete "* ]]; then
+        read_clock
+        if marker_is_old; then old=1; fi
+    fi
     while read -r what path; do
         [[ -n "$what" ]] || continue
         split_path "$path"
@@ -798,7 +827,7 @@ settle() {
             continue
         fi
         # Another link means that a build may use it.
-        [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] || what=back
+        [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] && (( old )) || what=back
         check_marker
         if [[ "$what" == delete ]]; then
             if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
@@ -821,6 +850,7 @@ sweep() {
     check_store
     take_lock
     read_clock
+    marker_is_old || result too_young
     found=$(find "$STORE/wheels" "$STORE/partial" "$STORE/lists" \
         -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user "$EUID" \
         -regextype posix-extended -regex ".*/($PRIVATE)" \
@@ -829,8 +859,8 @@ sweep() {
         [[ -n "$path" ]] || continue
         # A receipt is empty.
         [[ "$path" != */.checked.* || "$size" == 0 ]] || continue
-        changed=${changed%%.*} status=${status%%.*}
-        (( NOW - (changed > status ? changed : status) >= AGE )) || continue
+        set_changed "$changed $status"
+        (( NOW - CHANGED >= AGE )) || continue
         check_marker
         remove "$path"
         count=$(( count + 1 )) bytes=$(( bytes + size ))

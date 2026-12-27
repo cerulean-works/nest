@@ -17,7 +17,7 @@ from postgres_fixture import connect
 from test_package_registry import ENV, _PackagesBase
 from test_wheel_store import SYSTEM, LocalShell, _wheel
 
-from nest import store_cleanup
+from nest import store_cleanup, wheel_store
 from nest.db import DatabaseError
 from nest.errors import SSHTimeoutError
 from nest.store_cleanup import Collected, UnsettledError, collect, settle_leftovers
@@ -59,6 +59,10 @@ class _CleanupBase(_PackagesBase):
             tools=f"{root}/tools:{SYSTEM}",
         )
         self.store.prepare([])
+        # The store has been this Platform's for long enough.
+        age = mock.patch.object(wheel_store, "MARKER_AGE", timedelta(0))
+        age.start()
+        self.addCleanup(age.stop)
         self.told: list[list[str]] = []
 
     def put(self, kind: str = "wheels", sha256: str = WHEEL.sha256, data: bytes = DATA) -> Path:
@@ -411,6 +415,26 @@ class FailureTests(_CleanupBase):
         self.assertEqual(len(list((self.path / "wheels").glob(".gc.*"))), 2)
         theirs.rmdir()
         self.assertEqual(len(self.leftovers().deleted), 2)
+
+    def test_a_store_that_is_too_young_is_left_as_it_is(self):
+        """That is neither unsettled nor a reason to put anything back."""
+        self.store.steps.clear()
+        files = self.files()
+        with (
+            mock.patch.object(wheel_store, "MARKER_AGE", timedelta(hours=24)),
+            self.assertRaises(WheelStoreError) as caught,
+        ):
+            self.collect(files=files)
+        self.assertEqual(caught.exception.reason, "too_young")
+        self.assertEqual((self.store.steps, self.told), (["survey", "take"], []))
+        self.assertEqual((self.files(), self.files("aside")), (files, []))
+
+    def test_what_was_aside_goes_back_when_the_store_looks_new(self):
+        """A restored copy of a store, for example."""
+        self.assertEqual(self.store.set_aside(self.files(), "7" * 32), (True, True))
+        with mock.patch.object(wheel_store, "MARKER_AGE", timedelta(hours=24)):
+            self.assertEqual(self.leftovers(), Collected((), 2))
+        self.assertEqual((len(self.files()), self.files("aside")), (2, []))
 
     def stuck(self, sha256: str) -> None:
         """Neither `ln`, `mv` nor `rm` works for this file once it is aside."""

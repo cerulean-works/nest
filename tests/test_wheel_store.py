@@ -272,6 +272,15 @@ class Node:
             assert hashlib.sha256(path.read_bytes()).hexdigest() == path.name
 
 
+MARKER_AGE = wheel_store.MARKER_AGE
+
+
+@pytest.fixture(autouse=True)
+def old_store(monkeypatch):
+    """The cleanup may begin at once. Only tests of that rule wait for the real time."""
+    monkeypatch.setattr(wheel_store, "MARKER_AGE", timedelta(0))
+
+
 @pytest.fixture
 def node(tmp_path, certificate, server):
     return Node(tmp_path, certificate, server)
@@ -1307,11 +1316,13 @@ def test_the_script_takes_only_paths_of_its_kind(cleaned, path):
     before = _contents(cleaned)
     line = f"{path} 1 1.0 1"
     with pytest.raises(WheelStoreError) as caught:
-        cleaned.store._step("take", {"WHAT": "wheels", "TOKEN": TOKEN, "TAKE": line})
+        cleaned.store._step(
+            "take", {"WHAT": "wheels", "TOKEN": TOKEN, "TAKE": line, "MARKER_AGE": "0"}
+        )
     assert caught.value.fields == {"tool": "bash"}
     if ".gc." not in path:
         with pytest.raises(WheelStoreError) as caught:
-            cleaned.store._step("settle", {"SETTLE": f"delete {path}"})
+            cleaned.store._step("settle", {"SETTLE": f"delete {path}", "MARKER_AGE": "0"})
         assert caught.value.fields == {"tool": "bash"}
     assert [row for row in _contents(cleaned) if "/lock" not in row[0]] == [
         row for row in before if "/lock" not in row[0]
@@ -1348,9 +1359,13 @@ def _private(node: Node) -> dict[str, Path]:
     return paths
 
 
+def _later(node: Node, time: str) -> None:
+    """What the store's server says the time is, from now on."""
+    node.tool("touch", f'exec {shutil.which("touch", path=SYSTEM)} -d "+{time}" "$@"')
+
+
 def _days_later(node: Node, days: int) -> None:
-    """What the store's server says the time is."""
-    node.tool("touch", f'exec {shutil.which("touch", path=SYSTEM)} -d "+{days} days" "$@"')
+    _later(node, f"{days} days")
 
 
 def test_what_killed_steps_left_goes_after_a_day(cleaned):
@@ -1487,6 +1502,87 @@ def test_a_sweep_stops_when_another_deployment_comes(cleaned):
     _claimed(cleaned, "rm", after=2)
     _refused([lambda: cleaned.store.sweep()], "platform")
     assert sum(path.exists() for path in paths.values()) == 2
+
+
+def _young(store: WheelStore, files: list[StoreFile], aside: str) -> bool:
+    """Whether every step of the cleanup says that the store is too young, and keeps all."""
+    answers = []
+    for step in (lambda: store.set_aside(files, TOKEN), lambda: store.sweep()):
+        try:
+            step()
+            answers.append(False)
+        except WheelStoreError as error:
+            assert (error.reason, error.fields) == ("too_young", {})
+            answers.append(True)
+    [end] = store.settle([(aside, True)])
+    answers.append(end == "back")
+    assert len(set(answers)) == 1, answers
+    return answers[0]
+
+
+@pytest.mark.parametrize(
+    ("later", "changed", "young"),
+    [
+        ("0 days", None, True),
+        ("86340 seconds", None, True),
+        ("86401 seconds", None, False),
+        # A restored copy keeps the old modification time, and isn't older for that.
+        ("86340 seconds", -10 * 86400, True),
+        # Removed, and made again an hour before.
+        ("48 hours", 47 * 3600, True),
+        ("48 hours", 23 * 3600, False),
+        # The server's clock was set back.
+        ("0 days", 48 * 3600, True),
+    ],
+)
+def test_nothing_is_cleaned_before_the_name_is_a_day_old(
+    cleaned, monkeypatch, caplog, later, changed, young
+):
+    for sha256 in (A, B):
+        _stored(cleaned, "wheels", sha256)
+    [first, second] = _seen(cleaned, "wheels").values()
+    receipt = cleaned.path / "partial" / f".checked.{B}.{'2' * 32}"
+    receipt.touch()
+    assert cleaned.store.set_aside([first], TOKEN) == (True,)
+    left = _private(cleaned)["wheel"]
+    monkeypatch.setattr(wheel_store, "MARKER_AGE", MARKER_AGE)
+    if changed is not None:
+        when = time.time() + changed
+        os.utime(cleaned.path / ".nest-store" / str(PLATFORM), (when, when))
+    _later(cleaned, later)
+    assert _young(cleaned.store, [second], aside_path(first.path, TOKEN)) == young
+    assert (cleaned.path / "wheels" / A).exists() == young
+    assert ((cleaned.path / "wheels" / B).exists(), receipt.exists()) == (young, young)
+    assert left.exists() == young
+    # It is no failure.
+    assert caplog.text == ""
+
+
+def test_files_go_back_without_asking_for_the_time(cleaned, monkeypatch):
+    path = _stored(cleaned, "wheels")
+    [private] = _aside(cleaned, path)
+    monkeypatch.setattr(wheel_store, "MARKER_AGE", MARKER_AGE)
+    cleaned.tool("touch", "exit 1")
+    item = _below(cleaned, private)
+    with pytest.raises(WheelStoreError):
+        cleaned.store.settle([(item, True)])
+    assert private.exists()
+    assert cleaned.store.settle([(item, False)]) == ("back",) and path.exists()
+
+
+@pytest.mark.parametrize("answer", ["", "x y", "1.0", "canary 1.0"])
+def test_a_name_whose_age_is_not_known_stops_the_cleanup(cleaned, answer):
+    path = _stored(cleaned, "wheels")
+    files = list(_seen(cleaned, "wheels").values())
+    find = shutil.which("find", path=SYSTEM)
+    cleaned.tool(
+        "find", f'[[ "$*" != *"/{PLATFORM} "*"%C@"* ]] || {{ echo "{answer}"; exit; }}\n{find} "$@"'
+    )
+    for step in (lambda: cleaned.store.set_aside(files, TOKEN), lambda: cleaned.store.sweep()):
+        with pytest.raises(WheelStoreError) as caught:
+            step()
+        assert caught.value.fields == {"tool": "find"}
+    assert path.exists()
 
 
 def test_other_names_are_never_swept(cleaned, tmp_path):
