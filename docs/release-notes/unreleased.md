@@ -106,8 +106,13 @@
   recorded within one interval, where the recovery sweep alone takes at least 13
   minutes and up to two commands per attempt. One pass per interval is shared by
   all replicas of a Platform through new database migration `0054_slurm_observers`
-  (additive, empty while the setting is off). Only a state Slurm reports settles an
-  attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  (additive, empty while the setting is off), and one pass runs at a time: the
+  Controller that starts one keeps the Platform's turn until it ends, and a pass
+  that lasts longer than the interval is followed at once by the next one. A
+  Controller that stops in the middle of a pass loses the turn once it has gone
+  twice `NEST_SSH_TIMEOUT` without renewing it (120 seconds with the default
+  timeout); another replica then takes the pass over. Only a state Slurm reports
+  settles an attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
   never asked for with the Controller's credentials. New signals
   `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
   `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).

@@ -29,8 +29,15 @@ enqueues the accounting collector as every other final attempt does.
 
 One pass per interval is shared by every replica of the Platform through the
 database ([`db.ExecutionRegistry.claim_observation`]), so replicas do not multiply
-the queries. The pass only reads states; its metrics are `nest.signal` lines (see
-[`signals.SIGNALS`]).
+the queries. The pass holds the Platform's turn while it runs, renewing it before
+each Slurm command and each outcome record it reads
+([`db.ExecutionRegistry.renew_observation`]) and ending it when it ends, well or
+with an error ([`db.ExecutionRegistry.release_observation`]). A pass that lasts
+longer than the interval is followed at once by the next one, never by a second
+pass beside it. A Controller that stops in the middle of a pass keeps the turn
+until its heartbeat is older than [`observation.pass_stale_after`] allows; then
+another Controller takes it over, and the first applies nothing more. The pass only reads
+states; its metrics are `nest.signal` lines (see [`signals.SIGNALS`]).
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from . import signals
 from ._logging import get_logger
@@ -49,7 +57,7 @@ if TYPE_CHECKING:
     from .admission import RegistryAdmission
     from .db.executions import Attempt
 
-__all__ = ["OUTCOME_READS_PER_PASS", "AttemptObserver"]
+__all__ = ["OUTCOME_READS_PER_PASS", "PASS_STALE_MIN", "AttemptObserver", "pass_stale_after"]
 
 logger = get_logger("nest.observation")
 
@@ -61,6 +69,27 @@ attempt is settled only from that record, read with one command on the login nod
 one and resumes there, so none is starved. The Slurm queries name every live
 attempt whatever this bound.
 """
+
+
+PASS_STALE_MIN = timedelta(seconds=120)
+"""Least time a pass may go without renewing its turn before another Controller
+of the Platform takes it over. A pass renews before each Slurm command and each
+outcome record it reads, and each of those is one SSH command that ends within
+the backend's SSH timeout; see [`observation.pass_stale_after`]."""
+
+
+def pass_stale_after(ssh_timeout: float) -> timedelta:
+    """
+    How long a pass may go without renewing its turn before another Controller
+    takes it over: twice the backend's SSH timeout, at least
+    [`observation.PASS_STALE_MIN`] (120 seconds with the default timeout of 60).
+
+    A pass renews its turn right before each command it sends, and every command
+    ends within `ssh_timeout` (it is stopped then). So a pass that is still
+    running is never silent for longer than one command and a database round trip.
+    One that is silent longer has a Controller that stopped in the middle of it.
+    """
+    return max(timedelta(seconds=2 * ssh_timeout), PASS_STALE_MIN)
 
 
 def _bucket(count: int) -> str:
@@ -92,6 +121,8 @@ class AttemptObserver:
         self.admission = admission
         self.interval = timedelta(seconds=interval)
         self.pending_grace = pending_grace
+        # How long a pass of this backend may go without renewing its turn.
+        self.stale = pass_stale_after(admission.backend.config.ssh_timeout)
         # Where the next pass resumes reading outcome records; see
         # [`observation.OUTCOME_READS_PER_PASS`].
         self._cursor = 0
@@ -105,30 +136,43 @@ class AttemptObserver:
 
         Returns:
             `bool`: Whether this Controller asked Slurm; `False` when the Platform
-                has no attempt to observe or another replica made the pass of this
-                interval.
+                has no attempt to observe or another Controller holds the pass
+                of this interval.
         """
         attempts = [
             attempt for attempt in self.admission.settleable() if attempt.slurm_job_id is not None
         ]
-        if not attempts or not self.admission.registry.claim_observation(
-            self.admission.platform_id, self.interval
-        ):
+        if not attempts:
             return False
-        states, failed = self._query(attempts)
-        self._apply(attempts, states, failed)
+        registry = self.admission.registry
+        token = registry.claim_observation(self.admission.platform_id, self.interval, self.stale)
+        if token is None:
+            return False
+        try:
+            states, failed, held = self._query(attempts, token)
+            if held:
+                self._apply(attempts, states, failed, token)
+            else:
+                # It read states and applies none of them.
+                signals.emit("observe", outcome="failed", observed="none", changed="none")
+        finally:
+            self._release(token)
         return True
 
-    def _query(self, attempts: list[Attempt]) -> tuple[dict[int, str], bool]:
+    def _query(self, attempts: list[Attempt], token: UUID) -> tuple[dict[int, str], bool, bool]:
         """
         Asks Slurm for the attempts' jobs, chunk by chunk, and returns what it
-        reported, by job ID, and whether a command failed. A job Slurm reported
-        nothing for is absent from the states, so its attempt stays as it is.
+        reported, by job ID, whether a command failed, and whether the pass still
+        holds its turn. A job Slurm reported nothing for is absent from the states,
+        so its attempt stays as it is. The turn is renewed before each command; a
+        pass that lost it is ended there, and nothing it read is applied.
         """
         backend = self.admission.backend
         states: dict[int, str] = {}
         failed = False
         for chunk in _chunks(attempts, backend.STATUS_CHUNK):
+            if not self._renew(token, "its next Slurm command"):
+                return states, failed, False
             ids = [attempt.slurm_job_id for attempt in chunk if attempt.slurm_job_id is not None]
             queued, failed = self._command("squeue", failed, backend.queue_batch, ids)
             if queued is None:
@@ -137,9 +181,48 @@ class AttemptObserver:
             # Only the jobs that left the queue are looked up in accounting.
             left = [job_id for job_id in ids if job_id not in queued]
             if left:
+                if not self._renew(token, "its next Slurm command"):
+                    return states, failed, False
                 found, failed = self._command("sacct", failed, backend.final_states, left)
                 states.update(found or {})
-        return states, failed
+        return states, failed, True
+
+    def _renew(self, token: UUID, before: str) -> bool:
+        """Renews the pass's turn; whether the pass still holds it. One that lost
+        it, or cannot find out, says so with its Platform, so that an operator
+        sees that two passes met."""
+        try:
+            held = self.admission.registry.renew_observation(
+                self.admission.platform_id, token, self.stale
+            )
+        except DatabaseError as exc:
+            logger.error(
+                "Slurm observation pass could not renew its turn platform=%s: %s; it stops "
+                "here and applies nothing it read",
+                self.admission.platform_id,
+                exc,
+            )
+            return False
+        if not held:
+            logger.warning(
+                "Slurm observation pass gave up its turn platform=%s before %s: another "
+                "Controller took the pass over; nothing it read is applied",
+                self.admission.platform_id,
+                before,
+            )
+        return held
+
+    def _release(self, token: UUID) -> None:
+        """Ends the pass, also when it failed; one that lost its turn ends nothing."""
+        try:
+            self.admission.registry.release_observation(self.admission.platform_id, token)
+        except DatabaseError as exc:
+            # The turn ends by itself: the heartbeat grows stale.
+            logger.error(
+                "Slurm observation pass could not release its turn platform=%s: %s",
+                self.admission.platform_id,
+                exc,
+            )
 
     def _command[T, R](
         self, command: str, failed: bool, run: Callable[[list[int]], R], job_ids: list[int]
@@ -164,7 +247,9 @@ class AttemptObserver:
         signals.emit("slurm_command", command=f"{command}_failed")
         return None, True
 
-    def _apply(self, attempts: list[Attempt], states: dict[int, str], failed: bool) -> None:
+    def _apply(
+        self, attempts: list[Attempt], states: dict[int, str], failed: bool, token: UUID
+    ) -> None:
         """
         Applies the states to the attempts they were read for, and writes the
         pass's signal. An attempt Slurm reported nothing for is left as it is.
@@ -174,6 +259,7 @@ class AttemptObserver:
         ]
         reads = OUTCOME_READS_PER_PASS
         observed = changed = 0
+        lost = False
         for attempt in ordered:
             assert attempt.slurm_job_id is not None
             state = states.get(attempt.slurm_job_id)
@@ -182,6 +268,10 @@ class AttemptObserver:
             completed = state.split()[0] == "COMPLETED"
             if completed and reads == 0:
                 continue  # Its outcome record is read by the next pass, from here.
+            if completed and not self._renew(token, "its next outcome record"):
+                # Nothing more is applied by a pass that lost its turn.
+                lost = True
+                break
             observed += 1
             changed += self.admission.observe(
                 {
@@ -197,7 +287,7 @@ class AttemptObserver:
                 self._cursor = attempt.id
         signals.emit(
             "observe",
-            outcome="failed" if failed else "ok",
+            outcome="failed" if failed or lost else "ok",
             observed=_bucket(observed),
             changed="none" if changed == 0 else "some",
         )

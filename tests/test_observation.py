@@ -15,13 +15,16 @@ RPC of this Controller is still waiting on.
 """
 
 import logging
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
+from uuid import UUID, uuid4
 
 from postgres_fixture import connect
 from test_registry_admission import _Base
@@ -31,7 +34,9 @@ from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend, latest_job_state
 from nest.config import MAX_OBSERVE_INTERVAL, ConfigError, load_controller_config
 from nest.controller import build_observer
-from nest.observation import OUTCOME_READS_PER_PASS, AttemptObserver
+from nest.db.connection import DatabaseError
+from nest.db.executions import ExecutionRegistry
+from nest.observation import OUTCOME_READS_PER_PASS, AttemptObserver, pass_stale_after
 from nest.proto import execution_pb2
 
 INTERVAL = 60
@@ -494,6 +499,9 @@ class NothingMovesTests(_Observing):
 
 
 class LeaseTests(_Observing):
+    """The Platform's turn: one pass at a time, whoever runs it, and who takes it
+    over from a Controller that stopped in the middle of one."""
+
     def another(self) -> AttemptObserver:
         """A pass of the same Platform, as a second replica would run it: its own
         registry connection, and an admission that shares the backend."""
@@ -501,6 +509,43 @@ class LeaseTests(_Observing):
             self.open_database(), self.backend, self.profile, self.platform_id
         )
         return AttemptObserver(replica, interval=INTERVAL, pending_grace=timedelta(0))
+
+    def turn(self) -> dict:
+        """The Platform's row of `slurm_observers`."""
+        [row] = self.sql("SELECT last_query_at, pass_token, pass_heartbeat_at FROM slurm_observers")
+        return row
+
+    def stale_heartbeat(self) -> None:
+        """A silence of the pass that holds the turn longer than any live pass shows."""
+        self.sql("UPDATE slurm_observers SET pass_heartbeat_at = now() - interval '3 minutes'")
+
+    def block_queue(self, *gates: threading.Event) -> list[threading.Event]:
+        """Makes the backend's queue reads wait, call by call, on each gate in
+        turn (a later call runs on). Returns one event per gate, set when that
+        call is waiting."""
+        backend = self.admission.backend
+        answer = backend.queue_batch
+        calls = [0]
+        entered = [threading.Event() for _ in gates]
+
+        def wait_then_answer(job_ids: list[int]):
+            call = calls[0]
+            calls[0] += 1
+            if call < len(gates):
+                entered[call].set()
+                gates[call].wait(30)
+            return answer(job_ids)
+
+        patcher = mock.patch.object(backend, "queue_batch", side_effect=wait_then_answer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return entered
+
+    def run_pass(self, observer: AttemptObserver, results: list) -> threading.Thread:
+        """Runs a pass of `observer` on a thread; `results` gets whether it asked."""
+        thread = threading.Thread(target=lambda: results.append(observer.observe()))
+        thread.start()
+        return thread
 
     def test_one_pass_of_the_platform_per_interval_whatever_the_replicas(self):
         finished, live = self.held_jobs(2)
@@ -515,6 +560,7 @@ class LeaseTests(_Observing):
         self.assertEqual(self.commands("sacct"), [[finished]])
         [lease] = self.sql("SELECT platform_id FROM slurm_observers")
         self.assertEqual(lease["platform_id"], self.platform_id)
+        self.assertIsNone(self.turn()["pass_token"])  # The pass that ran is over.
         self.open_lease()
         self.assertTrue(self.observer().observe())
         # Only the attempt still live is asked for.
@@ -529,6 +575,185 @@ class LeaseTests(_Observing):
         while not self.observer(interval=1).observe():
             self.assertLess(time.monotonic(), deadline, "the lease never ended")
         self.assertEqual(len(self.commands("squeue")), 2)
+
+    def test_a_pass_that_is_still_running_keeps_the_platforms_turn(self):
+        # A is inside its `squeue` when the interval has passed: B gets no pass and
+        # sends no command while A runs, and one once A has ended.
+        finished, live = self.held_jobs(2)
+        self.hpc.set_job_state(finished, "COMPLETED")
+        first = self.another()
+        gate = threading.Event()
+        (waiting,) = self.block_queue(gate)
+        results: list[bool] = []
+        thread = self.run_pass(first, results)
+        try:
+            self.assertTrue(waiting.wait(10), "the first pass never reached its query")
+            self.open_lease()  # The interval has passed while the pass runs.
+            self.assertFalse(self.observer().observe())
+            self.assertEqual(self.commands("squeue"), [])  # A is still inside its own.
+            self.assertEqual(results, [])
+        finally:
+            gate.set()
+            thread.join(10)
+        self.assertEqual(results, [True])
+        self.assertEqual(self.commands("squeue"), [[finished, live]])  # A's only.
+        self.assertEqual(self.states(), [("succeeded", "COMPLETED"), ("running", "RUNNING")])
+        self.assertIsNone(self.turn()["pass_token"])
+        # A's turn is over: the next pass may run at once.
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("squeue")[-1:], [[live]])
+
+    def test_two_replicas_that_claim_at_the_same_moment_get_one_pass(self):
+        self.held_jobs()
+        interval = timedelta(seconds=INTERVAL)
+        registries = [self.another().admission.registry, self.another().admission.registry]
+        start = threading.Barrier(2)
+
+        def claim(registry) -> UUID | None:
+            start.wait(10)
+            return registry.claim_observation(self.platform_id, interval, interval)
+
+        with ThreadPoolExecutor(2) as pool:
+            tokens = list(pool.map(claim, registries))
+        self.assertEqual(sum(token is not None for token in tokens), 1, tokens)
+        [token] = [token for token in tokens if token is not None]
+        self.assertEqual(self.turn()["pass_token"], token)
+        # The loser may neither renew nor end the winner's pass.
+        [loser] = [registry for registry, won in zip(registries, tokens, strict=True) if not won]
+        self.assertFalse(loser.release_observation(self.platform_id, uuid4()))
+        self.assertEqual(self.turn()["pass_token"], token)
+        # A third Controller, and the loser, wait for the interval to pass.
+        self.assertFalse(self.observer().observe())
+
+    def test_a_pass_whose_controller_stopped_is_taken_over_once_its_turn_is_stale(self):
+        # A claimed its pass and stopped right there: no command, no renewal, no
+        # end. Its turn is not another's while its heartbeat is fresh.
+        (job_id,) = self.held_jobs()
+        stopped = self.another()
+        registry = stopped.admission.registry
+        token = registry.claim_observation(
+            self.platform_id, timedelta(seconds=INTERVAL), stopped.stale
+        )
+        assert token is not None
+        self.assertEqual(self.turn()["pass_token"], token)
+        self.open_lease()
+        self.assertFalse(self.observer().observe())
+        self.assertEqual(self.commands("squeue"), [])
+
+        # Its heartbeat is stale: the pass that stopped may not pick up its turn
+        # again, and B takes it and makes the pass.
+        self.stale_heartbeat()
+        self.assertFalse(registry.renew_observation(self.platform_id, token, stopped.stale))
+        self.assertEqual(self.turn()["pass_token"], token)
+        with self.observing() as logs:
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(self.commands("squeue"), [[job_id]])
+        self.assertEqual(self.states(), [("running", "RUNNING")])
+        self.assertEqual(
+            self.signals(logs.output)[-1], "signal observe outcome=ok observed=few changed=some"
+        )
+        self.assertIsNone(self.turn()["pass_token"])
+        # The pass that stopped renews nothing and ends nothing.
+        self.assertFalse(registry.renew_observation(self.platform_id, token, stopped.stale))
+        self.assertFalse(registry.release_observation(self.platform_id, token))
+
+    def test_a_pass_that_lost_its_turn_stops_and_ends_nothing_of_the_pass_that_took_it(
+        self,
+    ):
+        # A is inside its `squeue` and falls silent: its turn grows stale while
+        # the interval has passed, and B takes it.
+        finished = self.held_jobs(2)[0]
+        self.hpc.set_job_state(finished, "COMPLETED")
+        first_gate, second_gate = threading.Event(), threading.Event()
+        waiting = self.block_queue(first_gate, second_gate)
+        first = self.another()
+        results: list[bool] = []
+        first_thread = self.run_pass(first, results)
+        try:
+            self.assertTrue(waiting[0].wait(10), "the first pass never reached its query")
+            [first_token] = [self.turn()["pass_token"]]
+            self.open_lease()
+            self.assertFalse(self.observer().observe())  # A's heartbeat is fresh.
+
+            self.stale_heartbeat()
+            second = self.another()
+            second_results: list[bool] = []
+            second_thread = self.run_pass(second, second_results)
+            try:
+                self.assertTrue(waiting[1].wait(10), "the second pass never reached its query")
+                second_token = self.turn()["pass_token"]
+                self.assertIsNotNone(second_token)
+                self.assertNotEqual(second_token, first_token)
+                # A comes back: before its next command it finds the turn taken,
+                # so it asks nothing more, applies nothing, and says so.
+                with self.assertLogs("nest.observation", logging.WARNING) as given_up:
+                    first_gate.set()
+                    first_thread.join(10)
+                self.assertEqual(results, [True])
+                [line] = given_up.output
+                self.assertIn(f"platform={self.platform_id}", line)
+                self.assertIn("gave up its turn", line)
+                self.assertEqual(self.commands("sacct"), [])  # A asked for no job.
+                self.assertEqual([s for s, _ in self.states()], ["submitted", "submitted"])
+                # A's end does not end B's pass.
+                self.assertEqual(self.turn()["pass_token"], second_token)
+            finally:
+                second_gate.set()
+                second_thread.join(10)
+        finally:
+            first_gate.set()
+            first_thread.join(10)
+        self.assertEqual(second_results, [True])
+        self.assertEqual(self.commands("sacct"), [[finished]])
+        self.assertEqual([s for s, _ in self.states()], ["succeeded", "running"])
+        self.assertIsNone(self.turn()["pass_token"])
+
+    def test_a_pass_that_ends_with_an_error_releases_its_turn(self):
+        self.held_jobs()
+        with (
+            mock.patch.object(AttemptObserver, "_apply", side_effect=RuntimeError("unreadable")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.observer().observe()
+        self.assertIsNone(self.turn()["pass_token"])
+        self.open_lease()
+        self.assertTrue(self.observer().observe())
+        self.assertEqual(len(self.commands("squeue")), 2)
+
+    def test_a_turn_that_cannot_be_renewed_ends_the_pass_before_its_next_command(self):
+        # The database stops answering the renewal: no Slurm command is sent, and
+        # the pass does not end a turn it may still hold by a database that answers.
+        self.held_jobs()
+        release = ExecutionRegistry.release_observation
+
+        def lost(self_registry, platform_id, token):
+            return release(self_registry, platform_id, token)
+
+        with (
+            mock.patch.object(
+                ExecutionRegistry, "renew_observation", side_effect=DatabaseError("no answer")
+            ),
+            mock.patch.object(
+                ExecutionRegistry, "release_observation", autospec=True, side_effect=lost
+            ) as ended,
+            self.observing() as logs,
+        ):
+            self.assertTrue(self.observer().observe())
+        self.assertEqual(ended.call_count, 1)
+        self.assertEqual(self.commands("squeue"), [])
+        self.assertEqual(
+            self.signals(logs.output),
+            ["signal observe outcome=failed observed=none changed=none"],
+        )
+        self.assertEqual(self.states(), [("submitted", None)])
+
+    def test_a_turn_goes_stale_after_twice_the_ssh_timeout_at_least_two_minutes(self):
+        # A pass renews before each command, and a command ends within the SSH
+        # timeout: twice that covers a command and a database round trip.
+        self.assertEqual(pass_stale_after(10), timedelta(minutes=2))
+        self.assertEqual(pass_stale_after(60), timedelta(minutes=2))
+        self.assertEqual(pass_stale_after(300), timedelta(minutes=10))
+        self.assertEqual(self.observer().stale, pass_stale_after(self.backend.config.ssh_timeout))
 
 
 class ExecutionAttemptTests(_Observing):
