@@ -2019,19 +2019,51 @@ def test_a_record_whose_attestation_is_edited_fails_its_variant(tmp_path, hpc, c
     record["runtime"] = change(record["runtime"])
     record_path.write_text(json.dumps(record))
     report = json.loads(report_of(plan_dir).stdout)
-    assert report["problems"] == []  # the accounting is whole; the record is what was edited
+    # The accounting is whole; the record is what was edited. Its failed step is
+    # what keeps the report from being evidence.
+    assert report["problems"] == ["variant native: 1 of its steps failed"]
     native = report["variants"]["native"]
     assert native["status"] == "failed" and native["steps"]["failed"] == 1, native
     assert [v for v in native["violations"] if v.endswith(f"rank 0: {message}")], native[
         "violations"
     ]
-    # The other variant of the same job is not failed, but as the baseline failed nothing
-    # is compared with it; the proofs still hold.
+    # The other variant of the same job did not fail, but nothing is compared with
+    # the failed baseline; the proofs still hold.
     cores = report["variants"]["cores"]
-    assert (
-        cores["status"] in ("ok", "binding-not-effective") and cores["summary"] == "not-comparable"
-    )
+    assert cores["steps"]["failed"] == 0 and cores["summary"] == "not-comparable"
     assert all(job["matches"] for job in report["proof"]["jobs"].values())
+
+
+def test_a_report_whose_variant_failed_is_not_ok(tmp_path, hpc):
+    """A job can end well after one of its steps failed: the accounting shows
+    nothing, so without the variant's failed step the report would read `ok`."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    record_path = plan_dir / "results" / str(jobs[0]) / "native.probe.0.rank0.json"
+    record = json.loads(record_path.read_text())
+
+    # Untouched, every variant passed and the report is evidence.
+    done = report_of(plan_dir)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["verdict"] == "ok"
+
+    record_path.write_text(json.dumps({**record, "runtime": {**record["runtime"], "image": None}}))
+    done = report_of(plan_dir)
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    report = json.loads(done.stdout)
+    assert report["verdict"] == "failed"
+    assert report["problems"] == ["variant native: 1 of its steps failed"]
+    assert "Report failed: variant native: 1 of its steps failed" in done.stderr
+    assert report["variants"]["native"]["status"] == "failed"
+    # No variant of a report that is not evidence reads `ok`.
+    assert "ok" not in {v["status"] for v in report["variants"].values()}
+
+    # Without an accounting record the same failure keeps it from being `ok` too.
+    done = harness("report", "--plan", plan_dir / "plan.json", "--results", plan_dir / "results")
+    assert done.returncode == 1 and "Traceback" not in done.stderr
+    report = json.loads(done.stdout)
+    assert report["verdict"] == "unreconciled"
+    assert "variant native: 1 of its steps failed" in report["problems"]
 
 
 def test_a_proof_file_changed_after_reconcile_fails_the_report(tmp_path, hpc):

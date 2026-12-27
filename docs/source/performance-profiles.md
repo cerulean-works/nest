@@ -328,12 +328,13 @@ Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
 - every completed job left results;
 - every rank of every job proved the approved image file and environment lock,
   and the proof in the results is the one the accounting record holds;
-- every record comes from the runtime its job proved.
+- every record comes from the runtime its job proved;
+- no variant has a failed step.
 
 Without `--accounting` the verdict is `unreconciled`, and with a failed
-reconciliation it is `failed`. In both cases every variant that would otherwise
-be `ok` is `unreconciled`, so no comparison is made, and `report` exits with
-status 1 after writing the report.
+reconciliation or a failed variant it is `failed`. In each of these cases every
+variant that would otherwise be `ok` is `unreconciled`, so no comparison is made,
+and `report` exits with status 1 after writing the report.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
@@ -866,10 +867,9 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
    [Runtime proof](#runtime-proof)): `proof.jobs[<job>].matches` must be `true`
    with `ranks` equal to the job's task count, and `proof.approved` must name the
    image file and lock the request named. A report whose jobs proved another
-   runtime is not evidence, whatever its measurements say. `verdict: ok` does not
-   cover a workload record whose attestation was edited after the run, so read
-   the `status` of each variant on its own too: a variant that is `failed` is not
-   evidence, whatever the verdict says.
+   runtime is not evidence, whatever its measurements say. A variant with a
+   failed step, as after a record's attestation was edited, makes the verdict not
+   `ok` too; the report's `problems` name the variant.
 
    The full report, with host names, node lists, job IDs, `AllocTRES` and paths,
    stays operator-only. Post a sanitized summary on the issue: report, plan and
