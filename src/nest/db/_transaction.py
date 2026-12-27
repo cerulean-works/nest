@@ -48,6 +48,8 @@ def transaction(
     except psycopg.Error as exc:
         error = DatabaseError(f"Cannot {what} in {database.describe()}: {safe_diagnostic(exc)}")
         error.sqlstate = exc.sqlstate
+        diag = getattr(exc, "diag", None)
+        error.constraint = getattr(diag, "constraint_name", None)
         raise error from None
 
 

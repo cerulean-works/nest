@@ -311,17 +311,22 @@ def project_ci_access_api(
             workflow = None
             audience = service.settings.audience
             if answer["effective"] and audience and found.service_principal_id:
-                workflow = ci_workflow(
-                    connect=handler.app.connect,
-                    origin=handler.app.origin,
-                    audience=audience,
-                    principal_id=found.service_principal_id,
-                    project_id=found.project_id,
-                    request_id=found.id,
-                    ref=found.ref,
-                    workflow=found.workflow,
-                    events=found.event_names,
+                effective = getattr(handler.app, "effective_connect", None)
+                connect, problems = (
+                    effective() if effective is not None else (handler.app.connect, [])
                 )
+                if connect is not None and not problems:
+                    workflow = ci_workflow(
+                        connect=connect,
+                        origin=handler.app.origin,
+                        audience=audience,
+                        principal_id=found.service_principal_id,
+                        project_id=found.project_id,
+                        request_id=found.id,
+                        ref=found.ref,
+                        workflow=found.workflow,
+                        events=found.event_names,
+                    )
             handler._json(
                 HTTPStatus.OK,
                 {

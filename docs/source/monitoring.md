@@ -47,6 +47,7 @@ socket.
 | Remote-call outcomes | `controller` | `nest_remote_calls_total` |
 | Environment builds, operator-side or user-side | `controller` | `nest_env_builds_total` |
 | Run archive, sweep, input.pkl deletion, environment GC, disk checks | `controller` | `nest_run_archive_total`, `nest_run_sweep_total`, `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total` |
+| Batched Slurm observation of live attempts | `controller` | `nest_slurm_observes_total`, `nest_slurm_commands_total` |
 | Certificate days left, public probe | `probe` (daily) | `nest_public_probe_*`, `nest_public_tls_certificate_days_left` |
 | Envoy requests, `RESOURCE_EXHAUSTED`, `UH`/`UF` | `gateway` | `nest_gateway_*` |
 | Controller `RPC refused` / `RPC rate-limited` | `controller` | `nest_controller_*` |
@@ -157,6 +158,34 @@ each write one bounded signal per outcome, counted with no run, path or host:
 
 Each counts only while its feature is on. Platform administrators read the same
 totals per Platform from `GET /api/admin/platforms/<platform>/storage`.
+
+## Slurm observation
+
+With `NEST_OBSERVE_INTERVAL` set (off by default), the Controller asks Slurm for
+the state of every live attempt of its Platform in one batched pass per interval,
+so a finished run is recorded within one interval even when nobody asks for its
+status (see [Observation of live attempts](configuration#observation-of-live-attempts)).
+Each pass writes two kinds of signal, with no job, run or Platform ID:
+
+- `nest_slurm_observes_total{outcome,observed,changed}`: one line per pass.
+  `outcome` is `ok`, or `failed` when a command did not answer or its answer could
+  not be read, or when the pass gave up its turn to another Controller before it
+  ended; it then applies nothing more of what it had read. `observed` is how many
+  attempts Slurm reported a state for (`none`, `few` for 1 to 9, `many` for 10 or
+  more); `changed` is `some` when at least one of them moved to another status (or
+  was first marked `remote_outcome_pending`), else `none`.
+- `nest_slurm_commands_total{command}`: one line per Slurm command the pass ran:
+  `squeue` or `sacct` when it answered, `squeue_failed` or `sacct_failed` when it
+  did not. A Platform with more live attempts than one command names runs one
+  command per chunk.
+
+The rate of `nest_slurm_observes_total` is the pass rate of the deployment (one
+per interval over all replicas), and `nest_slurm_commands_total` next to it is the
+rate of the `squeue` and `sacct` queries: compare both with what the site allows.
+Not counted there are the reads of the outcome records of completed `execution`
+attempts, which are plain file reads on the login node and not Slurm queries: up
+to 20 per pass, one SSH command each. Nothing is written while the setting is
+off.
 
 ## Public probe
 
@@ -298,6 +327,7 @@ The rules are defined once in `deploy/monitoring/nest_alerts.py`, which renders
 | `NestEnvGcFailed` | any environment GC pass `failed` in 26 h | 0m | warning |
 | `NestDiskHigh` | any disk check `high` or `critical` in 30 min | 0m | warning |
 | `NestDiskCritical` | any disk check `critical` in 30 min | 0m | critical |
+| `NestSlurmObservationFailing` | at least 3 observation passes `failed` in 1 h | 0m | warning |
 | `NestControllerSignalUnparsed` | any unknown `nest.signal` line in 1 h | 0m | warning |
 | `NestPublicProbeFailed` | the last probe failed any check | 1m | critical |
 | `NestPublicProbeStale` | no passing probe for 26 h | 10m | warning |
@@ -359,6 +389,12 @@ Why these bounds:
   most daily, so its window is 26 hours. A disk check runs every scratch pass
   (10 minutes by default); the 30-minute window holds the last few checks, so a
   level that clears stops the alert within half an hour.
+- **Slurm observation.** A pass only runs with `NEST_OBSERVE_INTERVAL` set, and
+  an attempt keeps its last recorded state until a later pass or a status query
+  succeeds, so one failed pass (a login node that did not answer once) does not
+  alert: three in an hour do. The count does not depend on the interval, but with
+  a long one the third failure takes longer to arrive; the alert then stays for
+  an hour after it. No pass is no data and does not alert.
 
 Notifications carry the fixed summary and description of each rule and a link to
 this page: no templated value, label from a log, or address.
@@ -524,6 +560,8 @@ series from the textfile directory, and counting both doubles them.
 | Environment builds | `sum by (outcome, side) (increase(nest_env_builds_total{job="nest"}[6h]))` |
 | Run archive, sweep and input.pkl outcomes | `sum by (outcome) (increase(nest_run_archive_total{job="nest"}[6h]))`, and the same for `nest_run_sweep_total` and `nest_input_deletions_total` |
 | Disk checks | `sum by (level) (increase(nest_disk_checks_total{job="nest"}[1h]))` |
+| Slurm observation passes | `sum by (outcome) (increase(nest_slurm_observes_total{job="nest"}[1h]))` |
+| Slurm observation commands | `sum by (command) (increase(nest_slurm_commands_total{job="nest"}[1h]))` |
 | Certificate days left | `nest_public_tls_certificate_days_left{job="nest"}` |
 | Hours since a passing probe | `(time() - nest_public_probe_last_success_timestamp_seconds{job="nest"}) / 3600` |
 | Requests per minute by code | `sum by (code) (rate(nest_gateway_requests_total{job="nest"}[5m])) * 60` |

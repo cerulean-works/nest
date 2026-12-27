@@ -478,15 +478,16 @@ and a database upgraded release by release end with the same schema.
 | 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. When an `admin` support grant ends or drops below `admin`, its pending invitations and Invite Links are revoked. Additive: every existing membership keeps NULL |
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
 | 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
-| 0044 | `controller_requirements` | **Forward guard (#431):** `controller_requirements`, the features this database needs from every Controller that serves it (see [Controller requirements](#controller-requirements)). Created empty; nothing in this release writes it. Additive |
+| 0044 | `controller_requirements` | **Forward guard (#431):** `controller_requirements`, the features this database needs from every Controller that serves it (see [Controller requirements](#controller-requirements)). Created empty; storing a runtime settings version writes its requirements. Additive |
 | 0045 | `run_archive` | **Run archive, Phase 1 (#392, #431):** `run_archive_jobs` (the archiver's queue: one row per final Mode A attempt with a Slurm job, `pending`, `archived` or `failed`), `run_log_excerpts` (at most 64 KiB of each log stream, masked when written), `run_artifacts` (each archived object's key, size, sha256 and `verified_at`: log segments, stream manifests, results, source archives; never `input.pkl`) and `run_log_streams` (each stream's `complete`, `complete_truncated` with its gap, or `incomplete` with a reason). Written only with `NEST_ARCHIVE_BACKEND` set; empty otherwise. Additive: no existing row changes |
-| 0046 | `config_versions` | **Runtime settings storage (#428):** `config_versions`, immutable numbered versions of the non-secret settings documents (the deployment's `console` and `limits` sections; one per Platform later, #436 Phase 3), each with its schema version, actor, reason and time; `controller_replicas` and `config_drift_reports`, each Controller's lease and its per-section drift report (see [Runtime settings](#runtime-settings)). Storing a version registers its forward-guard requirements. Nothing in this release writes a version. Additive |
+| 0046 | `config_versions` | **Runtime settings storage (#428):** `config_versions`, immutable numbered versions of the non-secret settings documents (the deployment's `console` and `limits` sections; one per Platform later, #436 Phase 3), each with its schema version, actor, reason and time; `controller_replicas` and `config_drift_reports`, each Controller's lease and its per-section drift report (see [Runtime settings](#runtime-settings)). Storing a version registers its forward-guard requirements. A platform administrator imports the deployment `console` section from the Console as version 1 and edits it; the `limits` section stays read-only. Additive |
 | 0047 | `attempt_log_paths` | **Attempt-specific log paths (#431 Phase 2):** `execution_attempts.worker_log_in_attempt` and `build_log_in_attempt`, set once when the Controller passes the attempt's sbatch fence for the worker or the environment build, saying that `sbatch --output` put that job's log in the attempt's own directory (`<attempt dir>/worker-<job>.out`, `env-<job>.out`) instead of the work directory under its Slurm job ID alone. Reads use the recorded place; the run archive copies a worker or build log only when its flag is set. Additive: existing attempts keep `false` |
 | 0048 | `run_archive_sweep` | **Verified sweep (#431 Phase 2):** `run_archive_jobs.sweep_status` (`swept` or `refused`), `swept_at`, `swept_bytes` and `sweep_error`, recorded once per archived attempt by the sweep while it holds the attempt's claim (`sweep_token`, `sweep_lease_until`, renewed before every deletion, and `sweep_generation`, raised by every claim and fenced on the login node) (`NEST_ARCHIVE_SWEEP`, off by default), and a partial index of archived attempts not swept yet. Written only with the sweep on. Additive: existing rows keep NULL |
 | 0049 | `scratch_maintenance` | **Scratch maintenance (#431 Phase 2):** `attempt_input_deletions`, what became of each final attempt's `input.pkl` (`deleted`, `missing` or `refused` with a detail), recorded once (`NEST_INPUT_DELETE_AT_TERMINAL`, off by default); `platform_disk_reports`, each Platform's latest disk level and percentage (`NEST_DISK_CHECK`, off by default). Written only with those settings on; empty otherwise. Additive |
 | 0051 | `api_tokens` | **Personal API tokens and the Usage API (#457):** `api_tokens`, each User's tokens: name, scopes (`usage.read`, optionally `users.read_identity` and `admin.usage.read`), the Project allowlist or `all_projects`, a per-token salt and HMAC-SHA256 of the secret keyed by it (never the secret), creation, a mandatory expiry (at most a year, 90 days with `admin.usage.read`), last use, rotation and revocation with its reason. `execution_attempt_accounting.observed_gpu_types`, the inventory's logical type for each GRES of a mixed-type allocation, written by the collector from now on. Partial indexes for the GPU-hour reads' time ranges. Additive: existing rows keep NULL |
 | 0052 | `user_locale` | **Console language (#466):** `users.locale`, the Console language a User chose (`en` or `zh-TW`, a CHECK on a short BCP 47 shape), set through `/api/account/locale` only while `NEST_CONSOLE_LANGUAGES` offers it. Additive: existing Users keep NULL, which follows the browser |
 | 0053 | `package_downloads` | **Packages for compute nodes without a network (#435):** `attempt_package_downloads` (one row per run that waits for packages: phase, progress, reason code), `wheel_lists` (the wheels of each lock, per Platform), `wheel_checks` (wheels to check before their next use), `environment_selections` (whether a ready environment could be built again) and `attempt_environment_selections` (which run has which result). Additive: only new tables, empty on a Platform without a wheel store |
+| 0054 | `slurm_observers` | **Batched observation of live attempts (#462):** `slurm_observers`, one row per Platform holding when a Controller last asked Slurm for the state of its live attempts and which pass is running (its token and last renewal), the lease that lets every replica of a Platform share one pass per `NEST_OBSERVE_INTERVAL` (off by default) and run one pass at a time, as `accounting_collectors` does for the accounting collector's `sacct`. Additive: empty while the setting is off |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -574,13 +575,16 @@ attempt's directory.
 
 **Upgrade.** `nest-db upgrade` creates the empty tables `config_versions`,
 `controller_replicas` and `config_drift_reports`, and the triggers described in
-[Runtime settings](#runtime-settings). No existing row changes and no settings
-version is written, so every setting keeps coming from the environment and
-`nest.toml`. After the upgrade, each Controller records its lease and drift report
+[Runtime settings](#runtime-settings). No existing row changes and the migration
+writes no settings version, so every setting keeps coming from the environment and
+`nest.toml` until a platform administrator imports the `console` section from the
+Console. After the upgrade, each Controller records its lease and drift report
 every 30 seconds.
 
 **Rollback.** Restore the backup taken before the upgrade. While `config_versions`
-is empty, only heartbeats are lost.
+is empty, only heartbeats are lost. After an import, restoring a backup is also the
+only way back to an earlier Controller release: see the import fence under
+[Controller requirements](#controller-requirements).
 
 #### 0045: Run archive
 
@@ -1039,9 +1043,11 @@ database needs from every Controller that serves it, for example
 `platform_config_db` or `transport_agent` (see the
 [Nest agent design](nest-agent-design#rollback)). The feature writes its row in the
 same transaction as the first data that depends on it, with the Nest version that
-wrote it. This release supports no requirement and writes none. Storing a runtime
-settings version records `config_db_settings` and `config_schema_<section>_v<N>`
-(see [Runtime settings](#runtime-settings)).
+wrote it. This release supports `config_db_settings` and
+`config_schema_console_v1`, written when the deployment `console` section is
+imported; it supports no other requirement. Storing a runtime settings version
+records `config_db_settings` and `config_schema_<section>_v<N>` (see
+[Runtime settings](#runtime-settings)).
 
 A Controller reads the table at startup, together with the schema check. If a row
 names a requirement its build does not support, it logs the requirement and exits
@@ -1066,10 +1072,16 @@ malformed row is reported the same way and the Controller exits with status 3.
 Restore the database from a backup taken with this release or later. A database
 whose 0044 is still pending only reports the pending migration.
 
-To roll back below the version that wrote a requirement, first remove it with the
-command its feature provides, which refuses while data still depends on it, then
-deploy the older version. Only someone with the `nest-db` (schema owner)
-credentials can run that command; never remove a row with a hand-written `DELETE`.
+To roll back below the version that wrote a requirement, its feature must provide
+a command that removes it and refuses while data still depends on it, then you
+deploy the older version. This release provides no such command for
+`config_db_settings` or `config_schema_console_v1`: importing the deployment
+`console` section fences every earlier Controller release, so every earlier
+release refuses to start on this database after the import. Going back to an
+earlier release then means restoring a backup taken before the import; take a
+backup before importing. Only someone with the `nest-db` (schema owner)
+credentials could run such a command; never remove a row with a hand-written
+`DELETE`.
 
 The check runs at startup only. A Controller that is already running when a newer
 one writes a requirement keeps serving, so the feature that writes a requirement's
@@ -1096,10 +1108,67 @@ section, Platform and version. Each version references both requirement rows by
 foreign key, so they cannot be deleted, renamed or truncated while a version they
 protect exists; the trigger locks `controller_requirements` first, so a removal
 running at the same time either finishes before the insert registers the rows
-again, or waits for it and is refused. This release supports neither requirement, since it
-cannot apply a stored section: a Controller of this release refuses to start on a
-database that stores one, instead of silently using its environment. Releases that
-import and apply sections add support for them.
+again, or waits for it and is refused. This release supports `config_db_settings`
+and `config_schema_console_v1` (the deployment `console` section); it refuses to
+start on a database that stores a requirement it does not support, such as
+`config_schema_limits_v1`, instead of silently using its environment.
+
+A platform administrator writes versions through the Console's *Runtime settings*
+page, with a browser session, a CSRF-protected `POST`, the active `platform_admin`
+role checked in the same transaction, and every write audited:
+
+- **Import** (`POST /api/admin/settings/import`) copies the deployment `console`
+  section from the current env and file values as version 1, with a required
+  reason. Version 1 holds only the runtime fields explicitly set in env or file,
+  not built-in defaults. Invalid values, unknown or startup-only fields, secrets
+  and `*_FILE` paths are refused with the same validators and value-free messages
+  as startup; `console.install_ref` naming a release newer than the running
+  Controller and the hosted-session binding checks are refused too. Importing an
+  already stored section is a `version_conflict`. Before the import is confirmed,
+  the Console dialog warns that importing fences every earlier Controller release:
+  after the import, every earlier release refuses to start on this database, and
+  going back to an earlier release then means restoring a backup taken before the
+  import, so take a backup first. The transition is audited as
+  `settings.imported` with scope, section, version and new field values.
+- **Edit** (`POST /api/admin/settings/console`) writes version `n+1` of the four
+  `console.*` fields (`install_ref`, `controller_address`, `controller_tls`,
+  `hosted_profile`) with `expected_version` optimistic concurrency. A stale or
+  malformed version is refused, a stale one with `409 version_conflict` and
+  `current_version`, so concurrent edits leave one winner and one conflict. A
+  writer that loses a race on the `config_versions` unique index or the
+  `config_versions_sequence` guard is mapped to the same `409 version_conflict`
+  with `current_version`. Validation runs the same startup loaders and
+  cross-checks as import and refuses values with surrounding whitespace or control
+  characters; the reason is optional. Each changed field's old and new value is
+  audited as `settings.changed` with scope, section and version;
+  `audit.redact_details` still applies. Refused writes are audited as
+  `admin.settings.import` / `admin.settings.update` with outcome `denied` and a
+  machine-readable reason (`invalid_settings`, `version_conflict`, `not_imported`,
+  `invalid_request`, `invalid_reason`, `cross_origin`, `platform_admin_required`
+  or `browser_only`). A cross-origin refusal records only the actor, session,
+  action, scope and section, never the request values.
+- **Ownership and reload.** Once a section is stored, env and file values for its
+  runtime fields are ignored, and each replica logs a drift warning naming the
+  differing fields, never their values. Opening the section's stored version is
+  display-only: it changes the Console connection display and hosted-session
+  checks, not hosted pilot eligibility or approvals. Each replica refreshes on
+  `NOTIFY nest_config_changed` (emitted in the writer's transaction) and on a
+  periodic check, so the next Console render or `/api/connect` request uses the
+  new version without a restart. Before a replica's first successful read of stored
+  settings, the section is unavailable: `/api/connect` answers
+  `503 config_unavailable` and the replica never uses env or file values for it.
+  After that first read, an empty store means env and file own the section. A
+  stored version that does not load fails closed (`config_invalid` on
+  `/api/connect`) and never falls back to env, file or an earlier version; a later
+  valid version repairs it. `config_versions` rows are immutable whatever writes
+  them; the insert trigger enforces numbering and records the forward-guard
+  requirements for whoever writes the row, and manual SQL inserts are validated on
+  load. The trigger does not write the security audit log, so a direct SQL insert
+  leaves no audit row yet; writes through the Console are audited by the admin
+  service.
+
+The `limits` section remains read-only in this release: editing deployment limits
+is not implemented yet.
 
 Each Controller replica also renews a lease in `controller_replicas` every 30
 seconds (expiring after 90) and replaces its rows in `config_drift_reports`: per

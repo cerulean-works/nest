@@ -336,7 +336,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Gateway requests per minute by code",
+      "title": "Slurm observation passes (1 h)",
       "datasource": {
         "type": "prometheus",
         "uid": "PROMETHEUS_DATASOURCE_UID"
@@ -346,6 +346,70 @@
         "w": 12,
         "x": 0,
         "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (outcome) (increase(nest_slurm_observes_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Slurm observation commands (1 h)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PROMETHEUS_DATASOURCE_UID"
+          },
+          "expr": "sum by (command) (increase(nest_slurm_commands_total{job=\"nest\"}[1h]))",
+          "legendFormat": "{{command}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Gateway requests per minute by code",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PROMETHEUS_DATASOURCE_UID"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -366,7 +430,7 @@
       ]
     },
     {
-      "id": 12,
+      "id": 14,
       "type": "timeseries",
       "title": "RESOURCE_EXHAUSTED by source (15 min)",
       "datasource": {
@@ -377,7 +441,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 40
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -398,7 +462,7 @@
       ]
     },
     {
-      "id": 13,
+      "id": 15,
       "type": "timeseries",
       "title": "Gateway response flags (15 min)",
       "datasource": {
@@ -409,7 +473,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 56
       },
       "fieldConfig": {
         "defaults": {
@@ -430,7 +494,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 16,
       "type": "timeseries",
       "title": "Controller refused and rate-limited (15 min)",
       "datasource": {
@@ -441,7 +505,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 56
       },
       "fieldConfig": {
         "defaults": {
@@ -462,7 +526,7 @@
       ]
     },
     {
-      "id": 15,
+      "id": 17,
       "type": "timeseries",
       "title": "Certificate days left",
       "datasource": {
@@ -473,7 +537,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -494,7 +558,7 @@
       ]
     },
     {
-      "id": 16,
+      "id": 18,
       "type": "timeseries",
       "title": "Hours since a passing public probe",
       "datasource": {
@@ -505,7 +569,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -526,7 +590,7 @@
       ]
     },
     {
-      "id": 17,
+      "id": 19,
       "type": "timeseries",
       "title": "Migration status",
       "datasource": {
@@ -537,7 +601,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {
@@ -558,7 +622,7 @@
       ]
     },
     {
-      "id": 18,
+      "id": 20,
       "type": "timeseries",
       "title": "Seconds since each collector succeeded",
       "datasource": {
@@ -569,7 +633,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 64
+        "y": 72
       },
       "fieldConfig": {
         "defaults": {

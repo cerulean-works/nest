@@ -16,6 +16,8 @@
 		run: (reason: string) => Promise<unknown>;
 		/** The audit reason's starting text, which the admin can edit. */
 		reason?: string;
+		/** The reason may be left empty: asked for, but not required. */
+		reasonOptional?: boolean;
 		/** The dialog's own fields, above the reason. */
 		children?: Snippet;
 		danger?: boolean;
@@ -30,6 +32,7 @@
 		submit,
 		run,
 		reason,
+		reasonOptional = false,
 		children,
 		danger = false,
 		ready = true
@@ -56,7 +59,7 @@
 
 	async function onsubmit(e: SubmitEvent) {
 		e.preventDefault();
-		if (reason !== undefined && !why.trim()) {
+		if (reason !== undefined && !reasonOptional && !why.trim()) {
 			error = m.common_reason_required();
 			return;
 		}

@@ -133,6 +133,16 @@ groups:
           summary: "A work file system is nearly full"
           description: "A disk check found a work file system at least NEST_DISK_CRITICAL_PERCENT full: new runs may fail to stage. Free space or enable environment GC."
           runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#storage-signals"
+      - alert: NestSlurmObservationFailing
+        expr: "sum(increase(nest_slurm_observes_total{job=\"nest\",outcome=\"failed\"}[1h])) >= 3"
+        for: 0m
+        labels:
+          service: "nest"
+          severity: "warning"
+        annotations:
+          summary: "The batched Slurm observation keeps failing"
+          description: "At least 3 observation passes in an hour had an squeue or sacct command that failed (a login node or Slurm that did not answer) or an answer that could not be read. Live attempts keep their last recorded state until a pass or a status query succeeds; nest_slurm_commands_total's command label tells which command failed."
+          runbook_url: "https://github.com/cerulean-works/nest/blob/main/docs/source/monitoring.md#slurm-observation"
       - alert: NestControllerSignalUnparsed
         expr: "sum(increase(nest_controller_signal_unparsed_total{job=\"nest\"}[1h])) > 0"
         for: 0m

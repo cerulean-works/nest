@@ -97,6 +97,50 @@
   close to the cleanup time, and never remove a stack's containers while its
   volumes are still needed (#494).
 
+- **The Controller observes finished runs without a client poll (#462, item 3).**
+  With `NEST_OBSERVE_INTERVAL=<seconds>` (unset, so off, by default; also
+  `controller.observe_interval` in `nest.toml`), the Controller asks Slurm for
+  every live attempt of its Platform in one batched pass per interval: one
+  `squeue`, then one `sacct` for the jobs that left the queue, each naming at
+  most 200 jobs. A run that finished while no client asked for its status is then
+  recorded within one interval, where the recovery sweep alone takes at least 13
+  minutes and up to two commands per attempt. One pass per interval is shared by
+  all replicas of a Platform through new database migration `0054_slurm_observers`
+  (additive, empty while the setting is off), and one pass runs at a time: the
+  Controller that starts one keeps the Platform's turn until it ends, and a pass
+  that lasts longer than the interval is followed at once by the next one. A
+  Controller that stops in the middle of a pass loses the turn once it has gone
+  twice `NEST_SSH_TIMEOUT` without renewing it (120 seconds with the default
+  timeout); another replica then takes the pass over. Only a state Slurm reports
+  settles an attempt; a failed query or `UNKNOWN` leaves it as it was, and Mode B attempts are
+  never asked for with the Controller's credentials. New signals
+  `nest_slurm_observes_total` and `nest_slurm_commands_total` and the alert
+  `NestSlurmObservationFailing` (see *Slurm observation* in the monitoring docs).
+  The per-job state query now also reads every run of a requeued job (`sacct -D`),
+  as the accounting collector does, and reports the state of its newest record.
+  When that record says Slurm requeued the job, nothing is applied until its next
+  run has a record. A pass counts no accounting record dated before the second in
+  which the attempt's own submission began (Slurm may give a job ID to a newer
+  job), with no margin for a clock difference: if the cluster's clock runs behind
+  the database's, the recovery sweep, not the pass, settles the job. If the
+  cluster's clock runs ahead of the database's, a record of an older job with
+  the same ID can fall into the time since the submission and cannot be told
+  apart by its date. Slurm does not give an ID out again while it still holds
+  the ended job's record, for at least `MinJobAge` (300 seconds by default), so
+  this needs a clock that is ahead by more than that, or a controller that lost
+  its state. Turn the setting on only when `MinJobAge` is not set below 60
+  seconds (`0` is fine) and the two clocks differ by much less than it:
+  `scontrol show config | grep MinJobAge` shows the first, and the time on the
+  login node (`date -u`) next to `SELECT now()` on the database shows the second.
+  A `squeue` answer that
+  failed without saying which job it no
+  longer knows fails its whole batch instead of reading every job of it as
+  finished.
+  Choosing that run relies on `sacct` printing a job's records oldest first (found
+  in the Slurm source for 22.05 and master); it was not checked on a cluster.
+  Sites may limit `squeue`/`sacct` rates, so agree on the interval with the
+  Platform's operator.
+
 ## gRPC rate limits
 
 - **Configurable burst, and polite SDK polling (#462).**
@@ -194,15 +238,36 @@
   counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
   The Console checks the storage answer's shape before showing it, shows an error in the section
   if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
-- **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*
-  shows each deployment setting that will become Console-tunable (`console.*`,
+- **Runtime settings: import and edit the Console connection (#428 items 1 and 3).**
+  *Platform → Runtime settings* shows each deployment setting (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
-  lease and drift report. Migration 0046 adds `config_versions`, the immutable
+  lease and drift report. A platform administrator imports the deployment `console`
+  section from env/file as version 1 (explicit values only, reason required), then
+  edits `console.install_ref`, `controller_address`, `controller_tls` and
+  `hosted_profile` with optimistic concurrency, startup validation and
+  `settings.imported` / `settings.changed` audit; refused writes are audited as
+  `admin.settings.*` with outcome `denied`. Cross-origin refusals of the two
+  settings writes are also audited as denied with reason `cross_origin` and no
+  request values. Before the import is confirmed, its dialog warns that importing
+  fences every earlier Controller release: after the import, every earlier release
+  refuses to start on this database. Going back to an earlier release then means
+  restoring a backup taken before the import, so take a backup first; this release
+  has no settings release or rollback command. Changes apply on the next Console
+  render without a restart, env/file values for the section are ignored with a
+  drift warning, and an invalid stored version fails closed (`config_invalid`) and
+  can be repaired by writing a valid version. Before its first successful read of
+  stored settings, a Controller answers `/api/connect` with `503 config_unavailable`
+  and never uses env or file values. The Console validates the shape of every
+  settings answer and gives settings requests 10 seconds, so a malformed or
+  unfinished answer is shown as an error, never as success, and after a timed-out
+  or malformed save the page reads the current version before enabling another
+  attempt. Values with surrounding whitespace or control characters are refused,
+  and a lost unique or sequence version race answers `409 version_conflict`.
+  `limits.*` stays read-only. Migration 0046 adds `config_versions`, the immutable
   settings store shared with Platforms (#436 Phase 3), and the replica heartbeat;
-  `nest-controller config show --database` reports the source `database vN`.
-  Nothing writes a settings version yet. Storing one registers forward-guard
-  requirements that this release does not support, so this release refuses to
-  start on a database that holds one.
+  `nest-controller config show --database` reports the source `database vN`. This
+  release supports `config_db_settings` and `config_schema_console_v1` (written by
+  the import) and refuses to start on any other requirement it does not support.
 
 - **The Release Console derives its install ref (#424).** With
   `NEST_BUILD_CHANNEL=release` (set once in the Release deployment's environment),
@@ -269,17 +334,22 @@
   `0044_controller_requirements` adds the empty table `controller_requirements`.
   A Controller refuses to start (exit status 3) while it lists a requirement the
   Controller does not support, and `nest-db verify` and `nest-db status` report
-  it. Nothing in this release writes a row, so behaviour is unchanged. Later
-  features that a rolled-back Controller would silently ignore (database-backed
-  Platforms and settings, agent transport) write their requirement, so this must
-  be in a deployed release first. See *Controller requirements*.
-- **Runtime settings storage (#428 item 1).** Database migration
+  it. This release supports `config_db_settings` and
+  `config_schema_console_v1`, written when the deployment `console` section is
+  imported; other features' requirements (database-backed Platforms, agent
+  transport) remain unsupported until they ship. See *Controller requirements*.
+- **Runtime settings storage (#428 items 1 and 3).** Database migration
   `0046_config_versions` adds `config_versions` (immutable, numbered settings
   versions; storing one records `config_db_settings` and
   `config_schema_<section>_v<N>` in `controller_requirements`), and
   `controller_replicas` and `config_drift_reports` for each Controller's lease and
-  drift report, written every 30 seconds. See *Runtime
-  settings* in the database docs.
+  drift report, written every 30 seconds. The Console's *Runtime settings* page
+  imports and edits the deployment `console` section (see *Runtime
+  settings* in the database docs). Importing fences every earlier Controller
+  release: after the import, every earlier release refuses to start on this
+  database, and going back then means restoring a backup taken before the import,
+  so take a backup first. Manual SQL inserts into `config_versions` are validated on
+  load but are not recorded by a database audit trigger yet.
 - **Personal API tokens (#457).** Database migration `0051_api_tokens` adds
   `api_tokens` (salted HMAC-SHA256 per token, never the secret),
   `execution_attempt_accounting.observed_gpu_types` and three partial indexes for
