@@ -417,3 +417,16 @@
   hint from its recorded exception type. The build script takes a fifth argument,
   so deploy `scripts/` (the worker bundle) of the same commit. See *Run where
   compute nodes have no network*.
+
+## Offline packages
+
+- **The lock-reading child is confined with Landlock where the kernel supports it
+  (#500).** For Platforms without a compute network, the Controller reads a user's
+  `uv.lock` in a separate child process. On Linux 5.13 or later with Landlock enabled
+  and its syscalls allowed by the container, that child and `uv` can open only the
+  selection's temporary directory, the `uv` binary, the Python runtime and the
+  system libraries; other files, `/proc` included, are refused. Kernels without
+  Landlock keep the earlier behavior and log one fixed warning per Controller
+  process; if the kernel supports it but the restriction can't be applied, the
+  selection fails closed. No new dependency or privilege, and no image change. See
+  *Reading lockfiles for offline packages* in the security docs.
