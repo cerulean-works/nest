@@ -457,6 +457,37 @@ class ControllerSignalTests(unittest.TestCase):
         )
         self.assertEqual(counters, {"signal_unparsed": 6})
 
+    def test_observation_signals_are_parsed_in_their_field_order(self):
+        parsed = monitor.parse_signal
+        self.assertEqual(
+            parsed(signal("slurm_command command=sacct")), "slurm_command/command=sacct"
+        )
+        self.assertEqual(
+            parsed(signal("slurm_command command=squeue_failed")),
+            "slurm_command/command=squeue_failed",
+        )
+        self.assertEqual(
+            parsed(signal("observe outcome=ok observed=many changed=some")),
+            "observe/outcome=ok,observed=many,changed=some",
+        )
+        self.assertEqual(
+            parsed(signal("observe outcome=failed observed=none changed=none")),
+            "observe/outcome=failed,observed=none,changed=none",
+        )
+        # The fields in another order, one missing or one more, or a value outside
+        # the fixed lists: not a signal Nest wrote, so not counted as one.
+        for body in (
+            "observe observed=few outcome=ok changed=none",
+            "observe outcome=ok observed=few",
+            "observe outcome=ok observed=few changed=none attempts=3",
+            "observe outcome=error observed=few changed=none",
+            "observe outcome=ok observed=7 changed=none",
+            "slurm_command command=sinfo",
+            "slurm_command command=sacct failed=yes",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(parsed(signal(body)))
+
     def test_storage_signals_are_counted_and_seeded(self):
         counters = {}
         monitor.count_controller(
