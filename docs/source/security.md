@@ -331,6 +331,11 @@ files. The child's Landlock rules allow:
 - `/etc/ld.so.cache` and, if present, `/etc/ld.so.preload`: read;
 - `/dev/null`: read and write, for the child's `stdin`.
 
+The dynamic loader can map any readable ELF file, so a program in a readable library
+directory, such as `/usr/lib/git-core/git`, can still run when invoked through the
+loader. It remains inside the same Landlock ruleset and cannot open files outside the
+allowed paths.
+
 The child reports this on a dedicated pipe file descriptor that the Controller passes
 to it: the child writes one fixed status word and closes the descriptor before it
 reads the lock or starts uv, so uv never holds the channel. The Controller closes its

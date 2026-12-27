@@ -463,7 +463,7 @@ def test_parent_and_child_agree_on_the_status_values() -> None:
         (b"active", selection_child.LANDLOCK_ACTIVE),
         (b"unsupported", selection_child.LANDLOCK_UNSUPPORTED),
         (b"failed", selection_child.LANDLOCK_FAILED),
-        (b"", selection_child.LANDLOCK_FAILED),
+        (b"", None),
         (b"active\n", selection_child.LANDLOCK_FAILED),
         (b" active", selection_child.LANDLOCK_FAILED),
         (b"unknown", selection_child.LANDLOCK_FAILED),
@@ -471,7 +471,7 @@ def test_parent_and_child_agree_on_the_status_values() -> None:
         (b"\xff", selection_child.LANDLOCK_FAILED),
     ],
 )
-def test_read_landlock_status_is_bounded_and_strict(payload: bytes, expected: str) -> None:
+def test_read_landlock_status_is_bounded_and_strict(payload: bytes, expected: str | None) -> None:
     read_fd, write_fd = os.pipe()
     try:
         os.write(write_fd, payload)
@@ -480,6 +480,16 @@ def test_read_landlock_status_is_bounded_and_strict(payload: bytes, expected: st
         assert wheel_selection._read_landlock_status(read_fd) == expected
     finally:
         os.close(read_fd)
+
+
+def test_read_landlock_status_without_written_bytes_is_none() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        assert wheel_selection._read_landlock_status(read_fd) is None
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_the_missing_restriction_is_logged_once(caplog, monkeypatch) -> None:
@@ -541,6 +551,84 @@ def test_failed_status_stops_the_child_before_uv_starts(tmp_path, monkeypatch, c
         selector.select(PYPROJECT, LOCK, "x86_64", user="u")
     assert caught.value.reason == "unavailable"
     assert not marker.exists()
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert [record.getMessage() for record in errors] == [wheel_selection._LANDLOCK_ERROR]
+
+
+def test_cancelled_or_crashed_child_without_status_does_not_log_landlock_error(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    monkeypatch.setattr(wheel_selection, "_landlock_reported", set())
+    caplog.set_level(logging.WARNING)
+    limits = SelectionLimits(seconds=5.0, wait_seconds=1.0)
+    with pytest.raises(SelectionError) as caught:
+        wheel_selection._run_group(
+            [sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+            tmp_path,
+            limits,
+            lambda: False,
+            landlock_status=True,
+        )
+    assert caught.value.reason == "cancelled"
+    assert caplog.text == ""
+    assert wheel_selection._landlock_reported == set()
+
+    with pytest.raises(SelectionError) as caught:
+        wheel_selection._run_group(
+            [sys.executable, "-I", "-c", "import sys; sys.exit(3)"],
+            tmp_path,
+            limits,
+            lambda: True,
+            landlock_status=True,
+        )
+    assert caught.value.reason == "failed"
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == ["Wheel selection child failed status=3"]
+    assert wheel_selection._landlock_reported == set()
+
+
+def test_child_exiting_zero_without_status_is_unavailable_and_logs_once(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    child = _mutated_child(
+        tmp_path,
+        "    _send_landlock_status(int(status_fd), status)\n",
+        "    os.close(int(status_fd))\n",
+        "child_silent.py",
+    )
+    monkeypatch.setattr(wheel_selection, "_CHILD", child)
+    monkeypatch.setattr(wheel_selection, "_landlock_reported", set())
+    caplog.set_level(logging.ERROR)
+    uv = _fake_uv(tmp_path, f"print({GOOD!r})\n")
+    selector = WheelSelector(uv=str(uv), limits=SelectionLimits(seconds=2.0, wait_seconds=0.5))
+    with pytest.raises(SelectionError) as caught:
+        selector.select(PYPROJECT, LOCK, "x86_64", user="u")
+    assert caught.value.reason == "unavailable"
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert [record.getMessage() for record in errors] == [wheel_selection._LANDLOCK_ERROR]
+    assert wheel_selection._landlock_reported == {wheel_selection._LANDLOCK_FAILED}
+
+
+def test_parent_rejects_failed_status_even_if_the_child_ignores_it(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    source = Path(selection_child.__file__).read_text()
+    for old, new in (
+        ("    status = restrict_filesystem(home, uv)\n", "    status = LANDLOCK_FAILED\n"),
+        ("    if status == LANDLOCK_FAILED:\n", "    if False:\n"),
+    ):
+        assert source.count(old) == 1, old
+        source = source.replace(old, new)
+    child = tmp_path / "child_failed_continues.py"
+    child.write_text(source)
+    monkeypatch.setattr(wheel_selection, "_CHILD", child)
+    monkeypatch.setattr(wheel_selection, "_landlock_reported", set())
+    caplog.set_level(logging.ERROR)
+    uv = _fake_uv(tmp_path, f"print({GOOD!r})\n")
+    selector = WheelSelector(uv=str(uv), limits=SelectionLimits(seconds=2.0, wait_seconds=0.5))
+    with pytest.raises(SelectionError) as caught:
+        selector.select(PYPROJECT, LOCK, "x86_64", user="u")
+    assert caught.value.reason == "unavailable"
     errors = [record for record in caplog.records if record.levelno == logging.ERROR]
     assert [record.getMessage() for record in errors] == [wheel_selection._LANDLOCK_ERROR]
 
