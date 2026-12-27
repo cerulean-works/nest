@@ -7,13 +7,15 @@ real login-node script, as `test_wheel_store.py` does.
 from __future__ import annotations
 
 import hashlib
+import shutil
 import threading
+import time
 from collections.abc import Callable
 from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from test_wheel_store import DATA, Node, _wheel, certificate, node, server
+from test_wheel_store import DATA, SYSTEM, Node, _wheel, certificate, node, other, server
 
 from nest import package_download
 from nest.db.connection import DatabaseError
@@ -28,7 +30,7 @@ from nest.package_download import (
 )
 from nest.wheel_store import FetchResult, StoreState, WheelStore, WheelStoreError, wheel_list
 
-__all__ = ["certificate", "node", "server"]  # Fixtures.
+__all__ = ["certificate", "node", "other", "server"]  # Fixtures.
 
 SIZE = len(DATA)
 CUT = SSHTimeoutError("cut off")
@@ -82,6 +84,7 @@ class Script:
         self.present = present
         self.log: list[str] = []
         self.sizes: list[int | None] = []
+        self.checks: list[str | None] = []
         self.on: Callable[[str], None] = lambda step: None
 
     def _next(self, step: str) -> Any:
@@ -107,15 +110,12 @@ class Script:
         self.present = self.present or found.state == "present"
         return found
 
-    def verify(self, wheel):
+    def verify(self, wheel, *, check=None):
         self.sizes.append(wheel.size)
+        self.checks.append(check)
         size = self._next("verify")
         self.present = True
         return size
-
-    def recheck(self, wheel):
-        self._next("recheck")
-        self.present = False
 
     def write_list(self, wheels):
         self.log.append("list")
@@ -324,12 +324,9 @@ def test_a_mark_made_during_the_check_is_followed_by_another_check():
     assert store.log.count("verify") == 2 and run.marks.numbers == {}
 
 
-@pytest.mark.parametrize("moved", [False, True])
-def test_a_wrong_size_in_the_lock_clears_the_mark_of_a_good_wheel(moved):
-    verify, more = [SIZE], {}
-    if moved:
-        verify, more = [CUT, SIZE], {"recheck": [None]}
-    store = Script(present=True, verify=verify, **more)
+@pytest.mark.parametrize("verify", [[SIZE], [CUT, SIZE]])
+def test_a_wrong_size_in_the_lock_clears_the_mark_of_a_good_wheel(verify):
+    store = Script(present=True, verify=list(verify))
     run = _marked(store, _wheel(size=SIZE + 1))
     assert run.fails() == "wrong_size"
     assert run.marks.numbers == {}
@@ -346,27 +343,24 @@ def test_a_marked_wheel_found_right_after_a_download_clears_its_mark():
 
 
 SLOW = [
-    ("moved, then right", [CUT, SIZE], [None], [], None, 0),
-    ("finished alone", [CUT, CUT], [None], [PRESENT], None, 0),
-    ("host away", [CUT, CUT, SIZE], [None], [FetchResult("partial", SIZE, 0)], None, 0),
-    ("third check", [CUT, CUT, SIZE], [None], [COMPLETE], None, 1),
-    ("never", [CUT, CUT, CUT], [None], [COMPLETE], "check_timeout", 1),
-    ("busy, then moved", [CUT, SIZE], [says("busy"), None], [], None, 0),
-    ("already gone", [CUT, SIZE], [says("missing", what="wheel")], [COMPLETE], None, 1),
-    ("above the limit", [CUT], [says("too_large")], [], "too_large", 0),
-    ("moving is cut off", [CUT, SIZE], [CUT, says("missing", what="wheel")], [COMPLETE], None, 1),
-    ("moving never answers", [CUT], [CUT] * 5, [], "no_progress", 0),
-    ("damaged after the move", [CUT, HASH, SIZE], [None], [COMPLETE], None, 1),
+    ("asked again", [CUT, SIZE], [], None, 0),
+    ("third time", [CUT, CUT, SIZE], [], None, 0),
+    ("never", [CUT, CUT, CUT], [], "check_timeout", 0),
+    ("busy meanwhile", [CUT, says("busy"), SIZE], [], None, 0),
+    ("changed meanwhile", [says("changed"), CUT, SIZE], [], None, 0),
+    ("removed by the check", [CUT, GONE, SIZE], [COMPLETE], None, 1),
+    ("damaged", [CUT, HASH, SIZE], [COMPLETE], None, 1),
+    ("the download's check too", [GONE, CUT, SIZE], [COMPLETE, PRESENT], None, 1),
+    ("it never ends", [GONE, CUT, CUT, CUT], [COMPLETE, PRESENT, PRESENT], "check_timeout", 1),
+    ("it finds damage", [GONE, CUT, HASH, SIZE], [COMPLETE, PRESENT, COMPLETE], None, 1),
 ]
 
 
 @pytest.mark.parametrize(
-    ("verify", "recheck", "fetch", "reason", "fetched"),
-    [s[1:] for s in SLOW],
-    ids=[s[0] for s in SLOW],
+    ("verify", "fetch", "reason", "fetched"), [s[1:] for s in SLOW], ids=[s[0] for s in SLOW]
 )
-def test_a_marked_wheel_whose_check_is_cut_off(verify, recheck, fetch, reason, fetched):
-    store = Script(present=True, verify=list(verify), recheck=list(recheck), fetch=list(fetch))
+def test_a_marked_wheel_whose_check_is_cut_off(verify, fetch, reason, fetched):
+    store = Script(present=True, verify=list(verify), fetch=list(fetch))
     run = _marked(store)
     if reason is not None:
         assert run.fails() == reason
@@ -375,6 +369,28 @@ def test_a_marked_wheel_whose_check_is_cut_off(verify, recheck, fetch, reason, f
         assert len(run.run().fetched) == fetched
         assert run.marks.numbers == {}
     assert not any(store.answers.values())
+
+
+def test_a_check_keeps_its_id_and_the_next_one_gets_another():
+    # The stored wheel, the download after it, and the next look after a new mark.
+    store = Script(present=True, verify=[CUT, GONE, CUT, SIZE, CUT, SIZE], fetch=[COMPLETE] * 2)
+    run = _marked(store)
+
+    def mark_again(step):
+        if store.log.count("verify") == 4 and step == "verify":
+            run.marks.numbers[run.wheels[0].sha256] = 8
+
+    store.on = mark_again
+    run.run()
+    a, b, c = store.checks[0], store.checks[2], store.checks[4]
+    assert store.checks == [a, a, b, b, c, c]
+    assert None not in (a, b, c) and len({a, b, c}) == 3
+
+
+def test_a_check_of_an_unmarked_wheel_has_no_id():
+    store = Script(fetch=[COMPLETE, COMPLETE], verify=[CUT, SIZE])
+    Run(store).run()
+    assert store.checks == [None, None]
 
 
 def test_a_marked_wheel_that_appears_meanwhile_is_checked_too():
@@ -408,8 +424,7 @@ def test_nothing_runs_once_nobody_waits():
     def script() -> Script:
         return Script(
             present=True,
-            verify=[CUT, HASH, SIZE],
-            recheck=[says("busy"), None],
+            verify=[CUT, says("busy"), HASH, SIZE],
             fetch=[part(), COMPLETE],
         )
 
@@ -524,25 +539,24 @@ def test_a_real_check_that_is_cut_off(node, monkeypatch, size, cut):
     node.download(node.serve(_wheel()))
     marks, left, real = Marks(wheel.sha256), [cut], node.store.verify
 
-    def verify(asked):
+    def verify(asked, *, check=None):
         if left[0]:
             left[0] -= 1
             raise SSHTimeoutError("cut off")
-        return real(asked)
+        return real(asked, check=check)
 
     monkeypatch.setattr(node.store, "verify", verify)
     run = _real(node, wheel, marks=marks)
     if cut == 3:
         assert run.fails() == "check_timeout"
-        assert marks.numbers and not node.final(wheel).exists()
+        assert marks.numbers and node.final(wheel).exists()
     else:
         if size in (SIZE, None):
             assert run.run().fetched == ()
         else:
             assert run.fails() == "wrong_size"
         assert node.final(wheel).read_bytes() == DATA and marks.numbers == {}
-    # At most the question whether anything follows the last byte.
-    assert [r for _, r in node.server.requests] in ([None], [None, f"bytes={SIZE}-"])
+    assert [r for _, r in node.server.requests] == [None]
 
 
 @pytest.mark.parametrize("good", [True, False])
@@ -564,3 +578,46 @@ def test_a_real_marked_wheel(node, good, size):
         assert node.final(wheel).exists() == good
         assert (marks.numbers == {}) == good
     node.assert_no_bad_wheel()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_an_older_check_on_another_node_does_not_clear_the_mark(node, other, download):
+    """It stops between its hash and the final name, and goes on after this run's check was
+    cut off. The wheel is there then, but this run's check has not said so."""
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    if not download:
+        node.final(wheel).write_bytes(b"\xff" + DATA[1:])
+    other.partial(wheel, "other-node").write_bytes(DATA)
+    hashed, go = other.tools / "hashed", other.tools / "go"
+    real = shutil.which("ln", path=SYSTEM)
+    other.tool(
+        "ln", f'touch {hashed}; while [[ ! -e {go} ]]; do sleep 0.02; done; exec {real} "$@"'
+    )
+    older = threading.Thread(target=lambda: other.store.verify(wheel))
+    older.start()
+    deadline = time.monotonic() + 20
+    while not hashed.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    marks, verify = Marks(wheel.sha256), node.store.verify
+    cut: list[str | None] = []
+
+    def cut_off(asked, *, check=None):
+        if not download or node.partial(wheel).exists():
+            if not cut and not download:
+                with pytest.raises(WheelStoreError):  # It ends on the node, unheard.
+                    verify(asked, check=check)
+            go.touch()
+            older.join(20)
+            cut.append(check)
+            raise SSHTimeoutError("cut off")
+        return verify(asked, check=check)
+
+    node.store.verify = cut_off
+    run = _real(node, wheel, marks=marks)
+    assert run.fails() == "check_timeout"
+    assert node.store.prepare([wheel]).present == (True,)
+    assert marks.numbers, "the mark must stay"
+    assert len(cut) == package_download.CHECK_TRIES and len(set(cut)) == 1
+    node.store.verify = verify
+    assert _real(node, wheel, marks=marks).run().fetched == () and marks.numbers == {}

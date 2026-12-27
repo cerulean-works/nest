@@ -23,7 +23,7 @@ from .db.connection import DatabaseError
 from .db.packages import DownloadProgress, PackageRegistry
 from .errors import InfrastructureError
 from .wheel_selection import Wheel
-from .wheel_store import FetchResult, WheelStore, WheelStoreError, wheel_list
+from .wheel_store import FetchResult, WheelStore, WheelStoreError, new_check, wheel_list
 
 __all__ = [
     "DownloadFailed",
@@ -255,66 +255,40 @@ class _Run:
         """
         Checks a marked wheel and returns its size, or `None` if it must be downloaded.
 
-        Its presence proves nothing. If the check in place is cut off, the wheel is moved
-        back to a partial file: then it is stored only after a check that began later.
+        Only the check's own answer counts: another node may give a file its final name
+        after a check older than the mark. If SSH is given up, the same check is asked for
+        again, which waits until it has ended on the login node.
         """
+        check = new_check()
         # Without the lock's size, which says nothing about a stored wheel.
         unsized = replace(wheel, size=None)
-        moved = False
-        cut_off = stalled = 0
-        while True:
+        for _ in range(CHECK_TRIES):
+            self._tell("checking")
             try:
-                if cut_off and not moved:
-                    self._step(lambda: self.store.recheck(wheel))
-                    moved = True
-            except _CutOff:
-                stalled = self._stalled(stalled, wheel)
-                continue
-            except WheelStoreError as error:
-                if error.reason == "too_large":
-                    raise DownloadFailed("too_large", wheel.sha256) from None
-                return None
-            try:
-                self._tell("checking")
-                return self._step(lambda: self.store.verify(unsized))
+                return self._step(lambda: self.store.verify(unsized, check=check))
             except _CutOff:
                 pass
             except WheelStoreError as error:
-                if error.reason == "too_large":
-                    raise DownloadFailed("too_large", wheel.sha256) from None
                 if error.reason != "changed":
-                    return None  # Damaged and removed, or on another login node.
-            cut_off += 1
-            if cut_off >= CHECK_TRIES:
-                raise DownloadFailed("check_timeout", wheel.sha256)
-            if not moved:
-                continue
-            # The check may have finished on the login node. This waits until it has.
-            try:
-                found = self._slice(unsized)
-            except _CutOff:
-                continue
-            except WheelStoreError:
-                return None
-            if found.state == "present":
-                return found.size
-            if found.state == "partial" and (found.gained or not found.size):
-                return None
-            # Complete, or the host couldn't say so: the wheel was moved as a whole.
+                    return None  # Damaged and removed, or gone.
+        raise DownloadFailed("check_timeout", wheel.sha256)
 
     def _fetch_and_check(self, wheel: Wheel) -> int | None:
         """Downloads a wheel and returns its size, or `None` when a marked one is there
         that must be checked like any other stored wheel."""
+        check = new_check() if wheel.sha256 in self.marks else None
         stalled = cut_off = wrong = again = 0
         while True:
             self._tell("downloading")
             try:
                 found = self._slice(wheel)
                 if found.state == "present":
-                    if wheel.sha256 in self.marks and not cut_off:
+                    if check is None:
+                        return found.size
+                    if not cut_off:
                         # Another check stored it, which may have begun before the mark.
                         return None
-                    return found.size
+                    # This check may have stored it, or another one: ask again below.
                 if found.state == "partial":
                     stalled = 0 if found.gained else self._stalled(stalled, wheel)
                     continue
@@ -328,7 +302,7 @@ class _Run:
             stalled = 0
             self._tell("checking", found.size)
             try:
-                return self._step(lambda: self.store.verify(wheel))
+                return self._step(lambda: self.store.verify(wheel, check=check))
             except _CutOff:
                 # The next slice waits for a check that still runs, and finds its result.
                 cut_off += 1
