@@ -3,6 +3,7 @@
  * `/api/admin/usage`, the range the pages ask for, and how figures read.
  */
 
+import { get, MalformedResponseError, RequestTimeoutError } from './api.ts';
 import { formatLocale } from './i18n.ts';
 import { m } from './paraglide/messages.js';
 
@@ -89,6 +90,20 @@ export interface AdminUsage {
 		cpu_seconds: number;
 		cpu_attempts: number;
 	}[];
+}
+
+/** How long one usage read may take before the page gives up on it. */
+export const USAGE_TIMEOUT_MS = 30_000;
+
+/** A usage answer the page could not trust: it timed out or had the wrong shape. */
+export class UsageAnswerError extends Error {
+	constructor(
+		readonly kind: 'timeout' | 'malformed',
+		message: string
+	) {
+		super(message);
+		this.name = 'UsageAnswerError';
+	}
 }
 
 export type RangeKind = 'month' | '30d' | 'custom';
@@ -198,4 +213,151 @@ export function memberName(member: MemberUsage): string {
 	if (member.kind === 'former') return m.usage_former_members();
 	if (member.kind === 'service') return m.usage_service_identities();
 	return member.display_name ?? member.email ?? m.usage_unnamed_member();
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isString = (value: unknown): value is string => typeof value === 'string';
+
+const isCount = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+const isHours = (value: unknown): value is number =>
+	typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+function parseArray<T>(value: unknown, parse: (item: unknown) => T | null): T[] | null {
+	if (!Array.isArray(value)) return null;
+	const out: T[] = [];
+	for (const item of value) {
+		const parsed = parse(item);
+		if (parsed === null) return null;
+		out.push(parsed);
+	}
+	return out;
+}
+
+function parseUncounted(value: unknown): Uncounted | null {
+	if (!isRecord(value)) return null;
+	const { running, pending, unavailable, incomplete, total } = value;
+	if (
+		!isCount(running) ||
+		!isCount(pending) ||
+		!isCount(unavailable) ||
+		!isCount(incomplete) ||
+		!isCount(total)
+	)
+		return null;
+	return { running, pending, unavailable, incomplete, total };
+}
+
+/** A breakdown row's Platform: null when the run had none, undefined when the answer is not one. */
+function parsePlatform(
+	value: unknown
+): { id: string; slug: string; name: string } | null | undefined {
+	if (value === null) return null;
+	if (!isRecord(value)) return undefined;
+	const { id, slug, name } = value;
+	if (!isString(id) || !isString(slug) || !isString(name)) return undefined;
+	return { id, slug, name };
+}
+
+function parseFigures(value: unknown): Figures | null {
+	if (!isRecord(value)) return null;
+	const {
+		gpu_hours,
+		gpu_seconds,
+		attempts,
+		uncounted,
+		breakdown,
+		cpu_hours,
+		cpu_seconds,
+		cpu_attempts,
+		cpu_uncounted,
+		cpu_breakdown
+	} = value;
+	if (!isHours(gpu_hours) || !isCount(gpu_seconds) || !isCount(attempts)) return null;
+	if (!isHours(cpu_hours) || !isCount(cpu_seconds) || !isCount(cpu_attempts)) return null;
+	const left = parseUncounted(uncounted);
+	const cpuLeft = parseUncounted(cpu_uncounted);
+	const rows = parseArray(breakdown, (row) => {
+		if (!isRecord(row)) return null;
+		const { platform, gpu_type, gpu_hours: hours, gpu_seconds: seconds, attempts: runs } = row;
+		const owner = parsePlatform(platform);
+		if (owner === undefined || (gpu_type !== null && !isString(gpu_type))) return null;
+		if (!isHours(hours) || !isCount(seconds) || !isCount(runs)) return null;
+		return { platform: owner, gpu_type, gpu_hours: hours, gpu_seconds: seconds, attempts: runs };
+	});
+	const cpuRows = parseArray(cpu_breakdown, (row) => {
+		if (!isRecord(row)) return null;
+		const { platform, cpu_hours: hours, cpu_seconds: seconds, attempts: runs } = row;
+		const owner = parsePlatform(platform);
+		if (owner === undefined || !isHours(hours) || !isCount(seconds) || !isCount(runs)) return null;
+		return { platform: owner, cpu_hours: hours, cpu_seconds: seconds, attempts: runs };
+	});
+	if (!left || !cpuLeft || !rows || !cpuRows) return null;
+	return {
+		gpu_hours,
+		gpu_seconds,
+		attempts,
+		uncounted: left,
+		breakdown: rows,
+		cpu_hours,
+		cpu_seconds,
+		cpu_attempts,
+		cpu_uncounted: cpuLeft,
+		cpu_breakdown: cpuRows
+	};
+}
+
+function parseProject(value: unknown): OwnUsage['projects'][number] | null {
+	if (!isRecord(value)) return null;
+	const { id, name, role, own, total } = value;
+	if (!isString(id) || !isString(name) || !isString(role)) return null;
+	const ownFigures = parseFigures(own);
+	const totalFigures = parseFigures(total);
+	if (!ownFigures || !totalFigures) return null;
+	return { id, name, role, own: ownFigures, total: totalFigures };
+}
+
+/**
+ * Reads every field the Usage page uses and returns a fresh object, or null when one is missing
+ * or has the wrong type. Extra fields are left out so the API can grow without breaking this
+ * Console.
+ */
+export function parseOwnUsage(value: unknown): OwnUsage | null {
+	if (!isRecord(value)) return null;
+	const { from, to, own: ownAnswer, elsewhere: elsewhereAnswer, projects } = value;
+	if (!isString(from) || !isString(to)) return null;
+	const own = parseFigures(ownAnswer);
+	const elsewhere = parseFigures(elsewhereAnswer);
+	const rows = parseArray(projects, parseProject);
+	if (!own || !elsewhere || !rows) return null;
+	return { from, to, own, elsewhere, projects: rows };
+}
+
+/**
+ * Reads `GET /api/usage` for a range, with a time limit, and rejects an answer missing a field
+ * the page uses. Non-answer failures (signed out, forbidden, 5xx) keep their own errors.
+ */
+export async function readOwnUsage(
+	fetch: typeof globalThis.fetch = globalThis.fetch,
+	timeoutMs: number = USAGE_TIMEOUT_MS,
+	query = ''
+): Promise<OwnUsage> {
+	let value: unknown;
+	try {
+		value = await get<unknown>(`/api/usage${query}`, fetch, timeoutMs);
+	} catch (failure) {
+		if (failure instanceof RequestTimeoutError) {
+			throw new UsageAnswerError('timeout', m.usage_load_timeout());
+		}
+		if (failure instanceof MalformedResponseError) {
+			throw new UsageAnswerError('malformed', m.usage_load_malformed());
+		}
+		throw failure;
+	}
+	const usage = parseOwnUsage(value);
+	if (!usage) throw new UsageAnswerError('malformed', m.usage_load_malformed());
+	return usage;
 }

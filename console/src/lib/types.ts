@@ -529,3 +529,18 @@ export interface PlatformStorage {
 	};
 	disk: PlatformDiskCheck | null;
 }
+
+/** One recent interconnect preflight result, newest first from the API. */
+export interface InterconnectResult {
+	attempt_id: string;
+	execution_id: string;
+	project_id: string;
+	project_name: string;
+	attempt: number;
+	/** `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`. */
+	status: string;
+	/** Closed reason code, or null when the result has no recorded reason. */
+	reason_code: string | null;
+	node_count: number;
+	recorded_at: string;
+}

@@ -909,3 +909,170 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         pairs.wait_for()
         self.assertIn("Not counted", pairs.inner_text())
         self.assertEqual(self.problems, [])
+
+
+class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
+    """#460, after the review of #529: the Usage page on a phone 360 px wide when Nest's answer
+    can't be read. Each answer Nest does not give is a stand-in in the browser: one that answers
+    with the wrong shape, and one that is never answered. The page's own limit of 30 seconds is
+    not waited for: the browser's clock is moved forward by it, so the page's own timer ends
+    the read as it would after half a minute."""
+
+    MALFORMED = "Nest sent a usage answer this Console can’t read."
+    TIMEOUT = "Nest didn’t answer the usage read in time."
+    OLD = "These figures are for the range shown before."
+    TABLE = "GPU-hours by Project"
+
+    def setUp(self):
+        super().setUp()
+        # The runs are from the days before this month: `Last 30 days` holds them, `This
+        # month` holds nothing, so the figures of the two ranges differ. The browser's clock
+        # is on a day after them; Nest is never asked for a range that lies in the future.
+        self.ran_late()
+        self.scenario()
+        self.clock_time = datetime(2026, 12, 28, 5, tzinfo=UTC)
+
+    def ran_late(self):
+        self.start = datetime(2026, 11, 29, 12, tzinfo=UTC)
+
+    def snapshot(self, name: str, page) -> None:
+        page.screenshot(path=os.path.join(_evidence(), f"usage-answer-{name}-360.png"))
+
+    def holds(self, page, asked: list, with_query: bool = False):
+        """Stands between the page and Nest for `/api/usage`: notes each read and never answers it.
+        With `with_query`, only the reads that ask for a range (a query) go to it. Returns
+        what `release` needs to let Nest answer again."""
+
+        def answers_late(route, request):
+            asked.append(request.url.removeprefix(self.base))
+
+        match = "**/api/usage"
+        if with_query:
+            match = lambda url: url.startswith(f"{self.base}/api/usage?")
+        page.route(match, answers_late)
+        return match
+
+    def release(self, page, match) -> None:
+        page.unroute(match)
+
+    def wait_for_reads(self, page, asked: list, count: int) -> None:
+        """Waits until the stand-in has been asked `count` times. The browser answers its
+        stand-ins only while the test waits on the browser, hence the short waits here."""
+        for _ in range(100):
+            if len(asked) >= count:
+                return
+            page.wait_for_timeout(100)
+        self.assertEqual(len(asked), count)
+
+    def reads(self) -> int:
+        """How many reads of the last 30 days the page made, with or without a stand-in."""
+        return len([r for r in self.requests if r.split("?")[0] == "/api/usage"])
+
+    def gpu_hours(self, page) -> str:
+        return page.get_by_label("Your GPU-hours", exact=True).inner_text()
+
+    def test_a_malformed_answer_shows_the_error_and_a_retry_reads_the_figures(self):
+        page = self.open_as(self.member)
+        page.set_viewport_size({"width": 360, "height": 800})
+        asked: list[str] = []
+
+        def wrong_shape(route, request):
+            asked.append(request.url.removeprefix(self.base))
+            # A 200 answer that is JSON but not a usage answer: no figure may be drawn from it.
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"own": {"gpu_hours": "six"}, "projects": "none"}),
+            )
+
+        page.route("**/api/usage", wrong_shape)
+        self.go("/usage", "GPU usage", page)
+        error = page.get_by_role("alert")
+        error.wait_for()
+        self.assertIn(self.MALFORMED, error.inner_text())
+        again = page.get_by_role("button", name="Try again", exact=True)
+        self.assertEqual(again.count(), 1)
+        self.assertEqual(self.reads(), 1)
+        self.assertEqual(page.get_by_role("table").count(), 0)
+        self.assertEqual(page.get_by_label("Your GPU-hours", exact=True).count(), 0)
+        self.assertEqual(asked, ["/api/usage"])
+        self.snapshot("malformed", page)
+        # Nest answers rightly from now on: Try again reads the figures and draws the page.
+        page.unroute("**/api/usage", wrong_shape)
+        again.click()
+        page.get_by_role("table", name=self.TABLE).wait_for()
+        self.assertEqual(page.get_by_role("alert").count(), 0)
+        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(page.get_by_role("button", name="Try again", exact=True).count(), 0)
+        self.assertEqual(self.reads(), 2)
+        self.assertEqual(self.problems, [])
+
+    def test_a_read_that_never_ends_shows_the_error_and_a_retry_reads_the_figures(self):
+        page = self.open_as(self.member)
+        page.set_viewport_size({"width": 360, "height": 800})
+        asked: list[str] = []
+        held = self.holds(page, asked)
+        page.clock.install()
+        # The page is not waited for: its first read is the one never answered.
+        page.goto(f"{self.base}/console#/usage")
+        self.wait_for_reads(page, asked, 1)
+        self.assertEqual(asked, ["/api/usage"])
+        self.assertEqual(page.get_by_role("heading", name="GPU usage", level=1).count(), 0)
+        self.snapshot("never-ending-before", page)
+        # Half a minute passes for the page; its own limit ends the read.
+        page.clock.fast_forward(30_000)
+        error = page.get_by_role("alert")
+        error.wait_for()
+        self.assertIn(self.TIMEOUT, error.inner_text())
+        self.assertEqual(page.get_by_role("table").count(), 0)
+        self.snapshot("never-ending", page)
+        self.release(page, held)
+        page.get_by_role("button", name="Try again", exact=True).click()
+        page.get_by_role("table", name=self.TABLE).wait_for()
+        self.assertEqual(page.get_by_role("alert").count(), 0)
+        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.reads(), 2)
+        self.assertEqual(self.problems, [])
+
+    def test_the_figures_shown_are_marked_old_while_the_range_picked_is_not_read(self):
+        # The page's figures of the last 30 days stay on screen while the range picked
+        # is read, and say that they are from the range shown before. When its read
+        # never ends, the same figures stay with the error and Try again; a retry
+        # reads the range picked and the notices go.
+        page = self.open_as(self.member)
+        page.clock.install(time=self.clock_time)
+        page.set_viewport_size({"width": 360, "height": 800})
+        self.go("/usage", "GPU usage", page)
+        page.get_by_role("table", name=self.TABLE).wait_for()
+        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(page.get_by_role("alert").count(), 0)
+        self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
+        asked: list[str] = []
+        held = self.holds(page, asked, with_query=True)
+        page.get_by_role("radio", name="This month").click()
+        self.wait_for_reads(page, asked, 1)
+        old = page.get_by_text(self.OLD, exact=False)
+        old.wait_for()
+        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(asked, ["/api/usage?from=2026-12-01"])
+        self.assertEqual(page.get_by_role("alert").count(), 0)
+        self.snapshot("old-pending", page)
+        page.clock.fast_forward(30_000)
+        error = page.get_by_role("alert")
+        error.wait_for()
+        self.assertIn("These figures couldn’t be read for that range.", error.inner_text())
+        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 1)
+        self.snapshot("old-failed", page)
+        self.release(page, held)
+        page.get_by_role("button", name="Try again", exact=True).click()
+        old.wait_for(state="hidden")
+        self.assertEqual(page.get_by_role("alert").count(), 0)
+        self.assertNotIn("6", self.gpu_hours(page))
+        self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
+        # Both reads of that range were made: the one never answered and the retry.
+        self.assertEqual(
+            [r for r in self.requests if r.startswith("/api/usage?from=2026-12-01")],
+            ["/api/usage?from=2026-12-01"] * 2,
+        )
+        self.assertEqual(self.problems, [])

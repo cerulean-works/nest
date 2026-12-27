@@ -6,6 +6,8 @@ process over gRPC. Slurm tests use `FakeHpc`, so the Controller's SSH commands,
 environment build, and the worker all run unchanged without a cluster.
 """
 
+import hashlib
+import json
 import os
 import re
 import select
@@ -184,9 +186,10 @@ def test_slurm_job_executes_and_returns_result(slurm_controller, hpc):
     execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
     # This Controller records only the legacy jobs table: one directory per execution.
     assert attempt == ""
-    # A single-process call leaves the distributed arguments empty; the twelfth pins
-    # the job to the staged worker bundle, which ran it.
-    assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
+    # A single-process GPU call leaves the distributed mode empty and runs the
+    # interconnect preflight (warn, 60 seconds); the twelfth pins the job to the
+    # staged worker bundle, which ran it.
+    assert job["args"][7:] == ["", "warn", "60", "default", hpc.bundle_id]
     assert job["script"] == f"{hpc.base}/releases/{hpc.bundle_id}/scripts/worker.sbatch"
     assert f"Worker bundle: [{hpc.bundle_id}]" in hpc.job_output(job["job_id"])
     job_dir = hpc.base / "jobs" / execution_id
@@ -284,6 +287,33 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
     assert caught.value.remote_type.endswith("DatasetError")
     assert caught.value.remote_message == "bad shard 7"
     _assert_meaningful_traceback(caught.value, "fail")
+
+
+def test_a_cached_image_digest_never_changes_the_runtime_id(slurm_controller, hpc, project):
+    cache = hpc.base / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    stat = hpc.image.stat()
+    stamp = f"{stat.st_size}:{int(stat.st_mtime)}:{stat.st_ino}"
+    cached = "f" * 64
+    (cache / "image-sha256").write_text(f"{stamp}\n{cached}\n")
+    real = hashlib.sha256(hpc.image.read_bytes()).hexdigest()
+    arch = subprocess.check_output(["uname", "-m"], text=True).strip()
+    expected = hashlib.sha256(f"{real}:{arch}".encode()).hexdigest()
+    assert cached != real
+
+    @nest.remote(project=project, gpu=1)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    assert runtime.name == expected
+    [job] = _worker_jobs(hpc)
+    output = hpc.job_output(job["job_id"])
+    assert f"Runtime ID: [{expected}]" in output
+    assert cached not in output
+    [report_path] = hpc.base.glob(f"jobs/{job['args'][0]}/**/interconnect.json")
+    assert json.loads(report_path.read_text())["image_sha256"] == real
 
 
 def test_every_script_starts_containers_through_container_exec():
@@ -949,9 +979,14 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
     assert build["args"] == [build["args"][0], str(hpc.base), "copy", "apptainer", "full"]
-    for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
+    for job, environment_id, gpus, preflight in (
+        (gpu_job, build["args"][0], "1", ["", "warn", "60", "default"]),
+        (cpu_job, "", "0", ["", "", "", ""]),
+    ):
         execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
-        assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
+        # A GPU call passes the interconnect preflight arguments; a CPU-only call
+        # leaves them empty, as before.
+        assert job["args"][7:] == [*preflight, hpc.bundle_id]
         assert attempt == ""
         assert re.fullmatch(r"[0-9a-f]{32}", execution_id)
         assert re.fullmatch(r"[0-9a-f]{32}", request_id)
@@ -961,8 +996,15 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
     for call in hpc.calls("apptainer"):
         assert call["image"] == str(hpc.image)
         assert call["clean"] is True
-    # NVIDIA passthrough only for the explicit GPU request.
-    gpu_run, cpu_run = (c for c in hpc.calls("apptainer") if "NEST_GPU_REQUESTED" in c["env"])
+    # NVIDIA passthrough only for the explicit GPU request (leaving out the GPU
+    # call's interconnect preflight probe, which runs in its own container launch).
+    worker_runs = [
+        c
+        for c in hpc.calls("apptainer")
+        if "NEST_GPU_REQUESTED" in c["env"]
+        and not any("nest.interconnect" in arg for arg in c["argv"])
+    ]
+    gpu_run, cpu_run = worker_runs
     assert (gpu_run["nv"], gpu_run["env"]["NEST_GPU_REQUESTED"]) == (True, "1")
     assert (cpu_run["nv"], cpu_run["env"]["NEST_GPU_REQUESTED"]) == (False, "0")
 

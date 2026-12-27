@@ -29,15 +29,20 @@
 		elapsed,
 		evidenceLabel,
 		gpuUse,
+		hidesNames,
 		memoryUse,
 		noLog,
+		packageProgress,
+		readExecution,
+		rebuildText,
 		refLabel,
 		shape,
 		span,
-		stageLabel,
+		stageText,
 		stateLabel,
 		submitter,
 		toneOf,
+		withInterconnectShape,
 		type Attempt,
 		type CancelOutcome,
 		type ExecutionDetail,
@@ -51,6 +56,7 @@
 	import { labelOf } from '#lib/projects.ts';
 	import Rich from '#lib/components/Rich.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import InterconnectPreflight from '#lib/components/executions/InterconnectPreflight.svelte';
 	import LogText from '#lib/components/executions/LogText.svelte';
 	import { logHighlight } from '#lib/log-view.svelte.ts';
 	import type { PageProps } from './$types';
@@ -143,6 +149,9 @@
 	let buildLogError = $state<string | null>(null);
 	let buildLogLoading = $state(false);
 	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
+	// Only the latest attempt's environment: an earlier one's no longer matters.
+	const rebuild = $derived(detail?.attempts.at(-1)?.rebuild_notice ?? null);
+	let allNames = $state(false);
 	const readsBuildLog = $derived(
 		!!detail && detail.permissions.build_log && latestBuild?.source === 'build'
 	);
@@ -166,7 +175,7 @@
 		refreshing = true;
 		try {
 			try {
-				const read = await get<ExecutionDetail>(path);
+				const read = withInterconnectShape(await readExecution(path));
 				if (gone) return;
 				fresh = read;
 				refreshError = null;
@@ -266,10 +275,7 @@
 		else
 			out.push({
 				at: null,
-				text: withSlurm(
-					stateLabel(a.state) + (a.stage ? ` · ${stageLabel(a.stage)}` : ''),
-					a.slurm_state
-				),
+				text: withSlurm(stateLabel(a.state) + (a.stage ? ` · ${stageText(a)}` : ''), a.slurm_state),
 				tone: toneOf(a.state)
 			});
 		return out;
@@ -328,6 +334,23 @@
 			>
 		{/if}
 		<ComputeNetworkNotice computeNetwork={detail.compute_network} class="mb-4" />
+		{#if rebuild}
+			<Notice tone="warn" class="mb-4">
+				<p id="rebuild-notice" class="[overflow-wrap:anywhere]" data-testid="rebuild-notice">
+					{rebuildText(rebuild, allNames)}
+				</p>
+				{#if hidesNames(rebuild)}
+					<Button
+						size="xs"
+						class="mt-2"
+						aria-expanded={allNames}
+						aria-controls="rebuild-notice"
+						onclick={() => (allNames = !allNames)}
+						>{allNames ? m.exec_rebuild_show_fewer() : m.exec_rebuild_show_all()}</Button
+					>
+				{/if}
+			</Notice>
+		{/if}
 		{#if run.state === 'UNKNOWN'}
 			<Notice tone="warn" class="mb-4">{m.exec_detail_unknown_notice()}</Notice>
 		{/if}
@@ -340,7 +363,10 @@
 			<Property label={m.exec_detail_state()}>
 				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 				{#if run.stage}
-					<span class="text-muted-foreground">· {stageLabel(run.stage)}</span>
+					{@const progress = packageProgress(run.package_download)}
+					<span class="text-muted-foreground tabular-nums" data-testid="run-stage"
+						>· {stageText(run)}{progress && ` · ${progress}`}</span
+					>
 				{/if}
 				<span class="w-full text-small text-muted-foreground">
 					{evidenceLabel(run.evidence)}
@@ -501,6 +527,8 @@
 				<p class="text-body text-muted-foreground">{m.exec_detail_no_attempt()}</p>
 			{/each}
 		</Section>
+
+		<InterconnectPreflight attempts={detail.attempts} />
 
 		{#if detail.attempts.length && run.terminal && run.slurm_job_id !== null}
 			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}

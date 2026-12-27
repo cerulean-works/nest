@@ -275,13 +275,29 @@
   of the title: the title was cut short, and on a phone 360 px wide they ran
   past the edge of the screen. A header whose actions fit beside its title is
   as before, at any width.
+- **The Usage page shows an error when Nest's answer cannot be read (#460).**
+  The Console checks the shape of the answer of the usage page before it draws
+  any figure from it. An answer of the wrong shape, or one that does not come
+  within 30 seconds, shows the page's error with *Try again* instead of broken
+  figures. While another range is being read, or after its read failed, the
+  figures of the range shown before stay on screen and the page says that they
+  are from it. Only the newest read counts: an answer or a failure that comes
+  after another range was picked, or after the range picked was read again,
+  changes nothing. A Project's usage page and the admin usage page get the same
+  correction: only the newest of their reads counts. On them, a read made after
+  the range changes ends after the same 30 seconds, and their first read has no
+  limit.
 - **Platform status pages (#455).** *Platform → Platforms* lists the Platform catalog
   (name, slug, operator, scheduler, source, status, CPU-only and default markers), and each
-  Platform's page shows its summary at once and loads its run storage health from
-  `GET /api/admin/platforms/<slug>/storage` in its own section (archive, sweep and input deletion
-  counts, latest disk check, and why all-zero counts may just mean the scratch features are off).
-  The Console checks the storage answer's shape before showing it, shows an error in the section
-  if the answer is malformed, and gives the read 10 seconds before showing a timeout error.
+  Platform's page shows its summary at once and loads two separate sections on their own: run
+  storage health from `GET /api/admin/platforms/<slug>/storage` (archive, sweep and input deletion
+  counts, latest disk check, and why all-zero counts may just mean the scratch features are off)
+  and recent interconnect preflight results from
+  `GET /api/admin/platforms/<slug>/interconnect?limit=50` (counts by status, latest-result time,
+  an oldest-first status strip and a results table that fits a 320 px-wide page). The Console
+  checks each answer's shape before showing it, shows an error in that section if an answer is
+  malformed, and gives each read 10 seconds before showing a timeout error; one failed or slow
+  section never hides the summary or the other section.
 - **Runtime settings: import and edit the Console connection (#428 items 1 and 3).**
   *Platform → Runtime settings* shows each deployment setting (`console.*`,
   `limits.*`) with its effective value and source, and every Controller replica's
@@ -371,6 +387,94 @@
   only set `NEST_CONSOLE_LANGUAGES=en` (`languages = ["en"]` under `[console]`):
   the Console is then in English whatever the browser asks for and shows no
   choice. See *Console languages* in the Console docs.
+
+## Interconnect preflight
+
+- **Every GPU call records a preflight result, and `fail` refuses before anything
+  runs.** The worker's read-only interconnect preflight now runs before the
+  function or ranks start on every GPU call — single-process, single-node and
+  multi-node — inside the call's own container, with the Platform's
+  `INTERCONNECT_PREFLIGHT_TIMEOUT` (default 60 s, at most 600) as a separate time
+  limit for each of the probe and its summary step (worst case about
+  2 × (timeout + 10 s)). It records GPU visibility, model, driver and CUDA
+  version, ECC/XID state where readable, NVLink state, `nvidia_peermem` (which
+  matters only on a multi-node call), RDMA/HCA ports, NCCL/UCX/MPI versions and
+  the names of `NCCL_*` variables — never their values, node hostnames, image
+  paths, interface names or NVLink topology lines; nodes are numbered and only
+  `image_sha256` is stored. Optional unavailable checks are recorded `UNSUPPORTED`
+  (never as success) and CPU-only or `off` calls `SKIPPED`. The result uses
+  `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`. XID errors are
+  always information only and never decide the status, in `warn` and `fail`
+  alike: kernel-log timestamps cannot be compared reliably with the job's start
+  and the log covers the whole boot and every GPU on the node. ECC and NVLink
+  decide the result only when `nvidia-smi` lists the job's own GPUs — it ignores
+  `CUDA_VISIBLE_DEVICES`, so the node must list exactly as many GPUs as the job
+  holds there and none may be in MIG mode. Otherwise they are information only,
+  and a call that would pass records the `gpu_scope_unattributed` reason code:
+  on a site that does not limit a job to its GPUs (for example with device
+  cgroups), ECC and NVLink are information only for jobs that hold part of a
+  node. `nvidia_peermem` counts only for multi-node calls and NVLink only when
+  the job holds two or more of the node's GPUs and they are attributed to the
+  job, so checks that do not apply to the call's shape do not make it fail or
+  show a healthy single-GPU call as `WARN`. In
+  `fail` mode a result other than `PASS` refuses single-node and multi-node GPU
+  calls with `nest.interconnect.InterconnectPreflightError` before the function
+  or ranks start; the message names the node number(s) and the constant phrase
+  of the reason code; `warn` records and proceeds. The worker reuses the
+  environment's real runtime image SHA-256 when it computes one for the runtime
+  identity; when a GPU call has no project environment, it caches a digest for
+  preflight provenance only, keyed by image file size, mtime and inode, while the
+  runtime identity always hashes the image itself. The probe and summary steps
+  each have their own timeout: on a summary timeout or failure `warn` proceeds and
+  `fail` refuses. Database migration
+  `0056_attempt_interconnect` stores the validated, bounded, sanitized report
+  once per final attempt (including fail-mode refusals and failed runs), with
+  `recorded_at` from the Controller's own collection clock rather than the
+  worker's `finished_at`; older attempts keep no report and are never backfilled.
+  The Controller bounds the report's size and JSON nesting depth before parsing
+  and lets no collection exception change a run's outcome, logging only its
+  type. Retained report text must fit one format table used both by report
+  validation and stored reads (fixed lists for statuses, modes, port states,
+  link layers, check names and library names; letters, digits, `_`, `-` and `.`
+  for device, HCA and provider names, starting with a letter or digit, with `:`
+  only in a PCI address; digits with fixed units or separators for rates and
+  versions; letters, digits, spaces and `()._+-` for GPU models, starting with
+  a letter or digit; no field allows `/`, `\`, `=`, `@`, quotes or line breaks
+  except `Gb/sec` in a rate). A value that does not fit is dropped, the rest of
+  the report stays, and `dropped_values` counts it without changing a status or
+  a run's result; common GPU models (H100, H200, L40S, V100-SXM2, RTX 6000 Ada,
+  MIG profiles) and HCA/provider names such as `mlx5_0`, `mlx5_bond_0`,
+  `bnxt_re0` and `irdma0` are retained. The report is written inside the job's
+  own container and the job's own code can change that file after the preflight.
+  Its trust boundary is simple: the report is what the job says about its node; its author can write into it, so it is no proof. `GetExecution`
+  (`ExecutionStatus.interconnect`), the SDK,
+  `nest execution status` (text and `--json`), the Console run page (status badge
+  expanding to per-node details labeled by node number, shape-checked before
+  display) and the Platform administrator route
+  `GET /api/admin/platforms/<platform>/interconnect` expose it (with
+  `dropped_values` in the report); every role that may open the run, including
+  a Viewer, sees only this sanitized metadata, never
+  user output, log text, hostnames, image paths, interface names, NVLink
+  topology lines or `NCCL_*` values. Reports and nodes carry a closed
+  `reason_code` beside the constant reason phrase; the execution detail API
+  keeps both (`reason` phrase and `reason_code` code), and the new administrator
+  route uses `reason_code` for the same closed reason code (or `null`), with the
+  same fallback through an older stored report's constant phrase. The Console
+  localizes by closed code (resolving a legacy stored report's known constant
+  phrase to its code) on the run page, per-node details and the Platform trend
+  section, falling back to a generic localized sentence for an unknown reason,
+  never the stored English phrase. The administrator route keeps its exact JSON keys and returns
+  `attempt_id` as the decimal string of the registry's `bigint` attempt
+  identity (never a fabricated UUID). Reports stored in an earlier shape are
+  sanitized on read (no hostnames, interface names, NVLink topology lines,
+  `NCCL_*` values or image paths reach APIs, the SDK, the CLI or the Console).
+  **Upgrading:** an older Controller with this release's worker script does not
+  pass arguments 9 to 11 for a single-process GPU call, so the script's defaults
+  (`${9:-warn}`, 60 seconds) run: that single-process GPU call is checked and
+  writes a preflight report even on a Platform configured `off`, until a current
+  Controller submits it. On an older worker script, a GPU call on a `fail`
+  Platform is refused with `WorkerProtocolError` before staging. See
+  *Interconnect preflight* in the multinode docs.
 
 ## Database
 

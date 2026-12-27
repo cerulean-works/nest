@@ -33,6 +33,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from unittest import mock
 
+import cloudpickle
 import grpc
 import psycopg
 from admin_fixture import owned_project
@@ -59,12 +60,14 @@ from nest.authz import (
     SignInIdentity,
 )
 from nest.authz.policy import Action
+from nest.backends.slurm import SlurmBackend
 from nest.config import ConfigError, load_controller_config, load_database_config
 from nest.controller import build_access, build_admission
 from nest.db import (
     Database,
     DatabaseError,
     IdentityStore,
+    PlatformNotFoundError,
     PlatformStore,
     ProjectNotFoundError,
     ProjectStore,
@@ -164,6 +167,7 @@ class AdminServiceTests(_Base):
             "approve": lambda p: service.approve(p, "nano", pid, reason="r"),
             "approvals": lambda p: service.list_approvals(p),
             "audit": lambda p: service.audit_events(p),
+            "interconnect": lambda p: service.platform_interconnect(p, nano.id),
         }.items():
             with self.subTest(name):
                 self.denied(lambda c=call: c(browser(alice)), "platform_admin_required")
@@ -1366,6 +1370,7 @@ class AdminHTTPTests(_Base):
                 {"platform": "x", "reason": "r"},
             ),
             ("GET", "/api/admin/platforms", None),
+            ("GET", "/api/admin/platforms/nano/interconnect", None),
             ("GET", "/api/admin/provider-approvals", None),
             (
                 "POST",
@@ -1599,6 +1604,273 @@ class AdminHTTPTests(_Base):
                 }
             )
         self.assertIn("privileged management API", str(caught.exception))
+
+
+def _interconnect_attempt(test, *, gpu: int = 0) -> dict[str, Any]:
+    """Runs one execution on `_AdmissionBase` and returns its recorded attempt row."""
+    token = test.token(test.member)
+    response = test.stub.Execute(
+        execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 42, (), {})), gpu=gpu),
+        timeout=60,
+        metadata=test.metadata(token),
+    )
+    test.assertEqual(cloudpickle.loads(response.result), 42)
+    return test.attempts()[-1]
+
+
+class AdminInterconnectServiceTests(_AdmissionBase):
+    """`AdminService.platform_interconnect`: authorization, limits and newest-first results."""
+
+    def setUp(self):
+        super().setUp()
+        self.operator = self.identities.create_user(display_name="operator").id
+        self.identities.grant_platform_role(self.operator, **OPS)
+        self.service = AdminService(self.db, self.projects, self.audit)
+
+    def test_results_are_newest_first_with_project_names_and_statuses(self):
+        first = _interconnect_attempt(self, gpu=1)  # PASS
+        second = _interconnect_attempt(self, gpu=0)  # SKIPPED
+        self.hpc.gpu_diagnostics(ecc_uncorrected=1)
+        third = _interconnect_attempt(self, gpu=1)  # WARN
+        principal = browser(self.operator)
+        results = self.service.platform_interconnect(principal, "nano")
+        self.assertEqual(
+            [result.attempt_id for result in results],
+            [third["id"], second["id"], first["id"]],
+        )
+        self.assertEqual([result.status for result in results], ["WARN", "SKIPPED", "PASS"])
+        self.assertEqual([result.node_count for result in results], [1, 0, 1])
+        self.assertEqual(
+            [result.reason_code for result in results],
+            ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
+        )
+        newest = results[0]
+        self.assertEqual(
+            (newest.execution_id, newest.project_id, newest.project_name, newest.attempt),
+            (third["execution_id"], self.project, "alpha", 1),
+        )
+        self.assertIsInstance(newest.recorded_at, datetime)
+        self.assertIsNotNone(newest.recorded_at.tzinfo)
+        for result, attempt in zip(results, (third, second, first), strict=True):
+            self.assertEqual(
+                (result.execution_id, result.project_id, result.attempt),
+                (attempt["execution_id"], self.project, attempt["attempt_number"]),
+            )
+        # Limit selects the newest N; a Platform UUID or slug names the same Platform.
+        self.assertEqual(
+            [
+                r.attempt_id
+                for r in self.service.platform_interconnect(principal, self.platform_id, limit=2)
+            ],
+            [third["id"], second["id"]],
+        )
+        self.assertEqual(
+            [r.attempt_id for r in self.service.platform_interconnect(principal, "nano", limit=1)],
+            [third["id"]],
+        )
+        # Another Platform sees none of this Platform's results.
+        other = self.platforms.create_platform("other", "Other", **OPS)
+        self.assertEqual(self.service.platform_interconnect(principal, other.id), [])
+
+    def test_recorded_at_uses_controller_collection_time_not_a_forged_worker_timestamp(self):
+        original = SlurmBackend.read_interconnect
+
+        def forged(backend, job_dir):
+            raw = original(backend, job_dir)
+            if raw is None:
+                return None
+            report = json.loads(raw)
+            report["finished_at"] = "9999-12-31T23:59:59+00:00"
+            report["recorded_at"] = "9999-12-31T23:59:59+00:00"
+            for node in report.get("nodes") or []:
+                node["finished_at"] = "9999-12-31T23:59:59+00:00"
+            return json.dumps(report)
+
+        before = datetime.now(UTC).replace(microsecond=0)
+        with mock.patch.object(
+            SlurmBackend, "read_interconnect", autospec=True, side_effect=forged
+        ):
+            attempt = _interconnect_attempt(self, gpu=1)
+        after = datetime.now(UTC).replace(microsecond=0)
+        principal = browser(self.operator)
+        [result] = self.service.platform_interconnect(principal, "nano")
+        self.assertEqual(result.attempt_id, attempt["id"])
+        self.assertGreaterEqual(result.recorded_at, before)
+        self.assertLessEqual(result.recorded_at, after)
+        self.assertNotEqual(result.recorded_at.year, 9999)
+        self.assertNotEqual(
+            attempt["interconnect_report"]["recorded_at"], "9999-12-31T23:59:59+00:00"
+        )
+        self.assertNotEqual(attempt["interconnect_recorded_at"].year, 9999)
+
+    def test_invalid_limits_missing_platform_and_refusals_are_recorded(self):
+        principal = browser(self.operator)
+        for limit in (0, -1, 101, True, "10", 1.5):
+            with self.subTest(limit=limit):
+                invalid: Any = limit
+                with self.assertRaises(ValueError):
+                    self.service.platform_interconnect(principal, "nano", limit=invalid)
+        with self.assertRaises(PlatformNotFoundError):
+            self.service.platform_interconnect(principal, "missing")
+        with self.assertRaises(AccessDeniedError) as caught:
+            self.service.platform_interconnect(browser(self.member), "nano")
+        self.assertEqual(caught.exception.reason, "platform_admin_required")
+        refusals = [
+            event
+            for event in self.audit.events(actor_user_id=self.member, limit=50)
+            if event.event == "admin.platform.interconnect"
+        ]
+        self.assertTrue(refusals)
+        self.assertEqual({event.outcome for event in refusals}, {"denied"})
+        cli = Principal(self.operator, "cli", frozenset({"projects:read"}))
+        with self.assertRaises(AccessDeniedError) as caught:
+            self.service.platform_interconnect(cli, "nano")
+        self.assertEqual(caught.exception.reason, "browser_only")
+        self.assertEqual(self.service.platform_interconnect(principal, "nano"), [])
+
+
+class AdminInterconnectHTTPTests(_AdmissionBase):
+    """`GET /api/admin/platforms/<ref>/interconnect` over real HTTP."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeGoogle()
+        self.addCleanup(self.fake.close)
+        port = free_port()
+        self.base = f"http://127.0.0.1:{port}"
+        config = load_controller_config(
+            {
+                "NEST_DATABASE_URL": self.url,
+                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
+                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+            }
+        ).google
+        assert config is not None
+        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+        self.http = start_auth_service(
+            config,
+            self.db,
+            sign_in=sign_in,
+            provider_policy=ProviderPolicy("environment", "nano"),
+        )
+        self.addCleanup(self.http.stop)
+        self.tokens: list[str] = []
+        self.operator = self.identities.create_user(display_name="operator").id
+        self.identities.grant_platform_role(self.operator, **OPS)
+
+    def browser_token(self, user_id: uuid.UUID) -> str:
+        session = self.identities.create_session(
+            user_id,
+            kind="browser",
+            token_hash=hash_token(secrets.token_urlsafe()),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        access = secrets.token_urlsafe()
+        self.sessions.issue_access_token(session.id, token_hash=hash_token(access), ttl_seconds=600)
+        self.tokens.append(access)
+        return access
+
+    def http_call(self, path: str, *, cookie: str | None = None, bearer: str | None = None):
+        headers = {}
+        if cookie:
+            headers["Cookie"] = f"{INSECURE_SESSION_COOKIE}={cookie}"
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+        request = urllib.request.Request(self.base + path, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                raw, status = response.read(), response.status
+        except urllib.error.HTTPError as exc:
+            with exc:
+                raw, status = exc.read(), exc.code
+        for token in self.tokens:
+            self.assertNotIn(token.encode(), raw)
+        return status, json.loads(raw or b"{}")
+
+    def test_route_returns_recent_results_with_a_limit(self):
+        first = _interconnect_attempt(self, gpu=1)
+        second = _interconnect_attempt(self, gpu=0)
+        self.hpc.gpu_diagnostics(ecc_uncorrected=1)
+        third = _interconnect_attempt(self, gpu=1)
+        admin = self.browser_token(self.operator)
+        status, answer = self.http_call("/api/admin/platforms/nano/interconnect", cookie=admin)
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(set(answer), {"results"})
+        results = answer["results"]
+        self.assertEqual([row["status"] for row in results], ["WARN", "SKIPPED", "PASS"])
+        self.assertEqual([row["node_count"] for row in results], [1, 0, 1])
+        self.assertEqual(
+            [row["attempt_id"] for row in results],
+            [str(third["id"]), str(second["id"]), str(first["id"])],
+        )
+        keys = {
+            "attempt_id",
+            "execution_id",
+            "project_id",
+            "project_name",
+            "attempt",
+            "status",
+            "reason_code",
+            "node_count",
+            "recorded_at",
+        }
+        for row, attempt in zip(results, (third, second, first), strict=True):
+            with self.subTest(attempt=attempt["id"]):
+                self.assertEqual(set(row), keys)
+                # The registry attempt identity is a bigint, exposed as a decimal string.
+                self.assertTrue(row["attempt_id"].isdigit())
+                self.assertEqual(row["execution_id"], attempt["execution_id"])
+                self.assertEqual(row["project_id"], str(self.project))
+                self.assertEqual(row["project_name"], "alpha")
+                self.assertEqual(row["attempt"], 1)
+                self.assertIsNotNone(datetime.fromisoformat(row["recorded_at"]).tzinfo)
+        self.assertEqual(
+            [row["reason_code"] for row in results],
+            ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
+        )
+        status, limited = self.http_call(
+            "/api/admin/platforms/nano/interconnect?limit=2", cookie=admin
+        )
+        self.assertEqual(
+            (status, [row["attempt_id"] for row in limited["results"]]),
+            (200, [str(third["id"]), str(second["id"])]),
+        )
+        status, by_id = self.http_call(
+            f"/api/admin/platforms/{self.platform_id}/interconnect?limit=1", cookie=admin
+        )
+        self.assertEqual(
+            (status, [row["attempt_id"] for row in by_id["results"]]),
+            (200, [str(third["id"])]),
+        )
+        for path, expected in (
+            ("/api/admin/platforms/missing/interconnect", 404),
+            ("/api/admin/platforms/nano/interconnect?limit=0", 400),
+            ("/api/admin/platforms/nano/interconnect?limit=101", 400),
+            ("/api/admin/platforms/nano/interconnect?limit=abc", 400),
+        ):
+            with self.subTest(path=path):
+                status, _ = self.http_call(path, cookie=admin)
+                self.assertEqual(status, expected)
+
+    def test_route_requires_a_browser_session_of_an_active_platform_admin(self):
+        non_admin, cli = self.browser_token(self.member), self.token(self.operator)
+        path = "/api/admin/platforms/nano/interconnect"
+        self.assertEqual(self.http_call(path)[0], 401)
+        status, answer = self.http_call(path, cookie=non_admin)
+        self.assertEqual(
+            (status, answer),
+            (403, {"error": "forbidden", "reason": "platform_admin_required"}),
+        )
+        status, answer = self.http_call(path, bearer=cli)
+        self.assertEqual((status, answer.get("reason")), (403, "browser_only"))
+        refusals = [
+            event
+            for event in self.audit.events(actor_user_id=self.member, limit=50)
+            if event.event == "admin.platform.interconnect"
+        ]
+        self.assertTrue(any(event.outcome == "denied" for event in refusals))
 
 
 class ProviderApprovalConfigTests(unittest.TestCase):

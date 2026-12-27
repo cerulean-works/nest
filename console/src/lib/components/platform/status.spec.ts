@@ -2,8 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '#lib/api.ts';
 import { describe as describeFailure } from '#lib/messages.ts';
 import { m } from '#lib/paraglide/messages.js';
-import type { PlatformStorage } from '#lib/types.ts';
-import { readPlatformStorage, STORAGE_TIMEOUT_MS } from './status.ts';
+import type { InterconnectResult, PlatformStorage } from '#lib/types.ts';
+import {
+	INTERCONNECT_LIMIT,
+	INTERCONNECT_TIMEOUT_MS,
+	readPlatformInterconnect,
+	readPlatformStorage,
+	STORAGE_TIMEOUT_MS
+} from './status.ts';
 
 const storage: PlatformStorage = {
 	archive: { pending: 0, archived: 2, failed: 1, refused: 1 },
@@ -172,6 +178,165 @@ describe('readPlatformStorage', () => {
 		expect(await readPlatformStorage('nano', aborting, 20)).toEqual({
 			storage: null,
 			error: m.platforms_storage_timeout()
+		});
+	});
+});
+
+const interconnect: InterconnectResult = {
+	attempt_id: '42',
+	execution_id: 'exec-1001',
+	project_id: '00000000-0000-0000-0000-000000000001',
+	project_name: 'Lab Alpha',
+	attempt: 2,
+	status: 'WARN',
+	reason_code: 'fabric_warn',
+	node_count: 4,
+	recorded_at: '2026-12-10T10:00:00Z'
+};
+
+async function readTrend(body: unknown, status = 200, slug = 'nano') {
+	const calls: string[] = [];
+	const fetch = vi.fn(async (input: RequestInfo | URL) => {
+		calls.push(String(input));
+		return json(status, body);
+	});
+	const result = await readPlatformInterconnect(slug, fetch);
+	return { result, calls };
+}
+
+describe('readPlatformInterconnect', () => {
+	it('reads only the interconnect route with the encoded slug and default limit', async () => {
+		const slug = 'lab one/β';
+		const { result, calls } = await readTrend({ results: [interconnect] }, 200, slug);
+		expect(INTERCONNECT_LIMIT).toBe(50);
+		expect(calls).toEqual([
+			`/api/admin/platforms/${encodeURIComponent(slug)}/interconnect?limit=50`
+		]);
+		expect(result).toEqual({ results: [interconnect], error: null });
+	});
+
+	it('accepts an empty results list and reasons of null', async () => {
+		expect(await readTrend({ results: [] })).toMatchObject({
+			result: { results: [], error: null }
+		});
+		const withNull = { ...interconnect, status: 'SKIPPED', reason_code: null, node_count: 0 };
+		expect(await readTrend({ results: [withNull] })).toMatchObject({
+			result: { results: [withNull], error: null }
+		});
+	});
+
+	it('ignores extra fields so the interconnect API can grow', async () => {
+		const withExtras = {
+			results: [
+				{
+					...interconnect,
+					future_top: true,
+					reason_code: 'fabric_warn'
+				}
+			],
+			future_answer: 1
+		};
+		const { result } = await readTrend(withExtras);
+		expect(result).toEqual({
+			results: [{ ...interconnect, reason_code: 'fabric_warn' }],
+			error: null
+		});
+		expect(result.results?.[0]).not.toHaveProperty('future_top');
+	});
+
+	it('keeps a refused read as its own error, including a 404', async () => {
+		const body = { error: 'not_found' };
+		const { result } = await readTrend(body, 404);
+		expect(result.results).toBeNull();
+		expect(result.error).toBe(describeFailure(new ApiError(404, 'not_found', null, body)));
+		expect(result.error).toBeTruthy();
+	});
+
+	it('reports a non-JSON 200 answer as malformed instead of an empty history', async () => {
+		const fetch = vi.fn(async () => new Response('not json', { status: 200 }));
+		expect(await readPlatformInterconnect('nano', fetch)).toEqual({
+			results: null,
+			error: m.platforms_trend_malformed()
+		});
+	});
+
+	const malformed: [string, unknown][] = [
+		['an empty object', {}],
+		['a null answer', null],
+		['an array answer', []],
+		['a string answer', 'results'],
+		['missing results', { count: 1 }],
+		['results that are null', { results: null }],
+		['results that are an object', { results: { attempt_id: '1' } }],
+		['results that are a string', { results: 'none' }],
+		['a result that is null', { results: [null] }],
+		['a result that is a string', { results: ['PASS'] }],
+		['a missing field', { results: [{ ...interconnect, execution_id: undefined }] }],
+		['an empty attempt_id', { results: [{ ...interconnect, attempt_id: '' }] }],
+		['a numeric attempt_id', { results: [{ ...interconnect, attempt_id: 42 }] }],
+		['a missing execution_id', { results: [{ ...interconnect, execution_id: null }] }],
+		['a numeric project_id', { results: [{ ...interconnect, project_id: 1 }] }],
+		['a missing project_name', { results: [{ ...interconnect, project_name: null }] }],
+		['a zero attempt', { results: [{ ...interconnect, attempt: 0 }] }],
+		['a fractional attempt', { results: [{ ...interconnect, attempt: 1.5 }] }],
+		['a string attempt', { results: [{ ...interconnect, attempt: '2' }] }],
+		['a lower-case status', { results: [{ ...interconnect, status: 'pass' }] }],
+		['an unknown status', { results: [{ ...interconnect, status: 'FUTURE' }] }],
+		['a numeric status', { results: [{ ...interconnect, status: 1 }] }],
+		['a numeric reason_code', { results: [{ ...interconnect, reason_code: 5 }] }],
+		['a missing reason_code key', { results: [{ ...interconnect, reason_code: undefined }] }],
+		['a null node_count', { results: [{ ...interconnect, node_count: null }] }],
+		['a negative node_count', { results: [{ ...interconnect, node_count: -1 }] }],
+		['a fractional node_count', { results: [{ ...interconnect, node_count: 2.5 }] }],
+		['a string node_count', { results: [{ ...interconnect, node_count: '4' }] }],
+		['a missing recorded_at', { results: [{ ...interconnect, recorded_at: null }] }],
+		['an unparseable recorded_at', { results: [{ ...interconnect, recorded_at: 'not a time' }] }],
+		[
+			'duplicate attempt_id',
+			{
+				results: [
+					interconnect,
+					{ ...interconnect, execution_id: 'exec-1002', recorded_at: '2026-12-09T10:00:00Z' }
+				]
+			}
+		]
+	];
+
+	for (const [name, body] of malformed) {
+		it(`reports malformed interconnect results: ${name}`, async () => {
+			const { result } = await readTrend(body);
+			expect(result).toEqual({ results: null, error: m.platforms_trend_malformed() });
+			expect(result.results).toBeNull();
+		});
+	}
+
+	it('times out a read that never answers and reports the section error', async () => {
+		expect(INTERCONNECT_TIMEOUT_MS).toBe(10_000);
+		const calls: { init?: RequestInit }[] = [];
+		const hang: typeof globalThis.fetch = (_input, init) => {
+			calls.push({ init });
+			return new Promise<Response>(() => {});
+		};
+		const started = Date.now();
+		const result = await readPlatformInterconnect('nano', hang, 20);
+		expect(result).toEqual({ results: null, error: m.platforms_trend_timeout() });
+		expect(calls).toHaveLength(1);
+		expect(calls[0].init?.signal).toBeInstanceOf(AbortSignal);
+		expect(Date.now() - started).toBeLessThan(2000);
+	});
+
+	it('maps a fetch aborted by its timeout to the same timeout error', async () => {
+		const aborting: typeof globalThis.fetch = (_input, init) =>
+			new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener(
+					'abort',
+					() => reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+					{ once: true }
+				);
+			});
+		expect(await readPlatformInterconnect('nano', aborting, 20)).toEqual({
+			results: null,
+			error: m.platforms_trend_timeout()
 		});
 	});
 });

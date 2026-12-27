@@ -3151,6 +3151,9 @@ class RegistryAdmission:
                 error_message=message,
             ),
         )
+        self._collect_interconnect(
+            admission.attempt.id, kind=admission.execution.kind, job_dir=None
+        )
 
     @staticmethod
     def read_outcome(
@@ -3168,6 +3171,50 @@ class RegistryAdmission:
             return backend.read_outcome(job_dir)
         except InvalidOutcomeError as exc:
             return exc
+
+    def _collect_interconnect(
+        self, attempt_id: int, *, kind: str | None = None, job_dir: str | None = None
+    ) -> None:
+        """
+        Stores a final execution attempt's interconnect preflight report
+        (`interconnect.json`, migration 0056) once, read from its artifact
+        directory and re-validated by
+        [`db.ExecutionRegistry.record_interconnect`]. Best effort: a missing,
+        unreadable or malformed (including deeply nested) report, or any error
+        reading or validating it, is logged by exception type only and never
+        changes the attempt's outcome or fails a settlement. Never backfilled for
+        an attempt whose worker wrote none.
+        """
+        try:
+            attempt = self.registry.get_attempt(attempt_id)
+            if (
+                attempt is None
+                or attempt.status not in FINAL_ATTEMPT_STATUSES
+                or attempt.slurm_job_id is None
+                or attempt.interconnect is not None
+            ):
+                return
+            if kind is None:
+                kind = self.registry.kind_of(attempt.execution_id)
+            if kind != "execution":
+                return
+            if job_dir is None:
+                job_dir = self.artifact_dir(
+                    self.backend,
+                    attempt.execution_id,
+                    attempt.attempt_number,
+                    attempt.worker_protocol,
+                )
+            raw = self.backend.read_interconnect(job_dir)
+            if raw is None:
+                return
+            self.registry.record_interconnect(attempt.id, raw)
+        except Exception as exc:  # noqa: BLE001 - collection never changes an outcome
+            logger.warning(
+                "Interconnect preflight result not recorded attempt_id=%s error=%s",
+                attempt_id,
+                type(exc).__name__,
+            )
 
     def failed(self, admission: Admission, exc: Exception, *, submitted: bool) -> None:
         """
@@ -3219,6 +3266,9 @@ class RegistryAdmission:
                 error_kind=kind,
                 error_message=message,
             ),
+        )
+        self._collect_interconnect(
+            admission.attempt.id, kind=admission.execution.kind, job_dir=None
         )
 
     def build_unknown(self, admission: Admission, exc: Exception, build_job_id: int | None):
@@ -3562,9 +3612,10 @@ class RegistryAdmission:
                 self._settle_cancelled(attempt_id, base)
                 return True
             if base in _FAILED_STATES:
-                self.registry.finish_attempt(
+                attempt = self.registry.finish_attempt(
                     attempt_id, "failed", slurm_state=base, error_kind="slurm_job_failed"
                 )
+                self._collect_interconnect(attempt.id)
                 return True
         except ExecutionRegistryError:
             pass  # Already final, or moved on: the earlier record stands.
@@ -3586,6 +3637,7 @@ class RegistryAdmission:
             attempt.slurm_job_id,
             slurm_state.split()[0],
         )
+        self._collect_interconnect(attempt.id)
 
     def _observe_completed(
         self, record: Mapping[str, Any], *, pending_grace: timedelta | None
@@ -3632,6 +3684,7 @@ class RegistryAdmission:
             error_message=message,
             pending_for=pending_for,
         )
+        self._collect_interconnect(attempt_id, kind="execution", job_dir=job_dir)
         return True
 
     # Recovery -----------------------------------------------------------------

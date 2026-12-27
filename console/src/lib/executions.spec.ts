@@ -1,14 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	accessPeople,
 	buildStep,
+	checkDownload,
+	checkNotice,
 	submissionSteps,
 	bytes,
 	cpuUse,
+	downloadSize,
 	elapsed,
 	filtersFromUrl,
 	filtersToUrl,
 	gpuUse,
+	hidesNames,
 	idLike,
 	isFiltered,
 	unusable,
@@ -18,19 +22,28 @@ import {
 	memoryUse,
 	NO_FILTERS,
 	noLog,
+	packageProgress,
 	ranges,
+	readExecution,
+	rebuildText,
 	reversed,
 	refLabel,
 	shape,
 	shapeCore,
 	since,
 	span,
+	stageLabel,
+	stageText,
 	stateLabel,
 	submitter,
 	timeZone,
 	toneOf,
+	withInterconnectShape,
 	type Accounting,
-	type Filters
+	type ExecutionDetail,
+	type Filters,
+	type PackageDownload,
+	type RebuildNotice
 } from './executions.ts';
 
 describe('executions', () => {
@@ -246,6 +259,210 @@ describe('executions', () => {
 		expect(memoryUse(used)).toBe('16.0 GiB allocated · 1.5 MiB peak');
 		expect(gpuUse(used)).toBe('2 × a100');
 		expect(gpuUse({ ...used, gpu_type: null })).toBe('2');
+	});
+
+	describe('packages', () => {
+		it.each([
+			[0, '0 kB'],
+			[999, '0 kB'],
+			[1_999, '1 kB'],
+			[999_999, '999 kB'],
+			[1_000_000, '1 MB'],
+			[312_400_000, '312 MB'],
+			// An exact half goes to the even digit, as Python rounds it for the CLI.
+			[2_500_000, '2 MB'],
+			[3_500_000, '4 MB'],
+			[999_499_999, '999 MB'],
+			[999_500_000, '1.0 GB'],
+			[1_150_000_000, '1.1 GB'],
+			[1_200_000_000, '1.2 GB'],
+			[1_250_000_000, '1.2 GB'],
+			[1_350_000_000, '1.4 GB'],
+			[1_750_000_000, '1.8 GB'],
+			[12_345_000_000, '12.3 GB']
+		])('says a download of %d bytes as the CLI does: %s', (count, text) => {
+			expect(downloadSize(count)).toBe(text);
+		});
+
+		const known: PackageDownload = {
+			phase: 'downloading',
+			files: 40,
+			files_done: 3,
+			bytes: 1_200_000_000,
+			bytes_done: 312_000_000
+		};
+		it.each<[string, Partial<PackageDownload>, string, string]>([
+			['size known', {}, 'Downloading packages', '312 MB of 1.2 GB'],
+			['size unknown', { bytes: null }, 'Downloading packages', '3 of 40 files'],
+			['one file', { bytes: null, files: 1, files_done: 0 }, 'Downloading packages', '0 of 1 file'],
+			['nothing known yet', { bytes: null, files: null }, 'Waiting to download packages', ''],
+			['waiting', { phase: 'waiting' }, 'Waiting to download packages', ''],
+			['checking', { phase: 'checking' }, 'Checking the downloaded files', ''],
+			['a phase of a newer server', { phase: 'paused' }, 'Preparing packages', '']
+		])('says how far a download is: %s', (_, change, stage, progress) => {
+			const download = { ...known, ...change };
+			expect(stageText({ stage: 'downloading_packages', package_download: download })).toBe(stage);
+			expect(packageProgress(download)).toBe(progress);
+		});
+
+		it('shows another stage, and an older server’s run, as before', () => {
+			expect(stageText({ stage: 'staging', package_download: null })).toBe('Staging the call');
+			expect(
+				stageText({ stage: 'staging', package_download: { ...known, phase: 'waiting' } })
+			).toBe('Staging the call');
+			expect(stageText({ stage: 'downloading_packages', package_download: null })).toBe(
+				'Downloading packages'
+			);
+			expect(packageProgress(null)).toBe('');
+		});
+
+		it('names the stage, and shows one it does not know as the server says it', () => {
+			expect(stageLabel('downloading_packages')).toBe('Downloading packages');
+			expect(stageLabel('something_new')).toBe('something_new');
+		});
+
+		const start = 'This environment works, but it can’t be rebuilt on this Platform: ';
+		const notice = (packages: number, names: string[] | null): RebuildNotice => ({
+			packages,
+			names
+		});
+		it.each<[string, RebuildNotice, string]>([
+			['one name', notice(1, ['demo']), 'demo has no usable wheel.'],
+			['two names', notice(2, ['demo', 'inner']), 'demo, inner have no usable wheel.'],
+			[
+				'one name withheld',
+				notice(1, null),
+				'1 package has no usable wheel. Only the run’s submitter and the Project’s Owners and Admins can see its name.'
+			],
+			[
+				'more names withheld',
+				notice(12, null),
+				'12 packages have no usable wheel. Only the run’s submitter and the Project’s Owners and Admins can see their names.'
+			],
+			['no name to show a reader', notice(2, []), '2 packages have no usable wheel.']
+		])('says why an environment cannot be rebuilt: %s', (_, given, text) => {
+			expect(rebuildText(given)).toBe(start + text);
+		});
+
+		it('shows five names, and every one when asked', () => {
+			const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+			const text = (count: number, all = false) =>
+				rebuildText(notice(count, names.slice(0, count)), all);
+			expect(text(5)).toBe(`${start}a, b, c, d, e have no usable wheel.`);
+			expect(text(6)).toBe(`${start}a, b, c, d, e and 1 more have no usable wheel.`);
+			expect(text(7)).toBe(`${start}a, b, c, d, e and 2 more have no usable wheel.`);
+			// A name the server left out still counts.
+			expect(rebuildText(notice(3, ['a', 'b']), true)).toBe(
+				`${start}a, b and 1 more have no usable wheel.`
+			);
+			expect(text(7, true)).toBe(`${start}a, b, c, d, e, f, g have no usable wheel.`);
+		});
+
+		it('offers the other names only when it has them', () => {
+			const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+			expect(hidesNames(notice(6, names.slice(0, 6)))).toBe(true);
+			// Three packages stay a number: opening would add nothing.
+			expect(hidesNames(notice(8, names.slice(0, 5)))).toBe(false);
+			expect(hidesNames(notice(8, null))).toBe(false);
+			expect(hidesNames('malformed')).toBe(false);
+			const some = notice(8, names.slice(0, 6));
+			expect(rebuildText(some)).toBe(`${start}a, b, c, d, e and 3 more have no usable wheel.`);
+			expect(rebuildText(some, true)).toBe(
+				`${start}a, b, c, d, e, f and 2 more have no usable wheel.`
+			);
+		});
+
+		const MISSING = Symbol('missing');
+		const put = (row: object, key: string, value: unknown) =>
+			Object.fromEntries(
+				Object.entries({ ...row, [key]: value }).filter(([, held]) => held !== MISSING)
+			);
+		const containers = [[], [1], {}, { a: 1 }];
+		const notCounts = [MISSING, '3', '', true, false, -1, 1.5, 2 ** 53, NaN, ...containers];
+
+		const badDownload: [string, unknown[]][] = [
+			['phase', [MISSING, null, 3, true, ...containers]],
+			['files', notCounts],
+			['bytes', notCounts],
+			['files_done', [null, ...notCounts]],
+			['bytes_done', [null, ...notCounts]]
+		];
+		it.each(badDownload)('takes a download with a wrong `%s` for malformed', (key, values) => {
+			for (const value of values)
+				expect(checkDownload(put(known, key, value)), String(value)).toBe('malformed');
+		});
+
+		it('reads a download and a notice that are right, whatever else they hold', () => {
+			expect(checkDownload({ ...known, added: [1] })).toEqual(known);
+			const zero = { phase: '', files: 0, files_done: 0, bytes: 0, bytes_done: 0 };
+			expect(checkDownload(zero)).toEqual(zero);
+			const unknown = { ...known, files: null, bytes: null };
+			expect(checkDownload(unknown)).toEqual(unknown);
+			for (const names of [['a', 'b'], [], null])
+				expect(checkNotice({ environment_id: 'e', packages: 2, names, added: 1 })).toEqual({
+					packages: 2,
+					names
+				});
+		});
+
+		it.each([['a string'], [''], [0], [7], [true], [false], [[]], [[known]]])(
+			'takes %j in place of either for malformed',
+			(value) => {
+				expect(checkDownload(value)).toBe('malformed');
+				expect(checkNotice(value)).toBe('malformed');
+			}
+		);
+
+		it('takes null, and an older server’s answer without either, for none', () => {
+			for (const none of [null, undefined]) {
+				expect(checkDownload(none)).toBeNull();
+				expect(checkNotice(none)).toBeNull();
+			}
+		});
+
+		it.each<[string, unknown[]]>([
+			['packages', [null, 0, ...notCounts]],
+			['names', [MISSING, 'demo', '', 3, true, {}, { 0: 'a' }, [1], ['a', null], [['a']]]]
+		])('takes a notice with a wrong `%s` for malformed', (key, values) => {
+			for (const value of values)
+				expect(checkNotice(put({ packages: 2, names: ['a'] }, key, value)), String(value)).toBe(
+					'malformed'
+				);
+		});
+
+		it('says nothing of the packages of a malformed notice', () => {
+			for (const all of [false, true])
+				expect(rebuildText('malformed', all)).toBe(
+					'This environment works, but it can’t be rebuilt on this Platform. The details couldn’t be read.'
+				);
+		});
+
+		it('says no more than that packages are prepared for a malformed download', () => {
+			expect(stageText({ stage: 'downloading_packages', package_download: 'malformed' })).toBe(
+				'Preparing packages'
+			);
+			expect(stageText({ stage: 'staging', package_download: 'malformed' })).toBe(
+				'Staging the call'
+			);
+			expect(packageProgress('malformed')).toBe('');
+		});
+
+		it('checks the run and every attempt of an answer', async () => {
+			const answer = (row: object) =>
+				vi.fn(async () => new Response(JSON.stringify({ execution: row, attempts: [row, row] })));
+			const wrong = { state: 'RUNNING', package_download: 'x', rebuild_notice: { packages: 0 } };
+			const read = await readExecution('/api/run', answer(wrong));
+			expect(read.execution).toMatchObject({ state: 'RUNNING', package_download: 'malformed' });
+			for (const attempt of read.attempts)
+				expect(attempt).toMatchObject({
+					package_download: 'malformed',
+					rebuild_notice: 'malformed'
+				});
+			// An older server sends neither.
+			const older = await readExecution('/api/run', answer({ state: 'RUNNING' }));
+			expect(older.execution.package_download).toBeNull();
+			expect(older.attempts[1]).toMatchObject({ package_download: null, rebuild_notice: null });
+		});
 	});
 
 	describe('submissionSteps', () => {
@@ -823,5 +1040,37 @@ describe('executions', () => {
 			// A time that isn't one sends no bound.
 			expect(listQuery({ range: 'custom', from: '1', to: '' }, now)).toBe('');
 		});
+	});
+});
+
+describe('withInterconnectShape', () => {
+	it('keeps a valid report, drops a malformed one and leaves older attempts alone', () => {
+		const detail = {
+			attempts: [
+				{ attempt: 1 },
+				{
+					attempt: 2,
+					interconnect: {
+						status: 'SKIPPED',
+						reason: 'CPU-only call',
+						reason_code: 'skipped_cpu_only',
+						mode: null,
+						node_count: 0,
+						recorded_at: '2026-12-27T10:00:00+00:00',
+						started_at: null,
+						finished_at: null,
+						platform_id: 'nano',
+						slurm_job_id: null,
+						image_sha256: null,
+						nodes: []
+					}
+				},
+				{ attempt: 3, interconnect: { status: 'PASS', nodes: 'nonsense' } }
+			]
+		} as unknown as ExecutionDetail;
+		const shaped = withInterconnectShape(detail);
+		expect(shaped.attempts[0].interconnect).toBeNull();
+		expect(shaped.attempts[1].interconnect?.status).toBe('SKIPPED');
+		expect(shaped.attempts[2].interconnect).toBeNull();
 	});
 });

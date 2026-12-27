@@ -254,6 +254,222 @@ def test_status_shows_a_failed_builds_log_tail(controller, capsys):
     assert "build log" not in out
 
 
+def preflight(
+    status="WARN",
+    *,
+    node_count=2,
+    reason="uncorrected ECC errors are reported",
+    reason_code="ecc_uncorrected",
+):
+    nodes = [
+        execution_pb2.ExecutionInterconnectNode(
+            node=0,
+            status=status,
+            reason=reason,
+            reason_code=reason_code,
+            gpu=execution_pb2.ExecutionInterconnectGpu(driver="570.86.15", visible=["0"]),
+            ecc=execution_pb2.ExecutionInterconnectEcc(readable=True, uncorrected=1, corrected=0),
+            checks={"gpu_visibility": "PASS", "ecc": status},
+            nccl_env=["NCCL_DEBUG"],
+        ),
+        execution_pb2.ExecutionInterconnectNode(
+            node=1,
+            status="PASS",
+            reason="all applicable checks passed",
+            reason_code="all_passed",
+            gpu=execution_pb2.ExecutionInterconnectGpu(driver="570.86.15", visible=["0"]),
+            checks={"gpu_visibility": "PASS"},
+        ),
+    ]
+    return execution_pb2.ExecutionInterconnect(
+        status=status,
+        reason=reason,
+        reason_code=reason_code,
+        mode="fail",
+        node_count=node_count,
+        recorded_at="2026-01-02T03:04:06+00:00",
+        nodes=nodes[:node_count],
+    )
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _bytes_field(field: int, payload: bytes) -> bytes:
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+
+def test_status_never_exposes_reserved_legacy_interconnect_wire_fields(controller, capsys):
+    # An older Controller may still put the removed fields on the wire under tags
+    # now reserved: hostname (node 2), topology (nvlink 4), image path (10),
+    # interfaces (node 11) and NCCL values (node 20 map). The SDK and CLI read
+    # only known fields and never print any of these canaries.
+    node = preflight().nodes[0]
+    nvlink = node.nvlink
+    nvlink.ParseFromString(nvlink.SerializeToString() + _bytes_field(4, b"CANARY-TOPO"))
+    nccl_value = _bytes_field(1, b"NCCL_DEBUG") + _bytes_field(2, b"CANARY-NCCL-VALUE")
+    node.ParseFromString(
+        node.SerializeToString()
+        + _bytes_field(2, b"CANARY-HOST")
+        + _bytes_field(11, b"CANARY-IFACE")
+        + _bytes_field(20, nccl_value)
+    )
+    report = preflight()
+    report.ParseFromString(
+        report.SerializeToString() + _bytes_field(10, b"/CANARY-IMAGE/runtime.sif")
+    )
+    controller.states = [
+        status("SUCCEEDED", exit_code_known=True, outcome="returned", interconnect=report)
+    ]
+    seen = Execution.attach(EXECUTION_ID).status()
+    assert seen.interconnect is not None
+    payload = json.dumps(seen.as_dict())
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == 0
+    code, json_out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert code == 0
+    for text in (payload, out, json_out):
+        for canary in ("CANARY", "hostname", "interfaces", "topology", '"image"'):
+            assert canary not in text
+    assert json.loads(json_out)["interconnect"]["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
+
+
+def _canary_preflight(canary):
+    report = preflight()
+    report.status = canary
+    report.reason = canary
+    report.reason_code = canary
+    report.mode = canary
+    report.recorded_at = canary
+    report.started_at = canary
+    report.finished_at = canary
+    report.platform_id = canary
+    report.slurm_job_id = canary
+    report.image_sha256 = canary
+    report.dropped_values = 0
+    node = report.nodes[0]
+    node.status = canary
+    node.reason = canary
+    node.reason_code = canary
+    node.started_at = canary
+    node.finished_at = canary
+    node.devices.append(canary)
+    hca = node.hcas.add(name=canary)
+    hca.ports.add(port=canary, state=canary, link_layer=canary, rate=canary)
+    node.verbs_devices.append(canary)
+    node.gpu.driver = canary
+    node.gpu.cuda = canary
+    node.gpu.visible.append(canary)
+    node.gpu.models.append(canary)
+    node.gpu.names.append(canary)
+    node.libraries.add(name="libnccl.so.2", loaded=True, version=canary)
+    node.libraries.add(name="libibverbs.so.1", loaded=True, providers=[canary])
+    node.libraries.add(name=canary, loaded=True)
+    node.checks[canary] = "PASS"
+    node.checks["ecc"] = canary
+    node.nccl_env.append(canary)
+    return report
+
+
+def test_status_drops_untrusted_text_in_every_interconnect_field(controller, capsys):
+    for canary in (
+        "/home/alice/private/runtime.sif",
+        "NCCL_DEBUG=INFO",
+        "nvidia-smi: GPU 0000:01:00.0 lost /dev/nvidia0",
+    ):
+        controller.states = [
+            status(
+                "SUCCEEDED",
+                exit_code_known=True,
+                outcome="returned",
+                interconnect=_canary_preflight(canary),
+            )
+        ]
+        seen = Execution.attach(EXECUTION_ID).status()
+        assert seen.interconnect is not None
+        assert seen.interconnect["dropped_values"] > 0
+        serialized = json.dumps(seen.as_dict())
+        code, out, _ = run(capsys, "status", EXECUTION_ID)
+        assert code == 0
+        code, json_out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+        assert code == 0
+        for text in (serialized, out, json_out):
+            assert canary not in text
+
+
+def test_status_shows_the_interconnect_preflight_in_text_and_json(controller, capsys):
+    controller.states = [
+        status(
+            "FAILED",
+            exit_code_known=True,
+            outcome="raised",
+            error_kind="remote_application_error",
+            interconnect=preflight(),
+        )
+    ]
+    seen = Execution.attach(EXECUTION_ID).status()
+    assert seen.interconnect is not None
+    assert seen.interconnect["status"] == "WARN"
+    assert seen.interconnect["reason_code"] == "ecc_uncorrected"
+    assert seen.interconnect["node_count"] == 2
+    assert seen.interconnect["nodes"][0]["checks"] == {"gpu_visibility": "PASS", "ecc": "WARN"}
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert "  interconnect: WARN — uncorrected ECC errors are reported (2 nodes)\n" in out
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    payload = json.loads(out)
+    assert payload["interconnect"]["status"] == "WARN"
+    assert payload["interconnect"]["reason"] == "uncorrected ECC errors are reported"
+    assert payload["interconnect"]["reason_code"] == "ecc_uncorrected"
+    assert payload["interconnect"]["nodes"][0]["reason_code"] == "ecc_uncorrected"
+    assert payload["interconnect"]["nodes"][1]["reason_code"] == "all_passed"
+    assert payload["interconnect"]["node_count"] == 2
+    assert [node["gpu"]["driver"] for node in payload["interconnect"]["nodes"]] == [
+        "570.86.15",
+        "570.86.15",
+    ]
+    assert payload["interconnect"]["nodes"][0]["ecc"] == {
+        "readable": True,
+        "uncorrected": 1,
+        "corrected": 0,
+    }
+    assert payload["interconnect"]["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
+    serialized = json.dumps(payload)
+    for key in ("hostname", "interfaces", "topology", '"image"'):
+        assert key not in serialized
+    # A skipped preflight is still shown, and a report on one node is singular.
+    controller.states = [
+        status(
+            "SUCCEEDED",
+            interconnect=execution_pb2.ExecutionInterconnect(
+                status="SKIPPED",
+                reason="CPU-only call",
+                reason_code="skipped_cpu_only",
+                node_count=0,
+            ),
+        )
+    ]
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == 0
+    assert "  interconnect: SKIPPED — CPU-only call (0 nodes)\n" in out
+    # An execution without a report prints no interconnect line and JSON null.
+    controller.states = [status("SUCCEEDED", exit_code_known=True, outcome="returned")]
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == 0
+    assert "interconnect:" not in out
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert json.loads(out)["interconnect"] is None
+
+
 def test_status_wait_timeout_is_not_a_pass(controller, capsys):
     controller.states = [status("RUNNING")]
     code, _, err = run(capsys, "status", EXECUTION_ID, "--wait", "--timeout", "0")
@@ -403,7 +619,7 @@ def test_an_unreachable_controller_exits_3(controller, capsys, monkeypatch):
             {"rebuild_notice": execution_pb2.RebuildNotice(environment_id="e" * 64, packages=3)},
             (
                 "  notice:     This environment works, but it can't be rebuilt on this Platform: "
-                "3 packages have no usable wheel. The run's submitter and the Project's Owners "
+                "3 packages have no usable wheel. Only the run's submitter and the Project's Owners "
                 "and Admins can see their names."
             ),
         ),
