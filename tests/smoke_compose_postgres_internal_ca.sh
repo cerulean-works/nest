@@ -32,9 +32,16 @@ export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
 compose=(docker compose -f compose.dokploy.yaml -f compose.build.yaml --env-file "$fixture/.env" --profile local-db --profile migrate)
 lifetime=120 # seconds: reissued after 80, looked at every 10
 
+# Ends the probe of part 2 if it still runs as this shell's own job.
+probe=
+stop_probe() {
+    local pid=$probe
+    probe=
+    [[ -n $pid && " $(jobs -pr | tr '\n' ' ')" == *" $pid "* ]] && kill "$pid"
+}
 cleanup() {
     status=$?
-    [ ! -f "$fixture/probe.pid" ] || kill "$(cat "$fixture/probe.pid")" 2>/dev/null || true
+    stop_probe || true
     docker rm -f "$COMPOSE_PROJECT_NAME-previous" >/dev/null 2>&1 || true
     if [ "$status" -ne 0 ]; then
         "${compose[@]}" logs --no-color --tail 80 postgres-tls postgres controller migrate 2>/dev/null || true
@@ -221,15 +228,14 @@ test "$old_fp" = "$(current_fingerprint)" || fail "the server does not present t
         sleep 1
     done
 ) >"$fixture/probe.log" &
-echo $! >"$fixture/probe.pid"
+probe=$!
 deadline=$((SECONDS + lifetime + 60))
 while [ "$(served_fingerprint)" = "$old_fp" ]; do
     [ "$SECONDS" -lt "$deadline" ] || fail "the server still presents the first certificate"
     sleep 3
 done
 sleep 5
-kill "$(cat "$fixture/probe.pid")"
-rm -f "$fixture/probe.pid"
+stop_probe || fail "the probe ended early"
 new_fp=$(served_fingerprint)
 test "$new_fp" = "$(current_fingerprint)" || fail "the server presents a stale certificate"
 log_has postgres-tls 'two thirds of its lifetime passed' || fail "no rotation was logged"
