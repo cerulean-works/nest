@@ -151,7 +151,16 @@ class SessionStore:
         _digest(token_hash, "token_hash")
         _positive(ttl_seconds, "ttl_seconds")
         with transaction(self.database, conn, "issue an access token") as cursor:
-            cursor.execute("DELETE FROM session_access_tokens WHERE expires_at <= now()")
+            # A clean-up batch takes the tokens of the logins it deletes, one
+            # login after another, while this removal takes the expired tokens in
+            # the order of their expiry: in opposite orders, the two would wait
+            # for each other. A token another transaction holds is skipped here
+            # and removed by a later removal.
+            cursor.execute(
+                "DELETE FROM session_access_tokens WHERE token_hash IN ("
+                "SELECT token_hash FROM session_access_tokens "
+                "WHERE expires_at <= now() FOR UPDATE SKIP LOCKED)"
+            )
             row = cursor.execute(
                 "INSERT INTO session_access_tokens (token_hash, session_id, expires_at) "
                 "SELECT %s, id, LEAST(now() + make_interval(secs => %s), expires_at) "

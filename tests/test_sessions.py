@@ -334,6 +334,156 @@ class SessionStoreTests(_StoreBase):
                 session.id, token_hash=hash_token("late"), ttl_seconds=60
             )
 
+    def test_a_sign_in_removing_expired_tokens_does_not_deadlock_with_a_clean_up_batch(self):
+        """
+        A clean-up batch deletes a login's sessions, and each of them takes its
+        access tokens with it, one login after another in `family_id` order. A
+        sign-in removes the expired access tokens in the order of their expiry.
+        Taken in these two orders, the two can wait for each other. So the
+        removal of a sign-in skips a token that another transaction holds, and
+        a later removal takes it.
+        """
+        user = self.user()
+        live, _, _ = self.sign_in(user)
+        # Two ended logins of the User, in the order a batch deletes them. The
+        # one deleted first has an expired access token and one more, which the
+        # batch takes with it. The expired token of the login deleted second is
+        # the older one, so the removal of a sign-in reaches it first.
+        lower, higher = uuid.UUID(int=1), uuid.UUID(int=2)
+        for family in (lower, higher):
+            self.sql(
+                "INSERT INTO user_sessions (id, family_id, user_id, kind, token_hash, "
+                "created_at, expires_at, family_expires_at) VALUES (%s, %s, %s, 'browser', "
+                "decode(md5(%s) || md5('t' || %s), 'hex'), now() - interval '3 hours', "
+                "now() - interval '10 minutes', now() + interval '7 days')",
+                family,
+                family,
+                user,
+                str(family),
+                str(family),
+            )
+        for family, name, age in ((lower, "younger", 179), (higher, "older", 178)):
+            self.sql(
+                "INSERT INTO session_access_tokens (token_hash, session_id, created_at, "
+                "expires_at) VALUES (%s, %s, now() - interval '3 hours', "
+                "now() - interval '3 hours' + %s * interval '1 minute')",
+                hash_token(name),
+                family,
+                age,
+            )
+        self.sql(
+            "INSERT INTO session_access_tokens (token_hash, session_id, expires_at) "
+            "VALUES (%s, %s, now() + interval '10 minutes')",
+            hash_token("kept"),
+            lower,
+        )
+        issued, failures = [], []
+
+        # Plain index scans, as on a large table: they take the rows in the order
+        # of the index. Each runs in the transaction of the statement it is for.
+        def index_scans(cursor, now):
+            cursor.execute("SET LOCAL enable_seqscan = off")
+            cursor.execute("SET LOCAL enable_bitmapscan = off")
+
+        def sign_in(conn):
+            return SessionStore(self.db).issue_access_token(
+                live.id,
+                token_hash=hash_token(f"signed-in-{uuid.uuid4()}"),
+                ttl_seconds=60,
+                conn=conn,
+            )
+
+        def sign_in_while_the_batch_runs():
+            try:
+                with connect(self.url) as conn, conn.transaction():
+                    index_scans(conn, None)
+                    issued.append(sign_in(conn))
+            except DatabaseError as exc:
+                failures.append(exc)
+
+        def waiting():
+            """The connections of this database that wait for a lock, this one left out."""
+            return self.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            )
+
+        with connect(self.url) as holding, holding.transaction():
+            # Another transaction holds the second token of the login the batch
+            # deletes first. The batch has taken that login's first token and
+            # waits for the second until this commits.
+            holding.execute(
+                "SELECT token_hash FROM session_access_tokens WHERE token_hash = %s FOR UPDATE",
+                (hash_token("kept"),),
+            )
+            batch = PinnedDatabase(
+                self.db, lambda db: SessionStore(db).clean_up(), after=0, pin=index_scans
+            ).start()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and waiting() != [(1,)]:
+                time.sleep(0.05)
+            self.assertEqual(waiting(), [(1,)])
+
+            signing_in = threading.Thread(target=sign_in_while_the_batch_runs, daemon=True)
+            signing_in.start()
+            signing_in.join(timeout=30)
+            self.assertFalse(signing_in.is_alive(), "the sign-in waits for the batch")
+            self.assertEqual(failures, [])
+            # The sign-in removed the token nobody held and skipped the one the
+            # batch holds.
+            self.assertEqual(len(issued), 1)
+            self.assertEqual(
+                self.sql(
+                    "SELECT session_id FROM session_access_tokens "
+                    "WHERE expires_at <= now() ORDER BY 1"
+                ),
+                [(lower,)],
+            )
+
+        # The batch goes on behind the sign-in: neither was aborted.
+        batch.thread.join(timeout=30)
+        self.assertFalse(batch.thread.is_alive())
+        self.assertEqual(batch.failures + failures, [])
+        self.assertEqual(
+            self.sql("SELECT family_id FROM user_sessions ORDER BY 1"), [(live.family_id,)]
+        )
+        # The sign-in's own token and the one the sign-in issued are all that is left.
+        self.assertEqual(
+            self.sql("SELECT session_id FROM session_access_tokens ORDER BY 1"),
+            [(live.id,), (live.id,)],
+        )
+
+        # A token the removal skipped, held by a transaction that keeps it, is
+        # removed by the next removal.
+        self.sql(
+            "INSERT INTO session_access_tokens (token_hash, session_id, created_at, "
+            "expires_at) VALUES (%s, %s, now() - interval '2 hours', now() - interval '1 hour')",
+            hash_token("held"),
+            live.id,
+        )
+        with connect(self.url) as other, other.transaction():
+            other.execute(
+                "SELECT token_hash FROM session_access_tokens WHERE token_hash = %s FOR UPDATE",
+                (hash_token("held"),),
+            )
+            issued.append(sign_in(None))
+            self.assertEqual(
+                self.sql(
+                    "SELECT count(*) FROM session_access_tokens WHERE token_hash = %s",
+                    hash_token("held"),
+                ),
+                [(1,)],
+            )
+        issued.append(sign_in(None))
+        self.assertEqual(len(issued), 3)
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) FROM session_access_tokens WHERE token_hash = %s",
+                hash_token("held"),
+            ),
+            [(0,)],
+        )
+
     def test_logout_revokes_the_family_from_any_member(self):
         alice = self.user()
         first, refresh, _ = self.sign_in(alice)
