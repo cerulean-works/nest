@@ -133,7 +133,8 @@ nest logout --local        # only delete it here
 ```
 
 `nest auth status` never prints a token. `nest logout` deletes the local session
-even when Nest cannot be reached, and says so. Signing in again with `nest login`
+even when Nest cannot be reached, and says so (on Windows, see also
+[Several commands at once](#several-commands-at-once)). Signing in again with `nest login`
 revokes the previous session (see
 [One account per sign-in origin](#one-account-per-sign-in-origin)).
 
@@ -177,7 +178,8 @@ Your Nest login ends in 2 days. Run nest login to sign in again.
   line appears daily from the start.
 - The time of the last warning is kept beside the credentials file, in
   `<credentials file>.notices.json` (mode `0600`, no secret). You can delete it. If it
-  can't be written, the warning isn't shown.
+  can't be written, the warning isn't shown. Commands take turns to change it under a
+  lock on `<credentials file>.notices.json.lock`, an empty file.
 
 - **Scoped.** A CLI session carries the scopes it was approved for, shown on the
   approval page: `jobs:run` (run and manage jobs in your Projects) and
@@ -191,9 +193,63 @@ Your Nest login ends in 2 days. Run nest login to sign in again.
   Nest leaves the others' sessions alone, and a session is sent only to the origin
   that issued it. A file that other users can read is refused. Concurrent
   Nest commands refresh one at a time under a lock, so they never trip reuse
-  detection.
+  detection (see [Several commands at once](#several-commands-at-once)).
 - **Revocable.** `nest logout`, `nest-db sessions revoke`, and disabling the User
   end it at once (see [Revoke sessions](authentication#revoke-sessions)).
+
+### Several commands at once
+
+Commands and programs that share a credentials file take turns to refresh the login,
+under a lock on `<credentials file>.lock`, an empty file beside it. The lock ends with
+the program that holds it, so a killed command never blocks the next one. On Linux and
+macOS a command waits for its turn as long as it takes.
+
+Windows differs in two ways. A command waits at most 120 seconds for its turn, and the
+file can't be replaced while another program (a virus scanner, a backup, an editor) has
+it open, which a command retries for up to 10 seconds. When that time is over:
+
+- **No turn:** a command whose access token is still valid goes on with it. Otherwise it
+  fails with exit status 1 and sends no refresh, so the login stays valid: try again, or
+  end the other command.
+- **The file can't be replaced after a refresh:** the renewed login stays in a second
+  file, `<credentials file>.next-<session ID>` (see below), and later commands use it.
+- **`nest login`** ends the new login again and fails with exit status 1.
+- **`nest logout`** still ends the login at Nest and says that the ended login is still in
+  the file. With `--local`, or when Nest can't be reached or refuses to answer, it
+  changes nothing, names the files that hold the login, and exits with status 1.
+
+#### The second file
+
+`<credentials file>.next-<session ID>` holds a login that was renewed while the
+credentials file couldn't be replaced. That is mostly a program that has it open on
+Windows, but any failed write counts, on every system. The ID is that of the session it
+replaces. Nest writes it as soon as the first try fails, and only then waits for the
+credentials file, so stopping a command that waits loses nothing. If the file stays open
+during several refreshes, there is one such file for each of them, and every command uses
+the newest. The next command that can replace the credentials file moves the login there
+and deletes them, so normally there are none.
+
+- **It holds a secret**, with the same protection as the credentials file. Treat it the
+  same way when you copy, back up or delete credentials: a copy of the credentials file
+  without it holds a used secret, and using that ends the login.
+- `nest login` and `nest logout` delete these files. If one can't be deleted, they name it.
+- If one is empty or damaged, commands stop refreshing and ask you to run `nest login`,
+  which repairs it.
+- **Older versions of Nest don't know these files.** While one exists, an older version
+  that uses the same credentials file can send the used secret, which ends the login.
+- If the second file can't be written either (for example on a full disk), the command
+  goes on and says at its end, on standard error and also with `--json`, that the login
+  couldn't be saved and that the next command may need a new sign-in. The SDK logs a
+  warning on the `nest.login` logger instead. Nest then leaves an empty second file, so
+  later commands ask for `nest login` and don't send the used secret. If not even that
+  is possible, the next command sends it, which ends the login.
+- **A command killed at the wrong moment** can still lose the renewed login, on every
+  system: while its refresh request is under way, or in the short moment between Nest's
+  answer and the first write. The next command then sends the used secret, which ends the
+  login: run `nest login`. Ctrl-C in that short moment takes effect after the write.
+
+A system without file locks never refreshes: when the access token expires, commands ask
+you to run `nest login`.
 
 ## How it works
 

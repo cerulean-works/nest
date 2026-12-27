@@ -129,13 +129,14 @@ never cancelled. In each workflow a `route` job first decides whether its jobs r
 GitHub-hosted runners or, for trusted events with `NEST_CI_SELF_HOSTED` set, on the
 self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
 
-- **Tests** (`test (3.14, shard N/4)` and `coverage`): four parallel shard jobs,
+- **Tests** (`test (3.14, shard N/4)`, `coverage` and `windows-locks`): four parallel shard jobs,
   each with PostgreSQL 17, a TLS PostgreSQL (both throwaway, with `fsync`,
   `synchronous_commit` and `full_page_writes` off), the PostgreSQL 17 client tools,
   Envoy, promtool and Chromium, running its quarter of the suite with coverage on one
   worker per vCPU. Every shard provisions every fixture, since any test can land in any
   shard. The `coverage` job combines the shards' coverage data and reports it, and
-  merges their measured durations into the `test-durations` artifact.
+  merges their measured durations into the `test-durations` artifact. `windows-locks`
+  runs only the tests of the stored login's lock, on Windows, and fails if one is skipped.
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,

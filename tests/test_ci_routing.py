@@ -191,6 +191,18 @@ class WorkflowRoutingTest(unittest.TestCase):
                 )
         self.assertEqual(found, ROUTED)
 
+    def test_the_windows_job_is_hosted_and_read_only(self) -> None:
+        job = load("tests.yml")["jobs"]["windows-locks"]
+        self.assertEqual(job["runs-on"], "windows-2025")
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("needs", job)
+        self.assertNotIn("secrets", str(job))
+        run = " ".join(step.get("run", "") for step in job["steps"])
+        self.assertEqual(
+            re.findall(r"tests/\S+", run),
+            ["tests/test_file_lock.py", "tests/test_credentials_lock.py"],
+        )
+
     def test_publishing_workflows_never_reach_the_route(self) -> None:
         for name, workflow in workflows().items():
             text = (WORKFLOWS / name).read_text()
