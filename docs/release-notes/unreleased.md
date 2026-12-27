@@ -456,15 +456,17 @@
   file behind `sys.executable`, checks that the process imports only from the
   interpreter's library and the environment's site directories, and checks that
   its environment is the lock's project
-  environment and holds exactly what the lock installs on the job's platform
-  (what the project's dependencies reach through the markers that hold there,
-  its `dev` group and the extras it depends on with; an extra, a dependency
-  group other than `dev` or a package for another platform is not installed, and
-  a requirement the proof cannot decide, such as a marker naming an extra or a
-  package resolved for another platform, fails the proof). A rank
+  environment and holds exactly the packages the plan names for the job's
+  platform. Planning asks uv, in two steps, which packages the lock installs
+  for the platform and Python version the runner's `target` names (its default
+  groups and no extra, as `uv sync` installs them); the plan holds that list
+  (`runner.packages`), the approval covers it and the approval's reader holds
+  each job's proof to it. A rank
   that cannot prove each of them ends the job before any workload, and the
   submission ledger names the reason. Before each workload step, the step's
-  process compares the runtime it finds with its rank's proof; when they differ
+  process compares the runtime it finds with its rank's proof: the image file,
+  the lock and the environment, then the interpreter's file, its import path
+  and the packages its environment holds, read again; when they differ
   the step writes no measurements and its records say `unavailable`, and the
   job ends `FAILED`. A reader of a proof record refuses one of another shape by
   name. The report (`nest.bench.report/v3`) carries

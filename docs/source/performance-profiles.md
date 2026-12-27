@@ -100,11 +100,13 @@ digest of what it reads and refuses an edited record.
 | Schema | Written by | Binds |
 | --- | --- | --- |
 | `nest.bench.matrix/v2` | the operator | The plan's input. Its `runner` is an object, not a command line (see [Runner](#plan-approval-and-accounting-records)) |
-| `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, the interpreter uv starts and the SHA-256 of the image's Python
-  interpreter), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
+| `nest.bench.plan/v3` | `plan` | The matrix as resolved: profile digest, harness SHA-256, `candidate` (Nest commit and runtime image digest, as provenance), the structured `runner` (container program, image file and environment lock by absolute path and SHA-256, options, the interpreter uv starts, the SHA-256 of the image's Python
+  interpreter, the platform and Python version the lock is planned for
+  (`target`) and the names and versions of the packages the lock installs
+  there (`packages`)), allocation, variants, step order and `budget` (`max_jobs`, `max_gpu_hours`, `gpu_hours_reserved`, `max_nodes_per_job: 4`, `exclusive: false`) |
 | `nest.bench.approval/v1` | `approve` | `approver`, the plan digest, the Platform ID, the budget (`jobs`, `nodes_per_job`, `max_gpu_hours`, copied from the plan), the operator's `claims_dir` and the validity window `approved_at` to `expires_at` (UTC) |
 | `nest.bench.submissions/v1` | `submit` | The plan and approval digests, the scheduler variables scrubbed, the `SLURM_CONF` kept, and per planned job its index, Slurm job ID, submission time, `sbatch` command and terminal state; why the run stopped, if it did |
-| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the real file behind `sys.executable` and its SHA-256, where the process imports from, the process's environment against the lock's project environment, the packages the lock installs on the job's platform (`environment.kept`) and the environment holds (`environment.installed`), and the problems found |
+| `nest.bench.proof/v1` | `prove` | Per rank: the plan digest, the image file the container runtime reports it started and that file's SHA-256, the environment lock's SHA-256, the real file behind `sys.executable` and its SHA-256, where the process imports from, the process's environment against the lock's project environment, the packages the environment holds (`environment.installed`), and the problems found |
 | `nest.bench.record/v2` | `run` | Per rank and step: the plan digest, the step, the layout, the metrics, and an attestation of the image file, lock and environment the process ran in |
 | `nest.bench.accounting/v2` | `reconcile` | The plan, harness, candidate and approval, and per job the `sacct` state, exit code, account, partition, QoS, `AllocTRES`, node list, elapsed time, GPU-hours and runtime-proof summary, plus every problem found |
 | `nest.bench.report/v3` | `report` | Everything above that the measurements depend on: the plan digest, harness SHA-256, candidate, approval, accounting digest, per-job provenance and the runtime proof, plus a `verdict` |
@@ -143,6 +145,7 @@ environment into use; the harness renders the container command from it:
   "image": {"path": "/path/to/runtime.sif", "sha256": "<sha256sum of the file>"},
   "environment_lock": {"path": "/path/to/bench-env/uv.lock", "sha256": "<sha256sum>"},
   "interpreter_sha256": "<sha256sum of the image's python>",
+  "target": {"platform": "x86_64-manylinux_2_39", "python": "3.14"},
   "options": ["--nv"],
   "command": ["python"]
 }
@@ -172,7 +175,19 @@ environment into use; the harness renders the container command from it:
 
   Each rank's proof then hashes that file again inside the job and fails when
   the digest differs or when the file lies below a directory the job binds from
-  the host ([Runtime proof](#runtime-proof)).
+  the host ([Runtime proof](#runtime-proof)).- `target` names the platform and Python version of the image's Python, as uv
+  names them: `platform` is a value `uv pip compile --python-platform` takes
+  for a platform of its own (for example `x86_64-manylinux_2_39`, as a Linux
+  image on x86-64 with glibc 2.39 is named; `aarch64-manylinux_2_39` for Linux
+  on arm64; `x86_64-pc-windows-msvc` for Windows), never `auto` or `native`,
+  which would let the machine that plans choose. `python` is the interpreter's
+  version, `3.14` or `3.14.3`. To read both, start a container from the
+  approved image and run there
+  `python -I -c "import platform, sys; print(platform.platform(), sys.version)"`:
+  the platform's name comes from the image's libc and machine, not from the
+  host you plan on. Planning asks uv which packages the lock installs for this
+  target and writes them into the plan (`runner.packages`); the approval covers
+  that list, and a job's proof holds its environment to it.
 - `options` may contain `--nv` and, for `singularity` only, `--no-oci`. Nothing
   else is accepted: `--bind`, `--env` and `--cleanenv` could bring another file
   into the container or hide what the runtime reports.
@@ -183,17 +198,19 @@ environment into use; the harness renders the container command from it:
   variable of the job's environment and no script directory adds to what it
   imports. The container starts with a clean environment and receives only the
   variables listed under [Runtime proof](#runtime-proof). The project's
-  environment must already hold exactly what the lock installs on the job's
-  platform: uv changes nothing with these words, makes an empty environment
-  when there is none, and a job whose environment is missing, empty, partly
-  installed or holds more than the lock installs stops at its proof
+  environment must already hold exactly the packages the plan names, which are
+  those the lock installs on the target's platform and Python version: uv
+  changes nothing with these words, makes an empty environment when there is
+  none, and a job whose environment is missing, empty, partly installed or
+  holds more than the plan names stops at its proof
   ([Runtime proof](#runtime-proof)).
   The proof expects it at `/path/to/bench-env/.venv`: `UV_PROJECT_ENVIRONMENT`
   would move uv's environment elsewhere, and the job then stops at its proof, so
   leave it unset.
 
 The plan's digest covers the whole runner, and the approval covers the plan's
-digest, so an approval binds the container program, the image file, the lock
+digest, so an approval binds the container program, the image file, the lock,
+the target and the packages the lock installs there
 and the image's Python interpreter.
 The `candidate` names the Nest commit and the runtime image's OCI digest as
 provenance only: what runs is the runner's image file and lock.
@@ -415,35 +432,51 @@ Each rank's proof (`results/<job>/proof/rank<N>.json`) reads:
 | Environment lock | The runner's `uv.lock`, read and hashed inside the container | The runner's `environment_lock.sha256` |
 | Interpreter | The real file behind `sys.executable`, hashed inside the container | The runner's `interpreter_sha256`; and the file is not below a directory the job binds from the host |
 | Import path | `sys.path` of the process and its `pyvenv.cfg`, read inside the container | Only the interpreter's own library and the environment's site directories; `include-system-site-packages = false` |
-| Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly what the lock installs on the job's platform: nothing missing, nothing extra, nothing at another version |
+| Environment | `sys.prefix` of the process, and the distributions installed in that environment (`importlib.metadata`), read inside the container | `/path/to/bench-env/.venv`, the lock's project environment, holding exactly the packages the plan names for the job's platform: nothing missing, nothing extra, nothing at another version |
 
 The digest scheme is unchanged: the proof record has its own digest, the plan
 still binds the image file and lock by path and SHA-256, and the approval still
 binds the plan's digest.
 
-The environment is compared with the lock because nothing else does: the job
+The environment is compared with the plan because nothing else does: the job
 starts the interpreter with `uv run --frozen --no-sync`, and with these words uv
 never reads the lock to check the environment. When the environment is missing uv
 makes an empty one, and an environment that is empty, partly installed or at
-other versions runs all the same. The proof therefore reads what the approved
-lock installs and what the environment holds, both inside the container and
-without the network, and fails when they differ.
+other versions runs all the same. The proof therefore reads what the
+environment holds, inside the container, and compares it with the packages the
+plan names; a package that is missing, one the plan does not name, or another
+version of one each fails the proof.
 
-A `uv.lock` holds a package for every platform, Python version and extra the
-project allows; a marker on each dependency says where it is installed. What
-the lock installs on a job's platform is what the proof reaches from the
-project's own dependencies, following a dependency only where its marker holds
-for the interpreter the proof runs in (its platform, Python version and
-implementation), together with the project's `dev` group and the extras the
-project depends on with. The record holds both maps (`environment.kept` and
-`environment.installed`), and the report compares them again instead of
-trusting the record's `matches`; a record that lists problems of its own is
-refused. A project whose lock installs no package here is in sync with an empty
-environment.
+**What the plan names.** A `uv.lock` holds a package for every platform, Python
+version and extra the project allows; a marker on each dependency says where it
+is installed. Planning does not read the markers itself: it asks uv, in the
+lock's directory and with no `UV_*` variable of the operator's shell, in two
+steps. First `uv export --frozen --no-emit-project --no-hashes --no-header
+--no-annotate` writes the frozen lock as one requirement per line, each with
+its marker. Then `uv pip compile --no-deps --no-header --no-annotate -
+--python-platform <target.platform> --python-version <target.python>` reads
+that export and evaluates each marker for the target, so that what the target
+does not install is left out. The plan holds what the second step prints, as
+`runner.packages` (name and version). Planning refuses anything else by name,
+and writes no plan: a line that is not a pin (`name==version`), a line with a
+marker left, a pin the export does not hold, or a command that fails. The
+default groups are exported and no extra: as `uv sync` installs them.
 
-A kept package that is missing, a package the resolution does not keep or
-another version each fail the proof, as does an empty or partly installed
-environment.
+The list is made when the plan is written and bound by the plan's digest; it is
+not made again when the plan is read, so `submit`, `reconcile` and `report` do
+not need uv. The proof record holds the packages the environment holds
+(`environment.installed`), and the report compares them with the plan's again
+instead of trusting the record's `matches`; a record that lists problems of
+its own is refused. A project whose lock installs no package for the target is
+in sync with an empty environment.
+
+**Limits of planning.** Planning needs uv on the machine that plans (0.13.0
+is the version this was checked with). The first step reads the lock alone and
+needs neither the cache nor the network; the second reads each pinned
+package's metadata, so with an empty uv cache it reads the package index. The
+list is what uv says for `target`; an image whose Python has another platform
+or version than `target` names is not told apart by the proof, and shows only
+in the packages its environment holds.
 
 The interpreter is checked because the environment is the lock's project, but a
 virtual environment's `python` is a link to another interpreter: the image's own,
@@ -470,32 +503,14 @@ library it loads. A variable that is unset in the job arrives empty.
 No `PYTHON*`, `UV_*`, `LD_*` or `PATH` variable is passed, and no other `NCCL_*`:
 a process uses the image's own `PATH`.
 
-**What the proof cannot decide.** The proof resolves the lock itself; it does not
-run uv, so it never installs or changes anything. A requirement it cannot decide
-is a problem of the proof, named as `the lock has a requirement the proof cannot
-decide: …`: the job fails. That is the case for:
-
-- a marker that names an extra (`extra == 's3'`), as an extra is installed only
-  when the project depends on a package with that extra;
-- a package resolved by markers (`resolution-markers`), as a package with a fork
-  for other platforms or Python versions is;
-- a marker that compares a version with one that has a local part
-  (`python_full_version == '3.14.0+build1'`), as the proof compares no local part;
-- a dependency entry with a field or a marker the proof does not read.
-
-**Limits.** Only the project's `dev` group is installed. A dependency group with
-another name (this repository's lock also has `test`) is not: an environment that
-holds a package of such a group fails the proof as holding more than the lock
-installs. Reading the lock needs Python 3.11 or later inside the image. The
-proof resolves the lock itself and may differ from what a newer uv installs; when
-it disagrees with the environment uv made, the job fails.
-
 A rank that cannot establish each of them still writes its record, with
 `matches: false` and the problems it found. `srun --kill-on-bad-exit=1` then ends
 the proof step at the first failing rank, so not every rank always leaves a
 record; the job exits before any workload step, and `submit` stops before the
 next job. When a later step finds another runtime than its rank proved (the
-image file, the lock or the environment changed after the proof), that step
+image file, the lock or the environment changed after the proof, or the
+step's interpreter, import path or packages differ from what its rank proved),
+that step
 writes `unavailable` records without measurements, the job ends `FAILED`, and
 the ledger's stop reason names those records. In both cases the ledger's stop
 reason (`submissions.json`, `stopped`) and the job's Slurm output file name the
@@ -533,7 +548,8 @@ belongs to.
 To read the proof in the report:
 
 - `proof.approved` is what the plan's runner names: the container program, the
-  image file, the environment lock and the interpreter's SHA-256.
+  image file, the environment lock, the interpreter's SHA-256, the target and
+  the packages the lock installs there.
 - `proof.method` says how each value was obtained.
 - `proof.jobs` holds, per Slurm job ID, `ranks` (how many ranks proved the
   approved runtime), `image_sha256`, `environment_lock_sha256`, `environment`
@@ -689,6 +705,8 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
      "container": "apptainer",
      "image": {"path": "/path/to/runtime.sif", "sha256": "<sha256sum of the file>"},
      "environment_lock": {"path": "/path/to/bench-env/uv.lock", "sha256": "<sha256sum>"},
+     "interpreter_sha256": "<sha256sum of the image's python>",
+     "target": {"platform": "x86_64-manylinux_2_39", "python": "3.14"},
      "options": ["--nv"],
      "command": ["python"]
    }
@@ -843,8 +861,8 @@ file or the lock replaced after the job's own check on the host; and a container
 program that cannot start, so no rank leaves a proof. In each failing case no
 workload step starts, `submit` stops before the next job, and reconciliation and
 the report refuse the run. `tests/test_slurm_profile_bench.py` checks each value
-of the runner object and the proof of one rank on its own, the evaluation of
-markers against the `packaging` module's, the resolution of a lock for a
-platform, and that this repository's own `uv.lock` resolves to what `uv export`
-names for this machine (skipped where `uv` is not installed). None of the tests
+of the runner object and the proof of one rank on its own, what planning takes
+from uv's two answers and refuses, and that this repository's own `uv.lock` is
+planned as real uv reads it for a Linux target (skipped where `uv` is not
+installed; it reads the package index when uv's cache is empty). None of the tests
 runs a real Slurm or container command.

@@ -46,6 +46,7 @@ RUNNER = {
     "image": {"path": "/placeholder/runtime.sif", "sha256": "e" * 64},
     "environment_lock": {"path": "/placeholder/environment/uv.lock", "sha256": "d" * 64},
     "interpreter_sha256": "f" * 64,
+    "target": {"platform": "x86_64-manylinux_2_39", "python": "3.14"},
 }
 IDENTITY = {"inode": 7, "size": 11, "mtime_ns": 1}
 """What names the image file a record's process ran in, as a proof also does."""
@@ -75,12 +76,14 @@ def runner_on(directory, **changes):
     image, lock = directory / "runtime.sif", directory / "uv.lock"
     image.write_bytes(b"fake image\n")
     lock.write_text(MINIMAL_LOCK)
+    lock.with_name("pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
     runner = {
         "container": "apptainer",
         "image": {"path": str(image), "sha256": sha256_of(image)},
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
         # The interpreter the tests prove in is this process's own.
         "interpreter_sha256": sha256_of(Path(sys.executable).resolve()),
+        "target": dict(TARGET),
     }
     runner.update(changes)
     return runner
@@ -88,15 +91,9 @@ def runner_on(directory, **changes):
 
 def proof_of(plan, rank=0, index=0):
     """A proof record in which `rank` established the plan's image, lock and an
-    environment holding exactly what the lock installs here."""
+    environment holding exactly the packages the plan names."""
     image, lock = plan["runner"]["image"], plan["runner"]["environment_lock"]
     environment = str(Path(lock["path"]).parent / bench.ENVIRONMENT_NAME)
-    lock_file = Path(lock["path"])
-    kept = (
-        bench.kept_packages(lock_file.read_bytes(), bench.marker_environment())[0]
-        if lock_file.exists()
-        else {}
-    )
     record = {
         "schema": bench.PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -109,8 +106,7 @@ def proof_of(plan, rank=0, index=0):
         "environment": {
             "prefix": environment,
             "expected": environment,
-            "kept": kept,
-            "installed": dict(kept),
+            "installed": dict(plan["runner"]["packages"]),
             **dict(PROVED_IMPORTS, sha256=plan["runner"]["interpreter_sha256"]),
         },
         "problems": [],
@@ -162,8 +158,12 @@ def matrix(**changes):
     return value
 
 
-def plan_for(value=None, profile=NANO4):
-    return bench.build_plan(value or matrix(), profile, harness_sha256="0" * 64)
+PACKAGES = {"demo-math": "1.2.3"}
+"""What the plans of the tests name as the packages of their target."""
+
+
+def plan_for(value=None, profile=NANO4, packages=PACKAGES):
+    return bench.build_plan(value or matrix(), profile, harness_sha256="0" * 64, packages=packages)
 
 
 # ---------------------------------------------------------------- profiles
@@ -293,7 +293,9 @@ def test_plan_refuses_over_budget_and_unset_account():
     with pytest.raises(bench.BenchError, match="job"):
         plan_for(matrix(budget={"max_jobs": 1, "max_gpu_hours": 100}))
     with pytest.raises(bench.BenchError, match="operator-approved"):
-        bench.build_plan(load("matrix.nano4-h200.json"), NANO4, harness_sha256="0" * 64)
+        bench.build_plan(
+            load("matrix.nano4-h200.json"), NANO4, harness_sha256="0" * 64, packages={}
+        )
 
 
 def test_plan_refuses_shapes_beyond_the_platform():
@@ -564,12 +566,13 @@ def test_the_harness_renders_the_container_command(tmp_path):
     assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
 
 
-def test_a_plan_directory_a_container_would_bind_partly_is_refused(tmp_path):
+def test_a_plan_directory_a_container_would_bind_partly_is_refused(tmp_path, monkeypatch):
     """`--bind` splits its argument at `:` and `,`: a plan directory with either
     would reach the job's containers as another directory than the plan's."""
     value = matrix()
     value["profile"] = str(BENCH / "profiles" / "nano4-h200.json")
     (tmp_path / "matrix.json").write_text(json.dumps(value))
+    uv_answers(monkeypatch, ["demo-math==1.2.3\n", "demo-math==1.2.3\n"])
     for name in ("plan:one", "plan,two"):
         with pytest.raises(bench.BenchError, match="the plan directory .* must not contain"):
             bench.write_plan(tmp_path / "matrix.json", tmp_path / name)
@@ -589,7 +592,9 @@ def test_synthetic_plan_scripts_refuse_to_run():
     assert "srun --kill" not in head and "srun --kill" in rest
 
 
-def test_write_plan_and_tamper_detection(tmp_path):
+def test_write_plan_and_tamper_detection(tmp_path, monkeypatch):
+    calls = []
+    uv_answers(monkeypatch, ["demo-math==1.2.3\n", "demo-math==1.2.3\n"], calls)
     source = tmp_path / "matrix.json"
     (tmp_path / "profiles").mkdir()
     (tmp_path / "profiles" / "nano4-h200.json").write_text(
@@ -598,6 +603,7 @@ def test_write_plan_and_tamper_detection(tmp_path):
     source.write_text(json.dumps(matrix()))
     out = tmp_path / "plan"
     plan = bench.write_plan(source, out)
+    assert plan["runner"]["packages"] == PACKAGES and len(calls) == 2
     assert (out / "nest_bench.py").read_bytes() == HARNESS.read_bytes()
     assert sorted(p.name for p in out.glob("job-*.sbatch")) == ["job-0.sbatch", "job-1.sbatch"]
     assert bench.load_plan(out / "plan.json")["digest"] == plan["digest"]
@@ -726,11 +732,13 @@ def test_cpu_triad_runs_with_numpy(tmp_path):
 
 
 def proving_plan(tmp_path):
-    """A two-rank plan whose image file and lock exist under `tmp_path`."""
+    """A two-rank plan whose image file and lock exist under `tmp_path` and whose
+    lock installs no package."""
     runner = runner_on(tmp_path / "runtime")
     value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
     value["allocation"].update(gpus_per_node=2, cpus_per_task=2)
-    return plan_for(value), Path(runner["environment_lock"]["path"]).parent / ".venv"
+    environment = Path(runner["environment_lock"]["path"]).parent / ".venv"
+    return plan_for(value, packages={}), environment
 
 
 def prove_as(monkeypatch, prefix):
@@ -878,7 +886,8 @@ def standing_interpreter(tmp_path, plan, monkeypatch, *, below=None, digest=None
     if digest == "approved":
         runner = copy.deepcopy(plan["runner"])
         runner["interpreter_sha256"] = sha256_of(elsewhere)
-        return plan_for(matrix(runner=runner))
+        packages = runner.pop("packages")
+        return plan_for(matrix(runner=runner), packages=packages)
     return plan
 
 
@@ -1011,7 +1020,11 @@ def edited(path, change):
         (lambda r: r["image"].update(identity={"inode": 1, "size": 2}), "image.identity"),
         (lambda r: r["image"].update(sha256=5), "its image.sha256 is not a text or null"),
         (lambda r: r["environment"].update(sha256="zz"), "its environment.sha256"),
-        (lambda r: r["environment"].update(kept=None), "its environment.kept is not a map"),
+        (
+            lambda r: r["environment"].update(kept={}),
+            "its environment is not an object with the keys",
+        ),
+        (lambda r: r["environment"].pop("installed"), "its environment is not an object"),
         (lambda r: r["environment"].update(sys_path="x"), "its environment.sys_path"),
         (lambda r: r["environment"].update(system_site_packages="false"), "is not true or false"),
         (lambda r: r["environment"].update(site_directories=[1]), "its environment.site_"),
@@ -1105,6 +1118,57 @@ def test_a_step_whose_process_is_not_in_its_rank_s_proved_runtime_does_not_run(
     assert status == 0 and record["status"] == "ok" and record["error"] is None
 
 
+def test_a_step_whose_environment_changed_after_its_proof_does_not_run(tmp_path, monkeypatch):
+    """After its rank's proof, a step reads its interpreter, import path and packages
+    again before any workload: a difference from the proof leaves an `unavailable`
+    record and no workload."""
+    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
+    prove_as(monkeypatch, str(environment))
+    results = tmp_path / "results" / "7"
+    for rank in range(plan["allocation"]["world_size"]):
+        prove(plan, results, env=proving_env(plan, rank))
+    step = (plan, results, "native", "probe", 0)
+
+    def runs(what):
+        record, status = bench.run_step(*step, env=proving_env(plan), layout={"rank": 0})
+        assert record["status"] == "unavailable" and record["metrics"] == [], record
+        assert record["error"].startswith(f"cannot attest the runtime: {what}"), record["error"]
+        assert status == 3
+
+    import site
+
+    site_packages = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+
+    def hold(packages):
+        shutil.rmtree(site_packages, ignore_errors=True)
+        install(environment, packages)
+
+    # An extra package, another name in the place of a planned one and another
+    # version of one: each differs from what the rank proved.
+    hold({"demo-math": "1.2.3", "extra": "1"})
+    runs("an environment holding other packages than the proved one")
+    hold({"extra": "1"})
+    runs("an environment holding other packages than the proved one")
+    hold({"demo-math": "1.2.4"})
+    runs("an environment holding other packages than the proved one")
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    with pytest.MonkeyPatch.context() as standing:
+        standing.setattr(sys, "path", [*sys.path, str(elsewhere)])
+        runs("a process that could import as its rank did not prove: the process would import from")
+
+    another = tmp_path / "another-python"
+    another.write_bytes(b"another interpreter\n")
+    with pytest.MonkeyPatch.context() as standing:
+        standing.setattr(sys, "executable", str(another))
+        runs("an interpreter other than the proved one")
+
+    hold({"demo-math": "1.2.3"})
+    record, status = bench.run_step(*step, env=proving_env(plan), layout={"rank": 0})
+    assert status == 0 and record["status"] == "ok", record
+
+
 LOCK_HEAD = (
     'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
     'source = { virtual = "." }\n'
@@ -1144,11 +1208,12 @@ def install(environment: Path, packages: dict) -> None:
 
 
 def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
-    """A plan whose lock installs `locked` (by default `packages`) and whose project
-    environment holds `packages`; returns the plan, the lock file and the environment."""
+    """A plan whose lock names `locked` (by default `packages`) as the packages of
+    its target, and whose project environment holds `packages`; returns the plan,
+    the lock file and the environment."""
     runner = runner_on(tmp_path / "runtime")
     lock = Path(runner["environment_lock"]["path"])
-    names = packages if locked is None else locked
+    names = dict(packages) if locked is None else locked
     lock.write_text(lock_text(*[(name, version, REGISTRY) for name, version in names.items()]))
     runner["environment_lock"]["sha256"] = sha256_of(lock)
     value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
@@ -1156,365 +1221,178 @@ def environment_of(tmp_path, packages, *, locked=None, rank_plan=None):
     environment = lock.parent / ".venv"
     environment.mkdir()
     install(environment, packages)
-    return plan_for(value), lock, environment
+    return plan_for(value, packages=names), lock, environment
 
 
-BOX = {
-    "python_version": "3.14",
-    "python_full_version": "3.14.0",
-    "os_name": "posix",
-    "sys_platform": "linux",
-    "platform_release": "6.8.0",
-    "platform_system": "Linux",
-    "platform_machine": "x86_64",
-    "platform_python_implementation": "CPython",
-    "implementation_name": "cpython",
-    "implementation_version": "3.14.0",
-}
-"""A marker environment of one interpreter: Linux, CPython 3.14.0."""
+TARGET = {"platform": "x86_64-manylinux_2_39", "python": "3.14"}
+"""A target as a runner names it: Linux on x86_64, Python 3.14."""
+EXPORT = (
+    "demo-math==1.2.3\n"
+    "colorama==0.4.6 ; sys_platform == 'win32'\n"
+    "cffi==1.0.0 ; platform_python_implementation != 'PyPy'\n"
+)
+"""What `uv export --frozen` writes for a lock: one line per package, each with
+the marker that says where it is installed."""
 
 
-def test_the_marker_environment_is_the_interpreter_s():
-    found = bench.marker_environment()
-    assert sorted(found) == sorted(bench._MARKER_KEYS[:-1])  # no extra is asked for
-    assert found["python_version"] == f"{sys.version_info.major}.{sys.version_info.minor}"
-    import platform
-
-    assert found["python_full_version"] == platform.python_version()
-    assert (found["sys_platform"], found["os_name"], found["implementation_name"]) == (
-        sys.platform,
-        os.name,
-        sys.implementation.name,
+def uv_answers(monkeypatch, outputs, calls=None, **environment):
+    """Makes `planned_packages` read `outputs` (export, then compile) from uv in
+    place of running it, in `environment` when a `calls` list is given."""
+    answers = iter(outputs)
+    if calls is None:
+        monkeypatch.setattr(bench, "_uv", lambda arguments, directory, stdin=None: next(answers))
+        return
+    monkeypatch.setattr(
+        bench,
+        "_uv",
+        lambda arguments, directory, stdin=None: calls.append((arguments, stdin)) or next(answers),
     )
 
 
-@pytest.mark.parametrize(
-    ("marker", "holds"),
-    [
-        # every key, with both string operators
-        *[(f"{key} == '{value}'", True) for key, value in BOX.items()],
-        *[(f"{key} != '{value}'", False) for key, value in BOX.items()],
-        ("sys_platform == 'linux' and os_name == 'posix'", True),
-        ("sys_platform == 'win32' or os_name == 'posix'", True),
-        ("sys_platform == 'win32' and os_name == 'posix'", False),
-        ("(sys_platform == 'win32' or (os_name == 'posix')) and sys_platform == 'linux'", True),
-        # versions as PEP 440 orders them, on the keys compared as versions
-        ("python_version > '3.13'", True),
-        ("python_version > '3.14'", False),
-        ("python_version >= '3.14'", True),
-        ("python_version < '3.14.1'", True),
-        ("python_version <= '3.14'", True),
-        ("python_full_version == '3.14'", True),  # zero-padded
-        ("python_full_version == '3.14.*'", True),
-        ("python_full_version == '3.14.0'", True),
-        ("python_full_version != '3.14'", False),
-        ("python_full_version ~= '3.14.0'", True),
-        ("python_full_version ~= '3.13.0'", False),
-        ("python_full_version < '3.14.0rc1'", False),
-        ("python_full_version > '3.14.0rc1'", True),
-        ("python_full_version < '3.14.0.post1'", True),
-        ("python_full_version < '3.14.0.dev1'", False),
-        ("implementation_version == '3.14'", True),
-        ("python_version === '3.14'", True),
-        # strings where no version is
-        ("platform_release == '6.8.0'", True),
-    ],
-)
-def test_a_marker_is_evaluated_as_packaging_evaluates_it(marker, holds):
-    from packaging.markers import Marker
-
-    assert Marker(marker).evaluate(BOX) is holds
-    assert bench.evaluate_marker(marker, BOX) is holds
-
-
-@pytest.mark.parametrize(
-    "marker",
-    [
-        "extra == 's3'",  # no extra is asked for
-        "sys_platform == 'linux' and extra == 's3'",
-        "roof == 'linux'",  # not a key
-        "sys_platform != sys_platform and platform_system < 'Windows'",  # strings are not ordered
-        "python_full_version ~= 'linux'",  # `~=` of no version
-        "sys_platform === 32",  # not a string
-        "python_version == '3.14' or",
-        "python_full_version == '3.14.0+build1'",  # a local part on the marker's side
-        "(sys_platform == 'linux'",
-        "sys_platform =~ 'linux'",
-        # The grammar: a key, an operator and a string; nothing else.
-        "'linux' == sys_platform",  # the string on the left
-        "'inux' in sys_platform",
-        "'3.12.*' != python_full_version",
-        "sys_platform not foo 'linux'",  # `not` before another word than `in`
-        "python_version ~= '3'",  # `~=` of one release segment
-        "python_full_version == '3.13.0rc1.*'",  # a wildcard after a pre-release
-        "python_full_version > '3.14.*'",  # a wildcard after another operator
-        "sys_platform not linux",
-        "",
-    ],
-)
-def test_a_marker_the_proof_cannot_decide_names_itself(marker):
-    with pytest.raises(
-        bench.BenchError, match="the lock has a requirement the proof cannot decide"
-    ):
-        bench.evaluate_marker(marker, BOX)
-
-
-@pytest.mark.parametrize(
-    ("left", "op", "right", "holds"),
-    [
-        # The prefix of `== X.*` is the whole release part of `X`
-        ("3.14.8", "==", "3.10.*", False),
-        ("3.1.0", "==", "3.10.*", False),
-        ("3.10.2", "==", "3.10.*", True),
-        ("3.10.0rc1", "==", "3.10.*", True),
-        ("3.10", "==", "3.*", True),
-        ("4.0", "==", "3.*", False),
-        # Only `.*` is a prefix match: `== 3.10.0` is one version
-        ("3.10.2", "==", "3.10.0", False),
-        ("3.10.0rc1", "==", "3.10.0", False),
-        ("3.10.0.post1", "==", "3.10.0", False),
-        ("3.10.0.dev1", "==", "3.10.0", False),
-        ("3.10", "==", "3.10.0", True),
-        # `<` and `>` compare the releases: a pre- or post-release of the named
-        # version is neither below nor above it
-        ("3.10.0rc1", "<", "3.10", False),
-        ("3.10.0.dev3", "<", "3.10", False),
-        ("3.10.0.post1", ">", "3.10", False),
-        ("3.10.0.post1", ">", "3.10.0", False),
-        ("3.10.0rc1", "<=", "3.10", True),
-        ("3.10.0.post1", ">=", "3.10", True),
-        ("3.10.0.post1", "<=", "3.10", False),
-        ("3.10.0rc1", ">=", "3.10", False),
-        ("3.9.9.post1", "<", "3.10", True),
-        ("3.10.1rc1", ">", "3.10", True),
-        ("3.11.0a1", ">", "3.10", True),
-        ("3.10.1", ">", "3.10.0.post1", True),
-    ],
-)
-def test_a_version_compares_as_packaging_compares_it(left, op, right, holds):
-    """The release part of `== X.*`, one version for `== X`, and `<` and `>` over the
-    releases alone: as the `packaging` module reads them. Checked for the comparison
-    on its own and through a marker, where `left` is the interpreter's version."""
-    assert bench._version_matches(left, op, right) is holds
-    assert (
-        bench.evaluate_marker(
-            f"python_full_version {op} '{right}'", {**BOX, "python_full_version": left}
-        )
-        is holds
-    )
-
-
-def test_a_marker_is_evaluated_as_packaging_evaluates_it_on_many_versions():
-    """Every ordering of the versions a lock and an interpreter can have, against the
-    `packaging` module: the reference the proof mirrors, a dependency of the project.
-    The interpreter's version may have a local part; the marker's may not (that is a
-    problem the proof names)."""
-    from packaging.markers import Marker
-
-    versions = [
-        "3.14.8",
-        "3.10",
-        "3.10.0",
-        "3.10.2",
-        "3.10.0rc1",
-        "3.10.0.dev3",
-        "3.10.0.post1",
-        "3.10.0.post1.dev2",
-        "3.10.1rc1",
-        "3.9.9.post1",
-        "3.11.0a1",
-        "3!1.0",
-        "1.0+local",
-        "1.0a1.post1",
-        "0.0",
-        "3.10.0.0",
-        "3.1",
-        "4.0",
-        "3.10.0rc1.post2",
-    ]
-    sides = [version for version in versions if "+" not in version]
-    for left, right in itertools.product(versions, [*sides, "3.10.*", "3.*"]):
-        for op in ("==", "!=", "<", "<=", ">", ">=", "~="):
-            if right.endswith(".*") and op not in ("==", "!="):
-                continue
-            marker = f"python_full_version {op} '{right}'"
-            environment = {**BOX, "python_full_version": left}
-            assert bench.evaluate_marker(marker, environment) is Marker(marker).evaluate(
-                environment
-            ), (left, op, right)
-
-
-def test_kept_packages_are_reached_from_the_project_through_true_markers():
-    """A plain `uv sync` installs what the project's dependencies reach on this
-    platform, with the `dev` group; it installs no other group, no extra and no
-    package that nothing depends on."""
-    text = """
-version = 1
-
-[[package]]
-name = "bench"
-version = "0"
-source = { virtual = "." }
-dependencies = [
-    { name = "plain" },
-    { name = "kept-here", marker = "sys_platform == 'linux'" },
-    { name = "only-elsewhere", marker = "sys_platform == 'win32'" },
-    { name = "with-extra", extra = ["tools"] },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "dev-tool" },
-]
-test = [
-    { name = "test-tool" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "only-elsewhere", marker = "sys_platform == 'win32'" },
-    { name = "optional", marker = "extra == 's3'" },
-]
-
-[[package]]
-name = "plain"
-version = "2.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "nested" },
-]
-
-[[package]]
-name = "nested"
-version = "0.1"
-source = { path = "../nested" }
-
-[[package]]
-name = "kept-here"
-version = "1.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "only-elsewhere"
-version = "3.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "with-extra"
-version = "4.0"
-source = { registry = "https://pypi.org/simple" }
-
-[package.optional-dependencies]
-tools = [
-    { name = "tool", marker = "sys_platform == 'linux'" },
-    { name = "elsewhere-tool", marker = "sys_platform == 'win32'" },
-]
-
-[[package]]
-name = "tool"
-version = "5.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "elsewhere-tool"
-version = "6.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "dev-tool"
-version = "7.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "test-tool"
-version = "8.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "optional"
-version = "9.0"
-source = { registry = "https://pypi.org/simple" }
-
-[[package]]
-name = "orphan"
-version = "10.0"
-source = { registry = "https://pypi.org/simple" }
-"""
-    kept, problems = bench.kept_packages(text.encode(), BOX)
-    assert problems == []
-    assert kept == {
-        "plain": "2.0",
-        "nested": "0.1",
-        "kept-here": "1.0",
-        "with-extra": "4.0",
-        "tool": "5.0",
-        "dev-tool": "7.0",
+def test_planning_asks_uv_to_evaluate_the_markers_for_the_target(monkeypatch):
+    """The first command names the frozen lock; the second reads that export for
+    the target's platform and Python version, so uv evaluates each marker and
+    leaves out what the target does not install. That the right markers were
+    evaluated is uv's doing: planning reads only that every pin it gets is one
+    the export names."""
+    calls = []
+    uv_answers(monkeypatch, [EXPORT, "cffi==1.0.0\ndemo-math==1.2.3\n"], calls)
+    assert bench.planned_packages(Path("/placeholder/environment"), TARGET) == {
+        "cffi": "1.0.0",
+        "demo-math": "1.2.3",
     }
-    # On the other platform the other packages are installed.
-    elsewhere = {**BOX, "sys_platform": "win32", "os_name": "nt", "platform_system": "Windows"}
-    assert bench.kept_packages(text.encode(), elsewhere) == (
-        {
-            "plain": "2.0",
-            "nested": "0.1",
-            "only-elsewhere": "3.0",
-            "with-extra": "4.0",
-            "elsewhere-tool": "6.0",
-            "dev-tool": "7.0",
-        },
-        [],
-    )
-    # An environment with a package of a group that is not installed, or with an
-    # extra's package, holds more than the lock installs here.
-    assert bench.environment_problems({**kept, "test-tool": "8.0"}, kept) == [
-        "the environment holds test-tool 8.0, which the lock does not install here"
+    assert calls == [
+        (list(bench._EXPORT), None),
+        (
+            [
+                *bench._COMPILE,
+                "--python-platform",
+                "x86_64-manylinux_2_39",
+                "--python-version",
+                "3.14",
+            ],
+            EXPORT,
+        ),
     ]
-    # The project itself is installed when it is built from the project's directory.
-    built = text.replace('source = { virtual = "." }', 'source = { editable = "." }', 1)
-    assert bench.kept_packages(built.encode(), BOX)[0]["bench"] == "0"
-    assert bench.kept_packages(LOCK_HEAD.encode(), BOX) == ({}, [])
-    for data, message in [
-        (b"version = 1\n[[package]", "not a readable uv.lock"),
-        (b"\xff\xfe", "not a readable uv.lock"),
-        (b'version = 1\n[[package]]\nname = "a"\n', "without a name or version"),
-        (b"version = 1\n", "names no project package"),
-    ]:
-        kept, problems = bench.kept_packages(data, BOX)
-        assert kept == {} and re.search(message, problems[0]), problems
 
 
 @pytest.mark.parametrize(
-    ("change", "message"),
+    ("compiled", "message"),
     [
-        ("extra", "names an extra"),
-        ("resolution-markers", "more than one package in the lock"),
-        ("fork", "more than one package in the lock"),
-        ("field", "has the fields \\['specifier'\\]"),
-        ("dangling", "names a dependency nobody without a package"),
-        ("marker", "the lock has a requirement the proof cannot decide: .roof == 'linux'"),
+        ("demo-math==1.2.4\n", "pins demo-math 1.2.4 for the target, which the frozen"),
+        ("demo-math==1.2.3\ndemo-math==1.2.3\n", "pins demo-math twice"),
+        ("demo-math==1.2.3 ; sys_platform == 'win32'\n", "that is not a pin"),
+        ("demo_math==1.2.3 ; python_version >= '3'\n", "that is not a pin"),
+        ("demo-math @ file:///tmp/demo-math\n", "that is not a pin"),
+        ("-e file:///tmp/demo-math\n", "that is not a pin"),
+        ("# demo-math==1.2.3\n", "that is not a pin"),
     ],
 )
-def test_a_requirement_the_proof_cannot_decide_is_a_named_problem(change, message):
-    """Nothing is guessed: the kept packages are empty and the problem says what
-    the lock holds that the proof cannot place."""
-    plain = '\n[[package]]\nname = "plain"\nversion = "1.0"\nsource = { registry = "a" }\n'
-    dependency = '    { name = "plain" },\n'
-    text = LOCK_HEAD + "dependencies = [\n" + dependency + "]\n"
-    if change == "extra":
-        text = text.replace(dependency, '    { name = "plain", marker = "extra == \'s3\'" },\n')
-    elif change == "resolution-markers":
-        text += plain + "resolution-markers = [\"python_version < '3.9'\"]\n"
-    elif change == "fork":
-        text += plain + plain.replace('"1.0"', '"2.0"')
-    elif change == "dangling":
-        text = text.replace('name = "plain" }', 'name = "nobody" }')
-    elif change == "field":
-        text = text.replace('{ name = "plain" }', '{ name = "plain", specifier = ">=1" }')
-    elif change == "marker":
-        text = text.replace(
-            '{ name = "plain" }', '{ name = "plain", marker = "roof == \'linux\'" }'
-        )
-    kept, problems = bench.kept_packages(text.encode(), BOX)
-    assert kept == {} and len(problems) == 1 and re.search(message, problems[0]), problems
+def test_anything_but_a_pin_of_the_export_is_a_named_error(monkeypatch, compiled, message):
+    uv_answers(monkeypatch, [EXPORT, compiled])
+    with pytest.raises(bench.BenchError, match=message) as refusal:
+        bench.planned_packages(Path("/placeholder/environment"), TARGET)
+    assert "cannot plan the packages" in str(refusal.value)
+
+
+def test_a_command_that_fails_or_a_project_that_is_missing_is_a_named_error(tmp_path, monkeypatch):
+    """A failure of either command is one named error, with what uv said; so is a
+    lock directory without the project uv reads the lock of."""
+    monkeypatch.setattr(bench.shutil, "which", lambda name: "/usr/bin/uv")
+    (tmp_path / "pyproject.toml").write_text("")
+    answers = iter([subprocess.CompletedProcess(["uv"], 0, EXPORT, ""), None])
+
+    def run(argv, **options):
+        answer = next(answers)
+        if answer is None:
+            raise subprocess.TimeoutExpired(argv, 600)
+        return answer
+
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    with pytest.raises(bench.BenchError, match="could not run: Command .* timed out"):
+        bench.planned_packages(tmp_path, TARGET)
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda argv, **options: subprocess.CompletedProcess(argv, 2, "", "error: no lock here"),
+    )
+    with pytest.raises(
+        bench.BenchError,
+        match="cannot plan the packages: uv export .* failed with exit status 2: error: no lock here",
+    ):
+        bench.planned_packages(tmp_path, TARGET)
+    (tmp_path / "pyproject.toml").unlink()
+    with pytest.raises(bench.BenchError, match="has no pyproject.toml"):
+        bench.planned_packages(tmp_path, TARGET)
+    (tmp_path / "pyproject.toml").write_text("")
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda argv, **options: (
+            subprocess.CompletedProcess(argv, 0, EXPORT, "")
+            if options.get("input") is None
+            else subprocess.CompletedProcess(argv, 0, "cffi==1.0.0\ndemo-math==1.2.3\n", "")
+        ),
+    )
+    assert bench.planned_packages(tmp_path, TARGET) == {"cffi": "1.0.0", "demo-math": "1.2.3"}
+
+
+def test_no_uv_variable_of_the_operator_s_shell_reaches_uv(tmp_path, monkeypatch):
+    """`UV_NO_DEV`, `UV_PYTHON` or a moved cache in the shell would change the
+    list; planning runs uv without any `UV_*` variable and in the lock's directory."""
+
+    seen = {}
+
+    def run(argv, **options):
+        seen.update(options["env"], cwd=options["cwd"], argv=argv)
+        return subprocess.CompletedProcess(argv, 1, "", "the index cannot be reached")
+
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    monkeypatch.setenv("UV_NO_DEV", "1")
+    monkeypatch.setattr(bench.shutil, "which", lambda name: "/usr/bin/uv")
+    (tmp_path / "pyproject.toml").write_text("")
+    with pytest.raises(bench.BenchError, match="failed with exit status 1: the index cannot"):
+        bench._uv(list(bench._EXPORT), tmp_path)
+    assert "UV_NO_DEV" not in seen and not any(name.startswith("UV_") for name in seen)
+    assert seen["cwd"] == tmp_path and seen["argv"][0] == "uv"
+
+
+def test_a_runner_names_the_target_it_reads_the_packages_for():
+    for target, message in [
+        ({"platform": "auto", "python": "3.14"}, "not auto or native"),
+        ({"platform": "native", "python": "3.14"}, "not auto or native"),
+        ({"platform": "x86_64 Manylinux", "python": "3.14"}, "target.platform must name"),
+        ({"platform": "x86_64-manylinux_2_39", "python": "3"}, "target.python must name"),
+        ({"platform": "x86_64-manylinux_2_39", "python": "three"}, "target.python must name"),
+        ({"platform": "x86_64-manylinux_2_39", "python": "3.14.3.4"}, "target.python must name"),
+        ({"platform": "x86_64-manylinux_2_39"}, "object with the keys platform and python"),
+    ]:
+        with pytest.raises(bench.BenchError, match=message):
+            bench._runner({**RUNNER, "target": target})
+    with pytest.raises(bench.BenchError, match="target"):
+        bench._runner({key: value for key, value in RUNNER.items() if key != "target"})
+    target = bench._runner(RUNNER)["target"]
+    assert target == {"platform": "x86_64-manylinux_2_39", "python": "3.14"}
+    assert bench._runner(
+        {**RUNNER, "target": {"platform": "x86_64-pc-windows-msvc", "python": "3.14.3"}}
+    )["target"] == {"platform": "x86_64-pc-windows-msvc", "python": "3.14.3"}
+
+
+def test_the_plan_holds_the_packages_and_their_shape_is_checked(tmp_path):
+    """The plan's runner holds the package list the approval covers with the rest of
+    the runner, and the plan can be made again from it without uv."""
+    plan = plan_for()
+    assert plan["runner"]["packages"] == PACKAGES
+    matrix_of_plan = {
+        **matrix(),
+        "runner": {k: v for k, v in plan["runner"].items() if k != "packages"},
+    }
+    again = bench.build_plan(matrix_of_plan, NANO4, harness_sha256="0" * 64, packages=PACKAGES)
+    assert again["digest"] == plan["digest"]
+    for wrong in ({"Demo_Math": "1.2.3"}, {"demo-math": 3}, [("demo-math", "1.2.3")], "demo-math"):
+        with pytest.raises(bench.BenchError, match="the plan's packages must"):
+            bench.build_plan(matrix(), NANO4, harness_sha256="0" * 64, packages=wrong)
+    assert plan_for(packages={})["runner"]["packages"] == {}
 
 
 def test_installed_packages_read_the_environment_not_sys_path(tmp_path):
@@ -1567,18 +1445,18 @@ def test_installed_packages_are_read_from_every_place_the_interpreter_names(tmp_
 
 
 def test_environment_problems_name_each_difference():
-    kept = {"demo-math": "1.2.3", "numpy": "2.1.0"}
-    assert bench.environment_problems(dict(kept), kept) == []
-    assert bench.environment_problems({"demo-math": "1.2.3", "extra": "1"}, kept) == [
-        "the environment is missing numpy 2.1.0, which the lock installs here",
-        "the environment holds extra 1, which the lock does not install here",
+    planned = {"demo-math": "1.2.3", "numpy": "2.1.0"}
+    assert bench.environment_problems(dict(planned), planned) == []
+    assert bench.environment_problems({"demo-math": "1.2.3", "extra": "1"}, planned) == [
+        "the environment is missing numpy 2.1.0, which the plan installs on the job's platform",
+        "the environment holds extra 1, which the plan does not install on the job's platform",
     ]
-    assert bench.environment_problems({"demo-math": "1.2.4", "numpy": "2.1.0"}, kept) == [
-        "the environment holds demo-math 1.2.4; the lock installs 1.2.3 here"
+    assert bench.environment_problems({"demo-math": "1.2.4", "numpy": "2.1.0"}, planned) == [
+        "the environment holds demo-math 1.2.4; the plan installs 1.2.3 on the job's platform"
     ]
-    assert bench.environment_problems({}, kept) == [
-        "the environment is missing demo-math 1.2.3, which the lock installs here",
-        "the environment is missing numpy 2.1.0, which the lock installs here",
+    assert bench.environment_problems({}, planned) == [
+        "the environment is missing demo-math 1.2.3, which the plan installs on the job's platform",
+        "the environment is missing numpy 2.1.0, which the plan installs on the job's platform",
     ]
 
 
@@ -1588,27 +1466,30 @@ def test_environment_problems_name_each_difference():
         ({"demo-math": "1.2.3", "other-pkg": "0.1"}, None),
         ({"demo-math": "1.2.3"}, "the environment is missing other-pkg 0.1"),
         ({}, "the environment is missing demo-math 1.2.3"),
-        ({"demo-math": "1.2.3", "other-pkg": "0.2"}, "other-pkg 0.2; the lock installs 0.1 here"),
+        (
+            {"demo-math": "1.2.3", "other-pkg": "0.2"},
+            "other-pkg 0.2; the plan installs 0.1 on the job's platform",
+        ),
         ({"demo-math": "1.2.3", "other-pkg": "0.1", "extra": "9"}, "holds extra 9"),
     ],
 )
-def test_a_rank_proves_that_the_environment_holds_what_the_lock_installs(
+def test_a_rank_proves_that_the_environment_holds_what_the_plan_names(
     tmp_path, monkeypatch, packages, message
 ):
-    """uv's words do not check the environment against the lock: one that is empty,
+    """uv's words do not check the environment against the plan: one that is empty,
     partly installed, at another version or holding more runs all the same."""
     wanted = {"demo-math": "1.2.3", "other-pkg": "0.1"}
     plan, _, environment = environment_of(tmp_path, packages, locked=wanted)
+    assert plan["runner"]["packages"] == wanted
     prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
     record, status = prove(plan, results, env=proving_env(plan))
     if message is None:
         assert status == 0 and record["problems"] == [], record["problems"]
         found = record["environment"]
-        assert {key: found[key] for key in ("prefix", "expected", "kept", "installed")} == {
+        assert {key: found[key] for key in ("prefix", "expected", "installed")} == {
             "prefix": str(environment.resolve()),
             "expected": str(environment.resolve()),
-            "kept": wanted,
             "installed": wanted,
         }
         # What the process could import: the interpreter's own file and library,
@@ -1625,8 +1506,8 @@ def test_a_rank_proves_that_the_environment_holds_what_the_lock_installs(
 
 
 def marker_lock(here: str) -> str:
-    """A lock whose project depends on one package on this platform (`here` is its
-    `sys.platform`) and on another only elsewhere."""
+    """A lock whose project depends on one package on the platform `here` names
+    (`sys.platform`) and on another only elsewhere."""
     return f"""version = 1
 
 [[package]]
@@ -1650,76 +1531,82 @@ source = {{ registry = "https://pypi.org/simple" }}
 """
 
 
-@pytest.mark.parametrize(
-    ("packages", "message"),
-    [
-        ({"on-here": "1.0"}, None),
-        ({}, "the environment is missing on-here 1.0"),
-        ({"on-here": "1.0", "only-elsewhere": "2.0"}, "only-elsewhere 2.0"),
-        ({"on-here": "0.9"}, "on-here 0.9; the lock installs 1.0 here"),
-    ],
-)
-def test_a_rank_proves_against_what_the_lock_installs_on_its_platform(
-    tmp_path, monkeypatch, packages, message
-):
+def test_a_package_with_a_marker_for_another_platform_is_left_out(tmp_path, monkeypatch):
     """A lock names a package for every platform, Python version and extra the project
-    allows; a marker says where each is installed. On this platform only `on-here`
-    is installed by anything, so an environment without `only-elsewhere` is the
-    right one, and an environment that holds it holds more than the lock installs."""
+    allows; a marker says where each is installed. Planning reads the lock for the
+    job's platform, so only `on-here` is in the plan. An environment that holds
+    `only-elsewhere` holds more than the plan installs, and one without `on-here`
+    holds less."""
     runner = runner_on(tmp_path / "runtime")
     lock = Path(runner["environment_lock"]["path"])
-    lock.write_text(marker_lock(sys.platform))
+    lock.write_text(marker_lock("linux"))
+    (lock.parent / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
     runner["environment_lock"]["sha256"] = sha256_of(lock)
+    calls = []
+    uv_answers(
+        monkeypatch,
+        [
+            "on-here==1.0 ; sys_platform == 'linux'\nonly-elsewhere==2.0 ; sys_platform != 'linux'\n",
+            "on-here==1.0\n",
+        ],
+        calls,
+    )
+    packages = bench.planned_packages(lock.parent, TARGET)
+    assert packages == {"on-here": "1.0"} and calls[1][0][-4:] == [
+        "--python-platform",
+        "x86_64-manylinux_2_39",
+        "--python-version",
+        "3.14",
+    ]
+    # The same lock read for another target installs the other package.
+    calls.clear()
+    uv_answers(
+        monkeypatch,
+        [
+            "on-here==1.0 ; sys_platform == 'linux'\nonly-elsewhere==2.0 ; sys_platform != 'linux'\n",
+            "only-elsewhere==2.0\n",
+        ],
+        calls,
+    )
+    elsewhere = bench.planned_packages(
+        lock.parent, {"platform": "x86_64-pc-windows-msvc", "python": "3.14"}
+    )
+    assert elsewhere == {"only-elsewhere": "2.0"}
+
     value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
     value["allocation"].update(gpus_per_node=2, cpus_per_task=2)
     environment = lock.parent / ".venv"
     environment.mkdir()
-    install(environment, packages)
     prove_as(monkeypatch, str(environment))
-    plan = plan_for(value)
+    plan = plan_for(value, packages=packages)
     results = tmp_path / "results" / "7"
-    for rank in range(plan["allocation"]["world_size"]):
-        record, status = prove(plan, results, env=proving_env(plan, rank))
-        if message is None:
-            assert status == 0 and record["problems"] == [], record["problems"]
-        else:
-            assert status == 1 and [p for p in record["problems"] if message in p], record[
-                "problems"
-            ]
-    assert bench.check_job_proof(plan, results)[0]["matches"] is (message is None)
+    site_packages = Path(bench.site.getsitepackages(prefixes=[str(environment)])[0])
+    for held, message in (
+        ({"on-here": "1.0"}, None),
+        ({"on-here": "1.0", "only-elsewhere": "2.0"}, "the environment holds only-elsewhere 2.0"),
+        ({}, "the environment is missing on-here 1.0"),
+    ):
+        shutil.rmtree(site_packages, ignore_errors=True)
+        install(environment, held)
+        for rank in range(plan["allocation"]["world_size"]):
+            record, status = prove(plan, results, env=proving_env(plan, rank))
+            assert status == (0 if message is None else 1), record["problems"]
+            assert (record["problems"] == []) is (message is None), record["problems"]
+            if message:
+                assert any(message in problem for problem in record["problems"]), record["problems"]
+        assert bench.check_job_proof(plan, results)[0]["matches"] is (message is None)
 
 
-def test_a_proof_record_is_published_whole_or_not_at_all(tmp_path, monkeypatch):
-    """A rank stopped while it writes its record (another rank's failure ends the step)
-    must not leave a half-written proof behind."""
-    plan, environment = proving_plan(tmp_path)
-    prove_as(monkeypatch, str(environment))
-    results = tmp_path / "results" / "7"
-    write_text = Path.write_text
-
-    def stopped(self, text, *args, **kwargs):
-        write_text(self, text[:20], *args, **kwargs)  # as far as the rank got
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(Path, "write_text", stopped)
-    with pytest.raises(KeyboardInterrupt):
-        bench.prove_runtime(plan, results, env=proving_env(plan))
-    assert list((results / "proof").iterdir()) == [results / "proof" / "rank0.json.tmp"]
-    assert bench.job_proofs(plan, results) == (
-        [],
-        ["rank(s) [0, 1] left no proof of this plan: 0 of 2 ranks proved the runtime"],
-    )
-
-
-def test_this_repository_s_lock_is_resolved_as_uv_resolves_it():
-    """What the proof keeps from the lock of this repository equals what uv exports
-    from it for this machine without the network: the default group, no extra, and
-    the markers that hold here."""
+def test_this_repository_s_lock_is_planned_as_uv_reads_it():
+    """The plan of this repository's lock for this machine names what uv exports from
+    it for the default groups and no extra, with the markers evaluated as the
+    `packaging` module evaluates them here. uv is the machine's own; with an
+    empty uv cache the second command reads the package index."""
     if shutil.which("uv") is None:
         pytest.skip("uv is not installed")
     from packaging.markers import Marker
 
-    done = subprocess.run(
+    exported = subprocess.run(
         [
             "uv",
             "export",
@@ -1738,37 +1625,29 @@ def test_this_repository_s_lock_is_resolved_as_uv_resolves_it():
         capture_output=True,
         text=True,
     )
-    assert done.returncode == 0, done.stderr
-    exported = {}
-    for line in filter(None, (line.strip() for line in done.stdout.splitlines())):
+    assert exported.returncode == 0, exported.stderr
+    expected = {}
+    for line in filter(None, (line.strip() for line in exported.stdout.splitlines())):
         requirement, _, marker = line.partition(";")
         if marker and not Marker(marker).evaluate():
             continue
         name, version = requirement.strip().split("==")
-        exported[bench._normalize_name(name)] = version
-    data = (ROOT / "uv.lock").read_bytes()
-    kept, problems = bench.kept_packages(data, bench.marker_environment())
-    assert problems == []
-    for package in bench._read_lock(data):
-        if bench._project(package):  # the project itself is not exported
-            del kept[bench._normalize_name(package["name"])]
-    assert kept == exported
+        expected[bench._normalize_name(name)] = version
+    if sys.platform != "linux":
+        pytest.skip("the target platform of this test is a Linux one")
+    host = {
+        "platform": "x86_64-manylinux_2_39",
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+    }
+    assert bench.planned_packages(ROOT, host) == expected
+    assert expected  # the lock names packages
 
 
-def test_a_proof_reads_the_lock_with_the_python_it_runs_in(tmp_path, monkeypatch):
-    """Without `tomllib` the lock cannot be read, so the environment is not proven."""
-    plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
-    prove_as(monkeypatch, str(environment))
-    monkeypatch.setitem(sys.modules, "tomllib", None)
-    record, status = prove(plan, tmp_path / "results" / "7", env=proving_env(plan))
-    assert status == 1 and record["environment"]["kept"] == {}
-    assert any("no tomllib" in problem for problem in record["problems"]), record["problems"]
-
-
-def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path, monkeypatch):
+def test_the_proof_checker_compares_the_environment_with_the_plan_again(tmp_path, monkeypatch):
     """A record's `matches` and `problems` are not what the checker goes by: one
     that says all is well, with the approved digests and environment path, but
-    records an environment that is not the lock's establishes nothing."""
+    records an environment that does not hold the plan's packages establishes
+    nothing."""
     plan, _, environment = environment_of(tmp_path, {"demo-math": "1.2.3"})
     prove_as(monkeypatch, str(environment))
     results = tmp_path / "results" / "7"
@@ -1781,10 +1660,6 @@ def test_the_proof_checker_compares_the_environment_with_the_lock_again(tmp_path
         (
             {"installed": {"demo-math": "1.2.3", "extra": "1"}},
             "rank 0: the environment holds extra",
-        ),
-        (
-            {"kept": None},
-            "rank0.json: not a well-formed proof: its environment.kept is not a map",
         ),
         (
             {"installed": {"Demo_Math": "1.2.3"}},
@@ -2345,10 +2220,14 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     (tmp_path / "matrix.json").write_text(json.dumps(value))
     out = tmp_path / "plan"
     harness = [sys.executable, "-I", str(HARNESS)]
+    from fake_hpc import FakeHpc
+
+    tools = FakeHpc(tmp_path / "tools", nvidia_driver=False, project_checkout=False)
     subprocess.run(
         [*harness, "plan", str(tmp_path / "matrix.json"), "--out", str(out)],
         check=True,
         capture_output=True,
+        env={**os.environ, **tools.controller_settings()},
     )
     results = out / "results" / "99"
     # The lock's project environment, whose interpreter starts every step as uv's

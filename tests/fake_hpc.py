@@ -51,6 +51,10 @@ then run unmodified:
   A host `SINGULARITY_OCI` with `--no-oci` fails as SingularityCE does; without it,
   and with `SINGULARITY_NO_COMPAT`, a one-path `--home` fails, since OCI mode would
   mount the host home there.
+- `uv export --frozen` and `uv pip compile - --python-platform P --python-version V`
+  answer the benchmark harness when it plans: every package of the lock as one
+  requirement, with the marker of a dependency on it, then those requirements for
+  the target, where `packaging` evaluates each marker.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
   `uv run --project <dir> python` runs `<dir>/.venv`'s interpreter and, as uv does
   when that environment is missing, creates an empty one first (nothing installed;
@@ -876,8 +880,60 @@ ENV_KEYS = (
 )
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
 log("uv", argv=args, cwd=os.getcwd(), env=env)
-if "--frozen" not in args:
+if args[0] not in ("export", "pip") and "--frozen" not in args:
     sys.exit("Nest must always use a frozen lock")
+if args[0] == "export" or args[:2] == ["pip", "compile"]:
+    # What the benchmark harness asks when it plans: the frozen lock as one
+    # requirement per line, then that export read for a target platform and
+    # Python version, where each marker is evaluated (`packaging` is the test
+    # interpreter's). As uv does, the export fails where the project is not.
+    import json as json_module
+    import re
+
+    if not Path("pyproject.toml").is_file() or not Path("uv.lock").is_file():
+        sys.exit("error: No `pyproject.toml` found in current directory or any parent directory")
+    blocks = Path("uv.lock").read_text().split("[[package]]")[1:]
+    requirements = []
+    for block in blocks:
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        if not name or re.search(r"^source = [{] (virtual|editable) = ", block, re.M):
+            continue
+        version = re.search(r'^version = "([^"]+)"', block, re.M)
+        marker = re.search(
+            '[{] name = "' + re.escape(name.group(1)) + r'", marker = "(.*)" }', "\\n".join(blocks)
+        )
+        line = f"{name.group(1)}=={version.group(1)}"
+        if marker:
+            line += " ; " + json_module.loads('"' + marker.group(1) + '"')
+        requirements.append(line)
+    if args[0] == "export":
+        sys.stdout.write("".join(line + "\\n" for line in requirements))
+        sys.exit(0)
+    name = args[args.index("--python-platform") + 1]
+    python = args[args.index("--python-version") + 1]
+    family = (
+        "windows" if "windows" in name else ("darwin" if "macos" in name or "darwin" in name else "linux")
+    )
+    from packaging.markers import Marker
+
+    target = {
+        "sys_platform": {"windows": "win32", "darwin": "darwin", "linux": "linux"}[family],
+        "os_name": "nt" if family == "windows" else "posix",
+        "platform_system": {"windows": "Windows", "darwin": "Darwin", "linux": "Linux"}[family],
+        "platform_machine": name.split("-")[0],
+        "platform_python_implementation": "CPython",
+        "implementation_name": "cpython",
+        "python_version": ".".join(python.split(".")[:2]),
+        "python_full_version": python if python.count(".") >= 2 else python + ".0",
+    }
+    sys.stdout.write(
+        "".join(
+            pin + "\\n"
+            for pin, _, marker in (line.partition(" ; ") for line in sys.stdin.read().splitlines())
+            if not marker or Marker(marker).evaluate(target)
+        )
+    )
+    sys.exit(0)
 if args[0] == "run":
     python = args.index("python")
     if "--project" in args:

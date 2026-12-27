@@ -42,7 +42,6 @@ import importlib.metadata
 import json
 import math
 import os
-import platform
 import re
 import shlex
 import shutil
@@ -119,19 +118,49 @@ _UV_RUN = ("uv", "run", "--frozen", "--no-sync", "--project")
 is appended, so the environment is the project the approved lock describes. With
 `--frozen` and `--no-sync` uv changes neither the lock nor the environment. uv does
 not check that the environment exists: without one it creates an empty
-environment, so the proof compares what the environment holds with the lock."""
+environment, so the proof compares what the environment holds with the packages the plan names."""
 ENVIRONMENT_NAME = ".venv"
 """The project environment uv runs unless `UV_PROJECT_ENVIRONMENT` names another."""
 IMAGE_VARIABLES = ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER")
 """Where Apptainer and SingularityCE tell a process which image file they started it
 from."""
+_TARGET_PLATFORM = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
+"""A value `uv pip compile --python-platform` names, as `x86_64-manylinux_2_39`: a
+platform's own name, never one that leaves the choice to the machine planning."""
+_TARGET_PYTHON = re.compile(r"[1-9][0-9]*\.[1-9]?[0-9](?:\.[0-9]+)?")
+"""A Python version as `uv pip compile --python-version` names it: `3.14` or `3.14.3`."""
+_EXPORT = (
+    "export",
+    "--frozen",
+    "--no-emit-project",
+    "--no-hashes",
+    "--no-header",
+    "--no-annotate",
+)
+"""The first of the two uv commands that name what the lock installs: the frozen
+lock as one requirement per line, each with the marker that says where it is
+installed. The default groups are exported and no extra, as `uv sync` installs
+them."""
+_COMPILE = ("pip", "compile", "--no-deps", "--no-header", "--no-annotate", "-")
+"""The second: the export, with every version pinned, resolved for nothing new
+(`--no-deps`) and read for the target's platform and Python version, so that uv
+evaluates each marker and leaves out what the target does not install. The export
+is its standard input (`-`), so nothing is written beside the lock."""
+_PIN = re.compile(
+    r"^(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)==(?P<version>\S+)"
+    r"(?:\s+;\s*(?P<marker>\S.*))?$"
+)
+"""A requirement uv writes for one package: `name==version`, with a marker until
+the second command has evaluated it."""
+
 PROOF_METHOD = {
     "image": "SHA-256 of the image file the container runtime reports it started "
     "(APPTAINER_CONTAINER or SINGULARITY_CONTAINER), read inside the container",
     "environment_lock": "SHA-256 of the approved lock file, read inside the container",
     "environment": "sys.prefix of the process, which must be the lock's project "
-    "environment, holding exactly what the approved uv.lock installs here "
-    "(importlib.metadata against the lock, both read inside the container)",
+    "environment, holding exactly the packages the plan names for the job's "
+    "platform (importlib.metadata inside the container against the plan, whose "
+    "list uv made from the approved lock when planning)",
     "interpreter": "the real file behind sys.executable, hashed inside the "
     "container; it must not be below a directory the job binds from the host",
     "imports": "sys.path of the process and the environment's pyvenv.cfg, read "
@@ -632,11 +661,15 @@ def williams_sequences(count: int) -> list:
     return rows
 
 
-def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
+def build_plan(
+    matrix: Any, profile: dict, *, harness_sha256: str, packages: dict[str, str]
+) -> dict:
     """
     Resolves a matrix into a deterministic plan: variants with support status, the
     rotated step order of each job and the budget. Refuses a plan whose budget
-    exceeds the matrix's own ceiling.
+    exceeds the matrix's own ceiling. `packages` is what the lock's project
+    installs on the runner's target (`planned_packages`); the plan's digest, and
+    so the approval, covers it.
     """
     matrix = _expect_keys(
         "matrix",
@@ -675,6 +708,7 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
             f"exceed the Platform's {cpn} CPUs per node"
         )
     runner = _runner(matrix.get("runner"))
+    runner["packages"] = dict(_package_map_or_empty(packages))
     workloads = matrix["workloads"]
     if not isinstance(workloads, list) or not workloads:
         raise _fail("matrix.workloads must be a non-empty list")
@@ -1081,7 +1115,13 @@ def write_plan(matrix_path: Path, out: Path) -> dict:
     profile = validate_profile(_load_json((matrix_path.parent / matrix["profile"]).resolve()))
     harness = Path(__file__).resolve()
     harness_sha = hashlib.sha256(harness.read_bytes()).hexdigest()
-    plan = build_plan(matrix, profile, harness_sha256=harness_sha)
+    # Everything the matrix names, and the plan directory, is refused before uv runs.
+    if out.exists() and any(out.iterdir()):
+        raise _fail(f"{out} is not empty; plans are never overwritten")
+    build_plan(matrix, profile, harness_sha256=harness_sha, packages={})
+    runner = _runner(matrix.get("runner"))
+    packages = planned_packages(Path(runner["environment_lock"]["path"]).parent, runner["target"])
+    plan = build_plan(matrix, profile, harness_sha256=harness_sha, packages=packages)
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise _fail(f"{out} is not empty; plans are never overwritten")
@@ -1174,14 +1214,16 @@ def _runner(value: Any) -> dict:
     The structured runner a plan starts its containers with: the Platform's
     container program, the image file and the environment lock by absolute path and
     SHA-256, container options from a fixed vocabulary, and the interpreter uv
-    starts in the lock's project environment. It is never a command line: the
-    harness renders it (`container_argv`), so no word of the runner can bring
-    another image or environment into use.
+    starts in the lock's project environment. It also names the target the job
+    runs for: the platform and the Python version that the packages of the plan
+    are read for (`planned_packages`). It is never a command line: the harness
+    renders it (`container_argv`), so no word of the runner can bring another
+    image or environment into use.
     """
     value = _expect_keys(
         "matrix.runner",
         value,
-        ("container", "image", "environment_lock", "interpreter_sha256"),
+        ("container", "image", "environment_lock", "interpreter_sha256", "target"),
         ("options", "command"),
     )
     if not valid_container(value["container"]):
@@ -1223,14 +1265,120 @@ def _runner(value: Any) -> dict:
         )
     if lock is not None and Path(lock["path"]).name != "uv.lock":
         raise _fail("matrix.runner.environment_lock.path must name a uv.lock file")
+    target = value["target"]
+    if not isinstance(target, dict) or set(target) != {"platform", "python"}:
+        raise _fail("matrix.runner.target must be an object with the keys platform and python")
+    platform_name, python_version = target["platform"], target["python"]
+    if (
+        not isinstance(platform_name, str)
+        or len(platform_name) > 64
+        or not _TARGET_PLATFORM.fullmatch(platform_name)
+        or platform_name in ("auto", "native")
+    ):
+        raise _fail(
+            "matrix.runner.target.platform must name the job's platform as uv names it "
+            "for --python-platform, such as x86_64-manylinux_2_39; not auto or native, "
+            "which would name the machine planning"
+        )
+    if not isinstance(python_version, str) or not _TARGET_PYTHON.fullmatch(python_version):
+        raise _fail(
+            "matrix.runner.target.python must name the image's Python version, such as "
+            "3.14 or 3.14.3"
+        )
     return {
         "container": value["container"],
         "options": list(options),
         "image": image,
         "environment_lock": lock,
         "interpreter_sha256": value["interpreter_sha256"],
+        "target": {"platform": platform_name, "python": python_version},
         "command": list(command),
     }
+
+
+def _uv(arguments: list, directory: Path, stdin: str | None = None) -> str:
+    """
+    What `uv <arguments>` prints in `directory`, where it finds the lock's
+    project, given `stdin` on its standard input. No `UV_*` variable of the operator's shell reaches uv: one could
+    leave a group out, move the cache or name another Python. An empty uv cache
+    needs the package index for the second command.
+    """
+    if not (directory / "pyproject.toml").is_file():
+        # uv reads the project it finds in this directory or one above it.
+        raise _fail(
+            "cannot plan the packages: the lock's directory has no pyproject.toml, so uv "
+            "would read another project's lock"
+        )
+    command = " ".join(["uv", *arguments])
+    if shutil.which("uv") is None:
+        raise _fail(f"cannot plan the packages: uv is not on PATH ({command} ...)")
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("UV_")}
+    try:
+        done = subprocess.run(
+            ["uv", *arguments],
+            cwd=directory,
+            env=environment,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise _fail(f"cannot plan the packages: {command} ... could not run: {error}") from None
+    if done.returncode != 0:
+        detail = " ".join(done.stderr.strip().splitlines()[-3:])[:400] or "nothing"
+        raise _fail(
+            f"cannot plan the packages: {command} ... failed with exit status "
+            f"{done.returncode}: {detail}"
+        )
+    return done.stdout
+
+
+def planned_packages(lock_directory: Path, target: dict) -> dict[str, str]:
+    """
+    The packages the lock's project installs for the target (`platform`, `python`),
+    as `{name: version}` with names as Python normalizes them: what `uv export`
+    names in the frozen lock, read by `uv pip compile` for the target, which
+    evaluates each marker. Every line of the second output must be a pin that the
+    first output also names; anything else, or a command that fails, is one named
+    error and no package list.
+    """
+    target_words = ["--python-platform", target["platform"], "--python-version", target["python"]]
+    exported = _uv(list(_EXPORT), lock_directory)
+    compiled = _uv([*_COMPILE, *target_words], lock_directory, stdin=exported)
+    pins = set()
+    for line in exported.splitlines():
+        found = _PIN.match(line.strip())
+        if found:
+            pins.add((_normalize_name(found["name"]), found["version"]))
+    planned: dict[str, str] = {}
+    for line in compiled.splitlines():
+        found = _PIN.fullmatch(line.strip())
+        if found is None or found["marker"]:
+            raise _fail(
+                "cannot plan the packages: uv names a requirement for the target "
+                f"that is not a pin: {line.strip()!r}"
+            )
+        name, version = _normalize_name(found["name"]), found["version"]
+        if (name, version) not in pins:
+            raise _fail(
+                f"cannot plan the packages: uv pins {name} {version} for the target, "
+                "which the frozen lock does not name"
+            )
+        if name in planned:
+            raise _fail(f"cannot plan the packages: uv pins {name} twice for the target")
+        planned[name] = version
+    return planned
+
+
+def _package_map_or_empty(value: Any) -> dict[str, str]:
+    """`value` when it maps package names to versions as the plan holds them, else an error."""
+    if not isinstance(value, dict):
+        raise _fail("the plan's packages must be an object of package names to versions")
+    if _package_map(value) is None:
+        raise _fail("the plan's packages must map normalized names to versions")
+    return value
 
 
 def _candidate(value: Any) -> dict:
@@ -1499,7 +1647,7 @@ def check_plan_reproducible(plan: dict, profile: dict) -> None:
         "description": plan["description"],
         "profile": "profile.json",
         "candidate": plan["candidate"],
-        "runner": plan["runner"],
+        "runner": {key: value for key, value in plan["runner"].items() if key != "packages"},
         "allocation": {
             key: allocation[key]
             for key in (
@@ -1528,7 +1676,14 @@ def check_plan_reproducible(plan: dict, profile: dict) -> None:
             "max_gpu_hours": plan["budget"]["max_gpu_hours"],
         },
     }
-    rebuilt = build_plan(matrix, profile, harness_sha256=plan["harness_sha256"])
+    # The package list is not made again here: it needs uv and, on an empty cache, the
+    # package index. The plan's digest binds it.
+    rebuilt = build_plan(
+        matrix,
+        profile,
+        harness_sha256=plan["harness_sha256"],
+        packages=plan["runner"]["packages"],
+    )
     if rebuilt["digest"] != plan["digest"]:
         raise _fail("The plan is not what `plan` produces from its own fields; make a new plan")
 
@@ -1867,385 +2022,6 @@ def _normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-_UNDECIDABLE = "the lock has a requirement the proof cannot decide"
-"""How a problem the proof cannot resolve starts, as against one it resolved and found."""
-
-
-def _read_lock(data: bytes) -> list:
-    """The `[[package]]` entries of a `uv.lock`."""
-    try:
-        import tomllib
-    except ImportError:
-        raise _fail(
-            "cannot read the lock: this Python has no tomllib (3.11 or later is needed)"
-        ) from None
-    try:
-        packages = tomllib.loads(data.decode("utf-8")).get("package")
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
-        raise _fail("the approved environment lock is not a readable uv.lock") from None
-    packages = [] if packages is None else packages
-    if not isinstance(packages, list) or any(not isinstance(p, dict) for p in packages):
-        raise _fail("the approved environment lock is not a readable uv.lock")
-    return packages
-
-
-_MARKER_KEYS = (
-    "python_version",
-    "python_full_version",
-    "os_name",
-    "sys_platform",
-    "platform_release",
-    "platform_system",
-    "platform_machine",
-    "platform_python_implementation",
-    "implementation_name",
-    "implementation_version",
-    "extra",
-)
-"""The environment keys a PEP 508 marker may name; the last names an optional extra."""
-_VERSION_KEYS = (
-    "python_version",
-    "python_full_version",
-    "platform_release",
-    "implementation_version",
-)
-"""The keys compared as versions when both sides are one, as packaging compares them."""
-_MARKER_TOKEN = re.compile(
-    r"\s*(?:(?P<word>[A-Za-z_][A-Za-z0-9_.]*)|(?P<string>'[^']*'|\"[^\"]*\")"
-    r"|(?P<op>===|==|!=|~=|<=|>=|<|>)|(?P<brace>[()]))"
-)
-_PURE_RELEASE = re.compile(r"(?:\d+!)?\d+(?:\.\d+)*")
-"""A version's release part, which alone may carry `.*`."""
-_VERSION_TEXT = re.compile(
-    r"^\s*v?(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+)*)"
-    r"(?P<pre>[._-]?(?P<pre_l>a|b|c|alpha|beta|pre|preview|rc)[._-]?(?P<pre_n>\d+)?)?"
-    r"(?P<post>-(?P<post_n1>\d+)|[._-]?(?P<post_l>post|rev|r)[._-]?(?P<post_n2>\d*)?)?"
-    r"(?P<dev>[._-]?dev[._-]?(?P<dev_n>\d*)?)?"
-    r"(?:\+(?P<local>[a-z0-9]+(?:[._-][a-z0-9]+)*))?\s*$",
-    re.IGNORECASE,
-)
-
-
-def marker_environment() -> dict[str, str]:
-    """The values of the interpreter that runs, for every key a marker names but `extra`."""
-    version = sys.version_info
-    return {
-        "python_version": f"{version.major}.{version.minor}",
-        "python_full_version": platform.python_version(),
-        "os_name": os.name,
-        "sys_platform": sys.platform,
-        "platform_release": platform.release(),
-        "platform_system": platform.system(),
-        "platform_machine": platform.machine(),
-        "platform_python_implementation": platform.python_implementation(),
-        "implementation_name": sys.implementation.name,
-        "implementation_version": ".".join(str(part) for part in sys.implementation.version[:3]),
-    }
-
-
-def _version_key(text: str) -> tuple | None:
-    """
-    What orders `text` as a PEP 440 version: its epoch, its release, and where it
-    stands before, at or after a release (pre-release, post-release, development
-    release). The local part takes no part. None when `text` is no such version.
-    """
-    found = _VERSION_TEXT.match(text)
-    if not found:
-        return None
-    letters = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}
-    if found.group("pre"):
-        letter = found.group("pre_l").lower()
-        stage = (1, letters.get(letter, letter), int(found.group("pre_n") or 0))
-    elif found.group("dev") and not found.group("post"):
-        stage = (0, "", 0)  # a development release sorts before the release
-    else:
-        stage = (2, "", 0)
-    if found.group("post"):
-        after = (1, int(found.group("post_n1") or found.group("post_n2") or 0))
-    else:
-        after = (0, 0)
-    before = (0, int(found.group("dev_n") or 0)) if found.group("dev") else (1, 0)
-    release = tuple(int(part) for part in found.group("release").split("."))
-    return (int(found.group("epoch") or 0), release, stage, after, before)
-
-
-def _version_matches(left: str, op: str, right: str) -> bool | None:
-    """
-    Whether the version `left` meets `op` and `right` as packaging reads them
-    (`== 3.10.*` is a prefix match). None when either is no version, so that the
-    comparison is left to strings.
-    """
-    prefix = op in ("==", "!=") and right.endswith(".*")
-    whole, spec = _version_key(left), _version_key(right[:-2] if prefix else right)
-    if whole is None or spec is None:
-        return None
-    size = max(len(whole[1]), len(spec[1]))  # `3.10` equals `3.10.0`
-    release, wanted = (
-        whole[1] + (0,) * (size - len(whole[1])),
-        spec[1] + (0,) * (size - len(spec[1])),
-    )
-    whole_key, spec_key = (whole[0], release, *whole[2:]), (spec[0], wanted, *spec[2:])
-    if op == "~=":
-        depth = max(len(spec[1]) - 1, 1)  # `~= 3` is `>= 3, == 3.*`
-        return whole_key >= spec_key and whole[0] == spec[0] and release[:depth] == wanted[:depth]
-    if op == "!=":
-        return not _version_matches(left, "==", right)
-    if prefix:
-        # A prefix match over the whole release of the spec: `== 3.10.*` is `3.10`,
-        # `== 3.*` is `3`.
-        return whole[0] == spec[0] and release[: len(spec[1])] == wanted[: len(spec[1])]
-    if op in ("<=", ">="):
-        return whole_key <= spec_key if op == "<=" else whole_key >= spec_key
-    if op == "<":
-        # `< V` leaves out V's own family (its development and pre-releases, and V
-        # itself) unless V is a pre-release itself.
-        if spec[2] != (2, "", 0) or spec[4][0] == 0:
-            return whole_key < spec_key
-        # V as a development release: the first of its family.
-        first = spec[2] if spec[3] != (0, 0) else (0, "", 0)
-        return whole_key < (spec[0], wanted, first, spec[3], (0, 0))
-    if op == ">":
-        # `> V` leaves out V's own family (V, its pre-releases and its post-releases)
-        # unless V is a pre-release itself; above a development or post-release of
-        # V starts its next one.
-        if spec[4][0] == 0:
-            return whole_key >= (spec[0], wanted, *spec[2:4], (0, spec[4][1] + 1))
-        if spec[3] != (0, 0):
-            return whole_key >= (spec[0], wanted, spec[2], (1, spec[3][1] + 1), (1, 0))
-        # What is left is V's post-releases and the later pre-releases of its
-        # release; only the latter are above V's post-releases.
-        return (whole[0], release, whole[2]) > (spec[0], wanted, spec[2])
-    return whole_key == spec_key
-
-
-def _marker_tokens(text: str) -> list:
-    tokens, position = [], 0
-    while position < len(text) and text[position:].strip():
-        found = _MARKER_TOKEN.match(text, position)
-        if not found or found.lastgroup is None:
-            raise _fail(f"{_UNDECIDABLE}: {text!r}")
-        tokens.append((found.lastgroup, found.group(found.lastgroup)))
-        position = found.end()
-    return tokens
-
-
-class _Marker:
-    """A PEP 508 marker, read and evaluated for one environment."""
-
-    def __init__(self, text: str, environment: dict[str, str]):
-        self.text, self.environment, self.tokens = text, environment, _marker_tokens(text)
-        self.position = 0
-
-    def peek(self) -> tuple[str, str] | None:
-        return self.tokens[self.position] if self.position < len(self.tokens) else None
-
-    def take(self, kind: str) -> tuple[str, str]:
-        found = self.peek()
-        if found is None or found[0] != kind:
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
-        self.position += 1
-        return found
-
-    def word(self, word: str) -> bool:
-        """Takes the word `word` when it comes next, in either case."""
-        found = self.peek()
-        if found and found[0] == "word" and found[1].lower() == word:
-            self.position += 1
-            return True
-        return False
-
-    def expression(self) -> bool:
-        value = self.term()
-        while self.word("or"):
-            value = self.term() or value
-        return value
-
-    def term(self) -> bool:
-        value = self.comparison()
-        while self.word("and"):
-            value = self.comparison() and value
-        return value
-
-    def comparison(self) -> bool:
-        if self.peek() and self.peek() == ("brace", "("):
-            self.take("brace")
-            value = self.expression()
-            if self.take("brace")[1] != ")":
-                raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
-            return value
-        key, left = self.operand()
-        if key is None:
-            # Only a key is compared: a string stands on the right.
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares a string, not a key")
-        if self.word("in"):
-            return left in self.operand()[1]
-        if self.word("not"):
-            if not self.word("in"):
-                raise _fail(f"{_UNDECIDABLE}: {self.text!r} has `not` before another word")
-            return left not in self.operand()[1]
-        op = self.take("op")[1]
-        _, right = self.operand()
-        return self.compare(key, left, op, right)
-
-    def operand(self) -> tuple[str | None, str]:
-        """The environment key a side names (None for a string) and the side's value."""
-        found = (
-            self.take("word")
-            if (peek := self.peek()) and peek[0] == "word"
-            else self.take("string")
-        )
-        if found[0] == "string":
-            return None, found[1][1:-1]
-        if found[1].lower() not in _MARKER_KEYS:
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r}")
-        key = found[1].lower()
-        if key == "extra":
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r} names an extra")
-        return key, self.environment[key]
-
-    def compare(self, key: str | None, left: str, op: str, right: str) -> bool:
-        if key == "extra":
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r} names an extra")
-        if op == "===":
-            return left == right
-        if right.endswith(".*") and (
-            op not in ("==", "!=") or not _PURE_RELEASE.fullmatch(right[:-2])
-        ):
-            raise _fail(f"{_UNDECIDABLE}: {self.text!r} ends its version with `.*`")
-        if op == "~=" and key in _VERSION_KEYS:
-            release = _VERSION_TEXT.match(right)
-            if release and "." not in release.group("release"):
-                raise _fail(f"{_UNDECIDABLE}: {self.text!r} uses `~=` with one release part")
-        if key in _VERSION_KEYS:
-            if "+" in right:
-                # The proof compares no local part, and one on this side changes the answer.
-                raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares with a local version")
-            decided = _version_matches(left, op, right)
-            if decided is not None:
-                return decided
-        if op in ("==", "!="):
-            return (left == right) if op == "==" else left != right
-        # As packaging reads it: strings are only ever equal or different, never ordered.
-        raise _fail(f"{_UNDECIDABLE}: {self.text!r} compares strings with {op}")
-
-
-def evaluate_marker(marker: str, environment: dict[str, str]) -> bool:
-    """Whether `marker` holds in `environment`; one the proof cannot decide is a problem."""
-    reader = _Marker(marker, environment)
-    value = reader.expression()
-    if reader.peek() is not None:
-        raise _fail(f"{_UNDECIDABLE}: {marker!r}")
-    return value
-
-
-def _project(package: dict) -> bool:
-    """Whether a package is built from the project: the project itself or a member of it."""
-    source = package.get("source")
-    return isinstance(source, dict) and ("virtual" in source or "editable" in source)
-
-
-def _dependency(entry: Any, environment: dict[str, str]) -> tuple[str, list[str]] | None:
-    """
-    (name, extras) of a dependency entry of the lock, or None when its marker does
-    not hold in `environment`.
-    """
-    if not isinstance(entry, dict):
-        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
-    unknown = sorted(set(entry) - {"name", "version", "source", "extra", "marker"})
-    if unknown:
-        raise _fail(f"{_UNDECIDABLE}: {entry!r} has the fields {unknown}")
-    name, extras = entry.get("name"), entry.get("extra") or []
-    marker = entry.get("marker")
-    if not isinstance(name, str) or not isinstance(extras, list):
-        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
-    if marker is not None and not isinstance(marker, str):
-        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
-    if marker is not None and not evaluate_marker(marker, environment):
-        return None
-    if any(not isinstance(extra, str) for extra in extras):
-        raise _fail(f"{_UNDECIDABLE}: {entry!r}")
-    return name, extras
-
-
-def _resolve_lock(packages: list, environment: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    by_name: dict[str, list] = {}
-    for package in packages:
-        name, version = package.get("name"), package.get("version")
-        if not isinstance(name, str) or not isinstance(version, str):
-            raise _fail("the approved environment lock names a package without a name or version")
-        by_name.setdefault(_normalize_name(name), []).append(package)
-    projects = [package for package in packages if _project(package)]
-    if not projects:
-        raise _fail("the approved environment lock names no project package")
-    kept: dict[str, str] = {}
-    stack: list[tuple[dict, tuple[str, ...]]] = [(project, ()) for project in projects]
-    visited: set[int] = set()
-    activated: dict[int, set[str]] = {}
-
-    def reach(entry: Any) -> None:
-        found = _dependency(entry, environment)
-        if found is None:
-            return
-        name, extras = found
-        entries = by_name.get(_normalize_name(name), [])
-        if not entries:
-            raise _fail(
-                f"the approved environment lock names a dependency {name} without a package"
-            )
-        if len(entries) > 1 or "extra" in entries[0] or "resolution-markers" in entries[0]:
-            raise _fail(
-                f"{_UNDECIDABLE}: {name} has more than one package in the lock, for other "
-                "platforms or Python versions"
-            )
-        stack.append((entries[0], tuple(extras)))
-
-    while stack:
-        package, extras = stack.pop()
-        if id(package) not in visited:
-            visited.add(id(package))
-            if "virtual" not in (package.get("source") or {}):
-                kept[_normalize_name(package["name"])] = package["version"]
-            for entry in package.get("dependencies", []):
-                reach(entry)
-            groups = package.get("dev-dependencies")
-            if not groups and isinstance(package.get("metadata"), dict):
-                groups = package["metadata"].get("requires-dev")
-            if (
-                _project(package)
-                and isinstance(groups, dict)
-                and isinstance(groups.get("dev"), list)
-            ):
-                for entry in groups["dev"]:
-                    reach(entry)
-        done = activated.setdefault(id(package), set())
-        fresh = [name for name in extras if name not in done]
-        done.update(fresh)
-        table = package.get("optional-dependencies") or {}
-        for name in fresh:
-            if not isinstance(table, dict) or not isinstance(table.get(name), list):
-                raise _fail(
-                    f"the approved environment lock names no extra {name} of {package['name']}"
-                )
-            for entry in table[name]:
-                reach(entry)
-    return kept, []
-
-
-def kept_packages(data: bytes, environment: dict[str, str]) -> tuple[dict[str, str], list[str]]:
-    """
-    What a plain `uv sync` installs from the `uv.lock` in `data`, in `environment`:
-    every package reachable from a project package's dependencies through the
-    markers that hold there, as `{name: version}` with names as Python normalizes
-    them. The `dev` group is installed, no other group and no extra is. Returns
-    the packages and the problems met: with a requirement the proof cannot decide
-    the packages are empty and the problems say which.
-    """
-    try:
-        return _resolve_lock(_read_lock(data), environment)
-    except BenchError as error:
-        return {}, [str(error)]
-
-
 def installed_packages(prefix: Path) -> tuple[dict[str, str], list[str]]:
     """
     The distributions installed in the environment at `prefix`, as
@@ -2376,23 +2152,44 @@ def recorded_import_problems(found: dict, host_directories: list[Path]) -> list[
     return problems
 
 
-def environment_problems(installed: dict[str, str], kept: dict[str, str]) -> list[str]:
-    """What keeps `installed` from being exactly what the lock keeps (`kept`)."""
+def environment_problems(installed: dict[str, str], planned: dict[str, str]) -> list[str]:
+    """What keeps `installed` from being exactly the packages the plan names (`planned`)."""
     problems = []
-    for name in sorted(set(kept) - set(installed)):
+    for name in sorted(set(planned) - set(installed)):
         problems.append(
-            f"the environment is missing {name} {kept[name]}, which the lock installs here"
+            f"the environment is missing {name} {planned[name]}, which the plan installs "
+            "on the job's platform"
         )
-    for name in sorted(set(installed) - set(kept)):
+    for name in sorted(set(installed) - set(planned)):
         problems.append(
-            f"the environment holds {name} {installed[name]}, which the lock does not install here"
+            f"the environment holds {name} {installed[name]}, which the plan does not "
+            "install on the job's platform"
         )
-    for name in sorted(set(installed) & set(kept)):
-        if installed[name] != kept[name]:
+    for name in sorted(set(installed) & set(planned)):
+        if installed[name] != planned[name]:
             problems.append(
-                f"the environment holds {name} {installed[name]}; the lock installs {kept[name]} here"
+                f"the environment holds {name} {installed[name]}; the plan installs "
+                f"{planned[name]} on the job's platform"
             )
     return problems
+
+
+def bound_directories(plan: dict, env: dict, image: str | None) -> list[Path]:
+    """
+    The directories the job binds from the host, as far as the plan and the
+    process say where they are: the image file's and the lock's directories, the
+    directory of the script the process runs and the parent of the container's
+    home. The interpreter must not be below any of them.
+    """
+    lock = plan["runner"]["environment_lock"]["path"]
+    bound = [
+        Path(image or "").parent,
+        Path(lock).parent,
+        Path(sys.argv[0]).resolve().parent,
+    ]
+    if env.get("CONTAINER_HOME"):
+        bound.append(Path(env["CONTAINER_HOME"]).resolve().parent)
+    return [directory for directory in bound if directory.name]
 
 
 def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tuple[dict, int]:
@@ -2402,10 +2199,12 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
     runtime reports it started, not a path from any command line: its SHA-256 is
     read here. The lock is the approved lock file, read here too. The environment
     is this process's `sys.prefix`: it must be the lock's project environment and
-    hold exactly what the lock installs here, which uv's words do not
-    check (an environment that is missing, empty or partly installed runs all the
-    same). Returns the record and its exit status: 0 when all three are the
-    approved ones, 1 else.
+    hold exactly the packages the plan names for the job's platform, which uv's
+    words do not check (an environment that is missing, empty or partly
+    installed runs all the same). The interpreter must be the image's own, by its
+    SHA-256, and the process may import only from the interpreter's library and
+    the environment's site directories. Returns the record and its exit status:
+    0 when all are the approved ones, 1 else.
     """
     env = dict(os.environ if env is None else env)
     rank = env.get("SLURM_PROCID", "")
@@ -2423,8 +2222,6 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
         )
     lock = runner["environment_lock"]["path"]
     lock_data = _read_bytes(Path(lock))
-    kept: dict[str, str] = {}
-    undecided: list[str] = []
     lock_sha = hashlib.sha256(lock_data).hexdigest() if lock_data is not None else None
     if lock_data is None:
         problems.append(f"cannot read the environment lock {lock} inside the container")
@@ -2440,29 +2237,16 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"the process runs in the environment {prefix}, not the lock's project "
             f"environment {expected}"
         )
-    # What only the container provides: its own interpreter, not one on a directory
-    # the job binds from the host (the image's and the lock's directories, the plan
-    # directory and the job's temporary directory).
-    bound = [Path(image or "").parent, Path(lock).parent, Path(sys.argv[0]).resolve().parent]
-    if env.get("CONTAINER_HOME"):
-        bound.append(Path(env["CONTAINER_HOME"]).resolve().parent)
-    imports, own = import_account(prefix, [directory for directory in bound if directory.name])
+    imports, own = import_account(prefix, bound_directories(plan, env, image))
     problems += own
     if imports["sha256"] != runner["interpreter_sha256"]:
         problems.append(
             f"the interpreter {imports['executable']} has SHA-256 {imports['sha256']}, "
             f"not the approved {runner['interpreter_sha256']}"
         )
-    if lock_data is not None:
-        # What the lock installs on this platform, Python and implementation, from the
-        # bytes whose SHA-256 is approved above; a requirement the proof cannot decide
-        # leaves nothing to compare the environment with.
-        kept, undecided = kept_packages(lock_data, marker_environment())
-        problems += undecided
     installed, own = installed_packages(prefix)
     problems += own
-    if not undecided:
-        problems += environment_problems(installed, kept)
+    problems += environment_problems(installed, runner["packages"])
     record = {
         "schema": PROOF_SCHEMA,
         "plan": plan["digest"],
@@ -2479,7 +2263,6 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
         "environment": {
             "prefix": str(prefix),
             "expected": str(expected),
-            "kept": kept,
             "installed": installed,
             **imports,
         },
@@ -2610,7 +2393,6 @@ def _shape_problems(value: Any, plan: dict, index: int | None) -> list[str]:
     environment_keys = {
         "prefix",
         "expected",
-        "kept",
         "installed",
         "executable",
         "base_prefix",
@@ -2627,9 +2409,8 @@ def _shape_problems(value: Any, plan: dict, index: int | None) -> list[str]:
         for key in ("prefix", "expected", "executable", "base_prefix"):
             if not isinstance(environment[key], str):
                 problems.append(f"its environment.{key} is not a text")
-        for key in ("kept", "installed"):
-            if _package_map(environment[key]) is None:
-                problems.append(f"its environment.{key} is not a map of names to versions")
+        if _package_map(environment["installed"]) is None:
+            problems.append("its environment.installed is not a map of names to versions")
         if environment["sha256"] is not None and not (
             isinstance(environment["sha256"], str) and _SHA256.match(environment["sha256"])
         ):
@@ -2659,8 +2440,8 @@ def job_proofs(plan: dict, results: Path, index: int | None = None) -> tuple[lis
     wrote to `results/job-index`). The match is then computed again from what
     the record observed, never read from its `matches`: the image, lock and
     interpreter digests and the environment's path against the plan, what the
-    record says the environment holds against what it says the lock installs
-    here, and what it says the process could import.
+    record says the environment holds against the packages the plan names, and
+    what it says the process could import.
     """
     runner = plan["runner"]
     if index is None:
@@ -2720,7 +2501,7 @@ def job_proofs(plan: dict, results: Path, index: int | None = None) -> tuple[lis
         ):
             own = own or ["the proof does not establish the approved runtime"]
         elif not own:
-            own = environment_problems(found["installed"], found["kept"])
+            own = environment_problems(found["installed"], runner["packages"])
             own += recorded_import_problems(found, bound)
         if own:
             problems += [f"rank {rank}: {problem}" for problem in own]
@@ -2776,8 +2557,10 @@ def _proved_runtime(
 ) -> str | None:
     """
     Why this rank's process does not run in the runtime it proved, read before any
-    workload runs; "" when it does. The proof record is this rank's own and is
-    checked as the job's proofs are.
+    workload runs; "" when it does: the image file, the lock and the environment
+    it names, then (`_other_environment`) the interpreter, the import path and
+    the packages read again. The proof record is this rank's own and is checked
+    as the job's proofs are.
     """
     if type(rank) is not int:
         return f"rank {rank!r} is not one of this allocation's"
@@ -2797,6 +2580,29 @@ def _proved_runtime(
     ):
         if canonical_json(found.get(key)) != canonical_json(proved[key]):
             return f"this process would run in {what}"
+    return _other_environment(plan, proof)
+
+
+def _other_environment(plan: dict, proof: dict) -> str | None:
+    """
+    Why this process's interpreter, import path or packages are not those its
+    rank proved, read again before any workload runs; "" when they are. Reads the
+    environment again, not the image file.
+    """
+    env = dict(os.environ)
+    image, _ = _reported_image(env)
+    prefix = Path(sys.prefix).resolve()
+    imports, own = import_account(prefix, bound_directories(plan, env, image))
+    if own:
+        return "a process that could import as its rank did not prove: " + "; ".join(own)
+    proved = proof["environment"]
+    if imports["sha256"] != proved["sha256"]:
+        return "an interpreter other than the proved one"
+    installed, own = installed_packages(prefix)
+    if own:
+        return "an environment whose packages cannot be read: " + "; ".join(own)
+    if installed != proved["installed"]:
+        return "an environment holding other packages than the proved one"
     return None
 
 
@@ -4004,6 +3810,8 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
                 "image": plan["runner"]["image"],
                 "environment_lock": plan["runner"]["environment_lock"],
                 "interpreter_sha256": plan["runner"]["interpreter_sha256"],
+                "target": plan["runner"]["target"],
+                "packages": plan["runner"]["packages"],
             },
             "method": PROOF_METHOD,
             "jobs": {str(job): proofs[job] for job in sorted(proofs, key=str)},

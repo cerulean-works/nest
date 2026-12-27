@@ -42,7 +42,12 @@ def sha256_of(path):
 
 
 PACKAGES = {"demo-math": "1.2.3"}
-"""The packages the benchmark lock of the tests names, and the environment holds."""
+"""The packages the benchmark lock of the tests names for the job's platform, and the
+environment holds."""
+TARGET = {"platform": "x86_64-manylinux_2_39", "python": "3.14"}
+"""The platform and Python version the tests plan the lock's packages for."""
+ELSEWHERE = "sys_platform == 'win32'"
+"""A marker of a package that the target does not install."""
 
 LOCK_HEAD = (
     'version = 1\n\nrequires-python = ">=3.9"\n\n[[package]]\nname = "bench"\nversion = "0"\n'
@@ -50,12 +55,18 @@ LOCK_HEAD = (
 )
 
 
-def lock_text(packages):
+def lock_text(packages, markers=None):
     """
     A `uv.lock` whose project is virtual and depends on `packages` (`name: version`). As
-    in a real lock, a package is installed only because the project depends on it.
+    in a real lock, a package is installed only because the project depends on it;
+    `markers` gives the marker of a dependency that is installed only where it holds.
     """
-    requirements = "".join(f'    {{ name = "{name}" }},\n' for name in packages)
+    requirements = "".join(
+        f'    {{ name = "{name}"'
+        + (f', marker = "{markers[name]}"' if markers and name in markers else "")
+        + " },\n"
+        for name in packages
+    )
     return (
         LOCK_HEAD
         + (f"dependencies = [\n{requirements}]\n" if requirements else "")
@@ -88,13 +99,13 @@ def install(environment, packages):
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
 
 
-def make_candidate(directory, packages=None):
+def make_candidate(directory, packages=None, *, installed=None, markers=None):
     """
     A candidate, and a runner whose image file and lock exist on disk: the runner
     starts `apptainer` (FakeHpc's shim) with the image, and uv (the shim) starts
     the interpreter in the lock's project, whose environment is a venv of this
-    Python. The lock names `packages` (PACKAGES by default) and the environment
-    holds exactly them.
+    Python. The lock names `packages` (PACKAGES by default), with the markers of
+    `markers`, and the environment holds `installed` (by default `packages`).
     """
     directory = Path(directory)
     packages = PACKAGES if packages is None else packages
@@ -102,11 +113,11 @@ def make_candidate(directory, packages=None):
     environment.mkdir(parents=True, exist_ok=True)
     (environment / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
     venv_of(environment / ".venv")
-    install(environment / ".venv", packages)
+    install(environment / ".venv", packages if installed is None else installed)
     image = directory / "runtime.sif"
     image.write_bytes(b"fake image\n")
     lock = environment / "uv.lock"
-    lock.write_text(lock_text(packages))
+    lock.write_text(lock_text(packages, markers))
     candidate = {"nest_commit": "a" * 40, "runtime_image": "sha256:" + "c" * 64}
     runner = {
         "container": "apptainer",
@@ -114,8 +125,25 @@ def make_candidate(directory, packages=None):
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
         # The interpreter uv starts in that environment is this Python.
         "interpreter_sha256": sha256_of(Path(sys.executable).resolve()),
+        "target": dict(TARGET),
     }
     return candidate, runner
+
+
+@pytest.fixture(scope="session")
+def tools(tmp_path_factory):
+    """FakeHpc's tools directory, whose `uv` answers the two commands planning asks."""
+    return FakeHpc(
+        tmp_path_factory.mktemp("tools"), nvidia_driver=False, project_checkout=False
+    ).controller_settings()
+
+
+@pytest.fixture(autouse=True)
+def uv_of_the_tools(tools, monkeypatch):
+    """Planning runs uv, so the shim is first on `PATH` of every test; where the
+    shim reads the lock and what it says about the platform are the tools' own."""
+    for name, value in tools.items():
+        monkeypatch.setenv(name, value)
 
 
 def unit_proof(plan):
@@ -185,7 +213,9 @@ def matrix(**changes):
 
 
 def plan_of(value=None):
-    return bench.build_plan(value or matrix(), profile(), harness_sha256="0" * 64)
+    return bench.build_plan(
+        value or matrix(), profile(), harness_sha256="0" * 64, packages=PACKAGES
+    )
 
 
 def approval_of(plan, **changes):
@@ -362,8 +392,12 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
         "image": CANDIDATE_RUNNER["image"],
         "environment_lock": CANDIDATE_RUNNER["environment_lock"],
         "interpreter_sha256": CANDIDATE_RUNNER["interpreter_sha256"],
+        "target": CANDIDATE_RUNNER["target"],
+        "packages": PACKAGES,
     }
     assert report["proof"]["method"] == bench.PROOF_METHOD
+    assert plan["runner"]["target"] == CANDIDATE_RUNNER["target"]
+    assert plan["runner"]["packages"] == PACKAGES
     for index, job_id in enumerate(job_ids):
         proof = report["proof"]["jobs"][str(job_id)]
         assert proof["matches"] is True and proof["ranks"] == 2, proof
@@ -485,7 +519,7 @@ def test_synthetic_plans_cannot_be_approved():
     value["workloads"] = [{"name": "probe"}]
     value["variants"] = [{"name": "native", "srun": {}}]
     value["budget"] = {"max_jobs": 2, "max_gpu_hours": 0}
-    plan = bench.build_plan(value, synthetic, harness_sha256="0" * 64)
+    plan = bench.build_plan(value, synthetic, harness_sha256="0" * 64, packages=PACKAGES)
     with pytest.raises(bench.BenchError, match="synthetic"):
         approval_of(
             plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
@@ -948,27 +982,71 @@ def test_a_completed_job_without_a_proof_is_not_reconciled():
         ("in-sync", None),
         (
             "missing-environment",
-            "the environment is missing demo-math 1.2.3, which the lock installs here",
+            (
+                "the environment is missing demo-math 1.2.3, which the plan installs on the job's "
+                "platform"
+            ),
         ),
         (
             "empty-environment",
-            "the environment is missing demo-math 1.2.3, which the lock installs here",
+            (
+                "the environment is missing demo-math 1.2.3, which the plan installs on the job's "
+                "platform"
+            ),
         ),
         (
             "another-version",
-            "the environment holds demo-math 1.2.4; the lock installs 1.2.3 here",
+            "the environment holds demo-math 1.2.4; the plan installs 1.2.3 on the job's platform",
         ),
-        ("extra-package", "the environment holds other 1.0, which the lock does not install here"),
-        ("missing-package", "the environment is missing other 1.0, which the lock installs here"),
+        (
+            "extra-package",
+            (
+                "the environment holds other 1.0, which the plan does not install on the job's "
+                "platform"
+            ),
+        ),
+        (
+            "missing-package",
+            "the environment is missing other 1.0, which the plan installs on the job's platform",
+        ),
+        # A package whose marker is for another platform is left out of the plan: an
+        # environment without it is the plan's, and one holding it is not.
+        ("package-of-another-platform", None),
+        (
+            "package-of-another-platform-installed",
+            (
+                "the environment holds only-elsewhere 2.0, which the plan does not install on the "
+                "job's platform"
+            ),
+        ),
     ],
 )
-def test_a_job_whose_environment_is_not_the_locks_cannot_prove_it(tmp_path, hpc, change, message):
+def test_a_job_whose_environment_is_not_the_plan_s_cannot_prove_it(tmp_path, hpc, change, message):
     """The job's uv words (`--frozen --no-sync`) never compare the environment with
     the lock, and uv makes an empty environment when there is none. The proof does
-    compare them: only an environment holding exactly what the lock
-    installs here, at the same versions, passes, and any other stops the job before a workload step."""
-    locked = {**PACKAGES, "other": "1.0"} if change == "missing-package" else None
-    candidate, runner = make_candidate(tmp_path / "candidate", locked)
+    compare them: only an environment holding exactly the packages the plan names
+    for the job's platform, at the same versions, passes, and any other stops the
+    job before a workload step. What the lock installs on that platform, markers
+    included, is what planning wrote into the plan."""
+    elsewhere = {"only-elsewhere": "2.0"}
+    locked = (
+        {**PACKAGES, "other": "1.0"}
+        if change == "missing-package"
+        else {**PACKAGES, **elsewhere}
+        if change.startswith("package-of-another-platform")
+        else None
+    )
+    markers = (
+        {name: ELSEWHERE for name in elsewhere}
+        if change.startswith("package-of-another-platform")
+        else None
+    )
+    # The environment holds only what the plan installs; the marker case holds
+    # what uv installs on the job's platform, where the marker does not hold.
+    installed = PACKAGES if change.startswith("package-of-another-platform") else None
+    candidate, runner = make_candidate(
+        tmp_path / "candidate", locked, installed=installed, markers=markers
+    )
     environment = Path(runner["environment_lock"]["path"]).parent / ".venv"
     if change == "missing-environment":
         shutil.rmtree(environment)  # uv makes an empty one when the job starts
@@ -985,6 +1063,8 @@ def test_a_job_whose_environment_is_not_the_locks_cannot_prove_it(tmp_path, hpc,
         shutil.rmtree(environment)
         venv_of(environment)
         install(environment, {"demo-math": "1.2.3"})
+    elif change == "package-of-another-platform-installed":
+        install(environment, elsewhere)
     plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     approval_path, approval = approve(tmp_path, plan_dir)
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
