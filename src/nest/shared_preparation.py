@@ -437,13 +437,19 @@ class Preparations:
             size (`int`): Bytes of the request that is kept while the run waits.
 
         Raises:
+            `ValueError`: If the files aren't those of the runs with the same key. Runs of
+                different Projects share a preparation only because their files are
+                identical, so this doesn't depend on how the key was made. The message
+                says nothing about the other runs.
             [`shared_preparation.WaitingFull`]: If the waiting requests take too much
                 memory.
         """
         with self._lock:
+            group = self._groups.get(key)
+            if group is not None and group.files != files:
+                raise ValueError("The environment's files and its key don't belong together")
             if self._bytes + size > self._max_bytes:
                 raise WaitingFull
-            group = self._groups.get(key)
             if group is None:
                 group = _Group(key, files)
                 if not self._closed:

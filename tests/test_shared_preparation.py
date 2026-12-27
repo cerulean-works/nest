@@ -10,6 +10,7 @@ from __future__ import annotations
 import random
 import threading
 import time
+from collections.abc import Hashable
 from typing import Any, cast
 from uuid import uuid4
 
@@ -151,7 +152,7 @@ class World:
             raise answer
         return answer
 
-    def join(self, principal: str = "alice", key: Key = KEY, size: int = 1) -> Member:
+    def join(self, principal: Hashable = "alice", key: Key = KEY, size: int = 1) -> Member:
         return self.shared.join(key, FILES, principal, size=size)
 
     def admit(self, member: Member) -> int:
@@ -160,7 +161,7 @@ class World:
         self.now += 0.001  # So that the order of admission is clear.
         return attempt
 
-    def waiting(self, principal: str = "alice", key: Key = KEY) -> Member:
+    def waiting(self, principal: Hashable = "alice", key: Key = KEY) -> Member:
         """An admitted member, with no check before."""
         member = self.join(principal, key)
         self.admit(member)
@@ -803,6 +804,29 @@ def test_a_run_that_ended_stays_so_when_the_group_ends_later(world, ending):
     after = threading.Event()
     b.notify(lambda outcome: after.set())
     assert after.wait(WAIT) and calls == [expected]
+    a.leave()
+    b.leave()
+    world.settled()
+
+
+@pytest.mark.parametrize("changed", [0, 1], ids=["pyproject.toml", "uv.lock"])
+def test_other_files_never_join_whatever_the_key(world, changed):
+    """Two Projects: neither learns anything about the other's lock."""
+    a = world.waiting(("project-a", "alice"))
+    group = a._group
+    before = (list(group.members), group.files, world.shared._bytes, dict(world.shared._groups))
+    files = list(FILES)
+    files[changed] = b"canary-mine"
+    with pytest.raises(ValueError) as caught:
+        world.shared.join(KEY, (files[0], files[1]), ("project-b", "bob"), size=5)
+    after = (list(group.members), group.files, world.shared._bytes, dict(world.shared._groups))
+    assert before == after
+    text = str(caught.value)
+    for secret in (KEY.environment_id, "alice", "project", "bob", "canary", "demo", "lock"):
+        assert secret not in text
+    # The same files join, although they are another object.
+    b = world.shared.join(KEY, (bytes(bytearray(FILES[0])), FILES[1]), ("project-b", "bob"), size=5)
+    assert b._group is group
     a.leave()
     b.leave()
     world.settled()
