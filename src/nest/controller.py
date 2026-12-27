@@ -92,6 +92,7 @@ from .compute_network import COMPUTE_NETWORK_METADATA, NO_NETWORK
 from .config import (
     AUTO_PARTITION,
     DEFAULT_CONTAINER_EXECUTABLE,
+    MIN_SUBMISSION_WITH_STORE,
     ConfigError,
     ControllerConfig,
     JobShapePolicy,
@@ -3848,9 +3849,13 @@ def recovery_threshold(config: ControllerConfig) -> timedelta:
     How long a `submitting` attempt may stay without a Slurm job ID before restart
     recovery marks it `unknown`: longer than any submission a running Controller may
     still be making (the environment build, plus the SSH calls that stage the payload
-    and run `sbatch`), with five minutes to spare.
+    and run `sbatch`), with five minutes to spare. With a wheel store it allows at least
+    [`config.MIN_SUBMISSION_WITH_STORE`] for the build.
     """
-    return timedelta(seconds=config.environment_timeout + 4 * config.ssh_timeout + 300)
+    build = config.environment_timeout
+    if any(platform.wheel_store is not None for platform in config.platforms.values()):
+        build = max(build, MIN_SUBMISSION_WITH_STORE)
+    return timedelta(seconds=build + 4 * config.ssh_timeout + 300)
 
 
 def build_admission(

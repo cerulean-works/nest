@@ -198,6 +198,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `pending_blocked_timeout` | `NEST_PENDING_BLOCKED_TIMEOUT` | number |
 | `pending_limit_timeout` | `NEST_PENDING_LIMIT_TIMEOUT` | number |
 | `cancel_blocked_jobs` | `NEST_CANCEL_BLOCKED_JOBS` | boolean |
+| `package_download_timeout` | `NEST_PACKAGE_DOWNLOAD_TIMEOUT` | number |
 | `accounting_interval` | `NEST_ACCOUNTING_INTERVAL` | number |
 | `accounting_batch` | `NEST_ACCOUNTING_BATCH` | integer |
 | `accounting_deadline` | `NEST_ACCOUNTING_DEADLINE` | number |
@@ -283,6 +284,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `memory_per_node` | `NEST_LIMIT_MEMORY_PER_NODE` | string |
 | `submissions_per_minute` | `NEST_LIMIT_SUBMISSIONS_PER_MINUTE` | integer |
 | `environment_builds` | `NEST_LIMIT_ENVIRONMENT_BUILDS` | integer |
+| `package_downloads` | `NEST_LIMIT_PACKAGE_DOWNLOADS` | integer |
 | `batch_scripts` | `NEST_LIMIT_BATCH_SCRIPTS` | string |
 
 ### `[ssh]`
