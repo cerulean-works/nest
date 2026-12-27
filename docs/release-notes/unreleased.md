@@ -122,9 +122,17 @@
   run has a record. A pass counts no accounting record dated before the second in
   which the attempt's own submission began (Slurm may give a job ID to a newer
   job), with no margin for a clock difference: if the cluster's clock runs behind
-  the database's, the recovery sweep, not the pass, settles the job. A record of an
-  older job in that same second cannot be told apart by its date, which needs a
-  job ID that Slurm gives out again within one second. A `squeue` answer that
+  the database's, the recovery sweep, not the pass, settles the job. If the
+  cluster's clock runs ahead of the database's, a record of an older job with
+  the same ID can fall into the time since the submission and cannot be told
+  apart by its date. Slurm does not give an ID out again while it still holds
+  the ended job's record, for at least `MinJobAge` (300 seconds by default), so
+  this needs a clock that is ahead by more than that, or a controller that lost
+  its state. Turn the setting on only when `MinJobAge` is not set below 60
+  seconds (`0` is fine) and the two clocks differ by much less than it:
+  `scontrol show config | grep MinJobAge` shows the first, and the time on the
+  login node (`date -u`) next to `SELECT now()` on the database shows the second.
+  A `squeue` answer that
   failed without saying which job it no
   longer knows fails its whole batch instead of reading every job of it as
   finished.

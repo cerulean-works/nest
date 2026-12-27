@@ -925,6 +925,18 @@ Slurm for it:
   the number of attempts and of Controller replicas. A finished run is recorded
   within one interval of Slurm reporting it final.
 
+Before turning it on, check two things on the cluster (the pass's reading of
+accounting records relies on both; see the limits of that rule under *What it does
+not change*):
+
+- `MinJobAge` is not set below 60 seconds (`0` is fine). Slurm keeps an ended
+  job's record in the controller's memory for at least that long and does not give
+  the job's ID out again until then. `scontrol show config | grep MinJobAge` shows
+  it.
+- The cluster's clock and the database's differ by much less than `MinJobAge`.
+  Compare the time on the login node (`date -u`) with `SELECT now()` on the
+  database.
+
 What it costs:
 
 - **Slurm load.** At most two `squeue`/`sacct` commands per interval and per
@@ -980,9 +992,14 @@ What it does not change:
     behind the database's, Slurm dates the job's own record before the
     submission, the pass leaves the attempt as it is, and the recovery sweep
     settles it once it has not changed for its usual time.
-  - A record of an older job dated in the same second as the submission cannot
-    be told apart from the job's own by its date. This needs a job ID that Slurm
-    gives out again within one second of the submission.
+  - A record of an older job with the same ID cannot be told apart from the
+    job's own by its date:
+    - If the cluster's clock runs ahead of the database's, such a record can
+      fall into the time since the submission.
+    - Slurm does not give an ID out again while it still holds the ended job's
+      record, which is for at least `MinJobAge` (300 seconds by default). So
+      this needs a clock that is ahead by more than that, or a controller that
+      lost its state.
 - An attempt an `Execute` call of the same Controller is still waiting on is not
   observed by the pass. An attempt whose outcome record is missing stays
   `remote_outcome_pending` for the same grace as with the sweep before it is

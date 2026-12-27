@@ -5,8 +5,8 @@ earlier job's record only: dated before the submission, it must not end the atte
 and its reservation must stay ([`backends.slurm.SlurmBackend.final_states`]; the
 Commander's ruling on review 6521601394 allows no margin for a clock difference).
 The job's own record, dated in the second of the submission or later, ends it. A
-record of an older job in that same second cannot be told apart by its date, so no
-test asserts that case.
+record of an older job with the same ID that falls into the time since the
+submission cannot be told apart by its date; no test asserts that case.
 
 The tests serve an admission with limits, as [`admission.RegistryAdmission`] writes a
 reservation only for one, against a real PostgreSQL and the `FakeHpc` login node.
