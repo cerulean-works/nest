@@ -521,14 +521,21 @@ columns are written once and never updated; the report holds only bounded
 diagnostic fields, constant reason phrases and their closed reason codes, node
 numbers, `NCCL_*` variable names (never values), and the image SHA-256 (never
 its path or URL) — never node hostnames, interface names, NVLink topology lines,
-user output or log text. Reports stored by an earlier shape are sanitized on
-read the same way, and a missing `reason_code` is filled from the constant
-phrase. A malformed or deeply nested report is logged by exception type only and
+user output or log text. XID errors affect the result only when they can be told
+to be on the job's own GPUs since it started; otherwise they are information.
+Reports stored by an earlier shape are sanitized on read the same way, and a
+missing `reason_code` is filled from the constant phrase. A malformed or deeply nested report is logged by exception type only and
 leaves the attempt unset; collection never changes the attempt's outcome.
 `GetExecution`, the Console run page and the channel execution detail API read
 it under `run.read` as metadata, without the sensitive-output permission; the
 Platform administrator recent-results route reads the summary columns and
-returns the closed reason code in its `reason` field.
+returns the closed reason code in its `reason_code` field, or `null`, with the
+same fallback through the stored report's constant phrase as the execution API's
+`reason_code`.
+The report is written inside the job's own container, and the job's own code can
+change that file in the attempt directory after the preflight; it is a hint for
+troubleshooting, not evidence. The Controller bounds and sanitizes it and uses
+its own collection time, and no collection error changes the attempt's outcome.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
 migration. Results recorded since are lost with the backup; a Controller from

@@ -337,7 +337,9 @@ the stored preflight report (`null` when the attempt has none), with each report
 and node carrying the constant English `reason` and its closed `reason_code`, and
 `recorded_at` is the Controller's collection time. Reports identify nodes by
 number and `NCCL_*` variables by name only; they never include node hostnames,
-image paths, interface names, NVLink topology lines or `NCCL_*` values.
+image paths, interface names, NVLink topology lines or `NCCL_*` values. The
+report is written inside the job's own container, so the job's own code can
+change it after the preflight; treat it as a troubleshooting hint, not evidence.
 `build_log_tail` is the build failure excerpt described above.
 
 A CI service identity uses the same commands once its service principal is

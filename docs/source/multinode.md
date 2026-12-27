@@ -180,7 +180,11 @@ as `SKIPPED`. The check reads, and never sends traffic:
   (from `nvidia-smi` when present and from the driver's procfs files where
   readable);
 - ECC error counts and XID error state where readable (a bounded `dmesg` or
-  kernel-log fallback);
+  kernel-log fallback). XID entries count against a call only when they are on
+  the job's own GPUs (from `nvidia-smi`'s PCI bus IDs) and happened since the job
+  started (kernel-log timestamps, boot time and the worker's UTC job start time);
+  old entries and entries for other GPUs are not counted, and where that
+  attribution cannot be told they are recorded as information only;
 - NVLink state (`nvidia-smi nvlink -s`), where available. The topology output
   is only used to tell whether the tool works; its lines are not recorded;
 - whether the `nvidia_peermem` module is loaded;
@@ -204,7 +208,7 @@ Each node, and the call (its worst node), gets one of:
 | Result | Meaning |
 | --- | --- |
 | `PASS` | Every applicable required check passed: the requested GPUs are visible and healthy on a single-node call, and on a multi-node call HCAs are also visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
-| `WARN` | An applicable, readable health check reports a problem — for example uncorrected ECC errors, inactive NVLink links when the node holds two or more GPUs, or `nvidia_peermem` not loaded on a multi-node call — or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. XID errors are recorded as `WARN` in the node's checks for information only and never decide the call's status. |
+| `WARN` | An applicable, readable health check reports a problem — for example uncorrected ECC errors, XID errors on the job's own GPUs since the job started, inactive NVLink links when the node holds two or more GPUs, or `nvidia_peermem` not loaded on a multi-node call — or on a multi-node call HCAs are visible but the fabric stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. XID entries that cannot be attributed to the job's own GPUs since it started are recorded as `WARN` in the node's checks for information only and never decide the call's status. |
 | `UNSUPPORTED` | No RDMA device is visible in the container for a multi-node call, or an optional diagnostic (a tool or file such as `nvidia-smi`, ECC/XID state, NVLink, peermem) is unavailable or unreadable. An unsupported check is not success and never becomes `PASS`; an unavailable optional check on its own does not downgrade an otherwise passing call. |
 | `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, a required value or port state was unreadable, or the check itself failed. |
 | `SKIPPED` | Not checked: a CPU-only call (`gpu=0`) or the Platform set `off`. An older worker that wrote no report leaves the attempt unset instead. |
@@ -213,21 +217,28 @@ On a single-node call the inter-node fabric checks are informational: a node
 with no RDMA device or no active port does not fail or warn a single-node GPU
 call. `nvidia_peermem` matters only across nodes, and NVLink only when the job
 holds two or more GPUs on the node (the largest of the requested, assigned,
-visible and reported GPU counts). XID history comes from the kernel log of the
-whole boot and is informational. Required GPU visibility and health, and (on a
-multi-node call) the fabric classification, decide the result; in `fail` mode a
-single-GPU call on a node without `nvidia_peermem`, with older XID entries, or
-with inactive NVLink still passes and runs. A node's individual result can be
-`UNSUPPORTED` for an optional check while the call still passes on its required
-checks.
+visible and reported GPU counts). XID errors count only for the job's own GPUs
+and only since the job started; where that cannot be told (no job start time, no
+GPU PCI map, an XID line without a PCI address or time) they stay informational
+and never change the status. The same rules apply in `warn` and `fail`, so a
+healthy single-GPU call is not shown as `WARN` for checks that do not apply to
+it: in `fail` mode a single-GPU call on a node without `nvidia_peermem`, with an
+old XID entry, or with inactive NVLink still passes and runs, while a recent XID
+on its own GPU is a `WARN` that refuses the call. Required GPU visibility and
+health, and (on a multi-node call) the fabric classification, decide the result.
+A node's individual result can be `UNSUPPORTED` for an optional check while the
+call still passes on its required checks.
 
 The result is logged in the job's output (`Interconnect preflight status=...`,
 plus one `Interconnect node=...` line per node) and written to
 `interconnect.json` in the attempt's artifact directory, next to `output.pkl`.
 Besides the per-node reports, the file records the Platform ID, the Slurm job ID,
 the runtime image's SHA-256 (reusing the hash the worker already computes for a
-project environment, cached per image file so a call does not hash the whole SIF
-again), and when the preflight started and finished (UTC, ISO 8601). It never
+project environment's runtime identity; when the call has no project environment,
+the worker caches a digest by the image file's size, mtime and inode for preflight
+provenance only so repeated calls do not hash the whole SIF again, while the
+runtime identity always hashes the image itself), and when the preflight started
+and finished (UTC, ISO 8601). It never
 records or logs node hostnames, runtime image paths, network interface names,
 NVLink topology lines or `NCCL_*` values; nodes are identified by their number
 (0, 1, …). A `SKIPPED` record has the Slurm job ID, when it was written and, for
@@ -243,7 +254,12 @@ The Controller records `recorded_at` (and `interconnect_recorded_at`) from its o
 collection clock, never from the worker's timestamps, so a forged future time in
 the worker report cannot place a result in the Platform's recent-results list.
 A missing, unreadable or malformed report is logged (by exception type only) and
-leaves the attempt unset; it is never backfilled. Stored reports from earlier
+leaves the attempt unset; it is never backfilled. The report is written inside
+the job's own container, and the job's own code runs in the same attempt
+directory after the preflight, so its code can change the file before the
+Controller collects it. Treat the report as a hint for troubleshooting, not
+evidence: its checks and status reflect what the worker wrote and are not proof
+of the node's state. Stored reports from earlier
 shapes are sanitized on read the same way: hostnames, interface names, NVLink
 topology lines, `NCCL_*` values and the image path are dropped, `NCCL_*`
 variable names are kept, and a missing `reason_code` is filled from the constant
@@ -265,15 +281,18 @@ without needing permission to read the run's output:
 - the channel execution detail API (`/api/executions/...`) includes the report
   as each attempt's `interconnect` metadata;
 - Platform administrators read recent summary rows for a Platform through
-  `GET /api/admin/platforms/<platform>/interconnect`; its `reason` is the
-  closed reason code, or `null`. The Console's Platform status page shows the
-  same recent results beside run storage health and localizes each reason by
-  code, with a generic localized sentence for an unknown code. See
+  `GET /api/admin/platforms/<platform>/interconnect`; its `reason_code` is the
+  same closed reason code as the execution API, or `null`, with the same
+  constant-phrase fallback for an older stored report that lacks a code. The
+  Console's Platform status page shows the same recent results beside run
+  storage health and localizes each reason directly by that code, with a
+  generic localized sentence for an unknown code. See
   [Privileged API](privileged-api).
 
 In `warn` mode the preflight never stops a call: if the summary step itself fails
 or times out, the job log says so and the function or ranks start anyway. The
-summary step is bounded by `INTERCONNECT_PREFLIGHT_TIMEOUT` as well as the probe.
+probe step and the summary step each get their own `INTERCONNECT_PREFLIGHT_TIMEOUT`
+limit (with a 10-second kill grace), so the worst case is about 2 × (timeout + 10 s).
 In `fail` mode such a failure fails the job before the function or any rank
 starts, and any result other than `PASS` (`WARN`, `UNSUPPORTED` or
 `INCONCLUSIVE`) refuses the call before the function or any rank starts.
@@ -285,7 +304,9 @@ a call that does not pass, or `off`; see
 call fails like a GPU check failure: Slurm reports the job `COMPLETED`, no
 function or rank started, and the caller gets a `RemoteExecutionError` whose
 `remote_type` is `nest.interconnect.InterconnectPreflightError`, recorded as a
-`remote_application_error` naming that type. This applies to single-node and
+`remote_application_error` naming that type. The refusal message names the node
+number (or numbers) and the constant phrase of the reason code only — never a
+hostname or the worker's free text. This applies to single-node and
 single-process GPU calls as well as multi-node calls.
 
 On a runtime image without `libibverbs`, a Nano4 node reports `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library

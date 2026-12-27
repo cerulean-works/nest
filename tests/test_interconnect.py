@@ -241,16 +241,43 @@ def test_libraries_report_what_the_loader_resolved(tmp_path, monkeypatch):
 
 
 def test_fail_mode_publishes_a_classified_refusal(tmp_path):
-    _node(tmp_path, 0, interconnect.UNSUPPORTED, "CANARY_REASON from node0")
+    _node(tmp_path, 0, interconnect.UNSUPPORTED, "CANARY_REASON from node 0")
+    path = tmp_path / interconnect.NODE_DIR / "node-0.json"
+    raw = json.loads(path.read_text())
+    raw.update(
+        {
+            "image": "/CANARY-IMAGE/secret/runtime.sif",
+            "hostname": "CANARY-HOST",
+            "interfaces": ["CANARY-IFACE"],
+            "nvlink": {"readable": True, "topology": ["CANARY-TOPOLOGY"]},
+            "nccl_env": {"NCCL_DEBUG": "CANARY-NCCL-VALUE"},
+        }
+    )
+    path.write_text(json.dumps(raw))
     assert interconnect.summarize(tmp_path, "fail", 1, 0) == interconnect.REFUSED_EXIT
     record = json.loads((tmp_path / outcome.OUTCOME_FILE).read_text())
     assert (record["status"], record["error_type"]) == ("raised", PREFLIGHT_ERROR)
     error = cloudpickle.loads((tmp_path / "output.pkl").read_bytes())
     assert error["message"].startswith(
-        "Interconnect preflight UNSUPPORTED: a required interconnect capability is unavailable."
+        "Interconnect preflight UNSUPPORTED on node 0: "
+        "a required interconnect capability is unavailable."
     )
-    assert "CANARY_REASON" not in error["message"]
+    assert "CANARY" not in error["message"]
     assert "node0" not in error["message"]
+    sanitized = interconnect.parse_report((tmp_path / interconnect.REPORT_FILE).read_bytes())
+    assert sanitized["reason"] == "a required interconnect capability is unavailable"
+    assert "CANARY" not in json.dumps(sanitized)
+    assert sanitized["nodes"][0]["nccl_env"] == ["NCCL_DEBUG"]
+
+
+def test_fail_mode_refusal_for_missing_nodes_names_their_numbers(tmp_path):
+    _node(tmp_path, 1, interconnect.PASS)
+    assert interconnect.summarize(tmp_path, "fail", 2, 124) == interconnect.REFUSED_EXIT
+    error = cloudpickle.loads((tmp_path / "output.pkl").read_bytes())
+    assert error["message"].startswith(
+        "Interconnect preflight INCONCLUSIVE on node 0: "
+        "one or more nodes did not report within the preflight time limit."
+    )
 
 
 def test_fail_mode_starts_a_passing_call(tmp_path):
@@ -576,7 +603,16 @@ def test_a_single_node_gpu_warning_proceeds_in_warn_mode(start, hpc):
 
 
 def test_fail_mode_runs_a_one_gpu_call_when_only_inapplicable_checks_warn(start, hpc):
-    hpc.gpu_diagnostics(peermem=False, xid_codes=[48], nvlink_links=18, nvlink_active=0)
+    import time
+
+    hpc.gpu_diagnostics(
+        peermem=False,
+        xid_lines=["[100.000000] NVRM: Xid (PCI:0000:01:00): 48, old XID"],
+        nvlink_links=18,
+        nvlink_active=0,
+    )
+    root = hpc.state / "fabric"
+    (root / "proc/stat").write_text(f"btime {int(time.time()) - 10000}\n")
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
     marker = hpc.state / "function-started"
 
@@ -594,11 +630,45 @@ def test_fail_mode_runs_a_one_gpu_call_when_only_inapplicable_checks_warn(start,
     assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
     [node] = report["nodes"]
     assert node["checks"]["peermem"] == interconnect.WARN
-    assert node["checks"]["xid"] == interconnect.WARN
+    # The old XID is information only, so it passes as a healthy single-GPU run.
+    assert node["checks"]["xid"] == interconnect.PASS
     assert node["checks"]["nvlink"] == interconnect.WARN
     assert node["peermem"]["loaded"] is False
+    assert node["xid"]["errors"] == 1
     assert node["xid"]["codes"] == [48]
     assert node["nvlink"]["active"] == 0
+
+
+def test_fail_mode_refuses_a_one_gpu_call_with_a_recent_xid_on_its_own_gpu(start, hpc):
+    import time
+
+    hpc.gpu_diagnostics(xid_lines=["[20000.000000] NVRM: Xid (PCI:0000:01:00): 79, recent XID"])
+    root = hpc.state / "fabric"
+    (root / "proc/stat").write_text(f"btime {int(time.time()) - 10000}\n")
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+    marker = hpc.state / "function-started"
+
+    @nest.remote(gpu=1)
+    def single():
+        from pathlib import Path
+
+        Path(marker).write_text("yes")
+        return "ok"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        single.remote()
+    assert caught.value.remote_type == PREFLIGHT_ERROR
+    assert "Interconnect preflight WARN on node 0: XID errors are recorded in the kernel log" in (
+        caught.value.remote_message
+    )
+    assert "recent XID" not in caught.value.remote_message
+    assert not marker.exists()
+    report = _report(hpc, _worker(hpc))
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "xid_errors")
+    [node] = report["nodes"]
+    assert node["checks"]["xid"] == interconnect.WARN
+    assert node["xid"]["errors"] == 1
+    assert node["xid"]["codes"] == [79]
 
 
 def test_fail_mode_still_refuses_a_multi_node_call_without_peermem(start, hpc):

@@ -67,7 +67,8 @@
 								<StateMark state={interconnectTone(report.status)} label={report.status} />
 								<span
 									class="min-w-0 break-words text-muted-foreground"
-									data-testid="interconnect-reason">{interconnectReason(report.reason_code)}</span
+									data-testid="interconnect-reason"
+									>{interconnectReason(report.reason_code ?? report.reason)}</span
 								>
 							</span>
 						</summary>
@@ -87,7 +88,7 @@
 										<StateMark state={interconnectTone(node.status)} label={node.status} />
 									</div>
 									<p class="mb-2 text-small break-words text-muted-foreground">
-										{interconnectReason(node.reason_code)}
+										{interconnectReason(node.reason_code ?? node.reason)}
 									</p>
 									<Properties class={WIDE_LABELS}>
 										<Property label={m.interconnect_gpu()} stack>
@@ -149,7 +150,7 @@
 					<div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 py-1">
 						<StateMark state={interconnectTone(report.status)} label={report.status} />
 						<span class="min-w-0 break-words text-muted-foreground"
-							>{interconnectReason(report.reason_code)}</span
+							>{interconnectReason(report.reason_code ?? report.reason)}</span
 						>
 					</div>
 					{#if report.status !== 'SKIPPED'}

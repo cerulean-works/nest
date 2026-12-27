@@ -1004,7 +1004,8 @@ class JobShapePolicy:
             also refuses to start them unless it passes; `off` skips the check. See
             [`interconnect`].
         interconnect_preflight_timeout (`int`): `<prefix>INTERCONNECT_PREFLIGHT_TIMEOUT`:
-            seconds the per-node checks may take together (1 to 600, default 60).
+            seconds each of the per-node probe step and the summary step may take
+            (1 to 600, default 60); each step has its own limit.
         env_build_gpus (`int`): `<prefix>ENV_BUILD_GPUS`: GPUs per node of an
             environment build job (`uv sync`, which needs no GPU). Defaults to `0`,
             which passes no GPU flag; set `1` on a site whose partition refuses a job

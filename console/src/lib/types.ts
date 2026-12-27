@@ -539,8 +539,8 @@ export interface InterconnectResult {
 	attempt: number;
 	/** `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`. */
 	status: string;
-	/** Constant reason code, or null when the result has no recorded reason. */
-	reason: string | null;
+	/** Closed reason code, or null when the result has no recorded reason. */
+	reason_code: string | null;
 	node_count: number;
 	recorded_at: string;
 }

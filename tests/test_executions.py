@@ -1956,16 +1956,17 @@ class InterconnectReportTests(_Base):
         for recorded_at, status in times:
             _execution, attempt = self.finished_attempt()
             raw = _interconnect_report(status, finished_at="2000-01-01T00:00:00+00:00")
-            reason = raw.get("reason_code") or "skipped_cpu_only"
+            reason_code = raw.get("reason_code") or "skipped_cpu_only"
+            phrase = interconnect.REASON_PHRASES[reason_code]
             self.sql_record(
                 attempt.id,
                 report=raw,
                 status=status,
-                reason=interconnect.REASON_PHRASES[reason],
+                reason=phrase,
                 node_count=0 if status == "SKIPPED" else 1,
                 recorded_at=recorded_at,
             )
-            attempts.append((attempt, status, recorded_at))
+            attempts.append((attempt, status, recorded_at, reason_code))
         # A report on another Platform is never included.
         other_execution, _ = self.register(key="other-platform")
         other_attempt = self.begin(other_execution.execution_id, endpoint=self.B1, account="shared")
@@ -1992,7 +1993,7 @@ class InterconnectReportTests(_Base):
             ],
         )
         by_attempt = {result.attempt_id: result for result in results}
-        for attempt, status, recorded_at in attempts:
+        for attempt, status, recorded_at, reason_code in attempts:
             result = by_attempt[attempt.id]
             self.assertEqual(result.execution_id, attempt.execution_id)
             self.assertEqual(result.project_id, self.project)
@@ -2000,7 +2001,7 @@ class InterconnectReportTests(_Base):
             self.assertEqual(result.attempt, 1)
             self.assertEqual(result.status, status)
             self.assertEqual(result.node_count, 0 if status == "SKIPPED" else 1)
-            self.assertIn(result.reason, interconnect.REASON_STATUS)
+            self.assertEqual(result.reason_code, reason_code)
             self.assertEqual(result.recorded_at.isoformat(), recorded_at)
         self.assertEqual(
             [
@@ -2059,17 +2060,43 @@ class InterconnectReportTests(_Base):
             ["2099-01-01T00:00:00+00:00", loaded.interconnect["recorded_at"]],
         )
 
-    def test_interconnect_results_maps_a_legacy_stored_phrase_to_its_reason_code(self):
+    def test_interconnect_results_returns_the_constant_phrase_for_a_legacy_stored_phrase(self):
         _execution, attempt = self.finished_attempt()
+        phrase = interconnect.REASON_PHRASES["all_passed"]
+        legacy = _interconnect_report("PASS")
+        for part in (legacy, legacy["nodes"][0]):
+            part.pop("reason_code")
+            part["reason"] = phrase
         self.sql_record(
             attempt.id,
-            report={"status": "PASS", "node_count": 1},
+            report=legacy,
             status="PASS",
-            reason=interconnect.REASON_PHRASES["all_passed"],
+            reason=phrase,
             node_count=1,
         )
         [result] = self.registry.interconnect_results(self.alpha.id)
-        self.assertEqual((result.status, result.reason), ("PASS", "all_passed"))
+        self.assertEqual((result.status, result.reason_code), ("PASS", "all_passed"))
+        # The execution detail API derives the same code and constant phrase.
+        loaded = self.registry.get_attempt(attempt.id)
+        assert loaded is not None and loaded.interconnect is not None
+        self.assertEqual(
+            (loaded.interconnect["reason"], loaded.interconnect["reason_code"]),
+            (phrase, "all_passed"),
+        )
+        # A phrase without a known closed code is not exposed as an admin reason.
+        _execution, unknown = self.finished_attempt()
+        self.sql_record(
+            unknown.id,
+            report={"status": "PASS", "node_count": 1},
+            status="PASS",
+            reason="not a constant phrase",
+            node_count=1,
+        )
+        by_id = {
+            result.attempt_id: result
+            for result in self.registry.interconnect_results(self.alpha.id)
+        }
+        self.assertIsNone(by_id[unknown.id].reason_code)
 
     def test_loading_an_attempt_sanitizes_legacy_reports_and_fills_reason_codes(self):
         _execution, attempt = self.finished_attempt()

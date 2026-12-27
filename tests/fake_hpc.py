@@ -854,6 +854,12 @@ if args[:1] == ["--query-gpu=index,name,uuid,driver_version,memory.total"]:
     for index, _device in enumerate(devices):
         print(f"{index}, {model}, GPU-00000000-0000-0000-0000-{index:012d}, {driver_version}, 81559")
     sys.exit(0)
+if args[:1] == ["--query-gpu=index,pci.bus_id"]:
+    configured = gpu.get("pci_bus_ids") or []
+    for index, _device in enumerate(devices):
+        bus = configured[index] if index < len(configured) else f"00000000:{index + 1:02d}:00.0"
+        print(f"{index}, {bus}")
+    sys.exit(0)
 if args[:1] == ["--query-gpu=index,ecc.errors.uncorrected.volatile.total,ecc.errors.corrected.volatile.total"]:
     for index, _device in enumerate(devices):
         print(f"{index}, {gpu.get('ecc_uncorrected', 0)}, {gpu.get('ecc_corrected', 0)}")
@@ -886,8 +892,13 @@ gpu = json.loads(config_path.read_text()) if config_path.exists() else {}
 if not gpu.get("dmesg", True):
     print("dmesg: read kernel buffer failed: Operation not permitted", file=sys.stderr)
     sys.exit(1)
-for code in gpu.get("xid_codes", []):
-    print(f"[12345.678901] NVRM: Xid (PCI:0000:01:00): {code}, fake XID")
+xid_lines = gpu.get("xid_lines")
+if xid_lines is not None:
+    for line in xid_lines:
+        print(line)
+else:
+    for code in gpu.get("xid_codes", []):
+        print(f"[12345.678901] NVRM: Xid (PCI:0000:01:00): {code}, fake XID")
 """,
     "uv": """
 args = sys.argv[1:]
@@ -1252,6 +1263,8 @@ class FakeHpc:
         ecc_uncorrected: int = 0,
         ecc_corrected: int = 0,
         xid_codes: list[int] | None = None,
+        xid_lines: list[str] | None = None,
+        pci_bus_ids: list[str] | None = None,
         nvlink_links: int = 1,
         nvlink_active: int | None = None,
         peermem: bool = True,
@@ -1271,6 +1284,10 @@ class FakeHpc:
             ecc_uncorrected (`int`): Uncorrected volatile ECC errors per GPU.
             ecc_corrected (`int`): Corrected volatile ECC errors per GPU.
             xid_codes (`list[int]`, *optional*): XID codes `dmesg` reports.
+            xid_lines (`list[str]`, *optional*): Raw `dmesg` lines reported instead of
+                `xid_codes`, for timestamps and PCI bus ids in tests.
+            pci_bus_ids (`list[str]`, *optional*): PCI bus ids `nvidia-smi`
+                `--query-gpu=index,pci.bus_id` reports per visible GPU.
             nvlink_links (`int`): NVLink links `nvidia-smi nvlink -s` lists.
             nvlink_active (`int`, *optional*): Active links; defaults to all.
             peermem (`bool`, *optional*, defaults to `True`): Whether
@@ -1301,6 +1318,8 @@ class FakeHpc:
             "ecc_uncorrected": ecc_uncorrected,
             "ecc_corrected": ecc_corrected,
             "xid_codes": list(xid_codes or []),
+            "xid_lines": list(xid_lines) if xid_lines is not None else None,
+            "pci_bus_ids": list(pci_bus_ids) if pci_bus_ids is not None else None,
             "nvlink_links": nvlink_links,
             "nvlink_active": nvlink_links if nvlink_active is None else nvlink_active,
             "nvidia_smi": nvidia_smi,

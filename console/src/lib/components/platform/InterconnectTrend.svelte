@@ -65,7 +65,7 @@
 		[
 			pointLabel(r),
 			m.platforms_nodes({ count: countText(r.node_count) }),
-			r.reason && interconnectReason(r.reason)
+			r.reason_code && interconnectReason(r.reason_code)
 		]
 			.filter((line): line is string => !!line)
 			.join('\n');
@@ -101,9 +101,9 @@
 {/snippet}
 
 {#snippet reasonCell(r: InterconnectResult)}
-	{#if r.reason}
+	{#if r.reason_code}
 		<span class="min-w-0 truncate text-muted-foreground" data-cell-hint
-			>{interconnectReason(r.reason)}</span
+			>{interconnectReason(r.reason_code)}</span
 		>
 	{:else}
 		<span class="text-faint">–</span>

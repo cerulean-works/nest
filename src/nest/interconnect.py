@@ -34,10 +34,11 @@ The call is classified:
   fault.
 - `WARN`: a capability is present but incomplete or unhealthy (for example the image
   lacks `libibverbs`, no port is active, the GPU count visible to CUDA differs from
-  the allocation, an uncorrected ECC error was recorded, a node with two or more
-  GPUs has inactive NVLink links, or on a multi-node call `nvidia_peermem` is not
-  loaded). Every result is a static capability check: what transport or code path
-  the application actually uses is not observed.
+  the allocation, an uncorrected ECC error was recorded, an XID counts for this
+  job's own GPUs since it started, a node with two or more GPUs has inactive NVLink
+  links, or on a multi-node call `nvidia_peermem` is not loaded). Every result is a
+  static capability check: what transport or code path the application actually
+  uses is not observed.
 - `UNSUPPORTED`: a required capability or device is not visible (`no RDMA device`
   for a multi-node call, no usable GPU for a GPU call), or its driver library is
   absent. A check the hardware or commands could not report is marked `UNSUPPORTED`
@@ -47,18 +48,23 @@ The call is classified:
   state was unreadable, or the driver could not be queried).
 
 Single-node and single-process GPU calls are checked (GPU visibility, model, driver,
-CUDA, ECC health, NVLink when the job holds two or more GPUs on the node, and the
-recorded RDMA/communication environment). Their inter-node RDMA fabric
-classification, `nvidia_peermem` state (needed only across nodes), XID history
-(recorded for information, since the kernel log covers the whole boot) and NVLink
-state on a one-GPU allocation are recorded without failing them. A CPU-only call or
-`off` mode records `SKIPPED`, written by the worker script. The call's status is its
-worst node's. `summarize` writes the report to `interconnect.json` in the attempt's
+CUDA, ECC health, XID state attributable to the job's own GPUs since the job started,
+NVLink when the job holds two or more GPUs on the node, and the recorded
+RDMA/communication environment). Their inter-node RDMA fabric classification,
+`nvidia_peermem` state (needed only across nodes), XID errors that cannot be
+attributed to this job's own GPUs since it started (recorded for information, since
+the kernel log can cover the whole boot and every GPU on the node) and NVLink state
+on a one-GPU allocation are recorded without failing them. A CPU-only call or `off`
+mode records `SKIPPED`, written by the worker script. The call's status is its worst
+node's. `summarize` writes the report to `interconnect.json` in the attempt's
 artifact directory, with the Platform ID, Slurm job ID, runtime image SHA-256 and
-timestamps, and logs it in the job's output. In `fail` mode (see
-[`config.JobShapePolicy`]) a status other than `PASS` publishes an
+timestamps, and logs it in the job's output. The job runs in its own container, so
+its code can change that file despite best-effort checks: treat the report as a
+troubleshooting hint, not evidence. In `fail` mode (see [`config.JobShapePolicy`]) a
+status other than `PASS` publishes an
 [`interconnect.InterconnectPreflightError`] as the call's result, built from the
-constant reason phrase, and neither the function nor any rank starts.
+constant reason phrase and the node's number, and neither the function nor any rank
+starts.
 
 The Controller re-validates the bounded report before storing it per attempt
 ([`interconnect.parse_report`]); only constant reason phrases from
@@ -93,7 +99,7 @@ MODES = ("off", "warn", "fail")
 
 DEFAULT_MODE = "warn"
 DEFAULT_TIMEOUT = 60
-"""Seconds the per-node probes may take together, container start included."""
+"""Seconds the per-node probe step and the summary step may each take, container start included."""
 
 MAX_TIMEOUT = 600
 
@@ -247,9 +253,10 @@ def normalize_stored_report(report: Mapping[str, Any]) -> dict[str, Any]:
     """
     out = dict(report)
     out.pop("image", None)
-    out["reason_code"] = normalize_reason_code(
-        out.get("reason_code"), out.get("reason"), out.get("status")
-    )
+    code = normalize_reason_code(out.get("reason_code"), out.get("reason"), out.get("status"))
+    out["reason_code"] = code
+    if code is not None:
+        out["reason"] = REASON_PHRASES[code]
     nodes_raw = out.get("nodes")
     if isinstance(nodes_raw, list):
         nodes: list[Any] = []
@@ -266,16 +273,15 @@ def normalize_stored_report(report: Mapping[str, Any]) -> dict[str, Any]:
                 node["nvlink"] = clean_nvlink
             env = node.get("nccl_env")
             if isinstance(env, Mapping | list):
-                node["nccl_env"] = sorted(
-                    {
-                        name
-                        for name in env
-                        if isinstance(name, str) and name.startswith("NCCL_") and len(name) <= 64
-                    }
-                )[:64]
-            node["reason_code"] = normalize_reason_code(
+                node["nccl_env"] = sorted({name for name in env if _valid_nccl_name(name)})[:64]
+            elif "nccl_env" in node:
+                node["nccl_env"] = []
+            node_code = normalize_reason_code(
                 node.get("reason_code"), node.get("reason"), node.get("status")
             )
+            node["reason_code"] = node_code
+            if node_code is not None:
+                node["reason"] = REASON_PHRASES[node_code]
             nodes.append(node)
         out["nodes"] = nodes
     return out
@@ -785,6 +791,134 @@ def _ecc_state(environ: Mapping[str, str], gpu_requested: bool) -> dict[str, Any
     return {"readable": True, "uncorrected": uncorrected, "corrected": corrected, "error": None}
 
 
+_XID_PCI_RE = re.compile(r"PCI:\s*([0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f]+(?:\.[0-9A-Fa-f])?)")
+_DMESG_TIME_RE = re.compile(r"^\s*\[\s*(\d+(?:\.\d+)?)\]\s*")
+_ISO_TIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b"
+)
+
+
+def _pci_key(text: str | None) -> tuple[int, int, int, int] | None:
+    if not isinstance(text, str):
+        return None
+    match = re.fullmatch(
+        r"(?:([0-9a-f]+):)?([0-9a-f]{2}):([0-9a-f]{2})(?:\.([0-9a-f]))?",
+        text.strip().lower(),
+    )
+    if match is None:
+        return None
+    domain = int(match.group(1), 16) if match.group(1) else 0
+    return (
+        domain,
+        int(match.group(2), 16),
+        int(match.group(3), 16),
+        int(match.group(4) or "0", 16),
+    )
+
+
+def _gpu_pci_keys(environ: Mapping[str, str]) -> set[tuple[int, int, int, int]] | None:
+    out, _error = _run_command(
+        ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"], environ
+    )
+    if out is None:
+        return None
+    keys: set[tuple[int, int, int, int]] = set()
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        key = _pci_key(parts[-1])
+        if key is not None:
+            keys.add(key)
+    return keys or None
+
+
+def _boot_epoch(root: Path) -> int | None:
+    text = _read_text(root / "proc/stat", 65536)
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("btime "):
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdecimal():
+                try:
+                    value = int(parts[1])
+                except ValueError:
+                    return None
+                return value if value > 0 else None
+    return None
+
+
+def _job_start_epoch(environ: Mapping[str, str]) -> float | None:
+    raw = environ.get("NEST_PREFLIGHT_JOB_STARTED_AT")
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.timestamp()
+
+
+def _xid_line_epoch(line: str, boot: int | None) -> float | None:
+    match = _DMESG_TIME_RE.match(line)
+    if match is not None and boot is not None:
+        try:
+            return boot + float(match.group(1))
+        except ValueError:
+            return None
+    match = _ISO_TIME_RE.match(line)
+    if match is not None:
+        try:
+            parsed = datetime.fromisoformat(match.group(1))
+        except ValueError:
+            return None
+        if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+            return parsed.timestamp()
+    return None
+
+
+def _xid_job_errors(
+    root: Path,
+    environ: Mapping[str, str],
+    lines: list[str],
+) -> int | None:
+    """
+    Counts XID errors on this job's own GPUs since the job started.
+
+    Returns `None` when that cannot be told (no job start, no GPU PCI map, a
+    missing PCI bus id, an unparseable timestamp on an own-GPU line, or no boot
+    time for a monotonic kernel timestamp). An older XID or one on another GPU
+    does not count, and a caller treating `None` as information only never lets an
+    unattributable XID change the call's status.
+    """
+    job_start = _job_start_epoch(environ)
+    if job_start is None:
+        return None
+    gpu_keys = _gpu_pci_keys(environ)
+    if not gpu_keys:
+        return None
+    boot = _boot_epoch(root)
+    count = 0
+    for line in lines:
+        pci_match = _XID_PCI_RE.search(line)
+        if pci_match is None:
+            return None
+        key = _pci_key(pci_match.group(1))
+        if key is None:
+            return None
+        if key not in gpu_keys:
+            continue
+        timestamp = _xid_line_epoch(line, boot)
+        if timestamp is None:
+            return None
+        if timestamp >= job_start:
+            count += 1
+    return count
+
+
 def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> dict[str, Any]:
     if not gpu_requested:
         return {
@@ -803,10 +937,12 @@ def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> d
         return {"readable": False, "errors": None, "codes": [], "error": error}
     errors = 0
     codes: set[int] = set()
+    xid_lines: list[str] = []
     for line in out.splitlines():
         if not re.search(r"NVRM:\s*Xid\b", line):
             continue
         errors += 1
+        xid_lines.append(line)
         match = re.search(r"NVRM:\s*Xid[^)]*\):\s*([0-9]+)", line)
         if match is None:
             match = re.search(r"NVRM:\s*Xid[^:]*:\s*([0-9]+)", line)
@@ -815,12 +951,14 @@ def _xid_state(root: Path, environ: Mapping[str, str], gpu_requested: bool) -> d
                 codes.add(int(match.group(1)))
             except ValueError:
                 pass
+    job_errors = _xid_job_errors(root, environ, xid_lines) if errors else 0
     return {
         "readable": True,
         "errors": errors,
         "codes": sorted(codes)[:32],
         "error": None,
         "source": source,
+        "job_errors": job_errors,
     }
 
 
@@ -945,8 +1083,9 @@ def classify_full(
         claimed as success, but do not fail an otherwise passing call. Checks
         that do not apply to the call's shape stay recorded but do not decide its
         status: `nvidia_peermem` matters only across nodes, NVLink only when the
-        node holds two or more GPUs, and XID history from the whole boot is
-        informational.
+        node holds two or more GPUs, and XID errors count only on this job's own
+        GPUs since the job started. When that attribution cannot be told, XID
+        errors are informational and never change the status.
     """
     fabric_status, fabric_reason = _classify_fabric(report)
     gpu = report.get("gpu")
@@ -1070,10 +1209,23 @@ def classify_full(
 
     xid_raw = report.get("xid")
     xid: Mapping[str, Any] = xid_raw if isinstance(xid_raw, Mapping) else {}
-    if xid.get("readable") and isinstance(xid.get("errors"), int):
-        if xid["errors"] > 0:
-            codes = xid.get("codes") or []
-            listed = f" ({', '.join(str(code) for code in codes[:8])})" if codes else ""
+    job_errors = xid.get("job_errors")
+    job_xid = type(job_errors) is int and job_errors > 0
+    codes = xid.get("codes") or []
+    listed = f" ({', '.join(str(code) for code in codes[:8])})" if codes else ""
+    if xid.get("readable") and type(xid.get("errors")) is int:
+        if job_xid:
+            checks["xid"] = WARN
+            gpu_reasons["xid"] = (
+                "xid_errors",
+                f"{job_errors} XID error(s) on this job's GPUs since the job started{listed}",
+            )
+        elif type(job_errors) is int:
+            # Attributed to the job's own GPUs since it started, with no errors.
+            checks["xid"] = PASS
+        elif xid["errors"] > 0:
+            # The log covers the whole boot and every GPU on the node; without
+            # attribution it is information and never decides the status.
             checks["xid"] = WARN
             gpu_reasons["xid"] = (
                 "xid_errors",
@@ -1119,8 +1271,8 @@ def classify_full(
 
     # Which health checks apply to this job's shape. A node can hold more GPUs than
     # the request (Slurm deals out whole nodes), so use the largest assigned,
-    # requested, visible or reported count. The XID log covers the whole boot, so
-    # it is recorded as information and never decides the status.
+    # requested, visible or reported count. XID applies only when it could be
+    # attributed to this job's own GPUs since the job started.
     assigned = [
         value
         for value in (requested, expected, count, len(visible) if isinstance(visible, list) else 0)
@@ -1128,6 +1280,8 @@ def classify_full(
     ]
     gpus_on_node = max(assigned, default=0)
     applicable_health = ["ecc"]
+    if job_xid:
+        applicable_health.append("xid")
     if gpus_on_node >= 2:
         applicable_health.append("nvlink")
     if multi_node:
@@ -1307,10 +1461,19 @@ def summarize(
         from .worker import _write_error
 
         phrase = REASON_PHRASES.get(reason_code, REASON_PHRASES["warning_generic"])
+        if missing:
+            if len(missing) == 1:
+                where = f"node {missing[0]}"
+            else:
+                listed_nodes = ", ".join(str(node) for node in missing[:16])
+                suffix = ", ..." if len(missing) > 16 else ""
+                where = f"nodes {listed_nodes}{suffix}"
+        else:
+            where = f"node {worst['node']}"
         error = InterconnectPreflightError(
-            f"Interconnect preflight {status}: {phrase}. The Platform requires a passing "
-            f"preflight, so neither the function nor any rank was started; the full report "
-            f"is {REPORT_FILE} in the execution's artifact directory"
+            f"Interconnect preflight {status} on {where}: {phrase}. The Platform requires a "
+            f"passing preflight, so neither the function nor any rank was started; the full "
+            f"report is {REPORT_FILE} in the execution's artifact directory"
         )
         _write_error(job_dir / "output.pkl", error)
         logger.error("Interconnect preflight refused the call; no function or rank was started")
@@ -1851,6 +2014,15 @@ def _normalize_libraries(value: Any) -> dict[str, Any]:
     return out
 
 
+def _valid_nccl_name(name: Any) -> bool:
+    """An environment variable name only: `NCCL_*`, never a `NAME=value` string."""
+    return (
+        isinstance(name, str)
+        and len(name) <= 64
+        and re.fullmatch(r"NCCL_[A-Za-z0-9_]+", name) is not None
+    )
+
+
 def _normalize_nccl_env(value: Any) -> list[str]:
     """The names of set `NCCL_*` variables, never their values."""
     if value is None:
@@ -1865,10 +2037,10 @@ def _normalize_nccl_env(value: Any) -> list[str]:
         raise InvalidInterconnectReport("node report has invalid nccl_env")
     out: set[str] = set()
     for name in names:
-        if not isinstance(name, str) or not name.startswith("NCCL_") or len(name) > 64:
+        if not _valid_nccl_name(name):
             continue
         clean = _safe_text(name, 64)
-        if clean and clean.startswith("NCCL_") and len(out) < 64:
+        if clean and _valid_nccl_name(clean) and len(out) < 64:
             out.add(clean)
     return sorted(out)
 

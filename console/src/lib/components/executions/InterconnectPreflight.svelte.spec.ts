@@ -276,11 +276,40 @@ describe('InterconnectPreflight', () => {
 		const text = view.container.textContent ?? '';
 		for (const [code, phrase] of REASONS) {
 			const shown = interconnectReason(code);
+			expect(interconnectReason(phrase), code).toBe(shown);
 			expect(shown, code).not.toBe(phrase);
 			expect(shown, code).toMatch(/[\u4e00-\u9fff]/);
 			expect(text, code).toContain(shown);
 			expect(text, code).not.toContain(phrase);
 		}
+	});
+
+	it('localizes a report stored without a reason code by its constant phrase', () => {
+		page('zh-TW', 'en zh-TW');
+		const legacy = parseInterconnectReport(
+			JSON.parse(
+				JSON.stringify({
+					...report(),
+					status: 'WARN',
+					reason: 'no RDMA port is active',
+					reason_code: null,
+					nodes: [
+						node({
+							status: 'WARN',
+							reason: 'no RDMA port is active',
+							reason_code: null
+						})
+					]
+				})
+			)
+		);
+		expect(legacy?.reason_code).toBe('no_active_port');
+		const view = render(InterconnectPreflight, {
+			attempts: [{ attempt: 1, interconnect: legacy }]
+		});
+		const text = view.container.textContent ?? '';
+		expect(text).toContain('沒有作用中的 RDMA 連接埠');
+		expect(text).not.toContain('no RDMA port is active');
 	});
 
 	it('shows a generic localized reason for an unknown code instead of the stored phrase', () => {

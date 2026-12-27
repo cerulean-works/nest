@@ -337,17 +337,18 @@ returned set, the latest result time, a compact oldest-first status strip and a 
 run (execution ID and Project), node count, recorded time and reason. The recorded time is the
 Controller's collection time, not the worker's clock. Statuses and their hints
 come from the preflight contract (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`, `SKIPPED`), and
-each reason is chosen by its closed reason code and shown in the page's language (an unknown code
-shows a generic localized sentence, never the stored English phrase); the table keeps its required
-columns and fits a 320 px-wide page. When no results have been
+each reason is chosen by its closed reason code — the route returns the `reason_code` closed
+code or `null` — and shown in the page's language (an unknown code shows a generic localized
+sentence, never stored text); the table
+keeps its required columns and fits a 320 px-wide page. When no results have been
 recorded the section says so; an empty list is not shown for a malformed answer.
 
 The Console checks each answer before showing it. For storage, every field it uses must be present
 with the expected type (non-negative integer counts; `disk` null or a level, an integer percentage
 or null, and a parseable time). For preflight results, `results` must be an array of well-typed
 rows with unique `attempt_id`s, a known status, an integer `attempt` of at least 1, a non-negative
-integer `node_count`, a string or `null` reason code, and a parseable `recorded_at`. Extra fields are
-ignored. A malformed answer shows an error in that section rather than numbers or an empty state.
+integer `node_count`, a string or `null` `reason_code`, and a parseable
+`recorded_at`. Extra fields are ignored. A malformed answer shows an error in that section rather than numbers or an empty state.
 A read that times out, is refused (including a missing route or Platform), or cannot reach Nest
 shows its error in that section alone, while the summary and the other section stay usable.
 

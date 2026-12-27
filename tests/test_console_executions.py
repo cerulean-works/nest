@@ -987,7 +987,7 @@ class DetailTests(_ConsoleExecutionsBase):
             ("ecc_uncorrected", "ecc_uncorrected"),
         )
         [result] = self.registry.interconnect_results(self.admission.platform_id)
-        self.assertEqual((result.status, result.reason), ("WARN", "ecc_uncorrected"))
+        self.assertEqual((result.status, result.reason_code), ("WARN", "ecc_uncorrected"))
 
 
 class LogTests(_ConsoleExecutionsBase):

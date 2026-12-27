@@ -1586,7 +1586,7 @@ class AdminInterconnectServiceTests(_AdmissionBase):
         self.assertEqual([result.status for result in results], ["WARN", "SKIPPED", "PASS"])
         self.assertEqual([result.node_count for result in results], [1, 0, 1])
         self.assertEqual(
-            [result.reason for result in results],
+            [result.reason_code for result in results],
             ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
         )
         newest = results[0]
@@ -1757,7 +1757,7 @@ class AdminInterconnectHTTPTests(_AdmissionBase):
             "project_name",
             "attempt",
             "status",
-            "reason",
+            "reason_code",
             "node_count",
             "recorded_at",
         }
@@ -1772,7 +1772,7 @@ class AdminInterconnectHTTPTests(_AdmissionBase):
                 self.assertEqual(row["attempt"], 1)
                 self.assertIsNotNone(datetime.fromisoformat(row["recorded_at"]).tzinfo)
         self.assertEqual(
-            [row["reason"] for row in results],
+            [row["reason_code"] for row in results],
             ["ecc_uncorrected", "skipped_cpu_only", "all_passed"],
         )
         status, limited = self.http_call(

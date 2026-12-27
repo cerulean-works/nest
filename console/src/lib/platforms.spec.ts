@@ -24,7 +24,7 @@ const result = (over: Partial<InterconnectResult>): InterconnectResult => ({
 	project_name: 'Project One',
 	attempt: 1,
 	status: 'PASS',
-	reason: null,
+	reason_code: null,
 	node_count: 2,
 	recorded_at: '2026-12-10T10:00:00Z',
 	...over

@@ -21,7 +21,7 @@ const r1: InterconnectResult = {
 	project_name: 'Lab Alpha',
 	attempt: 1,
 	status: 'PASS',
-	reason: null,
+	reason_code: null,
 	node_count: 2,
 	recorded_at: '2026-12-08T10:00:00Z'
 };
@@ -32,7 +32,7 @@ const r2: InterconnectResult = {
 	project_name: 'Lab Beta',
 	attempt: 2,
 	status: 'WARN',
-	reason: 'no_active_port',
+	reason_code: 'no_active_port',
 	node_count: 4,
 	recorded_at: '2026-12-09T11:30:00Z'
 };
@@ -43,7 +43,7 @@ const r3: InterconnectResult = {
 	project_name: 'Lab Alpha',
 	attempt: 1,
 	status: 'WARN',
-	reason: null,
+	reason_code: null,
 	node_count: 2,
 	recorded_at: '2026-12-10T12:45:00Z'
 };
@@ -54,7 +54,7 @@ const r4: InterconnectResult = {
 	project_name: 'Lab Gamma',
 	attempt: 1,
 	status: 'PASS',
-	reason: null,
+	reason_code: null,
 	node_count: 8,
 	recorded_at: '2026-12-11T14:00:00Z'
 };
@@ -140,26 +140,26 @@ describe('InterconnectTrend', () => {
 		page('zh-TW', 'en zh-TW');
 		const view = render(TrendHarness, {
 			width: WIDE,
-			results: [{ ...r2, reason: 'no_active_port' }]
+			results: [{ ...r2, reason_code: 'no_active_port' }]
 		});
 		await expect.element(view.getByTestId('trend-results')).toBeVisible();
 		const [row] = rows(view.container);
 		expect(row.textContent).toContain('沒有作用中的 RDMA 連接埠');
-		expect(row.textContent).not.toContain('no RDMA port is active');
+		expect(row.textContent).not.toContain('no_active_port');
 		expect(
 			view.container.querySelector('[data-testid="trend-point"]')?.getAttribute('aria-description')
 		).toContain('沒有作用中的 RDMA 連接埠');
 	});
 
-	it('shows a generic localized reason for an unknown code instead of the stored phrase', async () => {
+	it('shows a generic localized reason for an unknown reason instead of the stored text', async () => {
 		const view = render(TrendHarness, {
 			width: WIDE,
-			results: [{ ...r2, reason: 'CPU-only call' }]
+			results: [{ ...r2, reason_code: 'a_code_from_a_newer_Controller' }]
 		});
 		await expect.element(view.getByTestId('trend-results')).toBeVisible();
 		const tableRows = rows(view.container);
 		expect(tableRows[0].textContent).toContain('No recognized reason was given.');
-		expect(tableRows[0].textContent).not.toContain('CPU-only call');
+		expect(tableRows[0].textContent).not.toContain('a_code_from_a_newer_Controller');
 		expect(
 			view.container.querySelector('[data-testid="trend-point"]')?.getAttribute('aria-description')
 		).toContain('No recognized reason was given.');

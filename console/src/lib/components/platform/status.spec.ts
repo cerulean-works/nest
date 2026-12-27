@@ -189,7 +189,7 @@ const interconnect: InterconnectResult = {
 	project_name: 'Lab Alpha',
 	attempt: 2,
 	status: 'WARN',
-	reason: 'RDMA stack is incomplete',
+	reason_code: 'fabric_warn',
 	node_count: 4,
 	recorded_at: '2026-12-10T10:00:00Z'
 };
@@ -219,7 +219,7 @@ describe('readPlatformInterconnect', () => {
 		expect(await readTrend({ results: [] })).toMatchObject({
 			result: { results: [], error: null }
 		});
-		const withNull = { ...interconnect, status: 'SKIPPED', reason: null, node_count: 0 };
+		const withNull = { ...interconnect, status: 'SKIPPED', reason_code: null, node_count: 0 };
 		expect(await readTrend({ results: [withNull] })).toMatchObject({
 			result: { results: [withNull], error: null }
 		});
@@ -231,14 +231,14 @@ describe('readPlatformInterconnect', () => {
 				{
 					...interconnect,
 					future_top: true,
-					reason: 'still a string'
+					reason_code: 'fabric_warn'
 				}
 			],
 			future_answer: 1
 		};
 		const { result } = await readTrend(withExtras);
 		expect(result).toEqual({
-			results: [{ ...interconnect, reason: 'still a string' }],
+			results: [{ ...interconnect, reason_code: 'fabric_warn' }],
 			error: null
 		});
 		expect(result.results?.[0]).not.toHaveProperty('future_top');
@@ -283,8 +283,8 @@ describe('readPlatformInterconnect', () => {
 		['a lower-case status', { results: [{ ...interconnect, status: 'pass' }] }],
 		['an unknown status', { results: [{ ...interconnect, status: 'FUTURE' }] }],
 		['a numeric status', { results: [{ ...interconnect, status: 1 }] }],
-		['a numeric reason', { results: [{ ...interconnect, reason: 5 }] }],
-		['a missing reason key', { results: [{ ...interconnect, reason: undefined }] }],
+		['a numeric reason_code', { results: [{ ...interconnect, reason_code: 5 }] }],
+		['a missing reason_code key', { results: [{ ...interconnect, reason_code: undefined }] }],
 		['a null node_count', { results: [{ ...interconnect, node_count: null }] }],
 		['a negative node_count', { results: [{ ...interconnect, node_count: -1 }] }],
 		['a fractional node_count', { results: [{ ...interconnect, node_count: 2.5 }] }],

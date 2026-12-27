@@ -95,7 +95,7 @@ export interface InterconnectReport {
 	status: InterconnectStatus;
 	/** Constant API-safe phrase kept for callers that need the stored text. */
 	reason: string;
-	/** Closed reason code used to choose localized Console text. */
+	/** Closed reason code used to choose localized Console text; filled from the phrase if absent. */
 	reason_code?: string | null;
 	mode: 'warn' | 'fail' | 'off' | null;
 	node_count: number;
@@ -142,9 +142,48 @@ const REASONS: Record<string, () => string> = {
 	warning_generic: m.interconnect_reason_warning_generic
 };
 
-/** A reason code in the page's language; an unknown code gets a generic localized sentence. */
-export function interconnectReason(code: string | null | undefined): string {
-	return code && Object.hasOwn(REASONS, code) ? REASONS[code]() : m.interconnect_reason_unknown();
+/**
+ * Constant API-safe reason phrases, matching `interconnect.REASON_PHRASES` on the Controller.
+ * Used only to find a closed code for a stored report that carries the phrase but no code (a
+ * report stored before codes were recorded); an unknown phrase never reaches the page. The
+ * Platform route sends the closed `reason_code` directly.
+ */
+const REASON_CODES: Record<string, string> = {
+	'all applicable checks passed': 'all_passed',
+	'disabled by the Platform': 'skipped_off',
+	'CPU-only call': 'skipped_cpu_only',
+	'preflight skipped': 'skipped_other',
+	'no usable GPU is visible in the container': 'gpu_not_visible',
+	'the NVIDIA driver library libcuda.so.1 is not available': 'gpu_driver_missing',
+	'the CUDA driver reported an error': 'gpu_driver_error',
+	'the GPUs visible to CUDA do not match the Slurm allocation': 'gpu_count_mismatch',
+	'GPU model and driver details could not be read': 'gpu_details_unreadable',
+	'some GPU details could not be read': 'gpu_details_partial',
+	'uncorrected ECC errors are reported': 'ecc_uncorrected',
+	'XID errors are recorded in the kernel log': 'xid_errors',
+	'some NVLink links are inactive': 'nvlink_inactive',
+	'nvidia_peermem is not loaded': 'peermem_missing',
+	'no RDMA device is visible in the container': 'no_rdma',
+	'the RDMA verbs library is unavailable': 'verbs_unavailable',
+	'the RDMA verbs library lists no device': 'verbs_no_device',
+	'no RDMA user verbs device is visible': 'no_uverbs',
+	'HCA port states are unreadable': 'ports_unreadable',
+	'no RDMA port is active': 'no_active_port',
+	'the RDMA stack is incomplete': 'fabric_warn',
+	'RDMA fabric check passed': 'rdma_passed',
+	'one or more nodes did not report within the preflight time limit': 'nodes_missing_timeout',
+	'one or more nodes did not report': 'nodes_missing',
+	'the interconnect preflight could not finish': 'inconclusive_generic',
+	'a required interconnect capability is unavailable': 'unsupported_generic',
+	'the interconnect preflight reported a warning': 'warning_generic'
+};
+
+/** A reason code or constant phrase in the page's language; anything else gets a generic sentence. */
+export function interconnectReason(value: string | null | undefined): string {
+	if (!value) return m.interconnect_reason_unknown();
+	if (Object.hasOwn(REASONS, value)) return REASONS[value]();
+	if (Object.hasOwn(REASON_CODES, value)) return REASONS[REASON_CODES[value]]();
+	return m.interconnect_reason_unknown();
 }
 
 /** The status dot and colour: pass finished, warning amber, unsupported failed, else quiet. */
@@ -275,6 +314,17 @@ const nullableCount = (value: unknown): number | null | undefined =>
 /** An optional closed reason code: missing or null both become null. */
 const reasonCode = (value: unknown): string | null | undefined =>
 	value === undefined || value === null ? null : typeof value === 'string' ? value : undefined;
+
+/**
+ * A stored reason code; when it is missing or null, the closed code for the constant phrase.
+ * An unknown non-null code stays as it is (and is shown generically), never replaced by a
+ * lookup of the phrase.
+ */
+function resolvedReasonCode(code: unknown, phrase: string): string | null | undefined {
+	const parsed = reasonCode(code);
+	if (parsed === undefined || parsed !== null) return parsed;
+	return Object.hasOwn(REASON_CODES, phrase) ? REASON_CODES[phrase] : null;
+}
 
 const INTERCONNECT_STATUSES = new Set<string>([
 	'PASS',
@@ -421,7 +471,7 @@ function parseNode(value: unknown): InterconnectNode | null {
 	if (!isCount(value.node) || typeof value.status !== 'string' || !NODE_STATUSES.has(value.status))
 		return null;
 	if (typeof value.reason !== 'string') return null;
-	const code = reasonCode(value.reason_code);
+	const code = resolvedReasonCode(value.reason_code, value.reason);
 	const started_at = nullableString(value.started_at);
 	const finished_at = nullableString(value.finished_at);
 	const node_gpus = nullableCount(value.node_gpus);
@@ -483,7 +533,7 @@ export function parseInterconnectReport(value: unknown): InterconnectReport | nu
 	if (!isRecord(value)) return null;
 	if (typeof value.status !== 'string' || !INTERCONNECT_STATUSES.has(value.status)) return null;
 	if (typeof value.reason !== 'string') return null;
-	const code = reasonCode(value.reason_code);
+	const code = resolvedReasonCode(value.reason_code, value.reason);
 	const mode =
 		value.mode === undefined || value.mode === null
 			? null

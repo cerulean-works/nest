@@ -85,7 +85,7 @@ function parseInterconnectResult(value: unknown): InterconnectResult | null {
 		project_name,
 		attempt,
 		status,
-		reason,
+		reason_code,
 		node_count,
 		recorded_at
 	} = value;
@@ -95,7 +95,7 @@ function parseInterconnectResult(value: unknown): InterconnectResult | null {
 	if (typeof project_name !== 'string' || !project_name) return null;
 	if (!isPositiveCount(attempt)) return null;
 	if (typeof status !== 'string' || !INTERCONNECT_STATUSES.has(status)) return null;
-	if (reason !== null && typeof reason !== 'string') return null;
+	if (reason_code !== null && typeof reason_code !== 'string') return null;
 	if (!isCount(node_count)) return null;
 	if (!isTime(recorded_at)) return null;
 	return {
@@ -105,7 +105,7 @@ function parseInterconnectResult(value: unknown): InterconnectResult | null {
 		project_name,
 		attempt,
 		status,
-		reason,
+		reason_code,
 		node_count,
 		recorded_at
 	};

@@ -176,17 +176,22 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   library versions (NCCL, UCX, MPI) and the `NCCL_*` variable names. A Platform
   with the policy `off` and a CPU-only call show `SKIPPED` with no nodes. A run
   with multiple attempts shows a section per attempt that has a stored report.
-  The report is metadata: every role that can open the run sees it, including a
-  Viewer who cannot read the output, and it never contains user output, log text,
-  node hostnames, image paths, interface names, NVLink topology lines or `NCCL_*`
+  The report is sanitized metadata: every role that can open the run, including
+  a Viewer who cannot read the output, sees this bounded diagnostic report and
+  nothing else. It never contains user output, log text, node hostnames, image
+  paths, interface names, NVLink topology lines or `NCCL_*` values — only node
+  numbers, the image SHA-256, `NCCL_*` variable names and the sanitized check
   values. The page shape-checks each attempt's stored report before showing it,
   ignoring legacy or extra fields and treating a malformed report as unset; a
-  stored report without a `reason_code` falls back to the same constant-phrase
-  lookup the Platform results route uses. Reasons are chosen by the Controller's
-  closed reason code and shown in the page's language (English and Traditional
-  Chinese); an unknown code shows a generic localized sentence, never the stored
-  English phrase. Attempts from before Nest stored the report, or whose worker
-  wrote none, show nothing for it. See
+  stored report without a `reason_code` is resolved through a constant-phrase
+  lookup to its closed code. Reasons are chosen by
+  the Controller's closed reason code — a known constant phrase is mapped to its
+  code first — and shown in the page's language (English and Traditional
+  Chinese); an unknown code or phrase shows a generic localized sentence, never
+  the stored English phrase. The report is written in the job's own container,
+  and the job's own code can change that file after the preflight, so it is a
+  hint for troubleshooting, not evidence. Attempts from before Nest stored the
+  report, or whose worker wrote none, show nothing for it. See
   [Interconnect preflight](multinode#interconnect-preflight).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build

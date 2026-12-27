@@ -37,13 +37,17 @@ describe('interconnect', () => {
 		expect(interconnectTone('SKIPPED')).toBe('idle');
 	});
 
-	it('chooses reason text by code and never echoes an unknown stored phrase', () => {
+	it('chooses reason text by code or constant phrase and never echoes unknown text', () => {
 		expect(interconnectReason('all_passed')).toBe('all applicable checks passed');
 		expect(interconnectReason('skipped_cpu_only')).toBe('CPU-only call');
+		expect(interconnectReason('CPU-only call')).toBe('CPU-only call');
+		expect(interconnectReason('no RDMA port is active')).toBe('no RDMA port is active');
 		expect(interconnectReason('a code from a newer Controller')).toBe(
 			'No recognized reason was given.'
 		);
-		expect(interconnectReason('CPU-only call')).toBe('No recognized reason was given.');
+		expect(interconnectReason('a phrase from a newer Controller')).toBe(
+			'No recognized reason was given.'
+		);
 	});
 
 	it('says what GPUs the container sees beside the Slurm assignment', () => {
@@ -183,5 +187,67 @@ describe('interconnect', () => {
 		expect(JSON.stringify(parsed)).not.toContain('hostname');
 		expect(JSON.stringify(parsed)).not.toContain('topology');
 		expect(parseInterconnectReport({ ...legacy, nodes: 'not a list' })).toBeNull();
+	});
+
+	it('fills a missing reason code from the constant phrase on the report and its nodes', () => {
+		const legacy = {
+			status: 'WARN',
+			reason: 'no RDMA port is active',
+			mode: 'warn',
+			node_count: 1,
+			recorded_at: '2026-12-27T10:00:00+00:00',
+			started_at: null,
+			finished_at: null,
+			platform_id: 'nano',
+			slurm_job_id: '12',
+			image_sha256: null,
+			nodes: [
+				{
+					node: 0,
+					status: 'WARN',
+					reason: 'no RDMA port is active',
+					started_at: null,
+					finished_at: null,
+					devices: [],
+					hcas: [],
+					verbs: { loaded: false, devices: [] },
+					node_gpus: 1,
+					gpu: {
+						requested: 1,
+						visible: ['0'],
+						expected: 1,
+						count: 1,
+						driver: '570.86.15',
+						cuda: '13.2',
+						models: ['NVIDIA H100 80GB HBM3'],
+						names: ['NVIDIA H100 80GB HBM3']
+					},
+					ecc: { readable: true, uncorrected: 0, corrected: 0 },
+					xid: { readable: true, errors: 0, codes: [] },
+					nvlink: { readable: true, links: 1, active: 1 },
+					peermem: { readable: true, loaded: true },
+					checks: { fabric: 'WARN' },
+					libraries: {},
+					nccl_env: []
+				}
+			]
+		};
+		const parsed = parseInterconnectReport(legacy);
+		expect(parsed?.reason_code).toBe('no_active_port');
+		expect(parsed?.nodes[0].reason_code).toBe('no_active_port');
+		// A future code stays unknown instead of being replaced by a phrase lookup.
+		const future = parseInterconnectReport({
+			...legacy,
+			reason_code: 'future_code',
+			nodes: [{ ...legacy.nodes[0], reason_code: 'future_code' }]
+		});
+		expect(future?.reason_code).toBe('future_code');
+		expect(future?.nodes[0].reason_code).toBe('future_code');
+		// An unknown phrase never becomes a reason.
+		const unknown = parseInterconnectReport({
+			...legacy,
+			reason: 'a phrase from a newer Controller'
+		});
+		expect(unknown?.reason_code).toBeNull();
 	});
 });

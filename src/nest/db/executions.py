@@ -1506,7 +1506,7 @@ class InterconnectResult:
         project_name (`str`): That Project's name (kept even when deleted).
         attempt (`int`): The attempt number.
         status (`str`): `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`.
-        reason (`str | None`): The constant, API-safe reason code, or `None`.
+        reason_code (`str | None`): The closed reason code, or `None`.
         node_count (`int`): Nodes checked (`0` when `SKIPPED`).
         recorded_at (`datetime`): When the Controller collected and stored the
             report, not a timestamp taken from the worker report.
@@ -1518,7 +1518,7 @@ class InterconnectResult:
     project_name: str
     attempt: int
     status: str
-    reason: str | None
+    reason_code: str | None
     node_count: int
     recorded_at: datetime
 
@@ -3540,7 +3540,8 @@ class ExecutionRegistry:
                 "p.name AS project_name, a.attempt_number AS attempt, "
                 "a.interconnect_status AS status, "
                 "COALESCE(a.interconnect_report ->> 'reason_code', '') AS reason_code, "
-                "a.interconnect_reason AS reason_phrase, "
+                "COALESCE(a.interconnect_reason, a.interconnect_report ->> 'reason', '') "
+                "AS reason_phrase, "
                 "a.interconnect_node_count AS node_count, "
                 "a.interconnect_recorded_at AS recorded_at "
                 "FROM execution_attempts a "
@@ -3554,8 +3555,8 @@ class ExecutionRegistry:
         for row in rows:
             phrase = row.pop("reason_phrase")
             code = row.pop("reason_code")
-            reason = interconnect.normalize_reason_code(code, phrase, row.get("status"))
-            results.append(InterconnectResult(**row, reason=reason))
+            reason_code = interconnect.normalize_reason_code(code, phrase, row.get("status"))
+            results.append(InterconnectResult(**row, reason_code=reason_code))
         return results
 
     def gpu_type_usage(self, project_id: UUID | str, platform_id: UUID | str) -> dict[str, int]:

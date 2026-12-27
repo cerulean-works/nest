@@ -240,51 +240,69 @@
 - **Every GPU call records a preflight result, and `fail` refuses before anything
   runs.** The worker's read-only interconnect preflight now runs before the
   function or ranks start on every GPU call — single-process, single-node and
-  multi-node — inside the call's own container, bounded by the Platform's
-  `INTERCONNECT_PREFLIGHT_TIMEOUT` (default 60 s, at most 600) for both the probe
-  and its summary step. It records GPU visibility, model, driver and CUDA
+  multi-node — inside the call's own container, with the Platform's
+  `INTERCONNECT_PREFLIGHT_TIMEOUT` (default 60 s, at most 600) as a separate time
+  limit for each of the probe and its summary step (worst case about
+  2 × (timeout + 10 s)). It records GPU visibility, model, driver and CUDA
   version, ECC/XID state where readable, NVLink state (when the node holds two or
   more GPUs), `nvidia_peermem` (which matters only on a multi-node call), RDMA/HCA
   ports, NCCL/UCX/MPI versions and the names of `NCCL_*` variables — never their
-  values, node hostnames, image paths, interface names or NVLink topology lines.
-  Optional unavailable checks are recorded `UNSUPPORTED` (never as success) and
-  CPU-only or `off` calls `SKIPPED`. The result uses `PASS`, `WARN`,
-  `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`; XID history is informational and
-  never decides the status, and checks that do not apply to the call's shape do
-  not make it fail. In `fail` mode a result other than `PASS` refuses
-  single-node and multi-node GPU calls with
-  `nest.interconnect.InterconnectPreflightError` before the function or ranks
-  start, built from the constant reason phrase; `warn` records and proceeds. The
-  worker caches the runtime image's SHA-256 per image file, so a call does not
-  hash the whole SIF again, and a summary timeout or failure is bounded: `warn`
-  proceeds and `fail` refuses. Database migration
+  values, node hostnames, image paths, interface names or NVLink topology lines;
+  nodes are numbered and only `image_sha256` is stored. Optional unavailable
+  checks are recorded `UNSUPPORTED` (never as success) and CPU-only or `off`
+  calls `SKIPPED`. The result uses `PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE`
+  or `SKIPPED`. XID errors count only for the job's own GPUs (PCI bus IDs) and
+  only since the job started (kernel-log time and the worker's job start time);
+  old entries, other GPUs and XIDs whose attribution cannot be told are
+  information only and never decide the status, in `warn` and `fail` alike.
+  `nvidia_peermem` counts only for multi-node calls and NVLink only when the job
+  holds two or more GPUs on the node, so checks that do not apply to the call's
+  shape do not make it fail or show a healthy single-GPU call as `WARN`. In
+  `fail` mode a result other than `PASS` refuses single-node and multi-node GPU
+  calls with `nest.interconnect.InterconnectPreflightError` before the function
+  or ranks start; the message names the node number(s) and the constant phrase
+  of the reason code; `warn` records and proceeds. The worker reuses the
+  environment's real runtime image SHA-256 when it computes one for the runtime
+  identity; when a GPU call has no project environment, it caches a digest for
+  preflight provenance only, keyed by image file size, mtime and inode, while the
+  runtime identity always hashes the image itself. The probe and summary steps
+  each have their own timeout: on a summary timeout or failure `warn` proceeds and
+  `fail` refuses. Database migration
   `0054_attempt_interconnect` stores the validated, bounded, sanitized report
   once per final attempt (including fail-mode refusals and failed runs), with
   `recorded_at` from the Controller's own collection clock rather than the
   worker's `finished_at`; older attempts keep no report and are never backfilled.
-  The Controller bounds the report's size and JSON nesting depth and logs a
-  malformed or deeply nested report by exception type only, never changing the
-  run's outcome. `GetExecution` (`ExecutionStatus.interconnect`), the SDK,
+  The Controller bounds the report's size and JSON nesting depth before parsing
+  and lets no collection exception change a run's outcome, logging only its
+  type. The report is written inside the job's own container and the job's own
+  code can change that file after the preflight, so it is a troubleshooting
+  hint, not evidence. `GetExecution` (`ExecutionStatus.interconnect`), the SDK,
   `nest execution status` (text and `--json`), the Console run page (status badge
-  expanding to per-node details labeled by node number, visible as metadata to
-  every role that may open the run) and the Platform administrator route
-  `GET /api/admin/platforms/<platform>/interconnect` expose it. Reports and nodes
-  carry a closed `reason_code` beside the constant reason phrase; the Console
-  uses that code to show localized reasons (run page, per-node details and the
-  Platform trend section), falling back to a generic localized sentence for an
-  unknown code, and the run page shape-checks stored reports and resolves a
-  missing code through the same constant-phrase lookup as the administrator
-  route. The administrator route keeps the exact JSON key `reason` for the
-  closed reason code, and returns `attempt_id` as the decimal string of the
-  registry's `bigint` attempt identity (never a fabricated UUID). Reports stored
-  in an earlier shape are sanitized on read (no hostnames, interface names,
-  NVLink topology lines, `NCCL_*` values or image paths reach APIs, the SDK, the
-  CLI or the Console). **Upgrading:** an older Controller with this release's
-  worker script does not pass arguments 9 to 11 for a single-process GPU call, so
-  the script's defaults (`${9:-warn}`, 60 seconds) run and write a preflight
-  report even on a Platform configured `off`; on an older worker script, a GPU
-  call on a `fail` Platform is refused with `WorkerProtocolError` before staging.
-  See *Interconnect preflight* in the multinode docs.
+  expanding to per-node details labeled by node number, shape-checked before
+  display) and the Platform administrator route
+  `GET /api/admin/platforms/<platform>/interconnect` expose it; every role that
+  may open the run, including a Viewer, sees only this sanitized metadata, never
+  user output, log text, hostnames, image paths, interface names, NVLink
+  topology lines or `NCCL_*` values. Reports and nodes carry a closed
+  `reason_code` beside the constant reason phrase; the execution detail API
+  keeps both (`reason` phrase and `reason_code` code), and the new administrator
+  route uses `reason_code` for the same closed reason code (or `null`), with the
+  same fallback through an older stored report's constant phrase. The Console
+  localizes by closed code (resolving a legacy stored report's known constant
+  phrase to its code) on the run page, per-node details and the Platform trend
+  section, falling back to a generic localized sentence for an unknown reason,
+  never the stored English phrase. The administrator route keeps its exact JSON keys and returns
+  `attempt_id` as the decimal string of the registry's `bigint` attempt
+  identity (never a fabricated UUID). Reports stored in an earlier shape are
+  sanitized on read (no hostnames, interface names, NVLink topology lines,
+  `NCCL_*` values or image paths reach APIs, the SDK, the CLI or the Console).
+  **Upgrading:** an older Controller with this release's worker script does not
+  pass arguments 9 to 11 for a single-process GPU call, so the script's defaults
+  (`${9:-warn}`, 60 seconds) run: that single-process GPU call is checked and
+  writes a preflight report even on a Platform configured `off`, until a current
+  Controller submits it. On an older worker script, a GPU call on a `fail`
+  Platform is refused with `WorkerProtocolError` before staging. See
+  *Interconnect preflight* in the multinode docs.
 
 ## Database
 

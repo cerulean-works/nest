@@ -42,7 +42,7 @@ const RESULT: InterconnectResult = {
 	project_name: 'Lab Alpha',
 	attempt: 1,
 	status: 'PASS',
-	reason: null,
+	reason_code: null,
 	node_count: 2,
 	recorded_at: '2026-12-10T14:05:00Z'
 };

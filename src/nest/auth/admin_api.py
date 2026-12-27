@@ -47,14 +47,16 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 `/api/admin/platforms/<platform>/interconnect?limit=N` answers
 `{"results": [...]}` newest first, with each recorded attempt's `attempt_id`,
-`execution_id`, `project_id`, `project_name`, `attempt`, `status`, `reason`
-(closed reason code such as `all_passed`, or `null`), `node_count` and
-`recorded_at` (ISO 8601, when the Controller collected the report). The JSON key
-is named `reason` for compatibility with this route's documented shape; its value
-is the same closed reason code the execution API exposes as `reason_code`. A
-missing Platform answers `404`; a `limit` outside 1 to 100 answers `400`.
-`attempt_id` is the attempt's numeric registry ID as a decimal string (the
-`execution_attempts` identity is a `bigint`, not a UUID), so it is never a UUID.
+`execution_id`, `project_id`, `project_name`, `attempt`, `status`,
+`reason_code` (closed reason code such as `all_passed`, or `null`), `node_count`
+and `recorded_at` (ISO 8601, when the Controller collected the report).
+`reason_code` has the same meaning and constant-phrase fallback as the execution
+API's `reason_code` field; the Console localizes it by code. A missing Platform
+answers `404`; a `limit` outside 1 to 100 answers `400`. `attempt_id` is the
+attempt's numeric registry ID as a decimal string (the `execution_attempts`
+identity is a `bigint`, not a UUID), so it is never a UUID. The report is written
+inside the job's own container and can be changed by the job's code: treat it as
+a troubleshooting hint, not evidence.
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
@@ -820,7 +822,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
                         "project_name": result.project_name,
                         "attempt": result.attempt,
                         "status": result.status,
-                        "reason": result.reason,
+                        "reason_code": result.reason_code,
                         "node_count": result.node_count,
                         "recorded_at": _iso(result.recorded_at),
                     }

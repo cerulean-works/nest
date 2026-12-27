@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+from datetime import UTC, datetime
 
 import pytest
 from fake_hpc import FakeHpc
@@ -333,7 +334,54 @@ def test_xid_errors_are_recorded_but_informational(gpu_node):
     assert report["reason_code"] == "all_passed"
     assert report["xid"]["errors"] == 2
     assert report["xid"]["codes"] == [48, 79]
+    assert report["xid"]["job_errors"] is None
     assert report["checks"]["xid"] == interconnect.WARN
+
+
+def _job_start_env(btime: int, offset: int) -> dict[str, str]:
+    return {
+        "NEST_PREFLIGHT_JOB_STARTED_AT": datetime.fromtimestamp(btime + offset, UTC).isoformat()
+    }
+
+
+def test_a_recent_xid_on_the_jobs_own_gpu_warns_a_single_gpu_probe(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(xid_lines=["[1500.000000] NVRM: Xid (PCI:0000:01:00): 79, recent"])
+    (root / "proc/stat").write_text("cpu  0\nbtime 1700000000\n")
+    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
+    assert (report["status"], report["reason_code"]) == (interconnect.WARN, "xid_errors")
+    assert report["checks"]["xid"] == interconnect.WARN
+    assert report["xid"]["errors"] == 1
+    assert report["xid"]["job_errors"] == 1
+    assert "on this job's GPUs since the job started" in report["reason"]
+
+
+def test_an_old_xid_or_an_xid_on_another_gpu_is_information_not_a_warning(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(
+        xid_lines=[
+            "[100.000000] NVRM: Xid (PCI:0000:01:00): 48, old",
+            "[2000.000000] NVRM: Xid (PCI:0000:02:00): 79, another GPU",
+        ]
+    )
+    (root / "proc/stat").write_text("btime 1700000000\n")
+    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
+    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
+    assert report["checks"]["xid"] == interconnect.PASS
+    assert report["xid"]["errors"] == 2
+    assert report["xid"]["codes"] == [48, 79]
+    assert report["xid"]["job_errors"] == 0
+
+
+def test_an_xid_whose_job_attribution_cannot_be_told_stays_information(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(xid_lines=["NVRM: Xid (PCI:0000:01:00): 79, no timestamp"])
+    (root / "proc/stat").write_text("btime 1700000000\n")
+    report = _probe(root, environ, **_job_start_env(1_700_000_000, 1000))
+    assert (report["status"], report["reason_code"]) == (interconnect.PASS, "all_passed")
+    assert report["checks"]["xid"] == interconnect.WARN
+    assert report["xid"]["errors"] == 1
+    assert report["xid"]["job_errors"] is None
 
 
 def test_xid_falls_back_to_kern_log_when_dmesg_is_unreadable(gpu_node):

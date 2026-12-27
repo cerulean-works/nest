@@ -6,6 +6,8 @@ process over gRPC. Slurm tests use `FakeHpc`, so the Controller's SSH commands,
 environment build, and the worker all run unchanged without a cluster.
 """
 
+import hashlib
+import json
 import os
 import re
 import select
@@ -285,6 +287,33 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
     assert caught.value.remote_type.endswith("DatasetError")
     assert caught.value.remote_message == "bad shard 7"
     _assert_meaningful_traceback(caught.value, "fail")
+
+
+def test_a_cached_image_digest_never_changes_the_runtime_id(slurm_controller, hpc, project):
+    cache = hpc.base / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    stat = hpc.image.stat()
+    stamp = f"{stat.st_size}:{int(stat.st_mtime)}:{stat.st_ino}"
+    cached = "f" * 64
+    (cache / "image-sha256").write_text(f"{stamp}\n{cached}\n")
+    real = hashlib.sha256(hpc.image.read_bytes()).hexdigest()
+    arch = subprocess.check_output(["uname", "-m"], text=True).strip()
+    expected = hashlib.sha256(f"{real}:{arch}".encode()).hexdigest()
+    assert cached != real
+
+    @nest.remote(project=project, gpu=1)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    assert runtime.name == expected
+    [job] = _worker_jobs(hpc)
+    output = hpc.job_output(job["job_id"])
+    assert f"Runtime ID: [{expected}]" in output
+    assert cached not in output
+    [report_path] = hpc.base.glob(f"jobs/{job['args'][0]}/**/interconnect.json")
+    assert json.loads(report_path.read_text())["image_sha256"] == real
 
 
 def test_every_script_starts_containers_through_container_exec():

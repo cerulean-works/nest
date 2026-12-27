@@ -2315,6 +2315,90 @@ class InterconnectPersistenceTests(_Base):
         )
         self.assertEqual((status.state, status.interconnect.status), ("SUCCEEDED", ""))
 
+    def _two_pending_attempts(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        patcher = mock.patch.object(RegistryAdmission, "completed", autospec=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(self.call(gpu=1), 42)
+        self.assertEqual(self.call(gpu=1), 42)
+        first, second = self.attempts()
+        self.assertEqual([first["status"], second["status"]], ["submitted", "submitted"])
+        return first, second
+
+    def _assert_settle_batch(self, first: dict[str, Any], second: dict[str, Any]) -> None:
+        attempts = self.attempts()
+        self.assertEqual(
+            [(attempt["status"], attempt["error_kind"]) for attempt in attempts],
+            [("succeeded", None), ("succeeded", None)],
+        )
+        by_execution = {attempt["execution_id"]: attempt for attempt in attempts}
+        failed_collection = by_execution[first["execution_id"]]
+        self.assertIsNone(failed_collection["interconnect_report"])
+        self.assertIsNone(failed_collection["interconnect_status"])
+        collected = by_execution[second["execution_id"]]
+        self.assertEqual(collected["interconnect_status"], "PASS")
+        self.assertEqual(collected["interconnect_report"]["status"], "PASS")
+        states = {}
+        for attempt in (first, second):
+            status = self.stub.GetExecution(
+                execution_pb2.ExecutionRef(execution_id=attempt["execution_id"]),
+                timeout=30,
+                metadata=self.metadata(),
+            )
+            states[attempt["execution_id"]] = (status.state, status.interconnect.status)
+        self.assertEqual(
+            states,
+            {
+                first["execution_id"]: ("SUCCEEDED", ""),
+                second["execution_id"]: ("SUCCEEDED", "PASS"),
+            },
+        )
+
+    def test_a_deeply_nested_report_does_not_stop_the_rest_of_the_settle_batch(self):
+        self.configure()
+        first, second = self._two_pending_attempts()
+        nested = b'{"a":' * 10000 + b"1" + b"}" * 10000
+        original = SlurmBackend.read_interconnect
+
+        def read(backend, job_dir):
+            if first["execution_id"] in str(job_dir):
+                return nested
+            return original(backend, job_dir)
+
+        with (
+            mock.patch.object(SlurmBackend, "read_interconnect", autospec=True, side_effect=read),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.admission.settle(timedelta(0)), 2)
+        joined = "\n".join(logs.output)
+        self.assertIn("error=InvalidInterconnectReport", joined)
+        self.assertNotIn("nested", joined)
+        self.assertNotIn("depth", joined)
+        self._assert_settle_batch(first, second)
+
+    def test_an_unexpected_collection_error_does_not_stop_the_rest_of_the_settle_batch(self):
+        self.configure()
+        first, second = self._two_pending_attempts()
+        original = ExecutionRegistry.record_interconnect
+
+        def record(registry, attempt_id, raw):
+            if attempt_id == first["id"]:
+                raise RuntimeError("CANARY-MESSAGE /secret/path")
+            return original(registry, attempt_id, raw)
+
+        with (
+            mock.patch.object(
+                ExecutionRegistry, "record_interconnect", autospec=True, side_effect=record
+            ),
+            self.assertLogs("nest.admission", level="WARNING") as logs,
+        ):
+            self.assertEqual(self.admission.settle(timedelta(0)), 2)
+        joined = "\n".join(logs.output)
+        self.assertIn("error=RuntimeError", joined)
+        self.assertNotIn("CANARY", joined)
+        self.assertNotIn("/secret/path", joined)
+        self._assert_settle_batch(first, second)
+
     def test_a_tampered_report_never_stores_hostnames_nccl_values_or_image_paths(self):
         self.configure()
         original = SlurmBackend.wait_result

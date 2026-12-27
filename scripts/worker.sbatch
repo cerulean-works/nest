@@ -35,6 +35,11 @@
 
 set -euo pipefail
 
+# When this job started, so the preflight can tell XID errors since this job started
+# from older errors in the kernel log.
+JOB_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+export JOB_STARTED_AT
+
 # Receive unique execution ID
 JOB_ID="${1:?Missing execution ID}"
 
@@ -246,10 +251,21 @@ fi
 # Resolve user Python environment
 IMAGE="$BASE/images/uv-python314.sif"
 
-# The runtime image's SHA-256, cached under the work directory by its size, mtime
-# and inode so repeated GPU calls do not hash the whole image again. Prints the
-# digest; returns 1 when the image cannot be stat'ed or hashed.
-image_digest() {
+# The runtime image's SHA-256, computed from the image itself. Prints the digest;
+# returns 1 when the image cannot be read or hashed.
+image_real_sha256() {
+    local hash
+    hash="$(sha256sum "$IMAGE" | cut -d' ' -f1)" || return 1
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$hash"
+}
+
+# The runtime image's SHA-256 for preflight provenance only, cached under the work
+# directory by its size, mtime and inode so repeated GPU calls without a project
+# environment do not hash the whole image again. Never used for the environment's
+# runtime identity. Prints the digest; returns 1 when the image cannot be stat'ed
+# or hashed.
+image_digest_cached() {
     local stamp cache cached_stamp="" cached_hash="" hash tmp
     stamp="$(stat -c '%s:%Y:%i' "$IMAGE")" || return 1
     cache="$BASE/cache/image-sha256"
@@ -260,8 +276,7 @@ image_digest() {
             return 0
         fi
     fi
-    hash="$(sha256sum "$IMAGE" | cut -d' ' -f1)" || return 1
-    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+    hash="$(image_real_sha256)" || return 1
     if tmp="$(mktemp "$BASE/cache/image-sha256.XXXXXX" 2>/dev/null)"; then
         if printf '%s\n%s\n' "$stamp" "$hash" > "$tmp" 2>/dev/null &&
             mv -f "$tmp" "$cache" 2>/dev/null; then
@@ -275,8 +290,8 @@ image_digest() {
 
 if [[ -n "$ENV_ID" ]]; then
 
-    # Calculate runtime identity
-    IMAGE_HASH="$(image_digest)"
+    # Calculate runtime identity from the real image digest, never the cache.
+    IMAGE_HASH="$(image_real_sha256)"
     ARCH=$(uname -m)
 
     RUNTIME_ID=$(
@@ -509,7 +524,8 @@ probe_node() {
     gpu_setup
     nest_python no-sync "${GPU_ARGS[@]}" \
         --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
-        --env "NEST_INTERCONNECT_NODES=${NEST_PREFLIGHT_NODES:-1}" -- \
+        --env "NEST_INTERCONNECT_NODES=${NEST_PREFLIGHT_NODES:-1}" \
+        --env "NEST_PREFLIGHT_JOB_STARTED_AT=$JOB_STARTED_AT" -- \
         -m nest.interconnect probe \
         "/workspace/jobs/$JOB_PATH/interconnect/node-${node}.json"
 }
@@ -556,10 +572,11 @@ run_preflight() {
             bash -c "set -euo pipefail; $(declare -f container_program container_missing container_exec gpu_error gpu_setup nest_python probe_node); probe_node 0" ||
             probe_status=$?
     fi
-    # The image's identity: reuse the environment's hash, else the cached digest.
+    # Preflight provenance: reuse the real hash the runtime step computed, else
+    # use the cached digest only for the report's image_sha256.
     local image_sha256="${IMAGE_HASH:-}"
     if [[ -z "$image_sha256" ]]; then
-        image_sha256="$(image_digest 2>/dev/null || true)"
+        image_sha256="$(image_digest_cached 2>/dev/null || true)"
     fi
     local preflight_status=0
     timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
