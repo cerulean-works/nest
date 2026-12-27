@@ -31,8 +31,11 @@
 		gpuUse,
 		memoryUse,
 		noLog,
+		packageProgress,
+		rebuildText,
 		refLabel,
 		shape,
+		SHOWN_NAMES,
 		span,
 		stageLabel,
 		stateLabel,
@@ -143,6 +146,9 @@
 	let buildLogError = $state<string | null>(null);
 	let buildLogLoading = $state(false);
 	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
+	// Only the latest attempt's environment: an earlier one's no longer matters.
+	const rebuild = $derived(detail?.attempts.at(-1)?.rebuild_notice ?? null);
+	let allNames = $state(false);
 	const readsBuildLog = $derived(
 		!!detail && detail.permissions.build_log && latestBuild?.source === 'build'
 	);
@@ -328,6 +334,25 @@
 			>
 		{/if}
 		<ComputeNetworkNotice computeNetwork={detail.compute_network} class="mb-4" />
+		{#if rebuild}
+			<Notice tone="warn" class="mb-4">
+				<p id="rebuild-notice" class="[overflow-wrap:anywhere]" data-testid="rebuild-notice">
+					{rebuildText(rebuild, allNames)}
+				</p>
+				{#if rebuild.names && rebuild.names.length > SHOWN_NAMES}
+					<Button
+						size="xs"
+						class="mt-2"
+						aria-expanded={allNames}
+						aria-controls="rebuild-notice"
+						onclick={() => (allNames = !allNames)}
+						>{allNames
+							? m.exec_rebuild_show_fewer()
+							: m.exec_rebuild_show_all({ count: String(rebuild.names.length) })}</Button
+					>
+				{/if}
+			</Notice>
+		{/if}
 		{#if run.state === 'UNKNOWN'}
 			<Notice tone="warn" class="mb-4">{m.exec_detail_unknown_notice()}</Notice>
 		{/if}
@@ -341,6 +366,11 @@
 				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 				{#if run.stage}
 					<span class="text-muted-foreground">· {stageLabel(run.stage)}</span>
+				{/if}
+				{#if run.package_download}
+					<span class="w-full tabular-nums" data-testid="package-progress"
+						>{packageProgress(run.package_download)}</span
+					>
 				{/if}
 				<span class="w-full text-small text-muted-foreground">
 					{evidenceLabel(run.evidence)}
