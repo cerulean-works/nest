@@ -854,6 +854,19 @@ class CredentialsLockTests(unittest.TestCase):
                 self.assertEqual((self.temporary_files(), self.renewed()), ([], []))
                 self.assertEqual(self.nest.refreshes, before + 1)
 
+    def test_an_interrupted_write_deletes_its_own_file(self):
+        """At once, not only through the next command."""
+        self.sign_in()
+        old = self.stored()
+        new = NestSession.from_response(self.nest.url, self.nest.session(usable=True))
+        with (
+            unittest.mock.patch.object(os, "replace", side_effect=KeyboardInterrupt) as replaced,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.store.save(new)
+        replaced.assert_called_once()
+        self.assertEqual((self.temporary_files(), self.stored()), ([], old))
+
     def test_only_unfinished_files_of_this_credentials_file_are_deleted(self):
         self.sign_in(usable=True)
         directory = os.path.dirname(self.path)

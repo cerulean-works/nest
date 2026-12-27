@@ -171,6 +171,9 @@
   that the session ended. The refusal must be complete: an answer that breaks off keeps the
   login. The CLI's sign-in requests don't follow redirects; if the Nest address answers with
   one, the message asks you to check it (`NEST_AUTH_URL`).
+- **CI sign-in and the Google sign-in exchange don't follow redirects.** Requests that
+  carry credentials don't follow redirects. If the Nest address answers a CI job with one,
+  the error asks to check `NEST_AUTH_URL`.
 - **Unfinished login files are deleted (#511).** A `nest` command that was killed while it
   wrote the login could leave a private file with a secret in it beside the credentials
   file. The next command now deletes it. Files that earlier versions left, named
