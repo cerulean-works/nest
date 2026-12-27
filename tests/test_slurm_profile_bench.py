@@ -526,7 +526,7 @@ def test_the_harness_renders_the_container_command(tmp_path):
         "--home",
         "/tmp/job/home",
     ]
-    assert argv[-9:] == [
+    assert argv[-10:] == [
         "/path with 'quotes'/dir/x y.sif",
         "uv",
         "run",
@@ -536,18 +536,19 @@ def test_the_harness_renders_the_container_command(tmp_path):
         str(tmp_path),
         "python3",
         "-I",
+        "-S",
     ]
-    assert argv[-11:-9] == ["--no-oci", "--nv"]
+    assert argv[-12:-10] == ["--no-oci", "--nv"]
     assert not {"--env", "PYTHONPATH", "LD_PRELOAD", "PATH", "UV_PROJECT_ENVIRONMENT"} & set(argv)
     script = bench.render_job(plan, 0)
     # The proof and every workload start the interpreter the same way.
     assert script.count("exec --cleanenv --home ") == 1 + len(plan["jobs"][0])
-    assert script.count(" python3 -I ") == 1 + len(plan["jobs"][0])
+    assert script.count(" python3 -I -S ") == 1 + len(plan["jobs"][0])
     start = shlex.quote(runner["image"]["path"]) + " uv run --frozen --no-sync --project "
     assert start in script  # the image is one operand, then uv
     assert '--home "$CONTAINER_HOME" --bind "$JOB_TMP" --bind "$HERE"' in script
     # Once for the proof and once per step; no other project is ever named.
-    assert script.count(f"--project {tmp_path} python3 -I ") == 1 + len(plan["jobs"][0])
+    assert script.count(f"--project {tmp_path} python3 -I -S ") == 1 + len(plan["jobs"][0])
     assert " -I python" not in script  # never uv's own option
     assert script.count("--project ") == 1 + len(plan["jobs"][0])
     assert "apptainer --version" not in script
@@ -754,19 +755,21 @@ def proving_plan(tmp_path):
 
 def prove_as(monkeypatch, prefix):
     """
-    Makes this process report what the isolated interpreter of the environment at
-    `prefix` reports: that environment, only the interpreter's library and the
-    environment's own site directory on `sys.path`, and an environment whose
-    `pyvenv.cfg` refuses the system's site-packages.
+    Makes this process report what the interpreter of the environment at `prefix`
+    reports when the job starts it, isolated and without `site` (`-I -S`): the
+    environment is the directory of its `sys.executable`; only the interpreter's
+    library is on `sys.path` (a step adds the environment's site directories
+    after its proof); and the environment's `pyvenv.cfg` refuses the system's
+    site-packages.
     """
-    import site
-
     prefix = Path(prefix)
-    prefix.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(sys, "prefix", str(prefix))
+    (prefix / "bin").mkdir(parents=True, exist_ok=True)
+    interpreter = prefix / "bin" / "python"
+    if not interpreter.exists():
+        interpreter.symlink_to(Path(sys.executable).resolve())
+    monkeypatch.setattr(sys, "executable", str(interpreter))
     library = f"{sys.base_prefix}/lib/python{sys.version_info.major}.{sys.version_info.minor}"
-    places = site.getsitepackages(prefixes=[str(prefix)])
-    monkeypatch.setattr(sys, "path", [library, f"{library}/lib-dynload", *places[:1]])
+    monkeypatch.setattr(sys, "path", [library, f"{library}/lib-dynload"])
     (prefix / "pyvenv.cfg").write_text(
         "home = /placeholder/bin\ninclude-system-site-packages = false\n"
     )
@@ -867,7 +870,6 @@ WRITER = r"""
 import importlib.util
 import json
 import os
-import site
 import sys
 from pathlib import Path
 
@@ -879,13 +881,15 @@ spec.loader.exec_module(bench)
 plan = json.loads(Path(plan_file).read_text())
 results = Path(results)
 
-# What the isolated interpreter of the environment reports.
+# What the interpreter of the environment reports when the job starts it: isolated
+# and without `site`, the environment is the directory of its `sys.executable`.
 prefix = Path(plan["runner"]["environment_lock"]["path"]).parent / bench.ENVIRONMENT_NAME
-prefix.mkdir(parents=True, exist_ok=True)
-sys.prefix = str(prefix)
+(prefix / "bin").mkdir(parents=True, exist_ok=True)
+if not (prefix / "bin" / "python").exists():
+    (prefix / "bin" / "python").symlink_to(Path(sys._base_executable).resolve())
+sys.executable = str(prefix / "bin" / "python")
 library = f"{sys.base_prefix}/lib/python{sys.version_info.major}.{sys.version_info.minor}"
-places = site.getsitepackages(prefixes=[str(prefix)])
-sys.path = [library, f"{library}/lib-dynload", *places[:1]]
+sys.path = [library, f"{library}/lib-dynload"]
 (prefix / "pyvenv.cfg").write_text(
     "home = /placeholder/bin\ninclude-system-site-packages = false\n"
 )
@@ -1254,8 +1258,12 @@ def test_a_step_whose_environment_changed_after_its_proof_does_not_run(tmp_path,
         standing.setattr(sys, "path", [*sys.path, str(elsewhere)])
         runs("a process that could import as its rank did not prove: the process would import from")
 
-    another = tmp_path / "another-python"
-    another.write_bytes(b"another interpreter\n")
+    # Another interpreter behind the environment's own `bin/python`, as the one
+    # proved is: the environment is the proved one, the interpreter is not.
+    other = tmp_path / "another-python"
+    other.write_bytes(b"another interpreter\n")
+    another = Path(sys.executable).with_name("another-python")
+    another.symlink_to(other)
     with pytest.MonkeyPatch.context() as standing:
         standing.setattr(sys, "executable", str(another))
         runs("an interpreter other than the proved one")
@@ -1281,7 +1289,7 @@ def other_than(value, choices):
 def test_a_file_in_the_site_directory_that_no_package_owns_fails_the_proof(
     tmp_path, monkeypatch, what
 ):
-    """Four things that run under `-I` while nothing checks them: a loose module,
+    """Four things that would run at a start with `site` while nothing checks them: a loose module,
     `sitecustomize.py`, a `.pth` file with an `import` line, and a `.pth` file
     naming a directory below the base prefix. Each fails the proof by name, and
     the checker that reads the record again refuses it."""
@@ -2082,7 +2090,8 @@ def test_a_rank_proves_that_the_environment_holds_what_the_plan_names(
         assert found["executable"] == str(Path(sys.executable).resolve())
         assert found["base_prefix"] == str(Path(sys.base_prefix).resolve())
         assert found["system_site_packages"] is False
-        assert found["sys_path"][-1] in found["site_directories"]
+        # No site directory is on the path at a start without `site`.
+        assert not set(found["sys_path"]) & set(found["site_directories"])
     else:
         assert status == 1 and record["matches"] is False
         assert [problem for problem in record["problems"] if message in problem], record["problems"]
@@ -2829,7 +2838,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     value["runner"] = runner_on(tmp_path / "runtime")
     (tmp_path / "matrix.json").write_text(json.dumps(value))
     out = tmp_path / "plan"
-    harness = [sys.executable, "-I", str(HARNESS)]
+    harness = [sys.executable, "-I", "-S", str(HARNESS)]
     from fake_hpc import FakeHpc
 
     tools = FakeHpc(tmp_path / "tools", nvidia_driver=False, project_checkout=False)
@@ -2848,7 +2857,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
         check=True,
         capture_output=True,
     )
-    harness = [str(environment / "bin" / "python"), "-I", str(HARNESS)]
+    harness = [str(environment / "bin" / "python"), "-I", "-S", str(HARNESS)]
     # What the job script does before any step: the job's own index, then each
     # rank's proof. The proof runs in this process, which stands in for the
     # environment the lock's project holds.

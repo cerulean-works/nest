@@ -193,10 +193,12 @@ environment into use; the harness renders the container command from it:
   into the container or hide what the runtime reports.
 - `command` is the interpreter uv starts in the lock's project, `python` by
   default. The harness runs `uv run --frozen --no-sync --project
-  /path/to/bench-env <interpreter> -I`, so the environment is the project the
-  approved lock describes and the interpreter starts isolated: no `PYTHON*`
-  variable of the job's environment and no script directory adds to what it
-  imports. The container starts with a clean environment and receives only the
+  /path/to/bench-env <interpreter> -I -S`, so the environment is the project the
+  approved lock describes and the interpreter starts isolated and without
+  `site`: no `PYTHON*` variable of the job's environment and no script directory
+  adds to what it imports, and no `.pth` file or `sitecustomize` of the
+  environment runs at its start. The container starts with a clean environment
+  and receives only the
   variables listed under [Runtime proof](#runtime-proof). The project's
   environment must already hold exactly the packages the plan names, which are
   those the lock installs on the target's platform and Python version: uv
@@ -460,6 +462,13 @@ that Python does not check against its source does not. Anything else fails the
 proof: a loose module, a `sitecustomize.py`, a `.pth` file, or a directory no
 distribution lists a file below, even one nobody imports. uv writes no such
 file when it makes an environment (0.13.0), so there is none to allow.
+
+The proof reads the site directories by path; the interpreter started without
+`site`, so nothing in them has run. Only after this rank's proof holds does a
+workload step add the site directories it proved to its import path, as a
+start with `site` does, and only then is anything of the environment imported.
+A workload that starts another Python process gets a normal start in that
+child, which is fine since the proof has passed by then.
 
 **What the plan names.** A `uv.lock` holds a package for every platform, Python
 version and extra the project allows; a marker on each dependency says where it

@@ -167,8 +167,8 @@ PROOF_METHOD = {
     "image": "SHA-256 of the image file the container runtime reports it started "
     "(APPTAINER_CONTAINER or SINGULARITY_CONTAINER), read inside the container",
     "environment_lock": "SHA-256 of the approved lock file, read inside the container",
-    "environment": "sys.prefix of the process, which must be the lock's project "
-    "environment, holding exactly the packages the plan names for the job's "
+    "environment": "the directory of the process's sys.executable, which must be "
+    "the lock's project environment, holding exactly the packages the plan names for the job's "
     "platform (importlib.metadata inside the container against the plan, whose "
     "list uv made from the approved lock when planning), and no file in its site "
     "directories that the RECORD of an installed package does not list",
@@ -947,8 +947,9 @@ def container_argv(plan: dict, *, home: str, home_directory: str, directory: str
     bound into the container, and the directories of the image file and of the
     lock, so a process inside can read the files it proves; the runner's options;
     the image; and the interpreter, started by uv in the lock's project
-    environment and isolated (`-I`), so that no `PYTHON*` variable and no script
-    directory adds to what it imports.
+    environment, isolated and without `site` (`-I -S`), so that no `PYTHON*`
+    variable and no script directory adds to what it imports and no `.pth` file
+    or `sitecustomize` of the environment runs at its start.
     """
     runner = plan["runner"]
     lock_directory = str(Path(runner["environment_lock"]["path"]).parent)
@@ -972,9 +973,11 @@ def container_argv(plan: dict, *, home: str, home_directory: str, directory: str
         *_UV_RUN,
         lock_directory,
         *runner["command"],
-        # The interpreter's own option, after its word: before it, `uv run` would
-        # read `-I` as its `--isolated`, an environment of its own.
+        # The interpreter's own options, after its word: before it, `uv run` would
+        # read `-I` as its `--isolated`, an environment of its own. `-S` beside it:
+        # after the script the interpreter would not read it.
         "-I",
+        "-S",
     ]
 
 
@@ -1010,7 +1013,7 @@ def container_command(plan: dict, **places: str) -> str:
     inside the task, each variable of the fixed list that is set is exported with
     the prefix the container program reads, from what the task's own shell
     holds; then the runtime starts the image with a clean environment and the
-    interpreter, isolated, in the lock's project.
+    interpreter, isolated and without `site`, in the lock's project.
     """
     return " ".join(
         _shell_word(word)
@@ -2240,6 +2243,16 @@ def unowned_entries(sites: list[Path]) -> list[str]:
     return sorted(unowned)
 
 
+def own_environment() -> Path:
+    """
+    The environment this process was started from: the directory of
+    `sys.executable`, whose `pyvenv.cfg` `import_account` reads. `sys.prefix` is
+    not read: without `site` (`-S`) older Pythons leave it the interpreter's own
+    prefix, not the environment's.
+    """
+    return Path(sys.executable).absolute().parent.parent.resolve()
+
+
 def import_account(prefix: Path, host_directories: list[Path]) -> tuple[dict, list[str]]:
     """
     (what the process imports from, the problems). The process may import only
@@ -2421,7 +2434,7 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
     use, and writes one `proof/rank<N>.json`. The image is the file the container
     runtime reports it started, not a path from any command line: its SHA-256 is
     read here. The lock is the approved lock file, read here too. The environment
-    is this process's `sys.prefix`: it must be the lock's project environment and
+    is the directory of this process's `sys.executable`: it must be the lock's project environment and
     hold exactly the packages the plan names for the job's platform, which uv's
     words do not check (an environment that is missing, empty or partly
     installed runs all the same). The interpreter must be the image's own, by its
@@ -2453,7 +2466,7 @@ def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tupl
             f"the environment lock {lock} has SHA-256 {lock_sha}, "
             f"not the approved {runner['environment_lock']['sha256']}"
         )
-    prefix = Path(sys.prefix).resolve()
+    prefix = own_environment()
     expected = (Path(lock).parent / ENVIRONMENT_NAME).resolve()
     if prefix != expected:
         problems.append(
@@ -2524,7 +2537,7 @@ def runtime_attestation(plan: dict, env: dict) -> tuple[dict, str | None]:
         "image_path": image,
         "image": identity,
         "environment_lock_sha256": lock_sha,
-        "environment": str(Path(sys.prefix).resolve()),
+        "environment": str(own_environment()),
     }
     return found, problem
 
@@ -2935,7 +2948,7 @@ def _other_environment(plan: dict, proof: dict) -> str | None:
     """
     env = dict(os.environ)
     image, _ = _reported_image(env)
-    prefix = Path(sys.prefix).resolve()
+    prefix = own_environment()
     imports, own = import_account(prefix, bound_directories(plan, env, image))
     if own:
         return "a process that could import as its rank did not prove: " + "; ".join(own)
@@ -2966,7 +2979,10 @@ def run_step(
     final name. Returns the record and the exit status. Until this rank's proof
     has accepted the runtime, nothing of the environment is imported:
     `environment_versions` imports `torch` and `numpy`, so it runs after the
-    proof, and the record of a refused rank has `versions` null.
+    proof, and the record of a refused rank has `versions` null. The interpreter
+    starts without `site`, so the site directories this rank proved are added
+    to `sys.path` only after its proof holds; what they hold then runs as at any
+    start with `site`.
     """
     env = dict(os.environ if env is None else env)
     variants = {v["name"]: v for v in plan["variants"]}
@@ -2999,6 +3015,10 @@ def run_step(
         )
         if unproved:
             raise Unavailable(f"cannot attest the runtime: {unproved}")
+        proofs, _ = job_proofs(plan, results, record["job_index"])
+        proved = next(proof for proof in proofs if proof["rank"] == layout.get("rank"))
+        for directory in proved["environment"]["site_directories"]:
+            site.addsitedir(directory)
         record["versions"] = environment_versions()
         if workload == "cpu-triad":
             record["metrics"] = workload_cpu_triad(spec, plan["warmup"], plan["trials"])

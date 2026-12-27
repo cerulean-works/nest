@@ -256,7 +256,7 @@ def approval_of(plan, **changes):
 
 def harness(*args, env=None):
     return subprocess.run(
-        [sys.executable, "-I", str(HARNESS), *map(str, args)],
+        [sys.executable, "-I", "-S", str(HARNESS), *map(str, args)],
         capture_output=True,
         text=True,
         env=env,
@@ -857,7 +857,7 @@ def test_concurrent_submits_of_one_approval_claim_it_once(tmp_path, hpc):
     claim.unlink()
 
     env = {**os.environ, **hpc.controller_settings()}
-    command = [sys.executable, "-I", str(HARNESS), "submit", "--approval", str(approval_path)]
+    command = [sys.executable, "-I", "-S", str(HARNESS), "submit", "--approval", str(approval_path)]
     command += ["--approval-digest", approval["digest"], "--poll-seconds", "0.01"]
     runs = [
         subprocess.Popen(
@@ -1386,6 +1386,76 @@ def test_a_job_whose_proof_refuses_imports_no_package_of_its_environment(tmp_pat
     assert len(hpc.calls("sbatch")) == 1
 
 
+def pth_line(marker: Path) -> str:
+    """One line, as a `.pth` file or `sitecustomize.py` holds it, that writes `marker`."""
+    return f"import os; open({str(marker)!r}, 'w').write('ran')\n"
+
+
+@pytest.mark.parametrize("stray", ["sitecustomize.py", "zz.pth"])
+def test_an_unowned_sitecustomize_or_pth_line_leaves_no_trace_when_the_proof_refuses(
+    tmp_path, hpc, stray
+):
+    """An environment the proof refuses holds a `sitecustomize.py` or a `.pth` file
+    with an `import` line that no package owns; either writes a file when it runs.
+    The job starts its interpreters without `site`, so neither runs at a start. The
+    proof names the file and the job stops before any step adds the site
+    directories: the file is never written."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(lock.parent / ".venv")])[0])
+    marker = tmp_path / "ran"
+    (folder / stray).write_text(pth_line(marker))
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    entry = ledger["entries"][0]
+    assert entry["state"] == "FAILED" and "job 0 proof:" in ledger["stopped"]
+    results = plan_dir / "results" / str(entry["job_id"])
+    proofs = sorted((results / "proof").glob("rank*.json"))
+    assert proofs
+    for path in proofs:
+        record = json.loads(path.read_text())
+        assert record["matches"] is False, record["problems"]
+        assert any(
+            problem.startswith(f"the environment's site directory holds {folder / stray}")
+            for problem in record["problems"]
+        ), record["problems"]
+    assert list(results.glob("*.rank*.json")) == []  # no step ran
+    assert not marker.exists()
+
+
+def test_a_pth_file_that_a_package_owns_runs_after_the_proof(tmp_path, hpc):
+    """A `.pth` file that the `RECORD` of a package lists holds an `import` line
+    that writes a file. The job starts its interpreters without `site`, so the
+    line does not run at a start. The proof passes, and a step adds the site
+    directories its rank proved, as a start with `site` does, which runs it."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    environment = lock.parent / ".venv"
+    import site
+
+    folder = Path(site.getsitepackages(prefixes=[str(environment)])[0])
+    marker = tmp_path / "ran"
+    (folder / "demo.pth").write_text(pth_line(marker))
+    listed = folder / "demo_math-1.2.3.dist-info" / "RECORD"
+    line = pth_line(marker)
+    listed.write_text(
+        listed.read_text()
+        + f"demo.pth,sha256:{hashlib.sha256(line.encode()).hexdigest()},{len(line.encode())}\n"
+    )
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 0, done.stderr
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    _, proofs, _, records = job_results(plan_dir, ledger["entries"][0]["job_id"])
+    assert proofs and all(proof["matches"] for proof in proofs.values())
+    assert records, "no step ran"
+    assert marker.read_text() == "ran"
+
+
 def test_a_step_that_finds_another_runtime_imports_no_package_of_its_environment(tmp_path, hpc):
     """The plan names a package whose import leaves a trace, so both ranks prove
     the runtime that holds it. Before the first workload step the image file is
@@ -1820,7 +1890,9 @@ def test_the_operator_s_python_path_and_the_plan_directory_never_reach_a_job(tmp
             assert record["matches"] is True, record["problems"]
             sys_path = record["environment"]["sys_path"]
             assert not allowed & set(sys_path) and "" not in sys_path
-            assert sys_path[-1] in record["environment"]["site_directories"]
+            # The interpreter starts without `site`: no site directory is on the
+            # path a proof records; a step adds them after its proof.
+            assert not set(sys_path) & set(record["environment"]["site_directories"])
             assert record["environment"]["system_site_packages"] is False
     # The workload's interpreter, started as the job starts it on a script of the plan
     # directory with `PYTHONPATH` set, finds no such module.
@@ -1828,7 +1900,7 @@ def test_the_operator_s_python_path_and_the_plan_directory_never_reach_a_job(tmp
     importer.write_text('import importlib.util\nprint(importlib.util.find_spec("numpy"))\n')
     interpreter = Path(runner["environment_lock"]["path"]).parent / ".venv" / "bin" / "python"
     found = subprocess.run(
-        [str(interpreter), "-I", str(importer)],
+        [str(interpreter), "-I", "-S", str(importer)],
         env={"PATH": os.environ["PATH"], "PYTHONPATH": str(operator)},
         capture_output=True,
         text=True,
