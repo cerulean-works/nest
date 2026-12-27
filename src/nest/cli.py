@@ -1686,7 +1686,7 @@ def _run(args) -> int:
             return _platforms(config, args)
         if args.command == "logout" or (args.command == "auth" and args.action == "logout"):
             result = logout(config, revoke=not args.local)
-            if result.busy and result.revoked:
+            if result.busy and result.revoked is not None:
                 print(
                     "Signed out of Nest. The ended login is still in the credentials file, "
                     "because another command is using it; nest login replaces it.",
@@ -1703,7 +1703,7 @@ def _run(args) -> int:
                 print("Not signed in to Nest.", file=sys.stderr)
             elif result.revoked is None and not args.local:
                 print(
-                    "Signed out here, but Nest could not be reached to revoke the session; "
+                    "Signed out here, but Nest could not be asked to revoke the session; "
                     "it ends when it expires.",
                     file=sys.stderr,
                 )

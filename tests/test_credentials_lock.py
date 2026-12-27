@@ -366,6 +366,18 @@ class CredentialsLockTests(unittest.TestCase):
             self.assertEqual(self.run_nest("logout"), (1, text))
         self.assertEqual(self.stored(), session)
 
+    def test_logout_at_the_limit_needs_an_answer_that_the_login_is_over(self):
+        self.sign_in()
+        self.lock_is_taken()
+        over = {"signed_out": False}  # Nest does not know this login.
+        for answer, code in (((200, over), 0), ((429, {}), 1), ((200, {}), 1), ((403, over), 1)):
+            with (
+                self.subTest(answer=answer),
+                unittest.mock.patch.object(nest_login.AuthClient, "request", return_value=answer),
+            ):
+                self.assertEqual(self.run_nest("logout")[0], code)
+        self.assertIsNotNone(self.stored())
+
     def test_logout_with_the_file_open_elsewhere(self):
         self.sign_in()
         with self.file_is_open():

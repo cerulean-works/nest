@@ -680,8 +680,9 @@ class LogoutResult:
 
     Attributes:
         removed (`bool`): Whether a stored session was deleted.
-        revoked (`bool | None`): Whether Nest revoked it; `None` when not asked or
-            Nest could not be reached.
+        revoked (`bool | None`): Whether Nest ended it; `False` when Nest does not know
+            it, so it is worthless too; `None` when not asked or Nest could not be
+            reached or refused to answer.
         busy (`bool`): Whether the session is still stored, because another program
             was using the credentials file (Windows only).
     """
@@ -724,7 +725,8 @@ def logout(config: CLIAuthConfig | None = None, *, revoke: bool = True) -> Logou
                 status, answer = AuthClient(config.url).request(
                     LOGOUT_PATH, {"refresh_token": session.refresh_token}
                 )
-                revoked = status == 200 and answer.get("signed_out") is True
+                if status == 200 and isinstance(answer.get("signed_out"), bool):
+                    revoked = answer["signed_out"]
             except NestUnavailableError:
                 revoked = None
         removed = False

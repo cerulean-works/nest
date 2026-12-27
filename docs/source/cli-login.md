@@ -215,8 +215,8 @@ it open, which a command retries for up to 10 seconds. When that time is over:
   error. The file still holds the old login, so you may have to run `nest login` again.
 - **`nest login`** ends the new login again and fails with exit status 1.
 - **`nest logout`** still ends the login at Nest and says that the ended login is still in
-  the file. With `--local`, or when Nest can't be reached, it changes nothing and exits
-  with status 1.
+  the file. With `--local`, or when Nest can't be reached or refuses to answer, it
+  changes nothing and exits with status 1.
 
 A system without file locks never refreshes: when the access token expires, commands ask
 you to run `nest login`.
