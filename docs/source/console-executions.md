@@ -510,9 +510,20 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   - *Concurrent append:* a process still writing to the file after its last
     hash and before its bytes are destroyed loses what it wrote, which the
     archive does not hold.
-  - *Name windows:* between the final check of the quarantined name and its
-    removal, and between the size check of an empty marked quarantine and its
-    removal in recovery, a file put under that name is removed unverified.
+  - *Name windows (accepted as a limit, by decision on #431):* the sweep
+    removes two names by name, `f` and `t`, at three points: after a
+    truncation, the emptied file `f` and its mark `t`; in the recovery of an
+    emptied quarantine, the same two; and in a restore, the quarantined name
+    `f`, after the file is linked back under its old name. `sh` has no
+    command that takes a name away only while it is
+    still the inode that was checked, so in each of them a file put under the
+    name between the last check and the removal is removed unverified. That
+    can happen only inside the private directory, which the sweep makes with
+    `mktemp -d` and in which Nest puts nothing but `f` and `t`: only a process
+    running as the HPC identity can put a file there, and the sweep does not
+    defend against one. The archived bytes are destroyed only through the
+    checked descriptor, so the only file that can be removed unverified is
+    one put into that directory on purpose. When the sweep makes its mark, a `t` that it finds is taken as the mark without another check; `set -C` refuses only a regular file or a dangling link under that name, and the sweep stops then. Anything else put there in that moment falls under the same window: it can leave no mark, or block the sweep until its timeout.
   - *Late hard links:* a hard link made after the link-count check is emptied
     with the checked file.
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
