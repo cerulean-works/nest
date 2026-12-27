@@ -851,6 +851,13 @@ The store that is being built for this has requirements to check with the site e
 - The login node needs `bash`, `curl`, `flock`, GNU coreutils and findutils in `/usr/bin`
   or `/bin`, and direct HTTPS access to `files.pythonhosted.org`: a proxy set in the
   account's environment is not used.
+- If the SSH host name leads to several login nodes, `flock` on the store's filesystem
+  should exclude across them (a Lustre mount with `localflock` does not). Without that,
+  two nodes can repair the same file at once. No wrong file is ever used, but a step then
+  waits for the other node. If the Controller's log says `Wheel store step failed` with
+  `tool=finalname`, the file's name stayed empty for the whole wait: the other node's
+  step was killed, or the storage is too slow for a very large wheel. Run it again; if it
+  comes back, check the lock.
 
 #### Interconnect preflight
 
