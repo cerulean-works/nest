@@ -939,6 +939,12 @@ if args[:1] == ["--query-gpu=index,name,uuid,driver_version,memory.total"]:
         print(f"{index}, {model}, GPU-00000000-0000-0000-0000-{index:012d}, {driver_version}, 81559")
     sys.exit(0)
 if args[:1] == ["--query-gpu=index,mig.mode.current"]:
+    query = gpu.get("mig_query", "ok")
+    if query == "fail":
+        print("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.", file=sys.stderr)
+        sys.exit(9)
+    if query == "empty":
+        sys.exit(0)
     mode = "Enabled" if gpu.get("mig_mode") else "Disabled"
     for index in range(node_gpus):
         print(f"{index}, {mode}")
@@ -1447,6 +1453,7 @@ class FakeHpc:
         nvlink_active: int | list[int] | None = None,
         gpu_count: int = 1,
         mig_mode: bool = False,
+        mig_query: str = "ok",
         peermem: bool = True,
         nvidia_smi: bool = True,
         dmesg: bool = True,
@@ -1475,6 +1482,9 @@ class FakeHpc:
                 the node, regardless of `CUDA_VISIBLE_DEVICES`.
             mig_mode (`bool`, *optional*, defaults to `False`): Whether
                 `nvidia-smi` reports MIG mode enabled for the node's GPUs.
+            mig_query (`str`, *optional*, defaults to `"ok"`): How
+                `nvidia-smi --query-gpu=index,mig.mode.current` answers: `"ok"`,
+                `"fail"` (exit non-zero) or `"empty"` (print no rows).
             peermem (`bool`, *optional*, defaults to `True`): Whether
                 `nvidia_peermem` is in `/sys/module`.
             nvidia_smi (`bool`, *optional*, defaults to `True`): Whether
@@ -1518,6 +1528,7 @@ class FakeHpc:
             ),
             "gpu_count": gpu_count,
             "mig_mode": mig_mode,
+            "mig_query": mig_query,
             "nvidia_smi": nvidia_smi,
             "dmesg": dmesg,
         }

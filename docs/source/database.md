@@ -528,12 +528,15 @@ user output or log text. Retained text fields must fit one format table used by
 `parse_report` and when a stored report is read: statuses, modes, reason codes,
 port states, link layers, check names and statuses and library names are fixed
 lists; device, HCA and provider names use letters, digits, `_`, `-` and `.`,
-starting with a letter or digit (`:` only in a PCI address); rates and versions
-are digits with their fixed units or separators; GPU models use letters, digits,
-spaces and `()._+-`, starting with a letter or digit; timestamps, platform IDs,
+starting with a letter or digit (`:` only in a PCI address, `/` only in a
+pre-R470 `MIG-GPU-<uuid>/<n>/<n>` device id); rates are a number with `Gb/sec`
+and an optional speed name; versions are digits with their fixed separators; GPU
+models use letters, digits, spaces and `()._+-`, starting with a letter or
+digit; timestamps, platform IDs,
 Slurm job IDs, SHA-256 digests and `NCCL_*` names use their fixed shapes. No
 field allows `/`, `\`, `=`, `@`, quotes or line breaks, except that a rate
-contains `Gb/sec`. A value that does not fit is dropped from its field and
+contains `Gb/sec` and a pre-R470 MIG device id contains `/`. A value that does
+not fit is dropped from its field and
 counted in the report's `dropped_values` counter; the rest of the report stays,
 and a dropped value never changes a status or the run's result. XID errors are
 always information only and never affect the result; ECC and NVLink affect it

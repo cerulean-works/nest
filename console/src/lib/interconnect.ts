@@ -315,10 +315,12 @@ const nullableCount = (value: unknown): number | null | undefined =>
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const VERSION = /^[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}$/;
-const RATE = /^[0-9]{1,4}(?:\.[0-9]{1,2})? Gb\/sec \([0-9]{1,2}X [A-Za-z0-9_.+-]{1,24}\)$/;
+const RATE = /^[0-9]{1,4}(?:\.[0-9]{1,2})? Gb\/sec \([0-9]{1,2}X(?: [A-Za-z0-9_.+-]{1,24})?\)$/;
 const GPU_MODEL = /^[A-Za-z0-9][A-Za-z0-9 ()._+-]{0,127}$/;
 const PORT = /^[0-9]{1,3}$/;
 const PCI = /^(?:PCI:)?(?:[0-9A-Fa-f]{4,8}:)?[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]$/;
+const MIG_GPU =
+	/^MIG-GPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\/[0-9]{1,3}\/[0-9]{1,3}$/;
 const PLATFORM = /^[a-z0-9_-]{1,64}$/;
 const SLURM = /^[0-9]{1,20}$/;
 const SHA = /^[0-9A-Fa-f]{64}$/;
@@ -355,7 +357,8 @@ const validVersion = (value: string) => matches(value, VERSION);
 const validRate = (value: string) => matches(value, RATE);
 const validGpuModel = (value: string) => matches(value, GPU_MODEL);
 const validPort = (value: string) => matches(value, PORT);
-const validVisible = (value: string) => matches(value, NAME) || matches(value, PCI);
+const validVisible = (value: string) =>
+	matches(value, NAME) || matches(value, PCI) || matches(value, MIG_GPU);
 const validTime = (value: string) => matches(value, TIME);
 const validPlatform = (value: string) => matches(value, PLATFORM);
 const validSlurm = (value: string) => matches(value, SLURM);

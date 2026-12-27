@@ -439,9 +439,21 @@ describe('retained text formats', () => {
 			'1g.10gb'
 		];
 		const hcas = ['mlx5_0', 'mlx5_bond_0', 'bnxt_re0', 'irdma0'];
+		const rates = [
+			'400 Gb/sec (4X NDR)',
+			'10 Gb/sec (4X)',
+			'2.5 Gb/sec (1X)',
+			'100 Gb/sec (4X EDR)'
+		];
+		const visible = [
+			'0',
+			'0000:3b:00.0',
+			'PCI:0000:3b:00.0',
+			'MIG-GPU-11111111-1111-2222-3333-444444444444/7/0'
+		];
 		setAt(raw, [...node, 'gpu', 'models'], models);
 		setAt(raw, [...node, 'gpu', 'names'], models);
-		setAt(raw, [...node, 'gpu', 'visible'], ['0', '0000:3b:00.0', 'PCI:0000:3b:00.0']);
+		setAt(raw, [...node, 'gpu', 'visible'], visible);
 		setAt(
 			raw,
 			[...node, 'hcas'],
@@ -452,7 +464,7 @@ describe('retained text formats', () => {
 						port: '1',
 						state: 'ACTIVE',
 						link_layer: index % 2 === 0 ? 'InfiniBand' : 'Ethernet',
-						rate: '400 Gb/sec (4X NDR)'
+						rate: rates[index % rates.length]
 					}
 				]
 			}))
@@ -467,8 +479,11 @@ describe('retained text formats', () => {
 		expect(parsed?.dropped_values).toBe(0);
 		expect(parsed?.nodes[0].gpu?.models).toEqual(models);
 		expect(parsed?.nodes[0].gpu?.names).toEqual(models);
-		expect(parsed?.nodes[0].gpu?.visible).toEqual(['0', '0000:3b:00.0', 'PCI:0000:3b:00.0']);
+		expect(parsed?.nodes[0].gpu?.visible).toEqual(visible);
 		expect(parsed?.nodes[0].hcas.map((hca) => hca.name)).toEqual(hcas);
+		expect(parsed?.nodes[0].hcas.map((hca) => hca.ports[0].rate)).toEqual(
+			hcas.map((_name, index) => rates[index % rates.length])
+		);
 		expect(parsed?.nodes[0].verbs?.devices).toEqual(hcas);
 		expect(parsed?.nodes[0].libraries['libibverbs.so.1'].providers).toEqual([
 			'libmlx5-rdmav34.so',

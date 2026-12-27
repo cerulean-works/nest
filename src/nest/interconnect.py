@@ -239,10 +239,16 @@ REASON_STATUS: dict[str, str] = {
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _VERSION_RE = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,6}){0,3}")
-_RATE_RE = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})? Gb/sec \([0-9]{1,2}X [A-Za-z0-9_.+-]{1,24}\)")
+_RATE_RE = re.compile(
+    r"[0-9]{1,4}(?:\.[0-9]{1,2})? Gb/sec \([0-9]{1,2}X(?: [A-Za-z0-9_.+-]{1,24})?\)"
+)
 _GPU_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ()._+-]{0,127}")
 _PORT_RE = re.compile(r"[0-9]{1,3}")
 _PCI_RE = re.compile(r"(?:PCI:)?(?:[0-9A-Fa-f]{4,8}:)?[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9]")
+_MIG_GPU_RE = re.compile(
+    r"MIG-GPU-[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+    r"[0-9A-Fa-f]{12}/[0-9]{1,3}/[0-9]{1,3}"
+)
 _PLATFORM_RE = re.compile(r"[a-z0-9_-]{1,64}")
 _SLURM_RE = re.compile(r"[0-9]{1,20}")
 _SHA_RE = re.compile(r"[0-9A-Fa-f]{64}")
@@ -298,7 +304,11 @@ def _sha_format(value: Any) -> str | None:
 def _gpu_visible_format(value: Any) -> str | None:
     if not isinstance(value, str) or _has_control(value):
         return None
-    if _NAME_RE.fullmatch(value) is not None or _PCI_RE.fullmatch(value) is not None:
+    if (
+        _NAME_RE.fullmatch(value) is not None
+        or _PCI_RE.fullmatch(value) is not None
+        or _MIG_GPU_RE.fullmatch(value) is not None
+    ):
         return value
     return None
 
@@ -1561,6 +1571,17 @@ def summarize(
         reason_code = "nodes_missing_timeout" if probe_status in (124, 137) else "nodes_missing"
     else:
         worst = max(reports, key=lambda report: _SEVERITY[report["status"]])
+        if worst["status"] == PASS:
+            # Passing nodes tie; a node whose GPUs cannot be attributed decides over
+            # one whose own GPUs passed, whatever its node number.
+            worst = next(
+                (
+                    report
+                    for report in reports
+                    if _report_reason_code(report) == "gpu_scope_unattributed"
+                ),
+                worst,
+            )
         status = worst["status"]
         reason = f"node {worst['node']}: {worst['reason']}"
         reason_code = _report_reason_code(worst)

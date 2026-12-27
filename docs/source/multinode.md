@@ -278,17 +278,22 @@ reason codes, port states, link layers, check names and statuses and library
 names are fixed lists (reason phrases are always the Controller's constant
 phrases for closed reason codes); device, HCA and provider names use letters,
 digits, `_`, `-` and `.`, starting with a letter or digit, with `:` only where a
-PCI address belongs; rates are digits with their fixed unit (`Gb/sec` and its
-separators); versions are digits with their fixed separators; GPU models use
+PCI address belongs and `/` only in a pre-R470 MIG device id
+(`MIG-GPU-<uuid>/<n>/<n>`); rates are a number with `Gb/sec` and an optional
+speed name (`10 Gb/sec (4X)`, `400 Gb/sec (4X NDR)`); versions are digits with
+their fixed separators; GPU models use
 letters, digits, spaces and `()._+-`, starting with a letter or digit; and
 timestamps, platform IDs, Slurm job IDs, SHA-256 digests and `NCCL_*` variable
 names use their fixed shapes. No field allows `/`, `\`, `=`, `@`, quotes or line
-breaks, except that a rate contains `Gb/sec`. A value that does not fit is
+breaks, except that a rate contains `Gb/sec` and a pre-R470 MIG device id
+contains `/`. A value that does not fit is
 dropped from its field and counted in the report's `dropped_values` counter; the
 rest of the report stays, and a dropped value never changes a status or the
 run's result. Common real values are retained, including GPU models such as
 `NVIDIA H100 80GB HBM3`, `NVIDIA H200`, `NVIDIA L40S`, `V100-SXM2`,
-`NVIDIA RTX 6000 Ada Generation` and `MIG 1g.10gb`, and names such as `mlx5_0`,
+`NVIDIA RTX 6000 Ada Generation` and `MIG 1g.10gb`, rates such as
+`10 Gb/sec (4X)` and `2.5 Gb/sec (1X)`, device ids such as
+`MIG-GPU-11111111-1111-2222-3333-444444444444/7/0`, and names such as `mlx5_0`,
 `mlx5_bond_0`, `bnxt_re0` and `irdma0`. Stored reports from earlier shapes are
 sanitized on read the same way: values that do not fit the format table are
 dropped and counted, hostnames, interface names, NVLink topology lines, `NCCL_*`

@@ -116,7 +116,9 @@ def test_unreadable_port_state_is_inconclusive(fabric):
 # Summarizing the nodes
 
 
-def _node(job_dir: Path, node: int, status: str, reason: str = "because") -> None:
+def _node(
+    job_dir: Path, node: int, status: str, reason: str = "because", reason_code: str | None = None
+) -> None:
     directory = job_dir / interconnect.NODE_DIR
     directory.mkdir(parents=True, exist_ok=True)
     report = {
@@ -128,6 +130,8 @@ def _node(job_dir: Path, node: int, status: str, reason: str = "because") -> Non
         "node_gpus": None,
         "nccl_env": [],
     }
+    if reason_code is not None:
+        report["reason_code"] = reason_code
     (directory / f"node-{node}.json").write_text(json.dumps(report))
 
 
@@ -141,6 +145,32 @@ def test_the_call_takes_its_worst_nodes_status(tmp_path):
     assert [node["status"] for node in report["nodes"]] == ["PASS", "WARN"]
     # Warn mode never touches the call's result.
     assert not (tmp_path / "output.pkl").exists()
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        ("all_passed", "gpu_scope_unattributed"),
+        ("gpu_scope_unattributed", "all_passed"),
+    ],
+)
+def test_a_passing_call_reports_gpu_scope_unattributed_whatever_the_node_order(tmp_path, codes):
+    for node, code in enumerate(codes):
+        _node(
+            tmp_path,
+            node,
+            interconnect.PASS,
+            interconnect.REASON_PHRASES[code],
+            reason_code=code,
+        )
+    assert interconnect.summarize(tmp_path, "warn", 2, 0) == 0
+    report = json.loads((tmp_path / interconnect.REPORT_FILE).read_text())
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    [scope] = [node for node in report["nodes"] if node["reason_code"] == "gpu_scope_unattributed"]
+    assert report["reason"] == f"node {scope['node']}: {scope['reason']}"
 
 
 def test_a_node_that_did_not_report_in_time_is_inconclusive(tmp_path):

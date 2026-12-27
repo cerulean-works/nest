@@ -456,6 +456,39 @@ def test_mig_mode_makes_ecc_and_nvlink_information_only(gpu_node):
     assert report["gpu_scope"]["mig"] is True
 
 
+@pytest.mark.parametrize("mig_query", ["fail", "empty"])
+def test_unreadable_mig_query_makes_ecc_information_only(gpu_node, mig_query):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=1, ecc_uncorrected=1, mig_query=mig_query)
+    report = _probe(root, environ)
+    assert report["gpu_scope"]["own"] is False
+    assert report["gpu_scope"]["mig"] is None
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["ecc"]["uncorrected"] == 1
+    assert report["checks"]["ecc"] == interconnect.WARN
+
+
+def test_a_mig_device_id_with_mig_mode_disabled_makes_ecc_information_only(gpu_node):
+    hpc, root, environ = gpu_node
+    hpc.gpu_diagnostics(gpu_count=1, ecc_uncorrected=1, mig_mode=False)
+    report = _probe(
+        root,
+        environ,
+        CUDA_VISIBLE_DEVICES="MIG-11111111-1111-2222-3333-444444444444",
+    )
+    assert report["gpu_scope"]["own"] is False
+    assert report["gpu_scope"]["mig"] is False
+    assert (report["status"], report["reason_code"]) == (
+        interconnect.PASS,
+        "gpu_scope_unattributed",
+    )
+    assert report["ecc"]["uncorrected"] == 1
+    assert report["checks"]["ecc"] == interconnect.WARN
+
+
 def test_inactive_nvlink_is_informational_on_a_one_gpu_call(gpu_node):
     hpc, root, environ = gpu_node
     hpc.gpu_diagnostics(nvlink_links=4, nvlink_active=0)
@@ -1216,7 +1249,20 @@ def test_parse_report_accepts_real_gpu_hca_and_provider_names_without_drops():
     node = raw["nodes"][0]
     node["gpu"]["models"] = list(REAL_GPU_MODELS)
     node["gpu"]["names"] = list(REAL_GPU_MODELS)
-    node["gpu"]["visible"] = ["0", "1", "0000:3b:00.0", "PCI:0000:3b:00.0", "GPU-1234abcd"]
+    node["gpu"]["visible"] = [
+        "0",
+        "1",
+        "0000:3b:00.0",
+        "PCI:0000:3b:00.0",
+        "GPU-1234abcd",
+        "MIG-GPU-11111111-1111-2222-3333-444444444444/7/0",
+    ]
+    rates = [
+        "400 Gb/sec (4X NDR)",
+        "10 Gb/sec (4X)",
+        "2.5 Gb/sec (1X)",
+        "100 Gb/sec (4X EDR)",
+    ]
     node["hcas"] = [
         {
             "name": name,
@@ -1225,7 +1271,7 @@ def test_parse_report_accepts_real_gpu_hca_and_provider_names_without_drops():
                     "port": "1",
                     "state": "ACTIVE",
                     "link_layer": "InfiniBand" if index % 2 == 0 else "Ethernet",
-                    "rate": "400 Gb/sec (4X NDR)",
+                    "rate": rates[index % len(rates)],
                 }
             ],
         }
@@ -1250,8 +1296,12 @@ def test_parse_report_accepts_real_gpu_hca_and_provider_names_without_drops():
         "0000:3b:00.0",
         "PCI:0000:3b:00.0",
         "GPU-1234abcd",
+        "MIG-GPU-11111111-1111-2222-3333-444444444444/7/0",
     ]
     assert [hca["name"] for hca in normalized_node["hcas"]] == REAL_HCA_NAMES
+    assert [hca["ports"][0]["rate"] for hca in normalized_node["hcas"]] == [
+        rates[index % len(rates)] for index in range(len(REAL_HCA_NAMES))
+    ]
     assert normalized_node["verbs"]["devices"] == REAL_HCA_NAMES
     assert normalized_node["libraries"]["libibverbs.so.1"]["providers"] == [
         "libmlx5-rdmav34.so",
