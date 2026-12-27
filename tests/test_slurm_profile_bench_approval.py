@@ -1451,3 +1451,112 @@ def test_a_cpu_only_plan_cannot_be_approved():
             approved_at=now(),
             expires_at=now() + timedelta(days=1),
         )
+
+
+# ------------------------------------------------- what a report and a run compare again
+
+
+def test_a_lock_replaced_between_the_proof_and_a_workload_step_stops_the_run(tmp_path, hpc):
+    """Both ranks prove the approved lock; then the file on the shared file system changes
+    before the first workload step. That step's records say which lock they read, and the
+    run stops after the one job: no other job starts on evidence of two locks."""
+    candidate, runner, _, lock = runtime_of(tmp_path)
+    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    approval_path, approval = approve(tmp_path, plan_dir)
+    # The first two container starts are the proof step's two ranks.
+    hpc.container_replaces(lock, "version = 2\n", from_start=3)
+    done = submit(hpc, plan_dir, approval_path, approval["digest"])
+    assert done.returncode == 1, done.stderr
+    assert len(hpc.calls("sbatch")) == 1
+    ledger = json.loads((plan_dir / "submissions.json").read_text())
+    assert ledger["entries"][0]["state"] == "COMPLETED" and ledger["finished"] is False
+    assert re.search(
+        r"job 0 \(Slurm job \d+\): job 0 results: native\.probe\.0: rank \d: read a lock "
+        r"other than the proved one",
+        ledger["stopped"],
+    ), ledger["stopped"]
+    job = ledger["entries"][0]["job_id"]
+    _, proofs, steps, records = job_results(plan_dir, job)
+    # The proofs are of the approved lock; the step ran, and its records say what they read.
+    assert len(proofs) == 2 and all(p["matches"] for p in proofs.values())
+    assert [line.split() for line in steps.splitlines()] == [
+        ["native.probe.0", "0"],
+        ["cores.probe.0", "0"],
+    ]
+    assert len(records) == 4
+    for name in records:
+        record = json.loads((plan_dir / "results" / str(job) / name).read_text())
+        assert record["status"] == "ok"
+        assert record["runtime"]["environment_lock_sha256"] == sha256_of(lock)
+        assert record["runtime"]["environment_lock_sha256"] != runner["environment_lock"]["sha256"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (
+            lambda runtime: {**runtime, "image": None},
+            "ran in an image file other than the proved one",
+        ),
+        (
+            lambda runtime: {**runtime, "environment_lock_sha256": "0" * 64},
+            "read a lock other than the proved one",
+        ),
+        (
+            lambda runtime: {**runtime, "environment": "/elsewhere/.venv"},
+            "ran in an environment other than the proved one",
+        ),
+    ],
+)
+def test_a_record_whose_attestation_is_edited_fails_its_variant(tmp_path, hpc, change, message):
+    """A workload record has no digest of its own: the report is what compares what the
+    record says it ran in with what the job's proofs established."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    record_path = plan_dir / "results" / str(jobs[0]) / "native.probe.0.rank0.json"
+    record = json.loads(record_path.read_text())
+    record["runtime"] = change(record["runtime"])
+    record_path.write_text(json.dumps(record))
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["problems"] == []  # the accounting is whole; the record is what was edited
+    native = report["variants"]["native"]
+    assert native["status"] == "failed" and native["steps"]["failed"] == 1, native
+    assert [v for v in native["violations"] if v.endswith(f"rank 0: {message}")], native[
+        "violations"
+    ]
+    # The other variant of the same job is not failed, but as the baseline failed nothing
+    # is compared with it; the proofs still hold.
+    cores = report["variants"]["cores"]
+    assert (
+        cores["status"] in ("ok", "binding-not-effective") and cores["summary"] == "not-comparable"
+    )
+    assert all(job["matches"] for job in report["proof"]["jobs"].values())
+
+
+def test_a_proof_file_changed_after_reconcile_fails_the_report(tmp_path, hpc):
+    """The accounting record says what each job's proofs were when `reconcile` read them.
+    A proof file that differs later, in either direction, makes the report fail."""
+    plan_dir, approval_path, jobs = submitted(tmp_path, hpc)
+    job_dir = plan_dir / "results" / str(jobs[0])
+    proof_file = job_dir / "proof" / "rank1.json"
+    kept = proof_file.read_bytes()
+
+    # Incomplete when reconciled, complete afterwards.
+    proof_file.unlink()
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 1
+    accounting = json.loads((plan_dir / "accounting.json").read_text())
+    assert accounting["jobs"][0]["proof"]["ranks"] == 1
+    proof_file.write_bytes(kept)
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["proof"]["jobs"][str(jobs[0])]["matches"] is True  # the proofs are whole again
+    assert report["verdict"] == "failed"
+    differs = "job(s) [1000]: their runtime proof differs from the accounting's"
+    assert differs in report["problems"], report["problems"]
+
+    # Complete when reconciled, incomplete afterwards.
+    assert reconcile(hpc, plan_dir, approval_path).returncode == 0
+    proof_file.unlink()
+    report = json.loads(report_of(plan_dir).stdout)
+    assert report["verdict"] == "failed"
+    differs = "job(s) [1000]: their runtime proof differs from the accounting's"
+    assert differs in report["problems"], report["problems"]

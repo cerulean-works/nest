@@ -31,6 +31,9 @@ then run unmodified:
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
 - `sinfo` and `scontrol show partition --oneliner` print what
   `FakeHpc.partitions` set, and fail until it is set.
+- `FakeHpc.container_starts` makes `apptainer` and `singularity` start another image
+  than the one on the command line, and `FakeHpc.container_replaces` makes them
+  overwrite a file before each container starts, or from a given start on.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
   `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
   working directory; an exec with neither `--home` nor `--no-home` fails, since it
@@ -768,10 +771,19 @@ while args[0].startswith("--"):
 image, command = args[0], args[1:]
 # What a site's wrapper or an image link repointed after the job's own check made the
 # program start: `FakeHpc.container_starts` and `FakeHpc.container_replaces`.
-start = STATE / "container-start.json"
-start = json.loads(start.read_text()) if start.exists() else {}
-for path, data in start.get("replace", []):
-    Path(path).write_text(data)
+import fcntl
+
+settings = STATE / "container-start.json"
+# Each start counts, under a lock, so ranks that start together each see their own.
+with open(STATE / "container-start.lock", "w") as lock_file:
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
+    start = json.loads(settings.read_text()) if settings.exists() else {}
+    number = start.get("starts", 0) + 1
+    start["starts"] = number
+    settings.write_text(json.dumps(start))
+if number >= start.get("replace_from", 1):
+    for path, data in start.get("replace", []):
+        Path(path).write_text(data)
 image = start.get("image", image)
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
@@ -1231,16 +1243,19 @@ class FakeHpc:
         """
         self._container_start(image=str(image))
 
-    def container_replaces(self, path: Path, data: str) -> None:
-        """Makes `apptainer` and `singularity` overwrite `path` before each container starts.
+    def container_replaces(self, path: Path, data: str, *, from_start: int = 1) -> None:
+        """Makes `apptainer` and `singularity` overwrite `path` before a container starts.
 
         The file then differs from what the job checked just before, on the host.
 
         Args:
             path (`Path`): The file to overwrite.
             data (`str`): What it holds from then on.
+            from_start (`int`): The start of a container, counted over both programs
+                from the fake's first, from which on the file is overwritten
+                (1, the default, is every start).
         """
-        self._container_start(replace=[[str(path), data]])
+        self._container_start(replace=[[str(path), data]], replace_from=from_start)
 
     def _container_start(self, **changes) -> None:
         path = self.state / "container-start.json"
