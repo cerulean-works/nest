@@ -105,7 +105,7 @@ ASIDE_FILES = 20
 """How many files are set aside at once: few, because a new run may miss them."""
 
 SWEEP_AGE = timedelta(hours=24)
-"""How long nothing changed in a file that a killed step left, before it is deleted."""
+"""How long nothing changed in what a killed step left, before it is deleted."""
 
 MARKER_AGE = timedelta(hours=24)
 """How old the Platform's name in the store's marker must be before the cleanup sets
@@ -625,10 +625,11 @@ class WheelStore:
     def sweep(self, age: timedelta = SWEEP_AGE) -> tuple[int, int]:
         """
         Deletes what killed steps left and nobody can need, when nothing changed there for
-        `age`: files that a check found damaged, receipts and unfinished lists.
+        `age`: files that a check found damaged, receipts, unfinished lists, and the
+        directories of claims to the store.
 
         Returns:
-            `tuple[int, int]`: How many files, and their bytes.
+            `tuple[int, int]`: How many files and claims, and the files' bytes.
 
         Raises:
             [`wheel_store.WheelStoreError`]: `too_young`, as for `set_aside`.

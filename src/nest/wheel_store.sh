@@ -124,7 +124,7 @@ check_marker() {
 # this Platform wins, that is just as good.
 #
 # A `prepare` that was killed leaves its private directory. It is never used again: its age
-# would not be that of the claim.
+# would not be that of the claim. `sweep` removes it.
 claim_store() {
     local new="$STORE/.nest-store.$NODE.$$.$RANDOM$RANDOM$RANDOM" file
     mkdir -m 700 -- "$new" || result tool_failed tool=mkdir
@@ -839,7 +839,8 @@ settle() {
 }
 
 # Deletes what steps that were killed have left, and needs no database for: files that
-# `check_final` found damaged, empty receipts, and lists never finished.
+# `check_final` found damaged, empty receipts, lists never finished, and the directories
+# of claims.
 #
 # Their age is that of the last change of any kind: a rename doesn't change the
 # modification time, and a wheel that was just set aside may still be a good one.
@@ -865,7 +866,31 @@ sweep() {
         remove "$path"
         count=$(( count + 1 )) bytes=$(( bytes + size ))
     done < <(printf '%s\n' "$found")
+    sweep_claims
     result ok "removed=$count" "bytes=$bytes"
+}
+
+# Removes what `claim_store` left, and adds to `count`. The store has its name by now, so
+# no claim that is still going on can win. Only `rmdir` is used: a directory that anything
+# else is in stays, and doesn't keep the rest from being cleaned.
+sweep_claims() {
+    local name changed status id ids found
+    found=$(find "$STORE" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type d \
+        -user "$EUID" -regextype posix-extended \
+        -regex '.*/\.nest-store\.[A-Za-z0-9_-]{1,64}\.[0-9]+\.[0-9]+' \
+        -printf '%f %T@ %C@\n') || result tool_failed tool=find
+    while read -r name changed status; do
+        [[ -n "$name" ]] || continue
+        set_changed "$changed $status"
+        (( NOW - CHANGED >= AGE )) || continue
+        ids=$(find "$STORE/$name" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+            -regex '.*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -printf '%f\n') || continue
+        check_marker
+        for id in $ids; do
+            rmdir -- "$STORE/$name/$id"
+        done
+        if rmdir -- "$STORE/$name"; then count=$(( count + 1 )); fi
+    done < <(printf '%s\n' "$found")
 }
 
 MACHINE_ID=/etc/machine-id

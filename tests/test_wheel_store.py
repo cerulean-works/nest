@@ -1002,6 +1002,8 @@ def test_a_kill_at_the_claim_leaves_no_half_made_marker(node, renamed):
     # The next one makes its own: the age of this one is not that of the claim.
     node.store.prepare([])
     assert _marks(node, left=1) == [str(PLATFORM)] and _identity(left) == before
+    _days_later(node, 2)
+    assert node.store.sweep() == (1, 0) and not left.exists()
 
 
 def test_an_answer_that_was_lost_after_the_rename_is_no_failure(node):
@@ -1382,6 +1384,64 @@ def test_what_killed_steps_left_goes_after_a_day(cleaned):
     cleaned.store.prepare([])
 
 
+def _claim(node: Node, number: int, *names: object) -> Path:
+    """The private directory of a claim, as a `prepare` that was killed leaves it."""
+    path = node.path / f".nest-store.login-1.12.{number}"
+    path.mkdir(mode=0o700)
+    for name in names:
+        (path / str(name)).mkdir(mode=0o700)
+    return path
+
+
+def test_claims_that_were_never_made_go_after_a_day(cleaned):
+    """This Platform's, another's, and one that was killed before it made the name."""
+    ours, theirs = _claim(cleaned, 1, PLATFORM), _claim(cleaned, 2, uuid4())
+    claims = [ours, theirs, _claim(cleaned, 3)]
+    for path in claims:
+        os.utime(path, (1, 1))
+    assert cleaned.store.sweep() == (0, 0) and all(path.exists() for path in claims)
+    _later(cleaned, "2 days")
+    late = time.time() + 2 * 86400 - 3600
+    os.utime(theirs, (late, late))
+    assert cleaned.store.sweep() == (2, 0)
+    assert [path for path in claims if path.exists()] == [theirs]
+    assert _marks(cleaned, left=1) == [str(PLATFORM)]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_a_claim_with_anything_else_in_it_stays(cleaned, deep):
+    """And doesn't keep the rest from being cleaned."""
+    paths = _private(cleaned)
+    strange, plain = _claim(cleaned, 1, PLATFORM), _claim(cleaned, 2, PLATFORM)
+    note = (strange / str(PLATFORM) if deep else strange) / "note"
+    note.write_bytes(b"x")
+    named = _claim(cleaned, 3, "other")
+    _days_later(cleaned, 2)
+    assert cleaned.store.sweep() == (5, 12)
+    assert note.read_bytes() == b"x" and (named / "other").is_dir()
+    assert not plain.exists() and not any(path.exists() for path in paths.values())
+
+
+def test_a_claim_stays_when_another_deployment_comes(cleaned):
+    claim, find = _claim(cleaned, 1, PLATFORM), shutil.which("find", path=SYSTEM)
+    theirs = cleaned.path / ".nest-store" / str(uuid4())
+    # Its name comes when this step has just looked into the claim.
+    cleaned.tool("find", f'{find} "$@" || exit\n[[ "$1" != "{claim}" ]] || mkdir {theirs}')
+    _days_later(cleaned, 2)
+    _refused([lambda: cleaned.store.sweep()], "platform")
+    assert (claim / str(PLATFORM)).is_dir()
+
+
+def test_a_claim_that_vanishes_during_the_look_is_no_failure(cleaned):
+    """Another login node sweeps the same store."""
+    claim, find = _claim(cleaned, 1, PLATFORM), shutil.which("find", path=SYSTEM)
+    other = _claim(cleaned, 2, PLATFORM)
+    cleaned.tool("find", f'[[ "$1" != "{claim}" ]] || rm -r "$1"\nexec {find} "$@"')
+    _days_later(cleaned, 2)
+    assert cleaned.store.sweep() == (1, 0)
+    assert not claim.exists() and not other.exists()
+
+
 def test_a_file_that_changed_since_is_not_swept(cleaned):
     paths = _private(cleaned)
     late = time.time() + 2 * 86400 - 3600
@@ -1605,9 +1665,20 @@ def test_other_names_are_never_swept(cleaned, tmp_path):
     link.symlink_to(tmp_path)
     folder = cleaned.path / "lists" / f".{B}.login-1.12"
     folder.mkdir()
+    # Nothing that looks like a claim, but isn't one.
+    linked = cleaned.path / ".nest-store.login-1.12.7"
+    linked.symlink_to(tmp_path)
+    folders = [
+        cleaned.path / ".nest-store.login-1.12",
+        cleaned.path / ".nest-store.login-1.12.x",
+        cleaned.path / "x.nest-store.login-1.12.345",
+        cleaned.path / "wheels" / ".nest-store.login-1.12.345",
+    ]
+    for path in folders:
+        path.mkdir()
     _days_later(cleaned, 400)
     assert cleaned.store.sweep() == (0, 0)
-    assert all(path.exists() for path in [*others, full, link, folder])
+    assert all(path.exists() for path in [*others, full, link, folder, linked, *folders])
 
 
 # The store's size -----------------------------------------------------------------
