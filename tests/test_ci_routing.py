@@ -569,7 +569,17 @@ docker() {
         if [ -p "$kill_file" ]; then
             (read -r _ <"$kill_file" && pkill -KILL -s "$(cat "$WORK/session")") &
         fi
-        setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1
+        status=0
+        setsid --wait bash "$WORK/container.sh" >/dev/null 2>&1 || status=$?
+        # STUB_RUN_ENDS=last: the client returns only once root's watcher has ended and
+        # run_runner kills the container again: the third docker kill (at most 30 s).
+        if [ "${STUB_RUN_ENDS:-}" = last ]; then
+            for _ in $(seq 600); do
+                [ "$(grep -c '^docker kill$' "$LOG")" -lt 3 ] || break
+                sleep 0.05
+            done
+        fi
+        return "$status"
         ;;
     # A hung Docker (STUB_KILL=hang, STUB_LS=hang, STUB_INSPECT=hang) never answers;
     # a failing one (STUB_KILL=fail) fails at once, and one that lost a race with
@@ -635,6 +645,16 @@ process_start() {
     real_process_start "$@"
 }
 cgroup_root_mounted() { :; }
+# Once the container is gone, docker run and root's watcher both end, in either order.
+# STUB_RUN_ENDS=first: the watcher learns that it is gone only once docker run (pid, in
+# run_runner) has ended and been waited for. "last": see docker run above.
+eval "real_$(declare -f container_gone)"
+container_gone() {
+    real_container_gone "$@" || return
+    if [ "${STUB_RUN_ENDS:-}" = first ]; then
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    fi
+}
 kill() {
     case $1 in
     -STOP | -CONT) printf '%s\n' "kill $1 $2" >> "$LOG" ;;
@@ -779,6 +799,8 @@ class HostGateTest(unittest.TestCase):
         recorded: dict[str, str] | None = None,
         # GitHub rate-limits the credential for this many seconds from the first call.
         rate_limit: int | None = None,
+        # Whether docker run ends "first" or "last", root's watcher being the other.
+        run_ends: str = "",
     ) -> tuple[int, str, str, bool]:
         """Returns run_runner's status, the stubs' log, its output (stdout, then
         stderr), and whether the registration file is gone."""
@@ -845,6 +867,7 @@ class HostGateTest(unittest.TestCase):
                     "STUB_JOBS_DIR": str(tmp / "jobs"),
                     "STUB_JOBS_DELAY": jobs_delay,
                     "STUB_RECORD": record,
+                    "STUB_RUN_ENDS": run_ends,
                     "STUB_RATE_LIMIT": "" if rate_limit is None else str(rate_limit),
                     "RUN_DIR": str(tmp / "run"),
                     # Never the host's: a fake hierarchy, which exists only if a test
@@ -1041,19 +1064,42 @@ class HostGateTest(unittest.TestCase):
         # Root kills a fork's job, and docker kill never answers, twice: the host's
         # evidence shows the container still running, so root kills it through its
         # cgroup (cgroup.kill). The step it would run after 5 s never runs, and once
-        # the host shows it gone the runner stays in service. (Once the container
-        # ends, docker run returns and the watcher may be stopped before it logs the
-        # confirmation; DestroyContainerTest checks that line.)
+        # the host shows it gone the runner stays in service. (docker run returns
+        # first here, so the watcher may be stopped before it logs the confirmation;
+        # the next test checks that line.)
         status, log, out, _ = self.run_job(
             JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
             FORK_RUNS,
             hang="kill",
             cgroup=True,
+            run_ends="first",
         )
         self.assertNotEqual(status, 0, out)
         self.assertEqual(log.count("docker kill"), 2, log)
         self.assertIn("docker kill returned status 124", out)
         self.assertIn("its container still runs after docker kill; killing it outside Docker", out)
+        self.assertFalse(self.last_unusable, out)
+        self.assertNotIn("ALERT", out)
+        self.assertEqual(self.last_marker, "", out)
+        self.assertEqual(log.count("kill -CONT"), 0, log)
+
+    def test_a_hung_docker_kill_with_docker_run_returning_last(self) -> None:
+        # The same, but the watcher ends before docker run returns: run_runner then
+        # kills the container once more, so the hung docker kill is asked four times.
+        # That costs time only: the job is refused and the container gone all the same.
+        status, log, out, _ = self.run_job(
+            JOB_STARTS + 'sleep 5\necho step >> "$WORK/marker"\n' + HOLDS,
+            FORK_RUNS,
+            hang="kill",
+            cgroup=True,
+            run_ends="last",
+        )
+        self.assertNotEqual(status, 0, out)
+        self.assertEqual(log.count("docker kill"), 4, log)
+        self.assertIn("GitHub records a job the pool does not run; killing the container", out)
+        self.assertIn("root killed its container outside Docker; the host confirms it gone", out)
+        # What root says only when docker run ended first.
+        self.assertNotIn("the container ended (docker run returned", out)
         self.assertFalse(self.last_unusable, out)
         self.assertNotIn("ALERT", out)
         self.assertEqual(self.last_marker, "", out)
@@ -3462,6 +3508,10 @@ class ContainerGateTest(unittest.TestCase):
             's=0; STUB_PID=x find_worker x || s=$?; echo "inspect-nonsense=$s"\n'
             's=0; find_worker x || s=$?; echo "none=$s"\n'
             "/usr/local/bin/Runner.Worker -c 'sleep 30; :' & w=$!\n"
+            # Until both have called exec, the worker still has this shell's name, or the
+            # child it forks for sleep has the worker's. Wait (at most 5 s) for sleep.
+            'for _ in $(seq 100); do pgrep -P "$w" -x sleep >/dev/null && break; sleep 0.05; done\n'
+            'pgrep -P "$w" -x sleep >/dev/null || { echo "the worker never started sleep" >&2; exit 1; }\n'
             's=0; find_worker x || s=$?; echo "found=$s same=$([ "$worker" = "$w" ] && echo yes)"\n'
             # SIGSTOP and SIGCONT take effect asynchronously: /proc can show the old
             # state for a moment after kill returns. Wait (at most 5 s) for each.
