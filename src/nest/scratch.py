@@ -227,18 +227,9 @@ class ScratchMaintainer:
             result.runtimes += part.runtimes
             result.kept.update(part.kept)
             result.image_unreadable = result.image_unreadable or part.image_unreadable
-        for _ in result.removed:
-            signals.emit("env_gc", outcome="removed")
-        for _ in result.runtimes:
-            signals.emit("env_gc", outcome="runtime_removed")
-        if self.audit is not None and (result.removed or result.runtimes):
-            self.audit.record(
-                "environment.collected",
-                "succeeded",
-                resource_type="platform",
-                resource_id=str(self.platform_id),
-                details={"environments": len(result.removed), "runtimes": len(result.runtimes)},
-            )
+            # As soon as the chunk has answered: a later chunk that fails must not
+            # lose the record of what this one removed.
+            self._record_gc(part)
         logger.info(
             "Environment GC found=%s idle=%s considered=%s expired=%s removed=%s "
             "runtimes_removed=%s kept_unmarked=%s kept_recent=%s image=%s",
@@ -253,6 +244,21 @@ class ScratchMaintainer:
             "skipped" if result.image_unreadable else "checked",
         )
         return len(result.removed) + len(result.runtimes)
+
+    def _record_gc(self, part: EnvironmentCollection) -> None:
+        """Signals and audits what one command of environment GC removed."""
+        for _ in part.removed:
+            signals.emit("env_gc", outcome="removed")
+        for _ in part.runtimes:
+            signals.emit("env_gc", outcome="runtime_removed")
+        if self.audit is not None and (part.removed or part.runtimes):
+            self.audit.record(
+                "environment.collected",
+                "succeeded",
+                resource_type="platform",
+                resource_id=str(self.platform_id),
+                details={"environments": len(part.removed), "runtimes": len(part.runtimes)},
+            )
 
     # Disk --------------------------------------------------------------------
 

@@ -551,8 +551,14 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   deleted, newest first. Only that one name is removed, and only when it is a
   regular file in the attempt's own directory, reached without a symbolic link;
   a link, a directory or a directory reached through a link is kept and
-  recorded `refused`, for good. No other file is touched, so the result, logs
-  and source archive stay where the run left them. A live attempt is never
+  recorded `refused`, for good. The check and the removal do not both work on
+  the name in the attempt's directory, which something else could change
+  between them: the name is first moved, in one step, into a private directory
+  created for this inside the attempt's directory (`.nest-input.<random>`),
+  and must be a regular file there before it is removed. This does not fence a
+  process running as the Controller's own cluster identity, which can change
+  anything in the attempt's directory. No other file is touched, so the result,
+  logs and source archive stay where the run left them. A live attempt is never
   touched: a retry of a failed run is a new attempt with its own directory and
   its own `input.pkl`. Slurm itself can requeue a job after a node failure or
   preemption and rerun it in the same attempt directory, so an attempt with a
@@ -562,10 +568,15 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   Slurm also logs for a run it requeues) and any state not on that list, is
   not due, and neither is an attempt whose accounting is `unavailable`. This
   narrows the requeue window but does not close it (see the note above). With the run archive on, an attempt also waits until its archive is
-  no longer pending. An attempt directory that exists but cannot be entered is
+  no longer pending. An attempt directory that exists but cannot be entered,
+  or a work directory that can no longer be resolved, is an error and is
   retried, never recorded `missing`, and a failed try waits 10 minutes,
   doubling up to a day, before it is tried again, so it never holds the
-  others back. Each attempt's outcome (`deleted`, `missing`
+  others back. A try that fails or is cut short after the move leaves the file
+  in the private directory and answers an error, so it is tried again; the next
+  try puts the file back before it goes on, and if the name
+  `input.pkl` has been taken again by then it is an error again and nothing is
+  removed. Each attempt's outcome (`deleted`, `missing`
   or `refused`) is recorded once in `attempt_input_deletions`; a try the login
   node does not answer is retried on the next pass. Per maintainer decision 6
   on #431 this is recommended on once validated on a deployment; turning it on
@@ -596,8 +607,11 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   it and taking the lock, no runtime is removed. What GC removes is
   first moved into `environments/.gc-trash/` under the lock and deleted after
   it, in the background. A removed environment costs a rebuild the next time a
-  run asks for it. Removals are audited as `environment.collected` (counts
-  only). GC is age-only: the per-Platform size cap and LRU eviction in the
+  run asks for it. What each command removes is signalled and audited
+  (`environment.collected`, counts only) as soon as that command has answered,
+  so a later command that fails does not lose the record of what an earlier one
+  removed. What a command removed without its answer reaching the Controller
+  is not recorded. GC is age-only: the per-Platform size cap and LRU eviction in the
   [design](nest-agent-design) are not implemented. One pass considers at most
   2,000 idle environments, 400 per login-node command, and the next pass goes
   on after the last one, so environments that are kept every time never hold

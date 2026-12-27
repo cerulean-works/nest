@@ -5217,6 +5217,17 @@ class SlurmBackend:
         physical path must be exactly `<work_root>/<execution>/attempts/<n>` (no
         symbolic link below `work_root`). Nothing else is removed.
 
+        The check and the removal are not made on the name in the attempt's
+        directory, which can change between the two. The name is first moved by
+        one `rename` into a private directory created in the attempt's directory
+        (`.nest-input.<random>`, which only this identity can write); there it
+        must be a regular file before it is removed. Anything else is moved back
+        and refused. A try that fails or is cut short after the rename leaves the
+        name in that directory, never answers, and the next try puts it back
+        before it goes on. This does not fence a process running as the
+        Controller's own identity, which can change anything in the attempt's
+        directory; that identity is Mode A's trust boundary.
+
         Returns:
             `str`: `deleted`, `missing` (no such file or directory), or
                 `mismatch <why>` when something else has the name or the path is
@@ -5237,14 +5248,44 @@ class SlurmBackend:
             # entered: a directory that cannot be entered (or searched, so what is
             # below it cannot be seen) is not known to be gone, and is retried.
             'cd -P -- "$a" 2>/dev/null || { d="$a"; '
-            'while ! test -e "$d" && ! test -L "$d"; do d=${d%/*}; done; '
-            'if [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
+            # Walk up to the work root, no further: were the root to disappear
+            # meanwhile, an empty `$d` would never leave the loop.
+            'while [ -n "$d" ] && [ "$d" != "$r" ] && ! test -e "$d" && ! test -L "$d"; '
+            "do d=${d%/*}; done; "
+            'if [ -n "$d" ] && [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
             "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
             '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
-            "if test -L input.pkl; then echo 'nest-input mismatch link'; "
-            "elif test -f input.pkl; then rm -f -- input.pkl && echo 'nest-input deleted'; "
-            "elif test -e input.pkl; then echo 'nest-input mismatch not-a-file'; "
-            "else echo 'nest-input missing'; fi"
+            # A try that was cut short after its rename left the name in its
+            # private directory. Put it back first: it is not known to be gone,
+            # and nothing else may be removed while it is there. An empty one
+            # is removed; anything else in the way is an error.
+            "for p in .nest-input.*; do "
+            '{ test -d "$p" && ! test -L "$p"; } || continue; '
+            'if { test -e "$p/input.pkl" || test -L "$p/input.pkl"; } then '
+            "{ { test -e input.pkl || test -L input.pkl; } "
+            '|| mv -- "$p/input.pkl" input.pkl 2>/dev/null; } || exit 1; fi; '
+            'rmdir -- "$p" || exit 1; done; '
+            "if test -L input.pkl; then echo 'nest-input mismatch link'; exit 0; fi; "
+            "if ! test -e input.pkl; then echo 'nest-input missing'; exit 0; fi; "
+            # The check and the removal are made on one name in a directory
+            # created here, which nothing but this identity can write: the
+            # name is moved there by one `rename`, which does not follow a link
+            # and cannot leave the attempt's directory. What is checked there
+            # is what is removed.
+            "t=$(mktemp -d .nest-input.XXXXXXXXXX) || exit 1; "
+            'if ! mv -- input.pkl "$t/input.pkl" 2>/dev/null; then '
+            'rmdir -- "$t" 2>/dev/null; '
+            "if ! test -e input.pkl && ! test -L input.pkl; then echo 'nest-input missing'; "
+            "else exit 1; fi; exit 0; fi; "
+            'if test -f "$t/input.pkl" && ! test -L "$t/input.pkl"; then '
+            'rm -f -- "$t/input.pkl" || exit 1; rmdir -- "$t" 2>/dev/null; '
+            "echo 'nest-input deleted'; else "
+            # Not a regular file: back where it was, unless the name was taken
+            # meanwhile; then it stays here and the try is an error.
+            "{ { test -e input.pkl || test -L input.pkl; } "
+            '|| mv -- "$t/input.pkl" input.pkl 2>/dev/null; } && '
+            "rmdir -- \"$t\" 2>/dev/null && echo 'nest-input mismatch not-a-file' "
+            "|| exit 1; fi"
         )
         try:
             output = self._ssh_bounded(command, 256)
