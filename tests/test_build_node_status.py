@@ -6,8 +6,10 @@ in `test_wheel_store.py`.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -151,6 +153,41 @@ def test_an_invalid_argument_is_not_the_nodes_fault(build, index, value):
 def test_a_missing_container_program_keeps_its_status(build):
     done = _run(build, store=False, program="/nowhere/apptainer")
     assert done.returncode == 4 and LINE not in done.stderr
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["shell", "process group"])
+def test_a_build_cancelled_while_it_waits_for_the_lock_is_not_the_nodes_fault(build, group):
+    assert _run(build, store=True).returncode == 0
+    waits = build.bin.parent / "waits"
+    build.tool("flock", f'touch {waits}; exec {shutil.which("flock", path=SYSTEM)} "$@"')
+    with (build.runtime / ".build.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process = subprocess.Popen(
+            ["bash", str(BUILD), ENV_ID, str(build.base), "copy", "apptainer", "none"]
+            + [str(build.node.path), build.list],
+            env={"PATH": f"{build.bin}:{os.environ['PATH']}", "HOME": str(build.base)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not waits.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert waits.exists() and process.poll() is None
+            if group:
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+            assert process.wait(30) == -signal.SIGTERM
+        finally:
+            if process.poll() is None:
+                process.kill()
+            # A `flock` that is left gets the lock now and ends.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            stdout, stderr = process.communicate(timeout=30)
+    assert LINE not in stdout + stderr
 
 
 # The trial start ----------------------------------------------------------------------
