@@ -20,7 +20,7 @@ from nest.wheel_selection import Refusal
 LONG = "averylongpackagename" * 9  # Without a place to break it.
 MANY = [LONG, *(f"package-{n:02}" for n in range(1, 35))]
 START = "This environment works, but it can’t be rebuilt on this Platform: "
-WHO = " The run’s submitter and the Project’s Owners and Admins can see their names."
+WHO = " Only the run’s submitter and the Project’s Owners and Admins can see their names."
 
 
 class _PackagesBase(_ExecutionsBrowserBase):
@@ -103,8 +103,14 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         notice = page.get_by_test_id("rebuild-notice")
         notice.wait_for()
         shown = sorted(MANY)
-        self.assertIn(f"{', '.join(shown[:20])}, … have no usable wheel.", notice.inner_text())
-        self.assertNotIn(shown[20], page.content())
+        self.assertEqual(
+            notice.inner_text(),
+            f"{START}{', '.join(shown[:5])} and 30 more have no usable wheel.",
+        )
+        self.assertNotIn(shown[5], page.content())
+        # The long name wraps: nothing of it is cut off.
+        fits = "(e) => e.scrollWidth <= e.clientWidth"
+        self.assertTrue(notice.evaluate(fits))
         button = page.get_by_role("button", name="Show all 35", expanded=False)
         self.assertEqual(button.get_attribute("aria-controls"), notice.get_attribute("id"))
         button.focus()
@@ -123,7 +129,13 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.shoot("packages-notice-all", page)  # Fails if anything scrolls sideways.
         page.keyboard.press("Space")
         page.get_by_role("button", name="Show all 35", expanded=False).wait_for()
-        self.assertNotIn(shown[20], notice.inner_text())
+        self.assertNotIn(shown[5], notice.inner_text())
+        # The same button, which keeps the focus.
+        self.assertTrue(
+            page.get_by_role("button", name="Show all 35").evaluate(
+                "(b) => b === document.activeElement"
+            )
+        )
         self.assertEqual(self.problems, [])
 
     def test_a_name_is_text_whatever_the_server_says(self):
@@ -141,12 +153,12 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.assertEqual(notice.locator("img, b").count(), 0)
         self.assertEqual(self.problems, [])
 
-    def test_twenty_names_need_no_button(self):
-        execution_id = self.unbuildable(MANY[:20])
+    def test_five_names_need_no_button(self):
+        execution_id = self.unbuildable(MANY[:5])
         self.run_page(execution_id)
         notice = self.page.get_by_test_id("rebuild-notice")
         notice.wait_for()
-        self.assertIn(f"{', '.join(sorted(MANY[:20]))} have", notice.inner_text())
+        self.assertIn(f"{', '.join(sorted(MANY[:5]))} have", notice.inner_text())
         self.assertEqual(self.page.get_by_role("button", name="Show all").count(), 0)
         self.assertEqual(self.problems, [])
 
@@ -169,7 +181,7 @@ class NoticeTests(_PackagesBase, _NoticeBase):
                 self.run_page(execution_id, page)
                 page.get_by_label("Execution summary").wait_for()
                 self.assertEqual(page.get_by_test_id("rebuild-notice").count(), 0)
-                self.assertEqual(page.get_by_test_id("package-progress").count(), 0)
+                self.assertEqual(page.get_by_text("ownload").count(), 0)
                 self.assertNotIn("rebuilt", page.locator("#main").inner_text())
         self.assertEqual(self.problems, [])
 
@@ -226,9 +238,9 @@ class ProgressTests(_PackagesBase, _StoreBase):
         for language, (stage, progress) in self.WORDS.items():
             page = pages[language] = self.in_language(self.outsider, language)
             self.run_page(waits, page, language, self.other)
-            shown = page.get_by_test_id("package-progress")
+            shown = page.get_by_test_id("run-stage")
             shown.wait_for()
-            self.assertEqual(shown.inner_text(), progress.format(size))
+            self.assertEqual(shown.inner_text(), f"· {stage} · {progress.format(size)}")
             # In the state's row and in the timeline.
             self.assertEqual(page.locator("#main").inner_text().count(stage), 2)
             for secret in (*leader.values(), self.store_path):
@@ -237,7 +249,7 @@ class ProgressTests(_PackagesBase, _StoreBase):
         self.curl_gate.touch()
         self.assertEqual(self.value(call), 42)
         page = pages["en"]
-        page.get_by_test_id("package-progress").wait_for(state="detached", timeout=40_000)
+        page.get_by_test_id("run-stage").wait_for(state="detached", timeout=40_000)
         self.assertNotIn("Downloading packages", page.locator("#main").inner_text())
         self.assertEqual(self.problems, [])
 
@@ -261,8 +273,8 @@ class ProgressTests(_PackagesBase, _StoreBase):
         }
         said = {
             "waiting": "Waiting to download packages",
-            "downloading": "812 MB of 3.1 GB",
-            "files": "41 of 148 files",
+            "downloading": "Downloading packages · 812 MB of 3.1 GB",
+            "files": "Downloading packages · 41 of 148 files",
             "checking": "Checking the downloaded files",
         }
         for language in self.WORDS:
@@ -278,10 +290,12 @@ class ProgressTests(_PackagesBase, _StoreBase):
 
                         self.edit(page, change)
                         self.run_page(execution_id, page, language)
-                        shown = page.get_by_test_id("package-progress")
+                        shown = page.get_by_test_id("run-stage")
                         shown.wait_for()
                         if language == "en":
-                            self.assertEqual(shown.inner_text(), said[phase])
+                            self.assertEqual(shown.inner_text(), f"· {said[phase]}")
+                            timeline = page.get_by_label("Attempt 1 timeline").inner_text()
+                            self.assertIn(said[phase].split(" · ")[0], timeline)
                         if phase == "downloading" or (language, theme) == ("en", "light"):
                             self.shoot(f"packages-{phase}-{language}-{theme}", page)
                         # The page polls: its last edited answer ends before it goes away.

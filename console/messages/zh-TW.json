@@ -321,6 +321,7 @@
 	"exec_package_files_other": "已下載 {done} 個檔案，共 {total} 個",
 	"exec_rebuild_names_one": "這個環境可以正常使用，但無法在這個平台上重新建置：{names} 沒有可用的 wheel。",
 	"exec_rebuild_names_other": "這個環境可以正常使用，但無法在這個平台上重新建置：{names} 沒有可用的 wheel。",
+	"exec_rebuild_names_more": "這個環境可以正常使用，但無法在這個平台上重新建置：{names} 以及其他 {rest} 個套件沒有可用的 wheel。",
 	"exec_rebuild_count_one": "這個環境可以正常使用，但無法在這個平台上重新建置：有 {count} 個套件沒有可用的 wheel。",
 	"exec_rebuild_count_other": "這個環境可以正常使用，但無法在這個平台上重新建置：有 {count} 個套件沒有可用的 wheel。",
 	"exec_rebuild_withheld_one": "只有這次執行的提交者，以及專案的擁有者和管理員看得到套件名稱。",

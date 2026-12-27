@@ -394,10 +394,18 @@ export function downloadSize(n: number): string {
 	return `${rounded(n / 1e9, 1)} GB`;
 }
 
-/** How far a run's packages are, in one line. */
-export function packageProgress(download: PackageDownload): string {
+/** A run's or attempt's stage. While its packages wait or are checked, that in its place. */
+export function stageText(row: Pick<ExecutionRow, 'stage' | 'package_download'>): string {
+	const download = row.package_download;
+	if (row.stage !== 'downloading_packages' || !download) return stageLabel(row.stage);
 	if (download.phase === 'checking') return m.exec_package_checking();
 	if (download.phase === 'waiting' || download.files === null) return m.exec_package_waiting();
+	return stageLabel(row.stage);
+}
+
+/** How far a run's download is; empty while there is nothing to count. */
+export function packageProgress(download: PackageDownload | null | undefined): string {
+	if (download?.phase !== 'downloading' || download.files === null) return '';
 	if (download.bytes !== null)
 		return m.exec_package_bytes({
 			done: downloadSize(download.bytes_done),
@@ -410,7 +418,7 @@ export function packageProgress(download: PackageDownload): string {
 }
 
 /** Most package names a notice shows before "Show all". */
-export const SHOWN_NAMES = 20;
+export const SHOWN_NAMES = 5;
 
 /** The notice that an environment can't be built again, with every name when `all`. */
 export function rebuildText(notice: RebuildNotice, all = false): string {
@@ -423,10 +431,10 @@ export function rebuildText(notice: RebuildNotice, all = false): string {
 		return text + gap(text) + who;
 	}
 	const shown = all ? notice.names : notice.names.slice(0, SHOWN_NAMES);
-	const names = shown.length < notice.names.length ? [...shown, '…'] : shown;
-	return (one ? m.exec_rebuild_names_one : m.exec_rebuild_names_other)({
-		names: names.join(m.exec_rebuild_separator())
-	});
+	const names = shown.join(m.exec_rebuild_separator());
+	const rest = Math.max(notice.packages, notice.names.length) - shown.length;
+	if (rest) return m.exec_rebuild_names_more({ names, rest: number(rest) });
+	return (one ? m.exec_rebuild_names_one : m.exec_rebuild_names_other)({ names });
 }
 
 /** Where a state comes from (`ExecutionStatus.evidence`). */

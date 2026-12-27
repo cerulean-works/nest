@@ -37,7 +37,7 @@
 		shape,
 		SHOWN_NAMES,
 		span,
-		stageLabel,
+		stageText,
 		stateLabel,
 		submitter,
 		toneOf,
@@ -272,10 +272,7 @@
 		else
 			out.push({
 				at: null,
-				text: withSlurm(
-					stateLabel(a.state) + (a.stage ? ` · ${stageLabel(a.stage)}` : ''),
-					a.slurm_state
-				),
+				text: withSlurm(stateLabel(a.state) + (a.stage ? ` · ${stageText(a)}` : ''), a.slurm_state),
 				tone: toneOf(a.state)
 			});
 		return out;
@@ -365,11 +362,9 @@
 			<Property label={m.exec_detail_state()}>
 				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
 				{#if run.stage}
-					<span class="text-muted-foreground">· {stageLabel(run.stage)}</span>
-				{/if}
-				{#if run.package_download}
-					<span class="w-full tabular-nums" data-testid="package-progress"
-						>{packageProgress(run.package_download)}</span
+					{@const progress = packageProgress(run.package_download)}
+					<span class="text-muted-foreground tabular-nums" data-testid="run-stage"
+						>· {stageText(run)}{progress && ` · ${progress}`}</span
 					>
 				{/if}
 				<span class="w-full text-small text-muted-foreground">

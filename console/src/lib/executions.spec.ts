@@ -29,6 +29,7 @@ import {
 	since,
 	span,
 	stageLabel,
+	stageText,
 	stateLabel,
 	submitter,
 	timeZone,
@@ -284,19 +285,24 @@ describe('executions', () => {
 			bytes: 1_200_000_000,
 			bytes_done: 312_000_000
 		};
-		it.each<[string, Partial<PackageDownload>, string]>([
-			['size known', {}, '312 MB of 1.2 GB'],
-			['size unknown', { bytes: null }, '3 of 40 files'],
-			['one file', { bytes: null, files: 1, files_done: 0 }, '0 of 1 file'],
-			['nothing known yet', { bytes: null, files: null }, 'Waiting to download packages'],
-			['waiting', { phase: 'waiting' }, 'Waiting to download packages'],
-			[
-				'checking',
-				{ phase: 'checking', bytes_done: 1_200_000_000 },
-				'Checking the downloaded files'
-			]
-		])('says how far a download is: %s', (_, change, text) => {
-			expect(packageProgress({ ...known, ...change })).toBe(text);
+		it.each<[string, Partial<PackageDownload>, string, string]>([
+			['size known', {}, 'Downloading packages', '312 MB of 1.2 GB'],
+			['size unknown', { bytes: null }, 'Downloading packages', '3 of 40 files'],
+			['one file', { bytes: null, files: 1, files_done: 0 }, 'Downloading packages', '0 of 1 file'],
+			['nothing known yet', { bytes: null, files: null }, 'Waiting to download packages', ''],
+			['waiting', { phase: 'waiting' }, 'Waiting to download packages', ''],
+			['checking', { phase: 'checking' }, 'Checking the downloaded files', '']
+		])('says how far a download is: %s', (_, change, stage, progress) => {
+			const download = { ...known, ...change };
+			expect(stageText({ stage: 'downloading_packages', package_download: download })).toBe(stage);
+			expect(packageProgress(download)).toBe(progress);
+		});
+
+		it('shows another stage, and an older server’s run, as before', () => {
+			expect(stageText({ stage: 'staging', package_download: null })).toBe('Staging the call');
+			expect(stageText({ stage: 'downloading_packages' })).toBe('Downloading packages');
+			expect(packageProgress(undefined)).toBe('');
+			expect(packageProgress(null)).toBe('');
 		});
 
 		it('names the stage, and shows one it does not know as the server says it', () => {
@@ -316,24 +322,26 @@ describe('executions', () => {
 			[
 				'one name withheld',
 				notice(1, null),
-				'1 package has no usable wheel. The run’s submitter and the Project’s Owners and Admins can see its name.'
+				'1 package has no usable wheel. Only the run’s submitter and the Project’s Owners and Admins can see its name.'
 			],
 			[
 				'more names withheld',
 				notice(12, null),
-				'12 packages have no usable wheel. The run’s submitter and the Project’s Owners and Admins can see their names.'
+				'12 packages have no usable wheel. Only the run’s submitter and the Project’s Owners and Admins can see their names.'
 			],
 			['no name to show a reader', notice(2, []), '2 packages have no usable wheel.']
 		])('says why an environment cannot be rebuilt: %s', (_, given, text) => {
 			expect(rebuildText(given)).toBe(start + text);
 		});
 
-		it('shows 20 names, and every one when asked', () => {
-			const names = Array.from({ length: 21 }, (_, n) => `pkg-${n}`);
-			expect(rebuildText(notice(20, names.slice(0, 20)))).toContain('pkg-18, pkg-19 have');
-			expect(rebuildText(notice(21, names))).toContain('pkg-19, … have');
-			expect(rebuildText(notice(21, names))).not.toContain('pkg-20');
-			expect(rebuildText(notice(21, names), true)).toContain('pkg-19, pkg-20 have');
+		it('shows five names, and every one when asked', () => {
+			const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+			const text = (count: number, all = false) =>
+				rebuildText(notice(count, names.slice(0, count)), all);
+			expect(text(5)).toBe(`${start}a, b, c, d, e have no usable wheel.`);
+			expect(text(6)).toBe(`${start}a, b, c, d, e and 1 more have no usable wheel.`);
+			expect(text(7)).toBe(`${start}a, b, c, d, e and 2 more have no usable wheel.`);
+			expect(text(7, true)).toBe(`${start}a, b, c, d, e, f, g have no usable wheel.`);
 		});
 	});
 
