@@ -21,7 +21,7 @@ edit them. The pool refuses such jobs (see [Trust boundary](#trust-boundary)).
 
 | Workflow | Jobs that can use the pool | Stays on GitHub-hosted runners |
 | --- | --- | --- |
-| Tests | `test (3.14, shard N/4)` | `coverage` |
+| Tests | `test (3.14, shard N/4)` | `coverage`, `windows-locks` |
 | Code Quality | `Lint, Format and Type Check` | |
 | Console | `Check, test and build the Console` | |
 | Controller container | `smoke (...)`, every group | `test` (the summary check) |
