@@ -568,9 +568,10 @@ def test_an_unsafe_file_is_refused_and_left_alone(node, tmp_path, what, rule):
         path.symlink_to(outside) if rule == "symlink" else path.mkdir()
     steps = {
         "wheel": [lambda: node.store.prepare([wheel]), lambda: node.store.fetch(wheel)]
-        + [lambda: node.store.verify(wheel)],
+        + [lambda: node.store.verify(wheel), lambda: node.store.recheck(wheel)],
         "partial": [lambda: node.store.fetch(wheel), lambda: node.store.verify(wheel)],
-        "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])],
+        "lock": [lambda: node.store.fetch(wheel), lambda: node.store.write_list([])]
+        + [lambda: node.store.recheck(wheel)],
         "list": [lambda: node.store.write_list([wheel])],
     }[what]
     before = _identity(path)
@@ -727,6 +728,7 @@ def test_a_busy_lock_is_its_own_answer(node):
             time.sleep(0.02)
         assert node.reason(node.store.fetch, wheel) == "busy"
         assert node.reason(node.store.verify, wheel) == "busy"
+        assert node.reason(node.store.recheck, wheel) == "busy"
         assert node.store.prepare([wheel]).present == (False,)
         subprocess.run(["pkill", "-P", str(holder.pid)], check=False)
         holder.kill()
@@ -738,6 +740,7 @@ USES = {
     "prepare": ["uname", "mkdir", "find", "realpath", "du", "df"],
     "fetch": ["uname", "find", "realpath", "flock", "curl"],
     "verify": ["uname", "find", "realpath", "flock", "chmod", "sha256sum", "rm"],
+    "recheck": ["uname", "find", "realpath", "flock", "mv"],
     "list": ["uname", "find", "realpath", "flock", "sha256sum", "rm"],
 }
 
@@ -747,6 +750,7 @@ def _step(node: Node, step: str, wheel: Wheel):
         "prepare": lambda: node.store.prepare([wheel]),
         "fetch": lambda: node.store.fetch(wheel),
         "verify": lambda: node.store.verify(wheel),
+        "recheck": lambda: node.store.recheck(wheel),
         "list": lambda: node.store.write_list([wheel]),
     }[step]
 
@@ -759,6 +763,8 @@ def test_a_failing_tool_is_reported_and_the_next_run_recovers(node, step, tool, 
         node.store.prepare([wheel])
     if step in ("verify", "list"):
         node.store.fetch(wheel)
+    if step == "recheck":
+        node.download(wheel)
     node.tool(tool, how) if tool != "curl" else node.tool("curl", how)
     harmless = how.startswith("echo") and tool in ("uname", "flock", "chmod", "rm")
     if (step, tool) == ("verify", "uname") and harmless:
@@ -1254,6 +1260,172 @@ def test_two_real_processes_repair_the_same_file(stored, tmp_path, certificate, 
     assert repaired >= 20
 
 
+# A stored wheel that must be checked again -----------------------------------------------
+
+
+def _unsized(wheel: Wheel) -> Wheel:
+    return replace(wheel, size=None)
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("size", [len(DATA), None, 5, len(DATA) + 5])
+def test_a_wheel_is_checked_again_without_a_download(node, size):
+    """Also when this lock gives a wrong size: the wheel stays for the other runs."""
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    build = node.path / "builds" / "link"
+    os.link(node.final(wheel), build)
+    again = node.store.recheck(replace(wheel, size=size))
+    assert not node.final(wheel).exists()
+    assert node.partial(_unsized(wheel)).read_bytes() == DATA
+    assert node.store.prepare([wheel]).present == (False,)
+    assert node.store.verify(again) == len(DATA)
+    assert node.final(wheel).read_bytes() == build.read_bytes() == DATA
+    assert list((node.path / "partial").iterdir()) == []
+    assert len(node.server.requests) == 1
+
+
+@pytest.mark.parametrize("bad", [b"\xff" + DATA[1:], DATA[:-5], DATA + b"x"])
+def test_a_damaged_wheel_is_found_by_the_check_and_downloaded_again(node, bad):
+    wheel = node.serve(_wheel())
+    node.store.prepare([wheel])
+    node.final(wheel).write_bytes(bad)
+    assert node.reason(node.store.verify, node.store.recheck(wheel)) == "damaged"
+    assert not node.final(wheel).exists()
+    assert list((node.path / "partial").iterdir()) == []
+    node.download(wheel)
+    assert node.final(wheel).read_bytes() == DATA
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_a_check_that_outlives_ssh_still_decides(node, monkeypatch, good):
+    """A hash that always takes longer than SSH waits, but ends on the login node."""
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    if not good:
+        node.final(wheel).chmod(0o600)
+        node.final(wheel).write_bytes(b"\xff" + DATA[1:])
+    again = node.store.recheck(wheel)
+    node.tool("sha256sum", f'sleep 1; exec {shutil.which("sha256sum", path=SYSTEM)} "$@"')
+    left: list[subprocess.Popen[bytes]] = []
+
+    def cut_off(command, input, *, timeout=None):
+        process = subprocess.Popen(
+            ["/bin/bash", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL
+        )
+        assert process.stdin is not None
+        process.stdin.write(input)
+        process.stdin.close()
+        left.append(process)
+        time.sleep(0.5)
+        raise SSHError("timed out")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node.shell, "run", cut_off)
+        with pytest.raises(SSHError):
+            node.store.verify(again)
+    # While it runs, the wheel isn't there and nothing else can touch it.
+    assert node.store.prepare([wheel]).present == (False,)
+    assert node.reason(node.store.recheck, wheel) == "busy"
+    left[0].wait(30)
+    assert node.store.prepare([wheel]).present == (good,)
+    assert node.final(wheel).exists() == good
+    if not good:
+        assert node.store.fetch(wheel).gained == len(DATA)
+
+
+def test_without_a_stored_wheel_the_download_goes_on(node):
+    wheel = node.serve(_wheel(size=None))
+    node.store.prepare([wheel])
+    node.partial(wheel).write_bytes(DATA[:1000])
+    assert node.reason(node.store.recheck, wheel) == "missing"
+    assert node.partial(wheel).read_bytes() == DATA[:1000]
+    assert node.store.fetch(wheel).gained == len(DATA) - 1000
+
+
+@pytest.mark.parametrize("left", ["unfinished", "damaged", "the wheel itself"])
+def test_the_stored_wheel_takes_the_place_of_a_partial_file(node, left):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    part = node.partial(_unsized(wheel))
+    if left == "the wheel itself":  # `verify` was killed between `ln` and `rm`.
+        os.link(node.final(wheel), part)
+    else:
+        part.write_bytes(DATA[:9] if left == "unfinished" else b"x" * len(DATA))
+    again = node.store.recheck(wheel)
+    assert not node.final(wheel).exists()
+    assert part.read_bytes() == DATA
+    assert node.store.verify(again) == len(DATA)
+    assert node.final(wheel).read_bytes() == DATA
+
+
+def test_another_login_node_downloads_again(node):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    again = node.store.recheck(wheel)
+    node.tool("uname", "echo other-node")
+    assert node.reason(node.store.verify, again) == "missing"
+    assert node.reason(node.store.recheck, wheel) == "missing"
+    node.download(wheel)
+    # Back on the first node: both files are good, and one is kept.
+    (node.tools / "uname").unlink()
+    assert node.store.verify(again) == len(DATA)
+    assert node.final(wheel).read_bytes() == DATA
+    assert list((node.path / "partial").iterdir()) == []
+
+
+@pytest.mark.usefixtures("links")
+@pytest.mark.parametrize("change", ["gone", "link", "directory", "new before", "new after"])
+def test_a_change_by_another_node_during_the_move_loses_nothing(node, tmp_path, change):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    final, new = node.final(wheel), tmp_path / "new"
+    new.write_bytes(DATA)
+    (tmp_path / "outside").write_bytes(b"outside")
+    act = {
+        "gone": f"rm -f {final}",
+        "link": f"rm -f {final}; ln -s {tmp_path / 'outside'} {final}",
+        "directory": f"rm -f {final}; mkdir -p {final}",
+        "new before": f"cp {new} {new}2; /bin/mv -fT {new}2 {final}",
+        "new after": f"cp {new} {new}2; /bin/mv -fT {new}2 {final}",
+    }[change]
+    act = act.replace("ln -s", "/bin/ln -s")
+    once = f"if [[ ! -e {tmp_path}/done ]]; then touch {tmp_path}/done; {act}; fi"
+    real = shutil.which("mv", path=SYSTEM)
+    if change == "new after":
+        node.tool("mv", f'{real} "$@"; status=$?; {once}; exit $status')
+    else:
+        node.tool("mv", f'{once}; exec {real} "$@"')
+    if change.startswith("new"):
+        assert node.store.verify(node.store.recheck(wheel)) == len(DATA)
+        assert final.read_bytes() == DATA
+        assert list((node.path / "partial").iterdir()) == []
+        return
+    assert node.reason(node.store.recheck, wheel) == ("missing" if change == "gone" else "unsafe")
+    assert final.is_symlink() == (change == "link")
+    assert final.is_dir() == (change == "directory")
+    assert (tmp_path / "outside").read_bytes() == b"outside"
+
+
+def test_a_wheel_above_the_limit_stays(node):
+    wheel = node.serve(_wheel())
+    node.download(wheel)
+    node.store._max_wheel_bytes = 1000
+    assert node.reason(node.store.recheck, wheel) == "too_large"
+    assert node.final(wheel).read_bytes() == DATA
+
+
+def test_a_moved_wheel_that_was_left_can_be_continued(node):
+    """The run ended after `recheck`, and the wheel was cut short and read-only."""
+    wheel = node.serve(_wheel(size=None))
+    node.store.prepare([wheel])
+    node.final(wheel).write_bytes(DATA[:1000])
+    node.final(wheel).chmod(0o400)
+    node.store.recheck(wheel)
+    assert node.store.fetch(wheel).gained == len(DATA) - 1000
+    assert node.store.verify(wheel) == len(DATA)
+
+
 # The answer's shape -------------------------------------------------------------------
 
 ANSWERS = {
@@ -1262,10 +1434,11 @@ ANSWERS = {
     ("fetch", "ok "): "state=partial size=5 gained=5 curl=28",
     ("fetch", "ok  "): "state=present size=5 gained=0",
     ("verify", "ok"): "state=stored size=5",
+    ("recheck", "ok"): "size=5",
     ("list", "ok"): "",
     **{
         (step, reason): fields
-        for step in ("prepare", "fetch", "verify", "list")
+        for step in ("prepare", "fetch", "verify", "recheck", "list")
         for reason, fields in {
             "busy": "",
             "unsafe": "rule=owner what=store",
@@ -1372,7 +1545,8 @@ def test_have_is_one_digit_for_each_wheel(node, monkeypatch, wheels, have, prese
 
 def test_the_script_sends_exactly_the_fields_the_controller_expects():
     script = Path(wheel_store._SCRIPT).read_text().replace("\\\n", " ")
-    functions = {"prepare": "prepare", "fetch": "fetch", "verify": "verify", "write_list": "list"}
+    functions = {name: name for name in ("prepare", "fetch", "verify", "recheck")}
+    functions["write_list"] = "list"
     success: dict[str, set[frozenset[str]]] = {step: set() for step in functions.values()}
     refusal: dict[str, set[frozenset[str]]] = {}
     function = ""

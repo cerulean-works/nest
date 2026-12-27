@@ -192,6 +192,8 @@ fetch() {
             result ok state=complete "size=$SIZE" gained=0
         else
             before=$SIZE
+            # A stored wheel that `recheck` moved here is read-only.
+            chmod u+w -- "$part" || result tool_failed tool=chmod
         fi
     fi
 
@@ -372,6 +374,37 @@ verify() {
     result ok state=stored "size=$size"
 }
 
+# Moves a stored wheel back to the run's partial file, so that it has its final name
+# again only after a `verify` that began later. For a wheel that must be checked and
+# takes longer than one `verify` may: its presence alone would prove nothing.
+recheck() {
+    local final="$STORE/wheels/$SHA" try
+    name_partial
+    check_store
+    take_lock
+    for try in 1 2; do
+        # An unfinished download is left for `fetch`, which can continue it.
+        describe "$final" || result missing what=wheel
+        require_file wheel
+        (( SIZE <= MAX_BYTES )) || result too_large
+        # Unchecked, and only this node's: the stored wheel takes its place.
+        if describe "$PART"; then
+            require_file partial
+            remove "$PART"
+        fi
+        mv -nT -- "$final" "$PART"
+        if ! describe "$PART"; then continue; fi
+        if [[ "$KIND" != f || "$OWNER" != "$EUID" ]]; then
+            # Another node replaced the wheel since. It goes back as it is.
+            place "$PART" "$final"
+            require_file wheel
+        fi
+        result ok "size=$SIZE"
+    done
+    # There is a wheel each time, but it can't be moved.
+    result tool_failed tool=mv
+}
+
 # Writes a run's list of wheels under the list's own hash.
 write_list() {
     local final="$STORE/lists/$SHA" new="$STORE/lists/.$SHA.$NODE.$$"
@@ -408,6 +441,7 @@ main() {
         prepare) prepare ;;
         fetch) fetch ;;
         verify) verify ;;
+        recheck) recheck ;;
         list) write_list ;;
     esac
     result tool_failed tool=bash

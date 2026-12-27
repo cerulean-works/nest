@@ -9,6 +9,7 @@ connection:
 - `prepare` creates the store and says which wheels it has.
 - `fetch` continues one download for some seconds, with the login node's own `curl`.
 - `verify` checks a complete file and gives it its final name.
+- `recheck` takes a stored wheel's final name away until `verify` has checked it again.
 - `write_list` writes the run's list, whose SHA-256 the build job gets as an argument.
 
 `scripts/environment-smoke.sbatch` then installs from the store and checks every hash
@@ -35,7 +36,7 @@ import re
 import secrets
 import shlex
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -122,6 +123,7 @@ _SUCCESS = {
     "prepare": {"used", "free", "have"},
     "fetch": {"state", "size", "gained"},
     "verify": {"state", "size"},
+    "recheck": {"size"},
     "list": set(),
 }
 """The fields of each step's `ok`. A `partial` fetch also has `curl`."""
@@ -340,6 +342,25 @@ class WheelStore:
         """
         fields = self._step("verify", self._wheel(wheel), timeout=VERIFY_SECONDS)
         return int(fields["size"])
+
+    def recheck(self, wheel: Wheel) -> Wheel:
+        """
+        Moves a stored wheel back to a partial file, without a download. It gets its
+        final name again only from a [`wheel_store.WheelStore.verify`] that began later,
+        also from one that ended on the login node after SSH was given up. Builds that
+        need the wheel meanwhile find it missing.
+
+        `missing` means there is no stored wheel: `fetch` it. `verify` can answer the
+        same after a `recheck`, when SSH reached another login node.
+
+        Returns:
+            `Wheel`: What to pass to `verify`. It has no size: a wrong size in this lock
+                must not remove a wheel that other runs use, so compare the size that
+                `verify` returns with the lock's.
+        """
+        unsized = replace(wheel, size=None)
+        self._step("recheck", self._wheel(unsized))
+        return unsized
 
     def write_list(self, wheels: Sequence[Wheel]) -> str:
         """Writes the run's list of hashes and file names, and returns its SHA-256."""
