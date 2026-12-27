@@ -1,22 +1,33 @@
 <script lang="ts">
-	import { Section, StatTile } from '@cerulean-works/ui';
+	import { invalidateAll } from '$app/navigation';
+	import { Button, Section, StatTile } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import Breakdown from '#lib/components/usage/Breakdown.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import CpuBreakdown from '#lib/components/usage/CpuBreakdown.svelte';
 	import RangePicker from '#lib/components/usage/RangePicker.svelte';
 	import UsageFacts from '#lib/components/usage/UsageFacts.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
-	import { elsewhereText, hours, sumUncounted, uncountedText, type OwnUsage } from '#lib/usage.ts';
+	import {
+		elsewhereText,
+		hours,
+		readOwnUsage,
+		sumUncounted,
+		uncountedText,
+		type OwnUsage
+	} from '#lib/usage.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+	// The load's answer is null only while its own error is shown; the page then draws no figure.
 	const view = new UsageView<OwnUsage>(
 		() => '/api/usage',
-		() => data.usage
+		() => data.usage as OwnUsage,
+		(_, query, timeoutMs) => readOwnUsage(undefined, timeoutMs, query)
 	);
 	const usage = $derived(view.value);
 
@@ -84,42 +95,54 @@
 	{#snippet actions()}
 		<RangePicker bind:range={view.range} />
 	{/snippet}
-	<div class="grid gap-6">
-		<div class="grid max-w-xl grid-cols-2 gap-3">
-			<StatTile
-				title={m.usage_your_gpu_hours()}
-				value={hours(usage.own.gpu_hours)}
-				unit={m.usage_gpu_hours()}
+	{#if usage}
+		<div class="grid gap-6">
+			<div class="grid max-w-xl grid-cols-2 gap-3">
+				<StatTile
+					title={m.usage_your_gpu_hours()}
+					value={hours(usage.own.gpu_hours)}
+					unit={m.usage_gpu_hours()}
+				/>
+				<StatTile
+					title={m.usage_your_cpu_hours()}
+					value={hours(usage.own.cpu_hours)}
+					unit={m.usage_cpu_hours()}
+				/>
+			</div>
+			<UsageFacts
+				uncounted={usage.own.uncounted}
+				cpuUncounted={usage.own.cpu_uncounted}
+				failed={view.failed}
+				stale={view.stale}
+				retry={() => view.retry()}
 			/>
-			<StatTile
-				title={m.usage_your_cpu_hours()}
-				value={hours(usage.own.cpu_hours)}
-				unit={m.usage_cpu_hours()}
-			/>
+			<Breakdown rows={usage.own.breakdown} label={m.usage_your_by_platform()} />
+			<CpuBreakdown rows={usage.own.cpu_breakdown} label={m.usage_cpu_by_platform()} />
+			<Section title={m.usage_your_projects()} id="usage-projects">
+				<Table
+					label={m.usage_by_project()}
+					columns={COLUMNS}
+					rows={usage.projects}
+					key={(p) => p.id}
+					bind:sort
+				/>
+				{#if projectsLeftOut}
+					<p class="mt-2 text-body text-muted-foreground">
+						{m.usage_projects_left_out({ left: projectsLeftOut })}
+					</p>
+				{/if}
+				{#if elsewhere}
+					<p class="mt-2 text-body text-muted-foreground">{elsewhere}</p>
+				{/if}
+			</Section>
 		</div>
-		<UsageFacts
-			uncounted={usage.own.uncounted}
-			cpuUncounted={usage.own.cpu_uncounted}
-			failed={view.failed}
-		/>
-		<Breakdown rows={usage.own.breakdown} label={m.usage_your_by_platform()} />
-		<CpuBreakdown rows={usage.own.cpu_breakdown} label={m.usage_cpu_by_platform()} />
-		<Section title={m.usage_your_projects()} id="usage-projects">
-			<Table
-				label={m.usage_by_project()}
-				columns={COLUMNS}
-				rows={usage.projects}
-				key={(p) => p.id}
-				bind:sort
-			/>
-			{#if projectsLeftOut}
-				<p class="mt-2 text-body text-muted-foreground">
-					{m.usage_projects_left_out({ left: projectsLeftOut })}
-				</p>
-			{/if}
-			{#if elsewhere}
-				<p class="mt-2 text-body text-muted-foreground">{elsewhere}</p>
-			{/if}
-		</Section>
-	</div>
+	{:else}
+		<!-- The load's answer could not be read, or never came: no figure is drawn from it. -->
+		<Notice tone="bad" class="max-w-2xl">
+			<p>{data.loadError ?? m.usage_read_failed()}</p>
+			<Button size="sm" class="mt-2" onclick={() => void invalidateAll()}
+				>{m.common_try_again()}</Button
+			>
+		</Notice>
+	{/if}
 </Page>

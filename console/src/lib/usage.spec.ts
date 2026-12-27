@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+/* eslint-disable @typescript-eslint/no-explicit-any -- malformed fixtures assign wrong JSON types */
+import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from './api.ts';
+import { m } from './paraglide/messages.js';
 import {
 	elsewhereText,
 	hours,
@@ -7,6 +10,10 @@ import {
 	rangeQuery,
 	sumUncounted,
 	uncountedText,
+	parseOwnUsage,
+	readOwnUsage,
+	USAGE_TIMEOUT_MS,
+	UsageAnswerError,
 	type Figures
 } from './usage.ts';
 
@@ -109,5 +116,133 @@ describe('left-out work', () => {
 			'And 0 GPU-hours in Projects you no longer belong to. ' +
 				'There: 1 attempt isn’t counted: 1 waiting for Slurm accounting.'
 		);
+	});
+});
+
+describe('the own usage answer', () => {
+	const count = { running: 0, pending: 1, unavailable: 0, incomplete: 0, total: 1 };
+	const lab = { id: '3f0a6f9c-9f9f-4b8e-8d59-0f3f1a2b3c4e', slug: 'lab', name: 'Lab' };
+	const figures = () => ({
+		gpu_hours: 6.0,
+		gpu_seconds: 21_600,
+		attempts: 2,
+		uncounted: { ...count },
+		breakdown: [
+			{ platform: lab, gpu_type: 'a100', gpu_hours: 6.0, gpu_seconds: 21_600, attempts: 2 }
+		],
+		cpu_hours: 8.0,
+		cpu_seconds: 28_800,
+		cpu_attempts: 3,
+		cpu_uncounted: { ...count, running: 1 },
+		cpu_breakdown: [{ platform: null, cpu_hours: 8.0, cpu_seconds: 28_800, attempts: 3 }]
+	});
+	const project = '6f6f0a52-4f0b-4ef1-9a2e-58d4a4f1b7c1';
+	const answer = () => ({
+		from: '2026-11-28T00:00:00Z',
+		to: '2026-12-28T00:00:00Z',
+		own: figures(),
+		elsewhere: figures(),
+		projects: [{ id: project, name: 'Sky', role: 'member', own: figures(), total: figures() }]
+	});
+	/** A place in the answer: a field's name, or a row's place in a list. */
+	type Place = (string | number)[];
+	/** A fresh copy of the answer with one place changed: `changed(['own', 'gpu_hours'], 'six')`. */
+	const changed = (path: Place, value: unknown): any => {
+		const copy: any = structuredClone(answer());
+		let at = copy;
+		for (const key of path.slice(0, -1)) at = at[key];
+		at[path[path.length - 1]] = value;
+		return copy;
+	};
+	/** A fresh copy of the answer without one place. */
+	const without = (path: Place): any => {
+		const copy: any = structuredClone(answer());
+		let at = copy;
+		for (const key of path.slice(0, -1)) at = at[key];
+		delete at[path[path.length - 1]];
+		return copy;
+	};
+	const json = (status: number, body: unknown) =>
+		new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+	it('is read whole into a fresh object that leaves extra fields out', () => {
+		expect(parseOwnUsage({ ...answer(), cpu_hours_new: 1 })).toEqual(answer());
+		expect(parseOwnUsage(answer())).not.toBe(answer());
+	});
+
+	it('is refused when it is not an object', () => {
+		for (const body of [null, 'usage', 7, [], {}]) expect(parseOwnUsage(body)).toBeNull();
+	});
+
+	const wrong: [string, Place, unknown][] = [
+		['a figure is text', ['own', 'gpu_hours'], 'six'],
+		['a figure is negative', ['own', 'cpu_hours'], -1],
+		['a count is not whole', ['own', 'attempts'], 1.5],
+		['a left-out count is text', ['projects', 0, 'total', 'uncounted', 'pending'], '1'],
+		['a breakdown row has a number where its type goes', ['own', 'breakdown', 0, 'gpu_type'], 4],
+		[
+			'a breakdown platform lacks its name',
+			['own', 'breakdown', 0, 'platform'],
+			{ id: lab.id, slug: lab.slug }
+		],
+		['a CPU breakdown row is not an object', ['elsewhere', 'cpu_breakdown', 0], 'cpu'],
+		['a Project row has no role', ['projects', 0, 'role'], null],
+		['the Projects are not a list', ['projects'], {}],
+		['the range has no end', ['to'], null]
+	];
+	it.each(wrong)('is refused when %s', (_name, path, value) => {
+		expect(parseOwnUsage(changed(path, value))).toBeNull();
+	});
+
+	it('is refused when a field the page draws is missing', () => {
+		expect(parseOwnUsage(without(['own', 'cpu_hours']))).toBeNull();
+		expect(parseOwnUsage(without(['projects', 0, 'total']))).toBeNull();
+	});
+
+	it('reads a breakdown row without a Platform as such', () => {
+		expect(parseOwnUsage(answer())?.own.cpu_breakdown[0].platform).toBeNull();
+	});
+
+	it('reads the range asked for', async () => {
+		const fetch = vi.fn<typeof globalThis.fetch>(async () => json(200, answer()));
+		const usage = await readOwnUsage(fetch, 500, '?from=2026-12-01');
+		expect(usage).toEqual(answer());
+		expect(fetch.mock.calls[0][0]).toBe('/api/usage?from=2026-12-01');
+	});
+
+	it('waits 30 seconds by default', () => {
+		expect(USAGE_TIMEOUT_MS).toBe(30_000);
+	});
+
+	it('ends a read that never answers with a timeout', async () => {
+		const hang: typeof globalThis.fetch = () => new Promise<Response>(() => {});
+		const reading = readOwnUsage(hang, 20);
+		await expect(reading).rejects.toBeInstanceOf(UsageAnswerError);
+		await expect(reading).rejects.toMatchObject({
+			kind: 'timeout',
+			message: m.usage_load_timeout()
+		});
+	});
+
+	it('reports a 200 answer that is not JSON as malformed', async () => {
+		const fetch = vi.fn(async () => new Response('not json'));
+		await expect(readOwnUsage(fetch)).rejects.toMatchObject({
+			name: 'UsageAnswerError',
+			kind: 'malformed',
+			message: m.usage_load_malformed()
+		});
+	});
+
+	it('reports a 200 answer of the wrong shape as malformed', async () => {
+		const fetch = vi.fn(async () => json(200, changed(['own', 'gpu_hours'], 'six')));
+		await expect(readOwnUsage(fetch)).rejects.toMatchObject({
+			name: 'UsageAnswerError',
+			kind: 'malformed'
+		});
+	});
+
+	it('keeps a server refusal as an ApiError', async () => {
+		const fetch = vi.fn(async () => json(503, { error: 'usage_unavailable' }));
+		await expect(readOwnUsage(fetch)).rejects.toBeInstanceOf(ApiError);
 	});
 });

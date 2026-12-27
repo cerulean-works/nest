@@ -1556,5 +1556,8 @@
 	"platforms_storage_error_title": "Run storage health couldn’t be read",
 	"platforms_storage_off_note": "Archive, sweep, input deletion and disk checks are off by default, so a zero can mean nothing has been recorded yet.",
 	"platforms_storage_timeout": "Nest didn’t answer the storage read in time. Try again.",
-	"platforms_storage_malformed": "Nest sent a storage answer this Console can’t read."
+	"platforms_storage_malformed": "Nest sent a storage answer this Console can’t read.",
+	"usage_load_timeout": "Nest didn’t answer the usage read in time. Try again.",
+	"usage_load_malformed": "Nest sent a usage answer this Console can’t read.",
+	"usage_figures_old": "These figures are for the range shown before. The range you picked hasn’t been read yet, or couldn’t be read."
 }
