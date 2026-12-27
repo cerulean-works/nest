@@ -156,6 +156,37 @@ describe('UsageView: only the newest read counts', () => {
 		expect(view.failed).toBe(true);
 		stop();
 	});
+
+	it('shows no failure and starts no read while the range picked has no query; complete dates start one', async () => {
+		const { view, reads, pick, stop } = page();
+		// This month is read and fails; then custom dates are picked and the end date is
+		// cleared: the range picked asks for nothing.
+		pick(MONTH);
+		await reads[0].fail();
+		expect(view.failed).toBe(true);
+		pick({ kind: 'custom', from: '2026-11-01', to: '' });
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		expect(view.value).toBe('load');
+		expect(reads).toHaveLength(1);
+		// The page draws Try again from `failed` alone; a retry asked for all the same starts no read.
+		view.retry();
+		flushSync();
+		expect(reads).toHaveLength(1);
+		expect(view.failed).toBe(false);
+		// The end date is filled in: exactly one read starts. While it is pending no error shows,
+		// the figures shown are still those of the range before, and the view says so.
+		pick(CUSTOM);
+		expect(reads).toHaveLength(2);
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(true);
+		expect(view.value).toBe('load');
+		await reads[1].answer('custom');
+		expect(view.value).toBe('custom');
+		expect(view.failed).toBe(false);
+		expect(view.stale).toBe(false);
+		stop();
+	});
 });
 
 describe('UsageView: a load made again', () => {

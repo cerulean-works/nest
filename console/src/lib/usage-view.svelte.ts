@@ -63,7 +63,12 @@ export class UsageView<T> {
 		$effect(() => {
 			void this.#again;
 			const query = rangeQuery(this.range);
-			if (query === null) return;
+			// A range with no query (custom dates that are incomplete or reversed) is not being
+			// read: nothing is asked and nothing failed, so no failure is shown.
+			if (query === null) {
+				this.failed = false;
+				return;
+			}
 			// The figures shown are those of the range picked: nothing is read and nothing failed.
 			if (query === this.#loaded) {
 				this.failed = false;
