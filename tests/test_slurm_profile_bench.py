@@ -1380,11 +1380,12 @@ def test_what_an_installed_package_lists_passes_and_what_it_does_not_fails(tmp_p
     proves([f"{holds}{code}, which is a hash-based byte-code file that Python does not check"])
     code.write_bytes(whole)
     # A file named for another interpreter or for a tool is never loaded by an
-    # import: its content is not read.
+    # import: its content is not read. Each holds the header of the unchecked
+    # kind, so that only a reader which leaves a foreign name unread lets it pass.
     tag = sys.implementation.cache_tag
     for name in (f"__init__.{tag}-pytest-9.2.0.pyc", f"__init__.{tag[:-1]}{int(tag[-1]) + 1}.pyc"):
         other = code.with_name(name)
-        other.write_bytes(b"not byte code")
+        other.write_bytes(with_hash_flags(0b01))
         proves([])
         other.unlink()
     kept = whole
