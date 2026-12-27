@@ -303,6 +303,7 @@ SETTINGS: tuple[FileKey, ...] = (
         ("refresh_ttl", "NEST_AUTH_REFRESH_TTL", "number"),
         ("session_max_lifetime", "NEST_AUTH_SESSION_MAX_LIFETIME", "number"),
         ("legacy_origins", "NEST_AUTH_LEGACY_ORIGINS", "list"),
+        ("session_cleanup_interval", "NEST_AUTH_SESSION_CLEANUP_INTERVAL", "number"),
     ),
     *_keys(
         "auth.google",

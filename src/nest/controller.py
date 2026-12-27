@@ -171,6 +171,7 @@ from .outcome import (
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .scratch import DiskThresholds, ScratchMaintainer
+from .session_cleanup import SessionCleaner
 from .settings_monitor import SettingsMonitor
 from .shared_preparation import Times
 from .slurm_options import SlurmOptionError, SlurmOptions
@@ -4076,6 +4077,20 @@ def build_archive(
     )
 
 
+def build_session_cleaner(
+    config: ControllerConfig, database: Database | None
+) -> SessionCleaner | None:
+    """
+    The clean-up of the sessions of ended logins (#508), or `None` when
+    `NEST_AUTH_SESSION_CLEANUP_INTERVAL` is unset (the default).
+    """
+    interval = config.session_cleanup_interval
+    if interval is None or database is None:
+        return None
+    logger.info("Session clean-up enabled interval=%g", interval)
+    return SessionCleaner(database, interval=interval)
+
+
 SCRATCH_BATCH = 50
 """Most input.pkl deletions one scratch maintenance pass makes."""
 
@@ -4283,6 +4298,7 @@ def main():
     collector = build_collector(config, database, admission)
     archiver = build_archive(config, database, admission)
     scratch = build_scratch(config, database, admission)
+    session_cleaner = build_session_cleaner(config, database)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
@@ -4325,6 +4341,8 @@ def main():
             archiver.start()
         if scratch is not None:
             scratch.start()
+        if session_cleaner is not None:
+            session_cleaner.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -4394,6 +4412,8 @@ def main():
             archiver.stop()
         if scratch is not None:
             scratch.stop()
+        if session_cleaner is not None:
+            session_cleaner.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

@@ -16,6 +16,7 @@ import time
 import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 import psycopg
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
@@ -39,7 +40,10 @@ from nest.config import (
     load_controller_config,
     load_database_config,
 )
+from nest.controller import build_session_cleaner
 from nest.db import (
+    CleanUp,
+    CLILoginStore,
     Database,
     DatabaseError,
     IdentityStore,
@@ -49,6 +53,7 @@ from nest.db import (
     load_migrations,
     upgrade,
 )
+from nest.session_cleanup import BATCHES_PER_PASS, SessionCleaner
 
 GOOGLE = "https://accounts.google.com"
 
@@ -524,6 +529,489 @@ class SessionStoreTests(_StoreBase):
             self.identities.revoke_session(session.id, reason="Not A Reason")
 
 
+class SessionCleanUpConfigTests(unittest.TestCase):
+    """`NEST_AUTH_SESSION_CLEANUP_INTERVAL`: off by default, validated at startup."""
+
+    SETTING = "NEST_AUTH_SESSION_CLEANUP_INTERVAL"
+
+    def loaded(self, value):
+        env = {**google_env(), self.SETTING: value} if value is not None else google_env()
+        return load_controller_config(env).session_cleanup_interval
+
+    def test_off_by_default(self):
+        self.assertIsNone(self.loaded(None))
+        # The compose files pass an unset setting as an empty string.
+        self.assertIsNone(self.loaded(""))
+        self.assertIsNone(self.loaded("   "))
+
+    def test_valid_intervals(self):
+        for value, expected in (
+            ("60", 60.0),
+            (" 600 ", 600.0),
+            ("86400", 86_400.0),
+            ("2592000", 2_592_000.0),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(self.loaded(value), expected)
+
+    def test_invalid_intervals_are_refused_at_startup(self):
+        for value in ("0", "-1", "59", "59.9", "2592001", "soon", "1e400", "inf", "nan"):
+            with self.subTest(value=value):
+                self.assertIn(self.SETTING, config_problems(google_env(**{self.SETTING: value})))
+        self.assertIn(
+            f"{self.SETTING} must be a number of seconds from 60 to 2592000, got '59'",
+            config_problems(google_env(**{self.SETTING: "59"})),
+        )
+        self.assertIn(
+            "must be a positive number of seconds, got 'soon'",
+            config_problems(google_env(**{self.SETTING: "soon"})),
+        )
+
+    def test_the_controller_builds_the_cleaner_only_when_the_interval_is_set(self):
+        database = mock.Mock(spec=Database)
+        self.assertIsNone(build_session_cleaner(load_controller_config(google_env()), database))
+        config = load_controller_config(google_env(**{self.SETTING: "600"}))
+        self.assertEqual(config.summary()["session_cleanup_interval"], 600.0)
+        cleaner = build_session_cleaner(config, database)
+        assert cleaner is not None
+        self.assertEqual((cleaner.interval, cleaner.batches), (600.0, BATCHES_PER_PASS))
+        self.assertIs(cleaner.database, database)
+        self.assertFalse(cleaner._thread.is_alive())  # built; main() starts it
+
+    def test_the_interval_needs_the_database(self):
+        env = {self.SETTING: "600"}
+        self.assertIn(f"{self.SETTING} needs NEST_DATABASE_URL", config_problems(env))
+        env["NEST_DATABASE_URL"] = "postgresql://nest@db.example.internal:5432/nest"
+        self.assertEqual(load_controller_config(env).session_cleanup_interval, 600.0)
+
+    def test_configuration_file_interval(self):
+        for auth, environ, expected in (
+            ("session_cleanup_interval = 600", {}, 600.0),
+            # The environment wins over the file.
+            ("session_cleanup_interval = 600", {self.SETTING: "900"}, 900.0),
+            ("", {}, None),
+        ):
+            with self.subTest(auth=auth, environ=environ):
+                resolution = config_file.resolve(
+                    {**google_env(), **environ, "NEST_CONFIG_TOML": f"[auth]\n{auth}\n"}
+                )
+                loaded = load_controller_config(resolution.environ).session_cleanup_interval
+                self.assertEqual(loaded, expected)
+        for auth in ("session_cleanup_interval = 0", "session_cleanup_interval = 'hour'"):
+            with self.subTest(auth=auth), self.assertRaises(ConfigError) as caught:
+                resolution = config_file.resolve(
+                    {**google_env(), "NEST_CONFIG_TOML": f"[auth]\n{auth}\n"}
+                )
+                load_controller_config(resolution.environ)
+            self.assertIn("session_cleanup_interval", str(caught.exception).lower())
+
+
+class SessionCleanUpTests(_StoreBase):
+    """The sessions of ended logins are deleted whole; a live login keeps them all (#508)."""
+
+    def login(self, user, refreshes=3):
+        """
+        A login refreshed `refreshes` times: (every session, oldest first; the
+        refresh secret of each; the access token of the current one).
+        """
+        sessions, secrets = [], []
+        session, refresh, access = self.sign_in(user)
+        sessions.append(session)
+        secrets.append(refresh)
+        for _ in range(refreshes):
+            rotation, refresh, access = self.rotate(refresh)
+            sessions.append(rotation.session)
+            secrets.append(refresh)
+        return sessions, secrets, access
+
+    def family(self, family_id):
+        """The IDs of the sessions a login still has, in any order."""
+        rows = self.sql("SELECT id FROM user_sessions WHERE family_id = %s", family_id)
+        return {row[0] for row in rows}
+
+    def expire(self, family_id):
+        """Puts every session of the login past its expiry, none of them revoked:
+        a login made two minutes ago whose sessions lasted one minute."""
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 minutes', "
+            "expires_at = now() - interval '1 minute', "
+            "family_expires_at = now() - interval '1 minute' WHERE family_id = %s",
+            family_id,
+        )
+
+    def tokens(self, sessions):
+        [[count]] = self.sql(
+            "SELECT count(*) FROM session_access_tokens WHERE session_id = ANY(%s)",
+            [session.id for session in sessions],
+        )
+        return count
+
+    def stored_last_active(self, user):
+        [[at]] = self.sql("SELECT last_active_at FROM user_last_active WHERE user_id = %s", user)
+        return at
+
+    def wait_for(self, condition, seconds=30.0):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return condition()
+
+    def test_an_ended_login_is_deleted_whole_and_other_logins_keep_their_sessions(self):
+        alice = self.user("alice")
+        ended, ended_secrets, _ = self.login(alice)
+        other_login, _, other_access = self.login(alice, refreshes=1)
+        bob = self.user("bob")
+        bob_sessions, _, bob_access = self.login(bob)
+        # Expired, not signed out: the current session still has its access token.
+        self.expire(ended[0].family_id)
+        self.assertEqual(self.tokens(ended), 1)
+
+        result = self.sessions.clean_up()
+
+        self.assertEqual(result, CleanUp(deleted=4, logins=3, after=None))
+        self.assertEqual(self.family(ended[0].family_id), set())
+        self.assertEqual(self.tokens(ended), 0)
+        # Another login of the same User, and another User's, are untouched.
+        self.assertEqual(self.family(other_login[0].family_id), {s.id for s in other_login})
+        self.assertEqual(self.family(bob_sessions[0].family_id), {s.id for s in bob_sessions})
+        self.assertEqual(self.tokens(bob_sessions), 1)
+        self.assertTrue(self.authenticated(other_access))
+        self.assertTrue(self.authenticated(bob_access))
+        # A deleted login can neither be refreshed nor signed out.
+        self.assertEqual(self.refused(ended_secrets[-1]), "unknown")
+        self.assertFalse(self.identities.revoke_session(ended[0].id))
+        self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=0, logins=2, after=None))
+
+    def test_every_way_a_login_ends_lets_it_be_deleted(self):
+        def reuse(sessions, secrets):
+            self.rotate(secrets[-1])
+            self.assertEqual(self.refused(secrets[-2]), "reused")
+
+        for name, end, rows in (
+            ("sign_out", lambda s, k: self.identities.revoke_session(s[0].id), 4),
+            (
+                "sign_out_everywhere",
+                lambda s, k: self.identities.revoke_user_sessions(s[0].user_id),
+                4,
+            ),
+            ("disable", lambda s, k: self.identities.set_user_status(s[0].user_id, "disabled"), 4),
+            ("delete", lambda s, k: self.identities.delete_user(s[0].user_id), 4),
+            ("reused_secret", reuse, 5),
+            ("expired", lambda s, k: self.expire(s[0].family_id), 4),
+        ):
+            with self.subTest(end=name):
+                alice = self.user(name)
+                sessions, secrets, access = self.login(alice)
+                [[was]] = self.sql(
+                    "SELECT max(GREATEST(created_at, last_used_at)) FROM user_sessions "
+                    "WHERE user_id = %s",
+                    alice,
+                )
+                end(sessions, secrets)
+                seen = self.identities.last_active([alice])
+                if name != "reused_secret":  # the replayed secret rotates the login first
+                    self.assertEqual(seen[alice], was)
+                self.assertGreaterEqual(seen[alice], was)
+
+                self.assertEqual(self.sessions.clean_up().deleted, rows)
+
+                self.assertEqual(self.family(sessions[0].family_id), set())
+                self.assertEqual(self.tokens(sessions), 0)
+                self.assertFalse(self.authenticated(access))
+                self.assertEqual(self.refused(secrets[-1]), "unknown")
+                # "Last active" does not change when the sessions are deleted.
+                self.assertEqual(self.identities.last_active([alice]), seen)
+                self.assertEqual(self.stored_last_active(alice), seen[alice])
+
+        # A login that none of these ended keeps its sessions and its reuse detection.
+        alice = self.user("still_signed_in")
+        sessions, secrets, access = self.login(alice)
+        self.assertEqual(self.sessions.clean_up().deleted, 0)
+        self.assertEqual(self.family(sessions[0].family_id), {s.id for s in sessions})
+        self.assertTrue(self.authenticated(access))
+        self.assertEqual(self.refused(secrets[-2]), "reused")
+
+    def test_a_live_login_keeps_its_whole_history(self):
+        alice = self.user()
+        sessions, secrets, access = self.login(alice, refreshes=12)
+        family = sessions[0].family_id
+        # Twelve of the thirteen sessions expired long ago; only the last can be refreshed.
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 days', "
+            "expires_at = now() - interval '1 day' "
+            "WHERE family_id = %s AND id <> %s",
+            family,
+            sessions[-1].id,
+        )
+        # However long its history, a live login is kept: nothing of it is read.
+        result = self.sessions.clean_up(batch=5)
+        self.assertEqual(result, CleanUp(deleted=0, logins=1, after=None))
+        self.assertEqual(self.family(family), {s.id for s in sessions})
+        self.assertTrue(self.authenticated(access))
+        # A refresh secret that was rotated away is still recognised as reused.
+        self.assertEqual(self.refused(secrets[0]), "reused")
+        self.assertFalse(self.authenticated(access))
+        # The login has ended now, so its whole history goes: one login alone may
+        # hold more sessions than a batch deletes.
+        self.assertEqual(self.sessions.clean_up(batch=5), CleanUp(deleted=13, logins=1, after=None))
+        self.assertEqual(self.family(family), set())
+        self.assertEqual(self.refused(secrets[-1]), "unknown")
+
+    def test_an_expired_session_ends_its_login_like_a_revoked_one(self):
+        alice = self.user()
+        sessions, secrets, _ = self.login(alice, refreshes=1)
+        self.assertEqual(self.sessions.clean_up().deleted, 0)
+        self.expire(sessions[0].family_id)
+        self.assertEqual(self.refused(secrets[-1]), "expired")
+        self.assertEqual(self.sessions.clean_up().deleted, 2)
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+    def test_clean_up_walks_the_logins_in_order_and_starts_over_at_the_end(self):
+        ended = []
+        for name in ("a", "b", "c", "d", "e"):
+            [session], _, _ = self.login(self.user(name), refreshes=0)
+            self.identities.revoke_session(session.id)
+            ended.append(session.family_id)
+        [live], _, _ = self.login(self.user("live"), refreshes=0)
+
+        # Two logins a call: each login is examined once, then the cursor starts over.
+        after, seen = None, []
+        for _ in range(7):
+            result = self.sessions.clean_up(after=after, logins=2)
+            after = result.after
+            seen.append(result.logins)
+            if after is None:
+                break
+        self.assertEqual(seen, [2, 2, 2, 0])
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(1,)])
+        self.assertEqual(self.family(live.family_id), {live.id})
+
+    def test_a_batch_deletes_whole_logins_until_it_is_full(self):
+        many, _, _ = self.login(self.user("many"), refreshes=9)
+        [few], _, _ = self.login(self.user("few"), refreshes=0)
+        [live], _, _ = self.login(self.user("live"), refreshes=0)
+        self.identities.revoke_user_sessions(many[0].user_id)
+        self.identities.revoke_user_sessions(few.user_id)
+        [[first_ended]] = self.sql(
+            "SELECT family_id FROM user_sessions WHERE family_id <> %s ORDER BY 1 LIMIT 1",
+            live.family_id,
+        )
+
+        # Ended logins are deleted in order until the batch has its fill; a login
+        # is never split, so the batch may be passed. This batch looked at every
+        # login there is, so the one it left is reported: the next call starts
+        # again at the first and deletes it.
+        result = self.sessions.clean_up(batch=1)
+        size = 10 if first_ended == many[0].family_id else 1
+        self.assertEqual(result, CleanUp(deleted=size, logins=3, after=None, pending=True))
+        self.assertEqual(self.family(live.family_id), {live.id})
+        self.assertEqual(self.sessions.clean_up(), CleanUp(deleted=11 - size, logins=2, after=None))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(1,)])
+        self.assertEqual(self.family(live.family_id), {live.id})
+
+    def test_a_login_left_by_a_batch_at_the_end_of_the_table_is_a_backlog(self):
+        many, _, _ = self.login(self.user("many"), refreshes=9)
+        [few], _, _ = self.login(self.user("few"), refreshes=0)
+        self.identities.revoke_user_sessions(many[0].user_id)
+        self.identities.revoke_user_sessions(few.user_id)
+
+        class OneSessionBatches(SessionStore):
+            """The store with batches of one session, however many a login has."""
+
+            def clean_up(self, **kwargs):
+                return super().clean_up(batch=1, **kwargs)
+
+        cleaner = SessionCleaner(self.db, interval=60, batches=1)
+        cleaner.sessions = OneSessionBatches(self.db)
+        # The only batch reaches the last login and leaves one ended login behind.
+        deleted, more = cleaner.run_once()
+        self.assertIn(deleted, (1, 10))
+        self.assertTrue(more)
+        # So the next pass follows at once and deletes it, from the first login.
+        deleted, more = cleaner.run_once()
+        self.assertIn(deleted, (1, 10))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+        self.assertFalse(more)
+
+    def test_invalid_batch_arguments_delete_nothing(self):
+        [session], _, _ = self.login(self.user(), refreshes=0)
+        self.identities.revoke_session(session.id)
+        for batch, logins in ((0, 128), (1000, 0), (-1, -1)):
+            with self.subTest(batch=batch, logins=logins), self.assertRaises(ValueError):
+                self.sessions.clean_up(batch=batch, logins=logins)
+        self.assertEqual(self.family(session.family_id), {session.id})
+
+    def test_audit_entries_and_cli_sign_in_records_outlive_their_sessions(self):
+        alice = self.user()
+        browser, _, _ = self.sign_in(alice)
+        logins = CLILoginStore(self.db)
+        request = logins.create(
+            device_code_hash=hash_token("device-code"),
+            user_code_hash=hash_token("BCDFGHJK"),
+            scope="jobs:run",
+            client_name="test",
+            ttl_seconds=600,
+            max_pending=10,
+        )
+        logins.decide(request.id, approve=True, user_id=alice, session_id=browser.id)
+        poll = logins.redeem(
+            hash_token("device-code"),
+            refresh_hash=hash_token("cli-refresh"),
+            access_hash=hash_token("cli-access"),
+            poll_interval=0,
+            refresh_ttl=3600,
+            access_ttl=600,
+            max_lifetime=3600,
+        )
+        self.assertEqual(poll.outcome, "issued")
+        assert poll.session is not None
+        self.identities.revoke_user_sessions(alice)
+        columns = (
+            "id, event, outcome, actor_user_id, session_id, target_user_id, resource_id, reason"
+        )
+        audit = self.sql(f"SELECT {columns} FROM security_audit_events ORDER BY id")
+        named = {row[4] for row in audit if row[4] is not None}
+        self.assertGreaterEqual(len(audit), 5)
+        # sign-in, both sessions' creation and revocation, and the CLI sign-in decision.
+        self.assertLessEqual(
+            {"session.created", "session.revoked", "cli_login.approved"}, {row[1] for row in audit}
+        )
+        self.assertEqual(named, {browser.id, poll.session.id})
+
+        self.assertEqual(self.sessions.clean_up().deleted, 2)
+
+        # Every entry stays, with the session IDs it recorded.
+        self.assertEqual(
+            self.sql(f"SELECT {columns} FROM security_audit_events ORDER BY id"), audit
+        )
+        # The sign-in record stays; its two references to sessions are cleared.
+        self.assertEqual(
+            self.sql(
+                "SELECT status, user_id, decided_by_session_id, session_id FROM cli_login_requests"
+            ),
+            [("consumed", alice, None, None)],
+        )
+
+    def test_last_active_does_not_depend_on_the_session_rows(self):
+        alice, bob, never = (self.user(name) for name in ("alice", "bob", "never"))
+        older, _, _ = self.login(alice, refreshes=1)
+        newer, _, _ = self.login(bob, refreshes=0)
+        self.identities.revoke_session(older[0].id)
+        seen = self.identities.last_active([alice, bob, never])
+        self.assertEqual(set(seen), {alice, bob, never})
+        self.assertEqual(seen[alice], older[-1].created_at)
+        self.assertEqual(seen[bob], newer[0].created_at)
+
+        self.identities.revoke_session(newer[0].id)
+        self.assertEqual(self.sessions.clean_up().deleted, 3)
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+        self.assertEqual(self.identities.last_active([alice, bob, never]), seen)
+        # A later sign-in moves it forward.
+        later, _, _ = self.login(alice, refreshes=0)
+        self.assertEqual(self.identities.last_active([alice])[alice], later[0].created_at)
+
+    def test_last_active_follows_session_use_forward_only(self):
+        alice = self.user()
+        [session], secrets, _ = self.login(alice, refreshes=0)
+
+        def stored():
+            return self.identities.last_active([alice])[alice]
+
+        self.assertEqual(stored(), session.created_at)
+        # A session cannot be marked used before it existed, and nothing moves the time back.
+        self.sql(
+            "UPDATE user_sessions SET last_used_at = created_at - interval '1 day' WHERE id = %s",
+            session.id,
+        )
+        self.assertEqual(stored(), session.created_at)
+        # A refresh uses the login now: the rotated session is marked used at that moment.
+        rotation, _, _ = self.rotate(secrets[-1])
+        self.assertGreater(stored(), session.created_at)
+        self.assertGreaterEqual(stored(), rotation.replaced.last_used_at)
+
+    def test_clean_up_waits_for_a_login_that_is_being_refreshed(self):
+        alice = self.user()
+        sessions, secrets, _ = self.login(alice, refreshes=1)
+        stolen = secrets[0]  # rotated away: presenting it again ends the login
+        results: list[CleanUp] = []
+        with self.db.connection() as rotating:
+            # The reuse revokes every session of the login, uncommitted.
+            with self.assertRaises(SessionRefreshError) as caught:
+                self.sessions.rotate(
+                    hash_token(stolen),
+                    new_refresh_hash=hash_token("raced-refresh"),
+                    new_access_hash=hash_token("raced-access"),
+                    refresh_ttl=3600,
+                    access_ttl=900,
+                    conn=rotating,
+                )
+            self.assertEqual(caught.exception.reason, "reused")
+            cleaner = threading.Thread(target=lambda: results.append(self.sessions.clean_up()))
+            cleaner.start()
+            time.sleep(0.5)
+            self.assertTrue(cleaner.is_alive(), "the clean-up should wait for the family lock")
+            rotating.commit()
+        cleaner.join(timeout=30)
+        self.assertFalse(cleaner.is_alive())
+        # It saw the login as it is after the refresh: ended, with both sessions.
+        self.assertEqual(results, [CleanUp(deleted=len(sessions), logins=1, after=None)])
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+    def test_cleaner_resumes_where_it_stopped_and_reports_a_backlog(self):
+        # Three hundred ended logins of one session each, made straight in the database.
+        alice = self.user()
+        self.sql(
+            "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, revoked_at, "
+            "revoked_reason) SELECT %s, 'browser', decode(md5('ended ' || g) || md5('ended ' || g), 'hex'), "
+            "now() + interval '1 day', now() - interval '1 minute', 'logout' FROM generate_series(1, 300) AS g",
+            alice,
+        )
+        cleaner = SessionCleaner(self.db, interval=60, batches=2)
+        # Two batches of at most 128 logins: the pass stops at its limit with a backlog.
+        self.assertEqual(cleaner.run_once(), (256, True))
+        # The next goes on where the last stopped, then finds the last 44 and no more.
+        self.assertEqual(cleaner.run_once(), (44, False))
+        self.assertEqual(cleaner.run_once(), (0, False))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
+        # A pass that deleted nothing has no backlog, though it stopped at its limit.
+        self.sql(
+            "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at) "
+            "SELECT %s, 'browser', decode(md5('live ' || g) || md5('live ' || g), 'hex'), now() + interval '1 day' "
+            "FROM generate_series(1, 300) AS g",
+            alice,
+        )
+        self.assertEqual(cleaner.run_once(), (0, False))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(300,)])
+
+    def test_cleaner_arguments_are_checked(self):
+        for interval, batches in ((0, 1), (-1, 1), (1, 0), (60, -2)):
+            with self.subTest(interval=interval, batches=batches), self.assertRaises(ValueError):
+                SessionCleaner(self.db, interval=interval, batches=batches)
+
+    def test_cleaner_thread_cleans_up_until_stopped_and_survives_a_database_error(self):
+        [session], _, _ = self.login(self.user(), refreshes=0)
+        self.identities.revoke_session(session.id)
+        cleaner = SessionCleaner(self.db, interval=0.05)
+        self.addCleanup(cleaner.stop)
+        with (
+            mock.patch.object(
+                SessionStore, "clean_up", side_effect=DatabaseError("database is down")
+            ) as failing,
+            self.assertLogs("nest.session_cleanup", level="ERROR") as logs,
+        ):
+            cleaner.start()
+            # A failed pass is logged, and the next one runs just the same.
+            self.assertTrue(self.wait_for(lambda: failing.call_count >= 2))
+        self.assertIn("Session clean-up pass failed", logs.output[0])
+        self.assertIn("database is down", logs.output[0])
+
+        self.assertTrue(self.wait_for(lambda: not self.family(session.family_id)))
+        cleaner.stop()
+        cleaner._thread.join(timeout=30)
+        self.assertFalse(cleaner._thread.is_alive())
+
+
 class SessionMigrationTests(PostgresTestCase):
     def test_existing_sessions_become_their_own_family(self):
         url = self.database()
@@ -547,6 +1035,68 @@ class SessionMigrationTests(PostgresTestCase):
                 (session[0],),
             ).fetchone()
         self.assertEqual(row, (session[0], session[1]))
+
+    def test_upgrade_fills_last_active_and_it_survives_a_restart(self):
+        """Migration 0054 stores "last active" for each User from the sessions that exist."""
+        url = self.database()
+        before = [m for m in load_migrations() if m.version < 54]
+        now = datetime.now(UTC).replace(microsecond=0)
+        day = timedelta(days=1)
+        with connect(url) as conn:
+            upgrade(conn, before)
+            used, never = (
+                conn.execute("INSERT INTO users DEFAULT VALUES RETURNING id").fetchone()[0]
+                for _ in range(2)
+            )
+            sessions = (
+                (used, now - 9 * day, now - 8 * day),
+                (used, now - 5 * day, None),  # never refreshed after its creation
+                (used, now - 30 * day, now - 30 * day),
+                (never, now - 1 * day, None),
+            )
+            # The latest of: used 8 days ago, created 5 days ago, and 30 days ago.
+            expected = {used: now - 5 * day, never: now - day}
+            for index, (user, created, last_used) in enumerate(sessions):
+                conn.execute(
+                    "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
+                    "created_at, last_used_at) VALUES (%s, 'browser', %s, %s, %s, %s)",
+                    (user, hash_token(f"old-{index}"), created + 40 * day, created, last_used),
+                )
+            [old_formula] = conn.execute(
+                "SELECT max(GREATEST(created_at, last_used_at)) FROM user_sessions "
+                "WHERE user_id = %s",
+                (used,),
+            ).fetchone()
+            self.assertEqual(old_formula, expected[used])
+
+            upgrade(conn)
+
+            self.assertEqual(
+                conn.execute(
+                    "SELECT user_id, last_active_at FROM user_last_active ORDER BY user_id"
+                ).fetchall(),
+                sorted(expected.items(), key=lambda item: item[0].bytes),
+            )
+
+        # A Controller started after the upgrade reads the stored times, and a
+        # session it creates moves them, with no migration left to apply.
+        db = Database(load_database_config({"NEST_DATABASE_URL": url}))
+        db.open()
+        self.addCleanup(db.close)
+        identities = IdentityStore(db)
+        self.assertEqual(identities.last_active([used, never]), expected)
+        later = identities.create_session(
+            used,
+            kind="browser",
+            token_hash=hash_token("after-the-restart"),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        self.assertEqual(
+            identities.last_active([used, never]), {used: later.created_at, never: expected[never]}
+        )
+        with connect(url) as conn:
+            upgrade(conn)
+        self.assertEqual(identities.last_active([used, never])[used], later.created_at)
 
 
 class BrowserSessionHTTPTests(PostgresTestCase):
