@@ -29,7 +29,7 @@
 		elapsed,
 		evidenceLabel,
 		gpuUse,
-		hiddenNames,
+		hidesNames,
 		memoryUse,
 		noLog,
 		packageProgress,
@@ -337,16 +337,14 @@
 				<p id="rebuild-notice" class="[overflow-wrap:anywhere]" data-testid="rebuild-notice">
 					{rebuildText(rebuild, allNames)}
 				</p>
-				{#if hiddenNames(rebuild)}
+				{#if hidesNames(rebuild)}
 					<Button
 						size="xs"
 						class="mt-2"
 						aria-expanded={allNames}
 						aria-controls="rebuild-notice"
 						onclick={() => (allNames = !allNames)}
-						>{allNames
-							? m.exec_rebuild_show_fewer()
-							: m.exec_rebuild_show_more({ count: String(hiddenNames(rebuild)) })}</Button
+						>{allNames ? m.exec_rebuild_show_fewer() : m.exec_rebuild_show_all()}</Button
 					>
 				{/if}
 			</Notice>

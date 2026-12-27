@@ -12,7 +12,7 @@ import {
 	filtersFromUrl,
 	filtersToUrl,
 	gpuUse,
-	hiddenNames,
+	hidesNames,
 	idLike,
 	isFiltered,
 	unusable,
@@ -356,30 +356,18 @@ describe('executions', () => {
 			expect(text(7, true)).toBe(`${start}a, b, c, d, e, f, g have no usable wheel.`);
 		});
 
-		it('offers only the names that opening adds', () => {
+		it('offers the other names only when it has them', () => {
 			const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
-			expect(hiddenNames(notice(7, names))).toBe(2);
-			expect(hiddenNames(notice(5, names.slice(0, 5)))).toBe(0);
-			expect(hiddenNames(notice(7, null))).toBe(0);
-			expect(hiddenNames('malformed')).toBe(0);
-			// Eight packages, six names: one more to show, and two that stay a number.
+			expect(hidesNames(notice(6, names.slice(0, 6)))).toBe(true);
+			// Three packages stay a number: opening would add nothing.
+			expect(hidesNames(notice(8, names.slice(0, 5)))).toBe(false);
+			expect(hidesNames(notice(8, null))).toBe(false);
+			expect(hidesNames('malformed')).toBe(false);
 			const some = notice(8, names.slice(0, 6));
 			expect(rebuildText(some)).toBe(`${start}a, b, c, d, e and 3 more have no usable wheel.`);
-			expect(hiddenNames(some)).toBe(1);
 			expect(rebuildText(some, true)).toBe(
 				`${start}a, b, c, d, e, f and 2 more have no usable wheel.`
 			);
-		});
-
-		it('gives no figure when more is done than there is', () => {
-			const over = { ...known, bytes: 5_000_000_000, bytes_done: 9_000_000_000 };
-			expect(packageProgress(over)).toBe('');
-			expect(stageText({ stage: 'downloading_packages', package_download: over })).toBe(
-				'Downloading packages'
-			);
-			expect(packageProgress({ ...known, bytes: null, files_done: 41 })).toBe('');
-			expect(packageProgress({ ...known, bytes: null, files_done: 40 })).toBe('40 of 40 files');
-			expect(packageProgress({ ...known, bytes_done: 1_200_000_000 })).toBe('1.2 GB of 1.2 GB');
 		});
 
 		const MISSING = Symbol('missing');
@@ -430,24 +418,21 @@ describe('executions', () => {
 			}
 		});
 
-		it('keeps the number of a notice whose names are wrong, and does not call them withheld', () => {
-			const wrong = [MISSING, 'demo', '', 3, true, {}, { 0: 'a' }, [1], ['a', null], [['a']]];
-			for (const names of wrong) {
-				const read = checkNotice(put({ packages: 12 }, 'names', names));
-				expect(read, String(names)).toEqual({ packages: 12, names: [] });
-				expect(rebuildText(read!)).toBe(`${start}12 packages have no usable wheel.`);
-				expect(hiddenNames(read!)).toBe(0);
-			}
-		});
-
-		it('says only that a notice without a right number can’t be read', () => {
-			for (const packages of [null, 0, ...notCounts])
-				expect(checkNotice(put({ names: ['a'] }, 'packages', packages)), String(packages)).toBe(
+		it.each<[string, unknown[]]>([
+			['packages', [null, 0, ...notCounts]],
+			['names', [MISSING, 'demo', '', 3, true, {}, { 0: 'a' }, [1], ['a', null], [['a']]]]
+		])('takes a notice with a wrong `%s` for malformed', (key, values) => {
+			for (const value of values)
+				expect(checkNotice(put({ packages: 2, names: ['a'] }, key, value)), String(value)).toBe(
 					'malformed'
 				);
-			expect(rebuildText('malformed', true)).toBe(
-				'Nest sent a notice about this run’s environment that this Console can’t read.'
-			);
+		});
+
+		it('says nothing of the packages of a malformed notice', () => {
+			for (const all of [false, true])
+				expect(rebuildText('malformed', all)).toBe(
+					'This environment works, but it can’t be rebuilt on this Platform. The details couldn’t be read.'
+				);
 		});
 
 		it('says no more than that packages are prepared for a malformed download', () => {

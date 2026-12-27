@@ -20,7 +20,8 @@ from nest.wheel_selection import Refusal
 LONG = "averylongpackagename" * 9  # Without a place to break it.
 MANY = [LONG, *(f"package-{n:02}" for n in range(1, 35))]
 START = "This environment works, but it can’t be rebuilt on this Platform: "
-MORE = re.compile(r"^Show \d+ more$")
+UNREAD = f"{START[:-2]}. The details couldn’t be read."
+SHOW_ALL = "Show all names"
 WHO = " Only the run’s submitter and the Project’s Owners and Admins can see their names."
 
 
@@ -90,7 +91,9 @@ class NoticeTests(_PackagesBase, _NoticeBase):
                 # A notice about a run that succeeded, not an error.
                 self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
                 self.assertEqual(page.locator("[role=alert]").count(), 0)
-                self.assertEqual(page.locator("#main").get_by_role("button", name=MORE).count(), 0)
+                self.assertEqual(
+                    page.locator("#main").get_by_role("button", name=SHOW_ALL).count(), 0
+                )
         answers = []
         page = self.open_as(self.viewer)
         page.on("response", lambda r: answers.append(r) if "/api/" in r.url else None)
@@ -127,7 +130,7 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         # The long name wraps: nothing of it is cut off.
         fits = "(e) => e.scrollWidth <= e.clientWidth"
         self.assertTrue(notice.evaluate(fits))
-        button = page.get_by_role("button", name="Show 30 more", expanded=False)
+        button = page.get_by_role("button", name=SHOW_ALL, expanded=False)
         self.assertEqual(button.get_attribute("aria-controls"), notice.get_attribute("id"))
         button.focus()
         page.keyboard.press("Enter")
@@ -144,11 +147,11 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.assertTrue(fewer.evaluate("(b) => b === document.activeElement"))
         self.shoot("packages-notice-all", page)  # Fails if anything scrolls sideways.
         page.keyboard.press("Space")
-        page.get_by_role("button", name="Show 30 more", expanded=False).wait_for()
+        page.get_by_role("button", name=SHOW_ALL, expanded=False).wait_for()
         self.assertNotIn(shown[5], notice.inner_text())
         # The same button, which keeps the focus.
         self.assertTrue(
-            page.get_by_role("button", name="Show 30 more").evaluate(
+            page.get_by_role("button", name=SHOW_ALL).evaluate(
                 "(b) => b === document.activeElement"
             )
         )
@@ -169,7 +172,7 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.assertEqual(notice.locator("img, b").count(), 0)
         self.assertEqual(self.problems, [])
 
-    def test_the_button_promises_only_the_names_it_adds(self):
+    def test_names_the_server_left_out_stay_a_number(self):
         names = [f"package-{n}" for n in range(6)]
         execution_id = self.unbuildable(names)
 
@@ -179,7 +182,11 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         self.edit(self.page, change)
         self.run_page(execution_id)
         notice = self.page.get_by_test_id("rebuild-notice")
-        self.page.get_by_role("button", name="Show 1 more", expanded=False).click()
+        notice.wait_for()
+        self.assertEqual(
+            notice.inner_text(), f"{START}{', '.join(names[:5])} and 3 more have no usable wheel."
+        )
+        self.page.get_by_role("button", name=SHOW_ALL, expanded=False).click()
         self.page.get_by_role("button", name="Show fewer", expanded=True).wait_for()
         self.assertEqual(
             notice.inner_text(), f"{START}{', '.join(names)} and 2 more have no usable wheel."
@@ -188,14 +195,8 @@ class NoticeTests(_PackagesBase, _NoticeBase):
 
     def test_a_notice_of_another_shape_leaves_the_page_working(self):
         execution_id = self.unbuildable()
-        count = f"{START}2 packages have no usable wheel."
-        unread = "Nest sent a notice about this run’s environment that this Console can’t read."
         kept = {"environment_id": "e" * 64, "packages": 2, "names": list(NAMES)}
-        for value, text in (
-            ({**kept, "names": "demo-package"}, count),
-            ({**kept, "packages": "2"}, unread),
-            ("demo", unread),
-        ):
+        for value in ({**kept, "names": "demo-package"}, {**kept, "packages": "2"}, "demo"):
             with self.subTest(value=value):
                 page = self.open_as(self.member)
 
@@ -206,15 +207,15 @@ class NoticeTests(_PackagesBase, _NoticeBase):
                 self.run_page(execution_id, page)
                 notice = page.get_by_test_id("rebuild-notice")
                 notice.wait_for()
-                self.assertEqual(notice.inner_text(), text)
-                more = page.locator("#main").get_by_role("button", name=MORE)
+                self.assertEqual(notice.inner_text(), UNREAD)
+                more = page.locator("#main").get_by_role("button", name=SHOW_ALL)
                 self.assertEqual(more.count(), 0)
                 self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
                 # A refresh reads the run and its log again, through the same check.
                 with page.expect_response(re.compile(rf"/executions/{execution_id}/logs")) as log:
                     page.get_by_role("button", name="Refresh", exact=True).first.click()
                 self.assertEqual(log.value.status, 200)
-                self.assertEqual(notice.inner_text(), text)
+                self.assertEqual(notice.inner_text(), UNREAD)
                 page.unroute_all(behavior="wait")
                 page.context.close()
         self.assertEqual(self.problems, [])
@@ -225,7 +226,15 @@ class NoticeTests(_PackagesBase, _NoticeBase):
         notice = self.page.get_by_test_id("rebuild-notice")
         notice.wait_for()
         self.assertIn(f"{', '.join(sorted(MANY[:5]))} have", notice.inner_text())
-        self.assertEqual(self.page.locator("#main").get_by_role("button", name=MORE).count(), 0)
+        self.assertEqual(self.page.locator("#main").get_by_role("button", name=SHOW_ALL).count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_withheld_names_have_no_button(self):
+        page = self.run_page(self.unbuildable(MANY), self.open_as(self.viewer))
+        notice = page.get_by_test_id("rebuild-notice")
+        notice.wait_for()
+        self.assertEqual(notice.inner_text(), f"{START}35 packages have no usable wheel.{WHO}")
+        self.assertEqual(page.get_by_role("button", name=SHOW_ALL).count(), 0)
         self.assertEqual(self.problems, [])
 
     def test_only_the_latest_attempt_counts_and_an_older_server_shows_nothing(self):
@@ -342,10 +351,7 @@ class ProgressTests(_PackagesBase, _StoreBase):
         shown.wait_for()
         self.assertEqual(shown.inner_text(), "· Preparing packages")
         self.assertIn("Preparing packages", page.get_by_label("Attempt 1 timeline").inner_text())
-        self.assertEqual(
-            page.get_by_test_id("rebuild-notice").inner_text(),
-            f"{START}2 packages have no usable wheel.",
-        )
+        self.assertEqual(page.get_by_test_id("rebuild-notice").inner_text(), UNREAD)
         page.get_by_role("button", name="Cancel run").click()
         dialog = page.get_by_role("dialog").or_(page.get_by_role("alertdialog"))
         dialog.get_by_role("button", name="Cancel run").click()

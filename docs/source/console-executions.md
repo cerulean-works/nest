@@ -177,7 +177,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   top of the page says when the latest attempt's environment works but can't be built
   again there, because some of its packages have no usable wheel. It doesn't change
   the run's result. The run's submitter and the Project's Owners and Admins see the
-  packages' names, the first five until they choose **Show N more**; everyone else sees how
+  packages' names, the first five until they choose **Show all names**; everyone else sees how
   many there are.
 - **Build log** (under **Error**, when Slurm reported the build failed): the last
   lines of the build job's log, as the Controller read them once when the build

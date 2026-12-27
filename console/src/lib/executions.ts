@@ -104,8 +104,7 @@ export interface PackageDownload {
 
 /**
  * That an attempt's environment works but can't be built again on its Platform (#435). `names`
- * are part of the run's output: null for whoever may not read it. Empty when the server sent
- * none that can be shown.
+ * are part of the run's output: null for whoever may not read it.
  */
 export interface RebuildNotice {
 	packages: number;
@@ -296,18 +295,15 @@ export function checkDownload(value: unknown): PackageDownload | Malformed | nul
 	return { phase, files, files_done, bytes, bytes_done };
 }
 
-/**
- * A `rebuild_notice` as the server sent it; null when there is none. A notice whose names can't
- * be read keeps its number, and never says that they were withheld.
- */
+/** A `rebuild_notice` as the server sent it; null when there is none. */
 export function checkNotice(value: unknown): RebuildNotice | Malformed | null {
 	if (value === undefined || value === null) return null;
 	if (!isRecord(value)) return 'malformed';
 	const { packages, names } = value;
 	if (!isCount(packages) || packages === 0) return 'malformed';
 	if (names === null) return { packages, names };
-	const readable = Array.isArray(names) && names.every((name) => typeof name === 'string');
-	return { packages, names: readable ? names : [] };
+	if (!Array.isArray(names) || !names.every((name) => typeof name === 'string')) return 'malformed';
+	return { packages, names };
 }
 
 /**
@@ -462,29 +458,25 @@ export function stageText(row: {
 	return stageLabel(row.stage);
 }
 
-/** How far a run's download is; empty while there is nothing to count, or when more is done than
- * there is. */
+/** How far a run's download is; empty while there is nothing to count. */
 export function packageProgress(download: PackageDownload | Malformed | null): string {
 	if (!download || download === 'malformed') return '';
 	const { phase, files, files_done, bytes, bytes_done } = download;
 	if (phase !== 'downloading' || files === null) return '';
-	if (bytes !== null) {
-		if (bytes_done > bytes) return '';
+	if (bytes !== null)
 		return m.exec_package_bytes({ done: downloadSize(bytes_done), total: downloadSize(bytes) });
-	}
-	if (files_done > files) return '';
 	return (files === 1 ? m.exec_package_files_one : m.exec_package_files_other)({
 		done: number(files_done),
 		total: number(files)
 	});
 }
 
-/** Most package names a notice shows before "Show more". */
+/** Most package names a notice shows until every one is asked for. */
 const SHOWN_NAMES = 5;
 
-/** How many names opening the notice adds. */
-export const hiddenNames = (notice: RebuildNotice | Malformed): number =>
-	notice === 'malformed' ? 0 : Math.max(0, (notice.names?.length ?? 0) - SHOWN_NAMES);
+/** Whether the notice has names it shows only when asked. */
+export const hidesNames = (notice: RebuildNotice | Malformed): boolean =>
+	notice !== 'malformed' && (notice.names?.length ?? 0) > SHOWN_NAMES;
 
 /** The notice that an environment can't be built again, with every name when `all`. */
 export function rebuildText(notice: RebuildNotice | Malformed, all = false): string {
