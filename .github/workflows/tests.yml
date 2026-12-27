@@ -192,19 +192,6 @@ jobs:
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
         run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
-      # TEMPORARY (#524), removed before review: the race failed about 1 time in 20.
-      - name: Repeat the two-process repair of the wheel store
-        if: ${{ !cancelled() && matrix.shard != 1 }}
-        run: |
-          failed=0
-          for i in $(seq 50); do
-            uv run --frozen pytest -q -p no:cacheprovider -n 4 \
-              tests/test_wheel_store.py::test_two_real_processes_repair_the_same_file \
-              > repeat.log 2>&1 || { failed=$((failed + 1)); tail -n 60 repeat.log; }
-            tail -n 1 repeat.log
-          done
-          echo "repeats: 50, failed: $failed"
-          (( failed == 0 ))
       # The pool runs as root, which kills a container that survives a failed docker
       # kill or rm through its cgroup and keeps the runner; the step above runs as the
       # runner's user, who can't, so its real-Docker test takes the ALERT path. This
