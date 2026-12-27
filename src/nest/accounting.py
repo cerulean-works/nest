@@ -57,6 +57,7 @@ _MAX_REQUEUES = 100
 
 _ALWAYS_REQUEUED = REQUEUED_JOB_STATES
 """States Slurm logs only for a run it requeued: a next run follows."""
+
 _MAYBE_REQUEUED = MAYBE_REQUEUED_JOB_STATES
 """States Slurm logs both for a final run and for a run it requeued after a
 preemption or node failure (`JobRequeue`)."""
