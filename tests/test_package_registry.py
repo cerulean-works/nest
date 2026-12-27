@@ -168,6 +168,30 @@ class WaitingTests(_PackagesBase):
         self.assertTrue(self.fresh(attempt))
         self.assertEqual(self.download(attempt).phase, "checking")
 
+    def test_rows_are_locked_in_the_order_of_their_ids(self):
+        """Otherwise two updates of the same runs could deadlock."""
+        low, high = self.attempt(), self.attempt()
+        self.age(low)  # Its row now comes after the other one's in the table.
+        name = self.one("SELECT current_database()")[0]
+        for scan in ("indexscan", "bitmapscan"):  # They would give the rows by ID.
+            for target in (f'DATABASE "{name}" SET', None):
+                self.conn.execute(
+                    f"ALTER {target} enable_{scan} = off" if target else f"SET enable_{scan} = off"
+                )
+        rows = self.conn.execute(
+            "SELECT id FROM execution_attempts WHERE id = ANY(%s)", ([low, high],)
+        ).fetchall()
+        self.assertEqual([row[0] for row in rows], [high, low])
+        packages = PackageRegistry(self.open_database())
+        with connect(self.url) as holder, holder.transaction():
+            holder.execute("SELECT 1 FROM execution_attempts WHERE id = %s FOR UPDATE", (low,))
+            finish = self.when_blocked(
+                holder, lambda: packages.keep_waiting({high: None, low: None})
+            )
+            # It waits for the first row and holds no other one.
+            self.one("SELECT 1 FROM execution_attempts WHERE id = %s FOR UPDATE NOWAIT", high)
+        self.assertEqual(finish(), {low, high})
+
     def test_updates_cancellations_and_recovery_at_once(self):
         attempts = [self.attempt() for _ in range(8)]
         errors: list[BaseException] = []
@@ -257,9 +281,8 @@ class DownloadTests(_PackagesBase):
         self.packages.join_download(attempt, ENV)
         progress = DownloadProgress("downloading", 2, 50)
         self.assertEqual(self.packages.keep_waiting({attempt: progress}), {attempt})
-        self.assertEqual(
-            (self.download(attempt).phase, self.download(attempt).files_done), ("waiting", 0)
-        )
+        now = self.download(attempt)
+        self.assertEqual((now.phase, now.files_done, now.bytes_done), ("waiting", 0, 0))
         self.assertEqual(self.packages.finish_downloads([attempt]), frozenset())
 
     def test_a_wrong_number_never_stops_the_other_runs(self):
