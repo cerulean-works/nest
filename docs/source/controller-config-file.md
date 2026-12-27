@@ -398,6 +398,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `refresh_ttl` | `NEST_AUTH_REFRESH_TTL` | number |
 | `session_max_lifetime` | `NEST_AUTH_SESSION_MAX_LIFETIME` | number |
 | `legacy_origins` | `NEST_AUTH_LEGACY_ORIGINS` | array of strings |
+| `session_cleanup_interval` | `NEST_AUTH_SESSION_CLEANUP_INTERVAL` | number |
 
 ### `[auth.google]`
 

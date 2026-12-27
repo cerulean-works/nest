@@ -165,6 +165,36 @@
   A system without file locks no longer refreshes: it asks for `nest login`. See *Several
   commands at once* in the command-line sign-in guide.
 
+- **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
+  adds a session, and rows were never deleted: a login that lasts the default 30
+  days has about 2,900. Migration `0054_ended_session_cleanup` stores when a User
+  was last active per User instead of reading every session for it, and adds
+  indexes for the checks a submission and a sign-out make. With the new
+  `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set (off by default; 60 seconds to 30
+  days; in the configuration file `[auth] session_cleanup_interval`), the
+  Controller deletes the sessions of a login once every session of it is revoked
+  or has expired, in batches of up to 1,000 sessions, in the background. A login
+  that can still be refreshed keeps every session, so a refresh secret used twice
+  is still detected, and a sign-out, a revocation, a disabling or a deletion still
+  stops a submission that waits for them. The security audit log and the sign-in
+  requests of the command line are kept, and nothing shown to a User or an
+  operator changes when sessions are deleted.
+  **Measured** (PostgreSQL 16 with default settings, one submission re-check per
+  run; median milliseconds by sessions in the login's family):
+
+  | Sessions in the family | 1 | 670 | 2,900 |
+  | --- | --- | --- | --- |
+  | Before | 0.5 to 0.7 | 2.1 to 2.6 | 7.1 to 7.5 |
+  | After | 0.7 to 0.8 | 0.6 to 1.0 | 0.8 to 0.9 |
+
+  The clean-up deleted the 580,000 sessions of 200 ended logins of 2,900 sessions
+  each in about 22 seconds, in 200 batches of 98 ms (median). **Upgrade:** the
+  migration adds a table, a trigger and indexes only; it deletes nothing and
+  changes no existing row. The first pass with the setting on deletes ended
+  logins of existing Users in the background. **Rollback:** restore the backup
+  taken before the upgrade; an older Controller runs on the new schema. See
+  *0054: Sessions of ended logins* in the database docs.
+
 ## Console
 
 - **Runtime settings, read-only (#428 item 1).** *Platform → Runtime settings*

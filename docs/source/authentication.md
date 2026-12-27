@@ -227,6 +227,34 @@ A revoked session can never be restored: the database refuses any change to a
 revoked session's revocation time or reason, and to a session's User, secret or
 family.
 
+### Sessions of ended logins
+
+Each refresh adds a session to the login's family. With the default lifetimes a
+login that lasts 30 days has about 2,900 sessions, and rows were never deleted.
+
+With `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set, the Controller deletes the sessions
+of a login once none of them can be refreshed any more: every session is revoked
+or has expired, because the User signed out, an operator or a disabling ended the
+login, a refresh secret was used twice or the login reached its lifetime. The
+setting is off by default; see [Environment variables and
+defaults](configuration#google-sign-in).
+
+- **A live login is never deleted.** Whether a login can still be refreshed is
+  checked under the same lock a refresh takes, after which a login found ended is
+  deleted whole. A waiting submission is refused by the sign-out, revocation,
+  disabling or deletion that ended the login, as before.
+- **Nothing shown changes.** When a User was last active is stored per User and
+  no longer read from the sessions. The security audit log is kept: its entries
+  name sessions without depending on their rows. A sign-in request of the
+  command line keeps its status when the session that decided it is deleted.
+- **Small batches.** A batch locks up to 128 logins and deletes up to 1,000
+  sessions (a single login alone may have more) in one short transaction, then
+  goes on where it stopped. A pass is at most 20 batches and starts again one
+  second later while more ended logins are waiting, so the first sweep of an
+  existing deployment finishes in the background. With the setting unset nothing
+  is deleted; the checks a submission and a sign-in request make use the new
+  indexes either way.
+
 ## Refused sign-ins
 
 The callback answers with a short page and never creates or changes a User,
