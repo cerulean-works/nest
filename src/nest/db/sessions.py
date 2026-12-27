@@ -21,6 +21,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg.rows import dict_row
 
 from .._logging import get_logger
 from ._transaction import as_uuid, transaction
@@ -375,6 +376,26 @@ class SessionStore:
                 (uid,),
             ).fetchall()
         return [Session(**row) for row in rows]
+
+    def next_login(self, after: UUID | None = None) -> UUID | None:
+        """
+        The first login (session family) after `after` in `family_id` order, from
+        the family index alone.
+
+        Args:
+            after (`UUID`, *optional*): The login to go past; unset starts at the
+                first.
+
+        Returns:
+            `UUID | None`: The next login, or `None` when `after` is the last.
+        """
+        with self.database.connection() as conn, conn.cursor(row_factory=dict_row) as cursor:
+            row = cursor.execute(
+                "SELECT family_id FROM user_sessions WHERE family_id > %s "
+                "ORDER BY family_id LIMIT 1",
+                (after or UUID(int=0),),
+            ).fetchone()
+        return None if row is None else row["family_id"]
 
     def clean_up(
         self,

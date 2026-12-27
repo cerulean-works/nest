@@ -16,6 +16,7 @@ import time
 import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from unittest import mock
 
 import psycopg
@@ -984,6 +985,48 @@ class SessionCleanUpTests(_StoreBase):
         self.assertEqual(cleaner.run_once(), (0, False))
         self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(300,)])
 
+    def test_a_batch_that_fails_does_not_hold_back_the_logins_behind_it(self):
+        # Three ended logins of one session each, in family_id order.
+        alice = self.user()
+        self.sql(
+            "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, revoked_at, "
+            "revoked_reason) SELECT %s, 'browser', decode(md5('ended ' || g) || md5('ended ' || g), 'hex'), "
+            "now() + interval '1 day', now() - interval '1 minute', 'logout' FROM generate_series(1, 3) AS g",
+            alice,
+        )
+        logins = [
+            row[0] for row in self.sql("SELECT DISTINCT family_id FROM user_sessions ORDER BY 1")
+        ]
+        first, failing, last = logins
+        clean_up = SessionStore.clean_up
+
+        def batches_of_one(store, *, after=None, logins=128, **kwargs):
+            # The second login fails every time it is tried, as one too large for a
+            # statement timeout would.
+            if store.next_login(after) == failing:
+                raise DatabaseError("canceling statement due to statement timeout")
+            return clean_up(store, after=after, logins=1, **kwargs)
+
+        cleaner = SessionCleaner(self.db, interval=60)
+        batches = mock.patch.object(
+            SessionStore, "clean_up", autospec=True, side_effect=batches_of_one
+        )
+        with batches, self.assertLogs("nest.session_cleanup", level="ERROR") as logs:
+            # One pass of 20 batches: the first and the third login are deleted, and
+            # the walk went past the second to the end of the table.
+            self.assertEqual(cleaner.run_once(), (2, True))
+            self.assertEqual(self.family(first), set())
+            self.assertEqual(self.family(last), set())
+            self.assertEqual(len(self.family(failing)), 1)
+            # Each later pass starts again at the first login, which is the failed
+            # one now: it is tried again, and the walk still reaches the end.
+            self.assertEqual(cleaner.run_once(), (0, True))
+            self.assertEqual(cleaner.run_once(), (0, True))
+        self.assertEqual(sum("batch failed" in line for line in logs.output), 3)
+        # The sweep of the table comes back to the login once its batch can run.
+        self.assertEqual(cleaner.run_once(), (1, False))
+        self.assertEqual(self.sql("SELECT count(*) FROM user_sessions"), [(0,)])
+
     def test_cleaner_arguments_are_checked(self):
         for interval, batches in ((0, 1), (-1, 1), (1, 0), (60, -2)):
             with self.subTest(interval=interval, batches=batches), self.assertRaises(ValueError):
@@ -1003,7 +1046,7 @@ class SessionCleanUpTests(_StoreBase):
             cleaner.start()
             # A failed pass is logged, and the next one runs just the same.
             self.assertTrue(self.wait_for(lambda: failing.call_count >= 2))
-        self.assertIn("Session clean-up pass failed", logs.output[0])
+        self.assertIn("Session clean-up batch failed", logs.output[0])
         self.assertIn("database is down", logs.output[0])
 
         self.assertTrue(self.wait_for(lambda: not self.family(session.family_id)))

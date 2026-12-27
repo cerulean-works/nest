@@ -16,6 +16,11 @@ stopped, so it never starts over at the first login, whatever the table holds.
 While sessions may still be waiting, the next pass starts after
 [`session_cleanup.BACKLOG_PAUSE`] seconds, so the first one on a deployment with
 many ended logins does not take long; otherwise it starts after the interval.
+
+A batch that fails, for example on a login too large for a statement timeout, is
+rolled back as a whole and its error is logged. The walk goes past the first
+login of that batch and goes on, so the logins behind it are served, and that
+login is tried again when the walk comes back to it.
 """
 
 from __future__ import annotations
@@ -65,29 +70,53 @@ class SessionCleaner:
     def run_once(self) -> tuple[int, bool]:
         """
         Runs one pass of at most `batches` clean-up batches, going on where the
-        last pass stopped.
+        last pass stopped. A batch that fails is logged, and the pass goes on
+        past the first login of that batch.
 
         Returns:
             `tuple[int, bool]`: How many sessions were deleted, and whether more
             may be waiting: an ended login a batch left, or a pass that deleted
-            sessions and stopped at its limit.
+            sessions and stopped at its limit, or one with a failed batch.
+
+        Raises:
+            `DatabaseError`: When the first login after a failed batch could not be
+                found; the pass stops there and is tried again after the interval.
         """
-        deleted, pending = 0, False
+        deleted, failed, skipped, pending = 0, 0, 0, False
         for _ in range(self.batches):
-            result = self.sessions.clean_up(after=self._after)
+            try:
+                result = self.sessions.clean_up(after=self._after)
+            except DatabaseError as exc:
+                # A batch that fails every time must not hold back the logins
+                # behind it: the walk goes past the first login of that batch,
+                # which the next sweep of the table tries again. The batch is one
+                # transaction, so it deleted nothing.
+                following = self.sessions.next_login(self._after)
+                failed += 1
+                if failed == 1:
+                    logger.error("Session clean-up batch failed: %s", exc)
+                if following is None:
+                    break  # past the last login: the next pass starts at the first
+                self._after = following
+                skipped += 1
+                continue
             deleted += result.deleted
             pending = result.pending
             self._after = result.after
             if result.after is None:
-                return deleted, pending
-        return deleted, pending or deleted > 0
+                # The last login: what a batch left undeleted is a backlog, deleted
+                # sessions alone are not.
+                return deleted, pending or skipped > 0
+        if failed > 1:
+            logger.error("Session clean-up: %s batches failed in one pass", failed)
+        return deleted, pending or deleted > 0 or skipped > 0
 
     def _run(self) -> None:
         while not self._stop.wait(self._wait):
             try:
                 deleted, more = self.run_once()
             except DatabaseError as exc:
-                logger.error("Session clean-up pass failed: %s", exc)
+                logger.error("Session clean-up pass stopped: %s", exc)
                 self._wait = self.interval
                 continue
             if deleted:
