@@ -1,10 +1,14 @@
 """Tests for the standalone Slurm launch-setting benchmark (benchmarks/slurm-profiles)."""
 
 import copy
+import hashlib
 import importlib.util
 import itertools
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -36,23 +40,72 @@ NANO4 = bench.validate_profile(load("profiles/nano4-h200.json"))
 SYNTHETIC = bench.validate_profile(load("profiles/synthetic-contrast.json"))
 
 
-CANDIDATE = {
-    "nest_commit": "a" * 40,
-    "runtime_image": "sha256:" + "c" * 64,
-    "runtime_file": {"path": "/placeholder/runtime.sif", "sha256": "e" * 64},
+CANDIDATE = {"nest_commit": "a" * 40, "runtime_image": "sha256:" + "c" * 64}
+RUNNER = {
+    "container": "apptainer",
+    "image": {"path": "/placeholder/runtime.sif", "sha256": "e" * 64},
     "environment_lock": {"path": "/placeholder/environment/uv.lock", "sha256": "d" * 64},
 }
-RUNNER = [
-    "apptainer",
-    "exec",
-    "--nv",
-    "/placeholder/runtime.sif",
-    "uv",
-    "run",
-    "--project",
-    "/placeholder/environment",
-    "python3",
-]
+IDENTITY = {"inode": 7, "size": 11, "mtime_ns": 1}
+"""What names the image file a record's process ran in, as a proof also does."""
+RUNTIME = {
+    "image_path": "/placeholder/runtime.sif",
+    "image": IDENTITY,
+    "environment_lock_sha256": "d" * 64,
+    "environment": "/placeholder/environment/.venv",
+}
+"""The attestation of a record whose process ran the approved image and lock."""
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def runner_on(directory, **changes):
+    """A structured runner whose image file and lock exist in `directory`."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    image, lock = directory / "runtime.sif", directory / "uv.lock"
+    image.write_bytes(b"fake image\n")
+    lock.write_text("version = 1\n")
+    runner = {
+        "container": "apptainer",
+        "image": {"path": str(image), "sha256": sha256_of(image)},
+        "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
+    }
+    runner.update(changes)
+    return runner
+
+
+def proof_of(plan, rank=0):
+    """A proof record in which `rank` established the plan's image and lock."""
+    image, lock = plan["runner"]["image"], plan["runner"]["environment_lock"]
+    environment = str(Path(lock["path"]).parent / bench.ENVIRONMENT_NAME)
+    record = {
+        "schema": bench.PROOF_SCHEMA,
+        "plan": plan["digest"],
+        "job_index": 0,
+        "rank": rank,
+        "hostname": "hgpn01",
+        "method": bench.PROOF_METHOD,
+        "image": {"path": image["path"], "sha256": image["sha256"], "identity": IDENTITY},
+        "environment_lock": {"path": lock["path"], "sha256": lock["sha256"]},
+        "environment": {"prefix": environment, "expected": environment},
+        "problems": [],
+        "matches": True,
+    }
+    record["digest"] = bench.digest(record)
+    return record
+
+
+def write_proofs(plan, results, job=7, ranks=2):
+    """The proofs `job`'s ranks left under `results/<job>/proof`."""
+    for rank in range(ranks):
+        path = results / str(job) / "proof" / f"rank{rank}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(proof_of(plan, rank)))
+
+
 APPROVED_AT = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
 EXPIRES_AT = datetime(2026, 1, 12, 9, 0, tzinfo=UTC)
 
@@ -61,7 +114,7 @@ def matrix(**changes):
     value = load("matrix.nano4-h200.json")
     value["allocation"]["account"] = "test-account"
     value["candidate"] = dict(CANDIDATE)
-    value["runner"] = list(RUNNER)
+    value["runner"] = copy.deepcopy(RUNNER)
     for key, item in changes.items():
         value[key] = item
     return value
@@ -318,11 +371,113 @@ def test_rendered_script_uses_only_validated_words(tmp_path):
     assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
 
 
-def test_runner_words_are_quoted():
-    plan = plan_for(matrix(runner=["apptainer", "exec", "--nv", "/images/x y.sif", "python3"]))
-    assert "'/images/x y.sif'" in bench.render_job(plan, 0)
-    with pytest.raises(bench.BenchError, match="runner"):
-        plan_for(matrix(runner=["python3\nrm -rf /"]))
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"container": None}, "matrix.runner.container must be the Platform"),
+        ({"container": "docker"}, "matrix.runner.container must be the Platform"),
+        ({"container": "apptainer/x"}, "matrix.runner.container must be the Platform"),
+        ({"container": "bin/apptainer"}, "matrix.runner.container must be the Platform"),
+        ({"container": "/opt/apptainer/../apptainer"}, "matrix.runner.container must be the"),
+        ({"container": "/opt/not-apptainer"}, "matrix.runner.container must be the"),
+        ({"container": ["apptainer"]}, "matrix.runner.container must be the Platform"),
+        ({"image": None}, "must name the image file and the environment lock"),
+        ({"image": {"path": "runtime.sif", "sha256": "e" * 64}}, "image.path must be an absolute"),
+        ({"image": {"path": "/r.sif", "sha256": "abc"}}, "image.sha256 must be 64"),
+        (
+            {"environment_lock": {"path": "/e/requirements.txt", "sha256": "d" * 64}},
+            "must name a uv.lock file",
+        ),
+        ({"options": ["--bind", "/elsewhere:/unused"]}, "unsupported option"),
+        ({"options": ["--env", "APPTAINER_CONTAINER=/x"]}, "unsupported option"),
+        ({"options": ["--cleanenv"]}, "unsupported option"),
+        ({"options": ["--nv", "--nv"]}, "repeats an option"),
+        ({"options": "--nv"}, "must be a list"),
+        ({"options": ["--no-oci"]}, "--no-oci is a SingularityCE option"),
+        ({"command": ["uv", "run", "--project", "/other", "python"]}, "one interpreter"),
+        ({"command": ["sh", "-c", "python"]}, "one interpreter"),
+        ({"command": []}, "one interpreter"),
+        ({"command": "python"}, "one interpreter"),
+        ({"mounts": ["/path/to/plan"]}, "unknown field"),
+    ],
+)
+def test_runner_is_structured_and_refuses_a_free_command_line(changes, message):
+    """The reviewer's evasion from #445: approved words that are not what runs."""
+    value = copy.deepcopy(RUNNER)
+    value.update(changes)
+    with pytest.raises(bench.BenchError, match=message):
+        plan_for(matrix(runner=value))
+    with pytest.raises(bench.BenchError, match="matrix.runner must be an object"):
+        plan_for(matrix(runner=["apptainer", "exec", "/placeholder/runtime.sif", "python3"]))
+
+
+@pytest.mark.parametrize(
+    ("container", "valid"),
+    [
+        ("apptainer", True),
+        ("singularity", True),
+        ("/usr/local/bin/apptainer", True),
+        ("/opt/singularity/bin/singularity", True),
+        ("/opt/singularity/bin/apptainer", True),
+        ("", False),
+        ("Apptainer", False),
+        ("/usr/bin/docker", False),
+        ("/usr/./bin/apptainer", False),
+        ("/usr/bin/../bin/apptainer", False),
+        ("./apptainer", False),
+        ("/" + "a" * 300 + "/apptainer", False),
+        ("/" + "/".join(["a"] * 65) + "/apptainer", False),
+        ("/" + "a" * 2000 + "/apptainer", False),
+    ],
+)
+def test_container_program_rule_is_the_platforms(container, valid):
+    """The same rule a Platform's CONTAINER_EXECUTABLE follows (#485)."""
+    from nest.config import container_executable
+
+    assert bench.valid_container(container) is valid
+    assert container_executable(container) is valid
+    assert bench.valid_container(None) is False
+
+
+def test_the_harness_renders_the_container_command(tmp_path):
+    """Only the plan's image and the lock's project can start; nothing else is a word."""
+    runner = runner_on(tmp_path, container="/opt/singularity/bin/singularity")
+    runner["options"] = ["--no-oci", "--nv"]
+    runner["command"] = ["python3"]
+    runner["image"]["path"] = "/path with 'quotes'/dir/x y.sif"
+    plan = plan_for(matrix(runner=runner))
+    argv = bench.container_argv(
+        plan, home="/tmp/job/home", home_directory="/tmp/job", directory="/path/to/plan"
+    )
+    # The harness binds the home, the plan directory, and the image's and lock's
+    # directories: a process inside can read each file it proves.
+    binds = [argv[i + 1] for i, word in enumerate(argv) if word == "--bind"]
+    assert binds[:2] == ["/tmp/job", "/path/to/plan"]
+    assert sorted(binds[2:]) == sorted([str(tmp_path), "/path with 'quotes'/dir"])
+    assert argv[:4] == ["/opt/singularity/bin/singularity", "exec", "--home", "/tmp/job/home"]
+    assert argv[12:] == [
+        "--no-oci",
+        "--nv",
+        "/path with 'quotes'/dir/x y.sif",
+        "uv",
+        "run",
+        "--frozen",
+        "--no-sync",
+        "--project",
+        str(tmp_path),
+        "python3",
+    ]
+    script = bench.render_job(plan, 0)
+    start = shlex.quote(runner["image"]["path"]) + " uv run --frozen --no-sync --project "
+    assert start in script  # the image is one operand, then uv
+    assert '--home "$CONTAINER_HOME" --bind "$JOB_TMP" --bind "$HERE"' in script
+    # Once for the proof and once per step; no other project is ever named.
+    assert script.count(f"--project {tmp_path} python3 ") == 1 + len(plan["jobs"][0])
+    assert script.count("--project ") == 1 + len(plan["jobs"][0])
+    assert "apptainer --version" not in script
+    assert "/opt/singularity/bin/singularity --version" in script
+    assert "prove --plan" in script
+    assert subprocess.run(["bash", "-n"], input=script, text=True, check=False).returncode == 0
 
 
 def test_synthetic_plan_scripts_refuse_to_run():
@@ -426,31 +581,269 @@ def test_cpu_list_parsing():
 
 def test_unavailable_workload_is_recorded_not_crashed(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "_optional", lambda module: None)
-    plan = plan_for()
+    plan = plan_for(matrix(runner=runner_on(tmp_path / "runtime")))
     layout = {"rank": 0, "local_rank": 0, "hostname": "n1"}
+    env = {"APPTAINER_CONTAINER": plan["runner"]["image"]["path"]}
+    record, status = bench.run_step(
+        plan, tmp_path, "native", "gpu-matmul", 0, env=env, layout=layout
+    )
+    assert status == 3 and record["status"] == "unavailable"
+    assert record["runtime"]["image_path"] == env["APPTAINER_CONTAINER"]
+    assert (tmp_path / "native.gpu-matmul.0.rank0.json").is_file()
+    # A process no container runtime reports an image for leaves no measurement.
     record, status = bench.run_step(
         plan, tmp_path, "native", "gpu-matmul", 0, env={}, layout=layout
     )
-    assert status == 3 and record["status"] == "unavailable"
-    assert (tmp_path / "native.gpu-matmul.0.rank0.json").is_file()
+    assert status == 3 and "cannot attest the runtime: no container runtime" in record["error"]
+    assert record["metrics"] == []
     with pytest.raises(bench.BenchError, match="not part of this plan"):
-        bench.run_step(plan, tmp_path, "unknown", "probe", 0, env={}, layout=layout)
+        bench.run_step(plan, tmp_path, "unknown", "probe", 0, env=env, layout=layout)
 
 
 def test_cpu_triad_runs_with_numpy(tmp_path):
     pytest.importorskip("numpy")
-    value = matrix(workloads=[{"name": "cpu-triad", "elements": 1000}], warmup=1, trials=3)
+    value = matrix(
+        runner=runner_on(tmp_path / "runtime"),
+        workloads=[{"name": "cpu-triad", "elements": 1000}],
+        warmup=1,
+        trials=3,
+    )
+    plan = plan_for(value)
     record, status = bench.run_step(
-        plan_for(value),
+        plan,
         tmp_path,
         "native",
         "cpu-triad",
         0,
-        env={},
+        env={"APPTAINER_CONTAINER": plan["runner"]["image"]["path"]},
         layout={"rank": 0, "local_rank": 0},
     )
     assert status == 0
     assert len(record["metrics"][0]["samples"]) == 3
+
+
+# ---------------------------------------------------------------- runtime proof
+
+
+def proving_plan(tmp_path):
+    """A two-rank plan whose image file and lock exist under `tmp_path`."""
+    runner = runner_on(tmp_path / "runtime")
+    value = matrix(runner=runner, variants=[{"name": "native", "srun": {}}])
+    value["allocation"].update(gpus_per_node=2, cpus_per_task=2)
+    return plan_for(value), Path(runner["environment_lock"]["path"]).parent / ".venv"
+
+
+def proving_env(plan, rank=0, image=None, **variables):
+    env = {
+        "APPTAINER_CONTAINER": image or plan["runner"]["image"]["path"],
+        "SLURM_PROCID": str(rank),
+        "NEST_BENCH_JOB_INDEX": "0",
+        "SLURMD_NODENAME": "hgpn01",
+    }
+    env.update(variables)
+    return env
+
+
+def test_a_rank_proves_the_image_and_lock_it_runs(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    results = tmp_path / "results" / "7"
+    for rank in range(2):
+        record, status = bench.prove_runtime(plan, results, env=proving_env(plan, rank))
+        assert status == 0 and record["matches"] is True and record["problems"] == []
+        assert record["schema"] == bench.PROOF_SCHEMA and record["rank"] == rank
+        assert record["method"] == bench.PROOF_METHOD
+        assert record["image"] == {
+            "path": plan["runner"]["image"]["path"],
+            "sha256": plan["runner"]["image"]["sha256"],
+            "identity": bench._file_identity(plan["runner"]["image"]["path"]),
+        }
+        assert record["environment_lock"]["sha256"] == plan["runner"]["environment_lock"]["sha256"]
+        assert record["digest"] == bench.digest({k: v for k, v in record.items() if k != "digest"})
+    summary, problems = bench.check_job_proof(plan, results)
+    assert problems == [] and summary == {
+        "ranks": 2,
+        "image_sha256": plan["runner"]["image"]["sha256"],
+        "environment_lock_sha256": plan["runner"]["environment_lock"]["sha256"],
+        "environment": str(environment.resolve()),
+        "matches": True,
+        "problems": [],
+    }
+    _, status = bench.run_step(
+        plan, results, "native", "probe", 0, env=proving_env(plan), layout={"rank": 0}
+    )
+    assert status == 0
+    record = json.loads((results / "native.probe.0.rank0.json").read_text())
+    assert bench.check_attestations(bench.job_proofs(plan, results)[0], [record]) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("other-image", "the runtime started has SHA-256"),
+        ("replaced-image", "the runtime started has SHA-256"),
+        ("replaced-lock", "the environment lock .* has SHA-256"),
+        ("no-runtime", "no container runtime reported the image"),
+        ("two-runtimes", "reports two images"),
+        ("missing-image", "cannot read the image file"),
+        ("missing-lock", "cannot read the environment lock"),
+        ("other-environment", "not the lock's project environment"),
+    ],
+)
+def test_a_rank_that_runs_something_else_cannot_prove_it(tmp_path, monkeypatch, change, message):
+    plan, environment = proving_plan(tmp_path)
+    image = Path(plan["runner"]["image"]["path"])
+    lock = Path(plan["runner"]["environment_lock"]["path"])
+    if change == "other-image":
+        other = tmp_path / "other.sif"
+        other.write_bytes(b"another image")
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan, image=str(other))
+    elif change == "replaced-image":
+        image.write_bytes(b"replaced after the job's own check")
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan)
+    elif change == "replaced-lock":
+        lock.write_text("version = 2\n")
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan)
+    elif change == "no-runtime":
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = {"SLURM_PROCID": "0"}
+    elif change == "two-runtimes":
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan, SINGULARITY_CONTAINER="/elsewhere/other.sif")
+    elif change == "missing-image":
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan, image=str(tmp_path / "missing.sif"))
+    elif change == "missing-lock":
+        lock.unlink()
+        monkeypatch.setattr(sys, "prefix", str(environment))
+        env = proving_env(plan)
+    else:
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "elsewhere"))
+        env = proving_env(plan)
+    record, status = bench.prove_runtime(plan, tmp_path / "results" / "7", env=env)
+    assert status == 1 and record["matches"] is False
+    assert re.search(message, "; ".join(record["problems"])), record["problems"]
+    summary, problems = bench.check_job_proof(plan, tmp_path / "results" / "7")
+    assert summary["matches"] is False and summary["image_sha256"] is None
+    assert any(re.search(message, problem) for problem in problems), problems
+    # The record is still complete and digest-covered, so the report can say why.
+    assert record["digest"] == bench.digest({k: v for k, v in record.items() if k != "digest"})
+
+
+def test_prove_runs_only_inside_a_planned_step(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    with pytest.raises(bench.BenchError, match="inside one srun task"):
+        bench.prove_runtime(plan, tmp_path, env={"APPTAINER_CONTAINER": "x"})
+    assert not (tmp_path / "proof").exists()
+
+
+def test_job_proofs_refuse_edited_foreign_and_missing_proofs(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    results = tmp_path / "results" / "7"
+    monkeypatch.setattr(sys, "prefix", str(environment))
+    bench.prove_runtime(plan, results, env=proving_env(plan, 0))
+    path = results / "proof" / "rank0.json"
+    original = path.read_text()
+    # An edited proof no longer matches its digest, and one of another plan is no
+    # proof of this one even when its digest is right.
+    path.write_text(original.replace('"matches": true', '"matches": false'))
+    _, problems = bench.job_proofs(plan, results)
+    assert any("does not match its digest" in p for p in problems), problems
+    foreign = json.loads(original)
+    foreign["plan"] = "sha256:" + "0" * 64
+    foreign["digest"] = bench.digest({k: v for k, v in foreign.items() if k != "digest"})
+    path.write_text(json.dumps(foreign))
+    _, problems = bench.job_proofs(plan, results)
+    assert any("proves another plan" in p for p in problems), problems
+    path.write_text(original)
+    # rank 1 left nothing: rank 0's proof does not stand for the whole job.
+    assert any("rank(s) [1]" in p for p in bench.job_proofs(plan, results)[1])
+    # A record that claims a match it did not observe is refused: the match is
+    # computed again from what it observed.
+    claimed = json.loads(original)
+    claimed["image"]["sha256"] = "f" * 64
+    claimed["matches"] = True
+    claimed["problems"] = []
+    claimed["digest"] = bench.digest({k: v for k, v in claimed.items() if k != "digest"})
+    path.write_text(json.dumps(claimed))
+    proofs, problems = bench.job_proofs(plan, results)
+    assert proofs == [] and any("does not establish" in p for p in problems), problems
+    # A rank of another allocation is refused as well.
+    # A rank of another allocation is refused as well.
+    path.write_text(original)
+    bench.prove_runtime(plan, results, env=proving_env(plan, 5))
+    assert any("rank 5" in p for p in bench.job_proofs(plan, results)[1])
+
+
+def test_attestations_name_the_proved_image_lock_and_environment(tmp_path, monkeypatch):
+    plan, environment = proving_plan(tmp_path)
+    proofs = [proof_of(plan), proof_of(plan, 1)]
+    attested = {
+        "image_path": "/x",
+        "image": dict(IDENTITY),
+        "environment_lock_sha256": plan["runner"]["environment_lock"]["sha256"],
+        "environment": str(environment.resolve()),
+    }
+    assert bench.check_attestations(proofs, [{"layout": {"rank": 0}, "runtime": attested}]) == []
+    for change in ("image", "lock", "environment", "none"):
+        found = dict(attested)
+        rank = {"image": 0, "lock": 1, "environment": 0, "none": 1}[change]
+        record = {"layout": {"rank": rank}, "runtime": found}
+        if change == "image":
+            found["image"] = {**IDENTITY, "inode": IDENTITY["inode"] + 1}
+        elif change == "lock":
+            found["environment_lock_sha256"] = "f" * 64
+        elif change == "environment":
+            found["environment"] = "/elsewhere/.venv"
+        else:
+            record["runtime"] = None
+        problems = bench.check_attestations(proofs, [record])
+        assert len(problems) == 1 and f"rank {rank}" in problems[0], (change, problems)
+
+
+def test_uv_runs_the_locks_project_environment(tmp_path):
+    """The proof's assumption, checked against the real uv: the harness's words start
+    the lock's project environment, and only `UV_PROJECT_ENVIRONMENT` moves it."""
+    uv = shutil.which("uv")
+    assert uv, "uv is required to run this repository's tests"
+    project = tmp_path / "env"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "bench"\nversion = "0"\nrequired-python = ">=3.9"\n'
+    )
+    for target in (project / ".venv", tmp_path / "other" / ".venv"):
+        done = subprocess.run(
+            [uv, "venv", "--python", sys.executable, str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "UV_OFFLINE": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+    command = [uv, "run", "--frozen", "--no-sync", "--project", str(project), "python"]
+    question = ["-c", "import sys; print(sys.prefix)"]
+
+    def prefix(environment=None):
+        done = subprocess.run(
+            [*command, *question],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "UV_OFFLINE": "1", "UV_PROJECT_ENVIRONMENT": environment or ""},
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    environment = str((project / ".venv").resolve())
+    assert prefix() == environment
+    assert prefix(str(tmp_path / "other" / ".venv")) == str(
+        (tmp_path / "other" / ".venv").resolve()
+    )
+    assert environment != str((tmp_path / "other" / ".venv").resolve())
 
 
 # ---------------------------------------------------------------- NCCL transport
@@ -543,8 +936,12 @@ def accounted(plan, jobs=(7,), rows=None, **ledger):
     """A reconciled accounting record for planned job indexes run as `jobs`."""
     approval = approval_for(plan)
     rows = [sacct_row(plan, job, i) for i, job in enumerate(jobs)] if rows is None else rows
+    proofs = {
+        index: bench.proof_summary([proof_of(plan), proof_of(plan, 1)], [])
+        for index, _ in enumerate(jobs)
+    }
     return bench.reconcile_accounting(
-        plan, approval, ledger_for(plan, approval, jobs, **ledger), rows
+        plan, approval, ledger_for(plan, approval, jobs, **ledger), rows, proofs=proofs
     )
 
 
@@ -583,6 +980,7 @@ def write_records(
     job_index=0,
     workload="gpu-matmul",
 ):
+    write_proofs(plan, results, job)
     for round_index in rounds:
         for rank in range(2):
             samples = [value * (1 + spread * ((i % 2) * 2 - 1)) for i in range(4)]
@@ -605,6 +1003,7 @@ def write_records(
                 "round": round_index,
                 "job_index": job_index,
                 "layout": layout,
+                "runtime": dict(RUNTIME),
                 "versions": {"python": "3.14.0"},
                 "status": status,
                 "error": None,
@@ -838,6 +1237,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     )
     value["allocation"].update(nodes=2, gpus_per_node=0, memory=None)
     value["budget"] = {"max_jobs": 1, "max_gpu_hours": 0}
+    value["runner"] = runner_on(tmp_path / "runtime")
     (tmp_path / "matrix.json").write_text(json.dumps(value))
     out = tmp_path / "plan"
     harness = [sys.executable, "-I", str(HARNESS)]
@@ -859,6 +1259,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
                 "SLURM_JOB_ID": "99",
                 "SLURMD_NODENAME": f"node{rank}",
                 "NEST_BENCH_JOB_INDEX": "0",
+                "APPTAINER_CONTAINER": value["runner"]["image"]["path"],
             }
             subprocess.run(
                 [
@@ -901,6 +1302,11 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     report = json.loads(report_path.read_text())
     assert report["verdict"] == "unreconciled"
     assert report["jobs"] == [99]
+    # No job proved its runtime: the records say which image they ran in, and no proof
+    # of it exists.
+    assert "left no proof of this plan" in " ".join(report["problems"])
+    assert report["proof"]["approved"]["image"] == value["runner"]["image"]
+    assert report["proof"]["jobs"]["99"]["matches"] is False
     assert report["reconciliation"]["complete"] is True
     assert report["reconciliation"]["observed"] == {"0": [99]}
     assert report["hosts"] == ["node0", "node1"]
@@ -995,7 +1401,7 @@ def test_report_labels_single_node_transport_and_records_allocations(tmp_path):
     (tmp_path / "nccl" / "native.nccl-allreduce.0.h.1.log").write_text(
         "NCCL INFO Channel 00/0 : 0[0] -> 1[1] via P2P/CUMEM/read\n"
     )
-    (tmp_path / "7").mkdir()
+    (tmp_path / "7").mkdir(exist_ok=True)
     (tmp_path / "7" / "job.txt").write_text(
         "JobId=7 JobState=RUNNING NodeList=hgpn01 AllocTRES=cpu=24,mem=400G,gres/gpu=2\n"
     )

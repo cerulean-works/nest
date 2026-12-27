@@ -752,10 +752,19 @@ while args[0].startswith("--"):
         key, value = args.pop(0).split("=", 1)
         extra_env[key] = value
     elif flag == "--bind":
-        binds.append(args.pop(0).split(":", 1))
+        # `--bind <path>` mounts a path at the same path; `<path>:<target>` elsewhere.
+        source, _, target = args.pop(0).partition(":")
+        binds.append((source, target or source))
     else:
         sys.exit(f"unsupported {tool} flag {flag}")
 image, command = args[0], args[1:]
+# What a site's wrapper or an image link repointed after the job's own check made the
+# program start: `FakeHpc.container_starts` and `FakeHpc.container_replaces`.
+start = STATE / "container-start.json"
+start = json.loads(start.read_text()) if start.exists() else {}
+for path, data in start.get("replace", []):
+    Path(path).write_text(data)
+image = start.get("image", image)
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
 # Host variables each program reads, from its documentation (see test_container_executable):
@@ -802,6 +811,11 @@ env.update(extra_env)
 if home:
     # Like Apptainer, which mounts the home directory and sets HOME to it.
     env["HOME"] = outside(home.split(":", 1)[-1])
+# Like the runtime, which tells the process it starts which image file it opened: the
+# absolute, link-resolved path, as the container sees it.
+env[("SINGULARITY" if singularity else "APPTAINER") + "_CONTAINER"] = outside(
+    os.path.realpath(image)
+)
 if pwd:
     os.chdir(outside(pwd))
 driver = STATE / "nvidia-driver.json"
@@ -846,6 +860,16 @@ if "--frozen" not in args:
     sys.exit("Nest must always use a frozen lock")
 if args[0] == "run":
     python = args.index("python")
+    if "--project" in args:
+        # `uv run --project <dir>` runs in the project's environment, `<dir>/.venv` unless
+        # `UV_PROJECT_ENVIRONMENT` names another one, as uv picks it. No sync: as with
+        # `--no-sync`, the environment must already exist.
+        target = os.environ.get("UV_PROJECT_ENVIRONMENT")
+        target = target or os.path.join(args[args.index("--project") + 1], ".venv")
+        interpreter = os.path.join(target, "bin", "python")
+        if not Path(interpreter).is_file():
+            sys.exit(f"error: No virtual environment found at {target}; run `uv sync`")
+        os.execv(interpreter, [interpreter, *args[python + 1:]])
     os.execv(os.environ["FAKE_HPC_PYTHON"], [os.environ["FAKE_HPC_PYTHON"], *args[python + 1:]])
 if args[0] == "sync":
     for name in ("pyproject.toml", "uv.lock"):
@@ -1176,6 +1200,34 @@ class FakeHpc:
     def fail_interconnect_summary(self) -> None:
         """Makes the worker script's interconnect `summarize` step exit with an error."""
         (self.state / "fabric-summary-fails").write_text("")
+
+    def container_starts(self, image: Path) -> None:
+        """Makes `apptainer` and `singularity` start `image`, whatever image the command names.
+
+        A site wrapper, or an image link repointed after the job's own check, has this
+        effect: the approved path is on the command line and another runtime runs.
+
+        Args:
+            image (`Path`): The image file the programs start instead.
+        """
+        self._container_start(image=str(image))
+
+    def container_replaces(self, path: Path, data: str) -> None:
+        """Makes `apptainer` and `singularity` overwrite `path` before each container starts.
+
+        The file then differs from what the job checked just before, on the host.
+
+        Args:
+            path (`Path`): The file to overwrite.
+            data (`str`): What it holds from then on.
+        """
+        self._container_start(replace=[[str(path), data]])
+
+    def _container_start(self, **changes) -> None:
+        path = self.state / "container-start.json"
+        start = json.loads(path.read_text()) if path.exists() else {}
+        start.update(changes)
+        path.write_text(json.dumps(start))
 
     def gpu_environment(self, **variables: str | None) -> None:
         """Overrides the GPU allocation variables later batch jobs start with.

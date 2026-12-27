@@ -5,14 +5,22 @@ Reproducible Slurm launch-setting benchmark for Nest performance profiles (#167)
 Standalone and standard-library only, so it runs on a login node, inside the HPC
 runtime image or in a test, without installing Nest. `plan` writes batch scripts,
 `approve` writes the operator's approval record for one plan digest, `submit` runs
-`sbatch` for an approved plan only (one job at a time, never retrying), `run`
-executes inside one `srun` task, `reconcile` checks every submitted job against
-`sacct`, and `report` aggregates what the tasks wrote. It never cancels jobs.
+`sbatch` for an approved plan only (one job at a time, never retrying), `prove`
+runs inside one `srun` task of each job before any workload and proves that the
+container the job runs is the approved image and environment, `run` executes
+inside one `srun` task, `reconcile` checks every submitted job against `sacct`,
+and `report` aggregates what the tasks wrote. It never cancels jobs.
+
+The runner is structured, never a command line: the Platform's container program,
+the image file and environment lock by path and SHA-256, and how to start the
+interpreter in the lock's environment. The harness renders the container command,
+so the image and the lock's project are the ones it starts.
 
     nest_bench.py validate-profile PROFILE.json
     nest_bench.py plan MATRIX.json --out DIR
     nest_bench.py approve --plan DIR/plan.json --approver NAME --expires T --out APPROVAL
     nest_bench.py submit --plan DIR/plan.json --approval APPROVAL --approval-digest D
+    nest_bench.py prove --plan DIR/plan.json --results DIR   (inside srun, per job)
     nest_bench.py run --plan DIR/plan.json --results DIR --variant V --workload W --round R
     nest_bench.py reconcile --plan DIR/plan.json --approval APPROVAL
     nest_bench.py report --plan DIR/plan.json --results DIR --accounting DIR/accounting.json
@@ -46,14 +54,41 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-MATRIX_SCHEMA = "nest.bench.matrix/v1"
-PLAN_SCHEMA = "nest.bench.plan/v2"
-RECORD_SCHEMA = "nest.bench.record/v1"
-REPORT_SCHEMA = "nest.bench.report/v2"
+MATRIX_SCHEMA = "nest.bench.matrix/v2"
+PLAN_SCHEMA = "nest.bench.plan/v3"
+RECORD_SCHEMA = "nest.bench.record/v2"
+PROOF_SCHEMA = "nest.bench.proof/v1"
+REPORT_SCHEMA = "nest.bench.report/v3"
 PROFILE_SCHEMA = "nest.bench.profile/v1"
 APPROVAL_SCHEMA = "nest.bench.approval/v1"
 SUBMISSIONS_SCHEMA = "nest.bench.submissions/v1"
-ACCOUNTING_SCHEMA = "nest.bench.accounting/v1"
+ACCOUNTING_SCHEMA = "nest.bench.accounting/v2"
+
+CONTAINER_PROGRAMS = ("apptainer", "singularity")
+"""The container programs a runner may name, as a Platform's `CONTAINER_EXECUTABLE`
+may (`nest.config.container_executable`, #485). This harness is standalone, so it
+states that rule itself; `tests/test_slurm_profile_bench.py` checks both agree."""
+CONTAINER_OPTIONS = ("--nv", "--no-oci")
+"""Options a runner may give the container program. `--no-oci` is SingularityCE's, so
+the flags mean what they mean for Apptainer, as in Nest's worker script. Nothing
+else: in particular no `--bind`, `--env` or `--cleanenv`, which could bring another
+file into the container or hide what the runtime reports."""
+_UV_RUN = ("uv", "run", "--frozen", "--no-sync", "--project")
+"""How the harness starts the interpreter in the lock's project: `<lock directory>`
+is appended, so the environment is the project the approved lock describes. With
+`--frozen` and `--no-sync` uv changes neither the lock nor the environment."""
+ENVIRONMENT_NAME = ".venv"
+"""The project environment uv runs unless `UV_PROJECT_ENVIRONMENT` names another."""
+IMAGE_VARIABLES = ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER")
+"""Where Apptainer and SingularityCE tell a process which image file they started it
+from."""
+PROOF_METHOD = {
+    "image": "SHA-256 of the image file the container runtime reports it started "
+    "(APPTAINER_CONTAINER or SINGULARITY_CONTAINER), read inside the container",
+    "environment_lock": "SHA-256 of the approved lock file, read inside the container",
+    "environment": "sys.prefix of the process, which must be the lock's project environment",
+}
+"""How the proof obtains each value."""
 
 MAX_NODES_PER_JOB = 4
 """Stage B budget rule: no benchmark job may span more than four nodes."""
@@ -155,6 +190,9 @@ _SLURM_TIME = re.compile(r"^(?:(\d+)-)?(\d{1,2}):(\d{2}):(\d{2})$")
 _SLURM_SIZE = re.compile(r"^([1-9]\d*)([KMGT]?)$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_CONTAINER_PATH = re.compile(r"(?:/[A-Za-z0-9_.+-]{1,255}){1,64}")
+_INTERPRETER = re.compile(r"^python(3(\.\d+)?)?$")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 DEFAULT_THRESHOLD = 0.03
@@ -587,18 +625,7 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
             f"{allocation.tasks_per_node} tasks x {allocation.cpus_per_task} CPUs "
             f"exceed the Platform's {cpn} CPUs per node"
         )
-    runner = matrix["runner"]
-    if (
-        not isinstance(runner, list)
-        or not runner
-        or not all(
-            isinstance(part, str) and part and not set(part) & {"\n", "\0"} for part in runner
-        )
-    ):
-        raise _fail(
-            "matrix.runner must be a non-empty list of command words, such as "
-            '["python3"] or an `apptainer exec` prefix ending in the interpreter'
-        )
+    runner = _runner(matrix.get("runner"))
     workloads = matrix["workloads"]
     if not isinstance(workloads, list) or not workloads:
         raise _fail("matrix.workloads must be a non-empty list")
@@ -741,7 +768,7 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         },
         "authorization": "Not authorized by itself. `submit` runs it only with an "
         "unexpired nest.bench.approval/v1 record bound to this plan's digest, "
-        "Platform and budget.",
+        "Platform, budget, image file and environment lock.",
     }
     plan["digest"] = digest(plan)
     return plan
@@ -799,18 +826,56 @@ def sbatch_options(plan: dict, index: int) -> list:
     return directives
 
 
-def _candidate_check(plan: dict) -> list:
-    """Script lines checking the candidate runtime file and lock before any step."""
-    files = [plan["candidate"][key] for key in CANDIDATE_FILES if plan["candidate"].get(key)]
-    if not files:
-        return []
+def _runner_check(plan: dict) -> list:
+    """Script line checking the image file and lock on the host before any container."""
+    files = (plan["runner"]["image"], plan["runner"]["environment_lock"])
     pairs = " ".join(f"{f['sha256']} {shlex.quote(f['path'])}" for f in files)
     return [
         (
             f'printf "%s  %s\\n" {pairs} | sha256sum -c --status - || '
-            '{ echo "nest-bench: the candidate runtime or environment lock changed" >&2; exit 1; }'
+            '{ echo "nest-bench: the approved image file or environment lock changed" >&2; '
+            "exit 1; }"
         )
     ]
+
+
+def container_argv(plan: dict, *, home: str, home_directory: str, directory: str) -> list:
+    """
+    The words that start one container of the plan's runner, without what the
+    interpreter then runs: the Platform's container program; a home directory of
+    this job and the plan directory bound into the container, and the directories
+    of the image file and of the lock, so a process inside can read the files it
+    proves; the runner's options; the image; and the interpreter, started by uv in
+    the lock's project environment.
+    """
+    runner = plan["runner"]
+    lock_directory = str(Path(runner["environment_lock"]["path"]).parent)
+    argv = [
+        runner["container"],
+        "exec",
+        "--home",
+        home,
+        "--bind",
+        home_directory,
+        "--bind",
+        directory,
+    ]
+    for parent in sorted({str(Path(runner["image"]["path"]).parent), lock_directory}):
+        argv += ["--bind", parent]
+    return [
+        *argv,
+        *runner["options"],
+        runner["image"]["path"],
+        *_UV_RUN,
+        lock_directory,
+        *runner["command"],
+    ]
+
+
+def _shell_word(word: str) -> str:
+    """A word of `container_argv` as the job script spells it: the job's own
+    directories are shell variables and stay in double quotes."""
+    return f'"{word}"' if word.startswith("$") else shlex.quote(word)
 
 
 def plan_file_text(plan: dict) -> str:
@@ -822,7 +887,11 @@ def render_job(plan: dict, index: int) -> str:
     """
     One batch script running every step of job `index` in its rotated order. Before
     any step it checks that the plan directory's harness and `plan.json` are the
-    planned ones, so a copy edited after submission never runs under the approval.
+    planned ones, so a copy edited after submission never runs under the approval,
+    and that the image file and lock on the host are the approved ones. Then every
+    rank proves, inside the container it later runs the workload in, that the
+    runtime started the approved image in the approved environment; a job that
+    cannot prove both stops there, before any workload.
     """
     plan_sha = hashlib.sha256(plan_file_text(plan).encode()).hexdigest()
     variants = {v["name"]: v for v in plan["variants"]}
@@ -839,16 +908,53 @@ def render_job(plan: dict, index: int) -> str:
                 f'{plan_sha} "$HERE/plan.json" | sha256sum -c --status - || '
                 '{ echo "nest-bench: the plan directory changed after planning" >&2; exit 1; }'
             ),
-            *_candidate_check(plan),
+            *_runner_check(plan),
+            # Every container of this job gets a fresh home directory, on the node's
+            # own temporary storage: the operator's dotfiles and caches never reach a
+            # measurement.
+            '[[ "$SLURM_JOB_ID" =~ ^[0-9]+$ ]] || { echo "nest-bench: no Slurm job ID" >&2; exit 1; }',
+            (
+                'JOB_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nest-bench-$SLURM_JOB_ID.XXXXXXXX") '
+                '|| { echo "nest-bench: cannot create the job\'s temporary directory" >&2; exit 1; }'
+            ),
+            # A directory this job made, never one an earlier job with the same ID left.
+            'mkdir "$JOB_TMP/home"',
+            "trap 'rm -rf -- \"$JOB_TMP\"' EXIT",
+            'export CONTAINER_HOME="$JOB_TMP/home"',
             'RESULTS="$HERE/results/$SLURM_JOB_ID"',
-            'mkdir -p "$RESULTS/nccl"',
-            '{ srun --version; apptainer --version || true; } > "$RESULTS/versions.txt" 2>&1 || true',
+            'mkdir -p "$RESULTS/nccl" "$RESULTS/proof"',
+            (
+                "{ srun --version; "
+                + " ".join(_shell_word(w) for w in (plan["runner"]["container"], "--version"))
+                + ' || true; } > "$RESULTS/versions.txt" 2>&1 || true'
+            ),
             'scontrol show job --oneliner "$SLURM_JOB_ID" > "$RESULTS/job.txt" 2>&1 || true',
             'MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST")"',
             "MASTER_ADDR=\"${MASTER_ADDR%%$'\\n'*}\"",
             "export MASTER_ADDR",
             f'echo {shlex.quote(str(index))} > "$RESULTS/job-index"',
             f"export NEST_BENCH_JOB_INDEX={index}",
+            "# The proof: one container per rank, started exactly as the workload's are.",
+            (
+                "if ! "
+                + " ".join(_shell_word(w) for w in srun_argv(plan, {"srun": {}}))
+                + " "
+                + " ".join(
+                    _shell_word(w)
+                    for w in container_argv(
+                        plan,
+                        home="$CONTAINER_HOME",
+                        home_directory="$JOB_TMP",
+                        directory="$HERE",
+                    )
+                )
+                + ' "$HERE/nest_bench.py" prove --plan "$HERE/plan.json" --results "$RESULTS"; '
+                'then echo "nest-bench: this job cannot prove the approved image and '
+                "environment lock; no workload ran (results/"
+                "$SLURM_JOB_ID"
+                '/proof)" >&2; '
+                "exit 1; fi"
+            ),
             "failed=0",
         ]
     )
@@ -857,7 +963,12 @@ def render_job(plan: dict, index: int) -> str:
         lines.insert(
             len(directives) + 1, 'echo "Synthetic profile: not for submission" >&2; exit 1'
         )
-    runner = " ".join(shlex.quote(part) for part in plan["runner"])
+    runner = " ".join(
+        _shell_word(w)
+        for w in container_argv(
+            plan, home="$CONTAINER_HOME", home_directory="$JOB_TMP", directory="$HERE"
+        )
+    )
     for step, item in enumerate(plan["jobs"][index]):
         variant = variants[item["variant"]]
         label = f"{item['variant']}.{item['workload']}.{item['round']}"
@@ -929,13 +1040,8 @@ def gpu_hours_reserved(jobs: int, nodes: int, gpus_per_node: int, time_limit: st
     return math.ceil(reserved_gpu_seconds(jobs, nodes, gpus_per_node, time_limit) / 3.6) / 1000
 
 
-CANDIDATE_FILES = ("runtime_file", "environment_lock")
-"""Files a candidate names by absolute path and SHA-256: the runtime the runner
-executes (for example the local SIF, whose hash differs from the OCI digest) and
-the benchmark environment's lock file."""
-
-
-def _candidate_file(where: str, value: Any) -> dict | None:
+def _runner_file(where: str, value: Any) -> dict | None:
+    """A file the runner names by absolute path and SHA-256."""
     if value is None:
         return None
     value = _expect_keys(where, value, ("path", "sha256"))
@@ -947,18 +1053,91 @@ def _candidate_file(where: str, value: Any) -> dict | None:
         or len(path) > 4096
     ):
         raise _fail(f"{where}.path must be an absolute path on one line")
-    if not isinstance(value["sha256"], str) or not re.match(r"^[0-9a-f]{64}$", value["sha256"]):
+    if not isinstance(value["sha256"], str) or not _SHA256.match(value["sha256"]):
         raise _fail(f"{where}.sha256 must be 64 lowercase hex digits")
     return {"path": path, "sha256": value["sha256"]}
 
 
+def valid_container(value: Any) -> bool:
+    """
+    Whether `value` names a container program a runner may start: `apptainer`,
+    `singularity`, or an absolute path to one of them, without `.` or `..`
+    components. This is the rule for a Platform's `CONTAINER_EXECUTABLE`
+    (`nest.config.container_executable`), which `scripts/worker.sbatch` checks too.
+    """
+    if not isinstance(value, str):
+        return False
+    if value in CONTAINER_PROGRAMS:
+        return True
+    if len(value) > 1024 or not _CONTAINER_PATH.fullmatch(value):
+        return False
+    parts = value.split("/")[1:]
+    return parts[-1] in CONTAINER_PROGRAMS and not {".", ".."} & set(parts)
+
+
+def _runner(value: Any) -> dict:
+    """
+    The structured runner a plan starts its containers with: the Platform's
+    container program, the image file and the environment lock by absolute path and
+    SHA-256, container options from a fixed vocabulary, and the interpreter uv
+    starts in the lock's project environment. It is never a command line: the
+    harness renders it (`container_argv`), so no word of the runner can bring
+    another image or environment into use.
+    """
+    value = _expect_keys(
+        "matrix.runner",
+        value,
+        ("container", "image", "environment_lock"),
+        ("options", "command"),
+    )
+    if not valid_container(value["container"]):
+        raise _fail(
+            "matrix.runner.container must be the Platform's CONTAINER_EXECUTABLE: "
+            "apptainer, singularity, or an absolute path to one of them"
+        )
+    options = value.get("options", [])
+    if not isinstance(options, list) or not all(isinstance(o, str) for o in options):
+        raise _fail("matrix.runner.options must be a list of container options")
+    unknown = sorted(set(options) - set(CONTAINER_OPTIONS))
+    if unknown:
+        raise _fail(f"matrix.runner.options has unsupported option(s): {', '.join(unknown)}")
+    if len(set(options)) != len(options):
+        raise _fail("matrix.runner.options repeats an option")
+    if "--no-oci" in options and value["container"].rsplit("/", 1)[-1] != "singularity":
+        raise _fail("matrix.runner.options: --no-oci is a SingularityCE option")
+    command = value.get("command", ["python"])
+    if (
+        not isinstance(command, list)
+        or len(command) != 1
+        or not isinstance(command[0], str)
+        or not _INTERPRETER.fullmatch(command[0])
+    ):
+        raise _fail(
+            'matrix.runner.command must name one interpreter, such as ["python"] or '
+            '["python3"]: uv starts it in the lock\'s project environment'
+        )
+    image = _runner_file("matrix.runner.image", value["image"])
+    lock = _runner_file("matrix.runner.environment_lock", value["environment_lock"])
+    if image is None or lock is None:
+        raise _fail("matrix.runner must name the image file and the environment lock")
+    if lock is not None and Path(lock["path"]).name != "uv.lock":
+        raise _fail("matrix.runner.environment_lock.path must name a uv.lock file")
+    return {
+        "container": value["container"],
+        "options": list(options),
+        "image": image,
+        "environment_lock": lock,
+        "command": list(command),
+    }
+
+
 def _candidate(value: Any) -> dict:
     """
-    The candidate a plan measures: the Nest commit, the runtime image's OCI digest
-    (provenance), and the runtime file and environment lock by path and SHA-256,
-    which `approve`, `submit` and every job verify on disk.
+    The candidate a plan measures: the Nest commit and the runtime image's OCI
+    digest, as provenance. The image file and lock it runs are the runner's
+    (`_runner`): the approval binds them through the plan digest.
     """
-    keys = ("nest_commit", "runtime_image", *CANDIDATE_FILES)
+    keys = ("nest_commit", "runtime_image")
     value = _expect_keys("matrix.candidate", {} if value is None else value, (), keys)
     candidate = {key: value.get(key) for key in keys}
     commit = candidate["nest_commit"]
@@ -967,8 +1146,6 @@ def _candidate(value: Any) -> dict:
     image = candidate["runtime_image"]
     if image is not None and not (isinstance(image, str) and _DIGEST.match(image)):
         raise _fail("matrix.candidate.runtime_image must be a sha256:<64 hex> digest")
-    for key in CANDIDATE_FILES:
-        candidate[key] = _candidate_file(f"matrix.candidate.{key}", candidate[key])
     return candidate
 
 
@@ -983,14 +1160,14 @@ def _file_sha256(path: Path) -> str | None:
     return digest_.hexdigest()
 
 
-def verify_candidate_files(plan: dict) -> None:
-    """The runtime file and environment lock on disk are the approved bytes."""
-    for key in CANDIDATE_FILES:
-        item = plan["candidate"][key]
+def verify_runner_files(plan: dict) -> None:
+    """The image file and environment lock on the host are the approved bytes."""
+    for key, what in (("image", "image file"), ("environment_lock", "environment lock")):
+        item = plan["runner"][key]
         found = _file_sha256(Path(item["path"]))
         if found != item["sha256"]:
             raise _fail(
-                f"candidate {key} {item['path']} "
+                f"runner {what} {item['path']} "
                 + ("is missing" if found is None else f"has SHA-256 {found}, not the approved one")
             )
 
@@ -1064,21 +1241,12 @@ def _check_plan_approvable(plan: dict) -> None:
             "out of scope for Stage B)"
         )
     candidate = plan.get("candidate") or {}
-    missing = [
-        key for key in ("nest_commit", "runtime_image", *CANDIDATE_FILES) if not candidate.get(key)
-    ]
+    missing = [key for key in ("nest_commit", "runtime_image") if not candidate.get(key)]
     if missing:
         raise _fail(
             "The plan names no candidate " + " or ".join(missing) + "; set matrix.candidate "
             "so the approval and report are bound to what was measured"
         )
-    # The runner must execute the approved runtime file and use the environment the
-    # approved lock describes, so the hashes checked are the ones that run.
-    runtime = candidate["runtime_file"]["path"]
-    environment = str(Path(candidate["environment_lock"]["path"]).parent)
-    for what, word in (("runtime file", runtime), ("environment lock's directory", environment)):
-        if word not in plan["runner"]:
-            raise _fail(f"The runner does not use the candidate {what} {word} as one of its words")
     check_budget(plan)
 
 
@@ -1221,6 +1389,7 @@ def check_plan_reproducible(plan: dict, profile: dict) -> None:
         "description": plan["description"],
         "profile": "profile.json",
         "candidate": plan["candidate"],
+        "runner": plan["runner"],
         "allocation": {
             key: allocation[key]
             for key in (
@@ -1234,7 +1403,6 @@ def check_plan_reproducible(plan: dict, profile: dict) -> None:
                 "time",
             )
         },
-        "runner": plan["runner"],
         "workloads": plan["workloads"],
         "variants": [
             {"name": v["name"], "srun": v["srun"], "note": v["note"]} for v in plan["variants"]
@@ -1558,6 +1726,221 @@ def _job_index(env: dict, plan: dict) -> int | None:
     return int(value) if value.isdigit() and int(value) < len(plan["jobs"]) else None
 
 
+def _reported_image(env: dict) -> tuple[str | None, list]:
+    """(the image file the container runtime says it started, problems)."""
+    reported = {env.get(name) for name in IMAGE_VARIABLES if env.get(name)}
+    if not reported:
+        return None, [
+            "no container runtime reported the image it started (none of "
+            + ", ".join(IMAGE_VARIABLES)
+            + " is set), so the process does not run in a container the runner started"
+        ]
+    if len(reported) > 1:
+        return None, [
+            f"the container runtime reports two images: {sorted(str(i) for i in reported)}"
+        ]
+    return reported.pop(), []
+
+
+def _file_identity(path: Path) -> dict | None:
+    """What names a file's content on a shared file system without reading it."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return {"inode": stat.st_ino, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def prove_runtime(plan: dict, results: Path, *, env: dict | None = None) -> tuple[dict, int]:
+    """
+    Proves, from inside the container the job's workload later runs in, what is in
+    use, and writes one `proof/rank<N>.json`. The image is the file the container
+    runtime reports it started, not a path from any command line: its SHA-256 is
+    read here. The lock is the approved lock file, read here too. The environment
+    is this process's `sys.prefix`, which the lock's project must own. Returns the
+    record and its exit status: 0 when all three are the approved ones, 1 else.
+    """
+    env = dict(os.environ if env is None else env)
+    rank = env.get("SLURM_PROCID", "")
+    if not rank.isdigit():
+        raise _fail("prove runs inside one srun task of a planned job")
+    runner = plan["runner"]
+    image, problems = _reported_image(env)
+    image_sha = _file_sha256(Path(image)) if image else None
+    if image and image_sha is None:
+        problems.append(f"cannot read the image file {image} inside the container")
+    elif image and image_sha != runner["image"]["sha256"]:
+        problems.append(
+            f"the image file {image} the runtime started has SHA-256 {image_sha}, "
+            f"not the approved {runner['image']['sha256']}"
+        )
+    lock = runner["environment_lock"]["path"]
+    lock_sha = _file_sha256(Path(lock))
+    if lock_sha is None:
+        problems.append(f"cannot read the environment lock {lock} inside the container")
+    elif lock_sha != runner["environment_lock"]["sha256"]:
+        problems.append(
+            f"the environment lock {lock} has SHA-256 {lock_sha}, "
+            f"not the approved {runner['environment_lock']['sha256']}"
+        )
+    prefix = Path(sys.prefix).resolve()
+    expected = (Path(lock).parent / ENVIRONMENT_NAME).resolve()
+    if prefix != expected:
+        problems.append(
+            f"the process runs in the environment {prefix}, not the lock's project "
+            f"environment {expected}"
+        )
+    record = {
+        "schema": PROOF_SCHEMA,
+        "plan": plan["digest"],
+        "job_index": _job_index(env, plan),
+        "rank": int(rank),
+        "hostname": env.get("SLURMD_NODENAME") or socket.gethostname(),
+        "method": PROOF_METHOD,
+        "image": {
+            "path": image,
+            "sha256": image_sha,
+            "identity": _file_identity(Path(image)) if image else None,
+        },
+        "environment_lock": {"path": lock, "sha256": lock_sha},
+        "environment": {"prefix": str(prefix), "expected": str(expected)},
+        "problems": problems,
+        "matches": not problems,
+    }
+    record["digest"] = digest(record)
+    results.mkdir(parents=True, exist_ok=True)
+    (results / "proof").mkdir(exist_ok=True)
+    (results / "proof" / f"rank{int(rank)}.json").write_text(
+        json.dumps(record, sort_keys=True) + "\n"
+    )
+    return record, 0 if not problems else 1
+
+
+def runtime_attestation(plan: dict, env: dict) -> tuple[dict, str | None]:
+    """
+    (what the process runs in, or why that is unknown). A workload process reads
+    no image: it names the image file the runtime reports and what identifies that
+    file, the lock's SHA-256 and its environment, which the report then compares
+    with the job's proof.
+    """
+    image, problem = _reported_image(env)
+    problem = "; ".join(problem) or None
+    identity = _file_identity(Path(image)) if image else None
+    if image and identity is None:
+        problem = f"cannot read the image file {image} the runtime reports"
+    lock_sha = _file_sha256(Path(plan["runner"]["environment_lock"]["path"]))
+    if lock_sha is None:
+        problem = f"cannot read the lock {plan['runner']['environment_lock']['path']}"
+    found = {
+        "image_path": image,
+        "image": identity,
+        "environment_lock_sha256": lock_sha,
+        "environment": str(Path(sys.prefix).resolve()),
+    }
+    return found, problem
+
+
+def check_attestations(proofs: list, records: list) -> list:
+    """
+    Problems of records whose process did not run in the image, lock and
+    environment the job's proofs established. Empty when they all did.
+    """
+    problems = []
+    images = {canonical_json(p["image"]["identity"]) for p in proofs if p["image"]["identity"]}
+    locks = {p["environment_lock"]["sha256"] for p in proofs}
+    environments = {p["environment"]["prefix"] for p in proofs}
+    for record in records:
+        found = record.get("runtime")
+        rank = record.get("layout", {}).get("rank")
+        if not isinstance(found, dict):
+            problems.append(f"rank {rank}: left no runtime attestation")
+            continue
+        if canonical_json(found.get("image")) not in images:
+            problems.append(f"rank {rank}: ran in an image file other than the proved one")
+        if found.get("environment_lock_sha256") not in locks:
+            problems.append(f"rank {rank}: read a lock other than the proved one")
+        if found.get("environment") not in environments:
+            problems.append(f"rank {rank}: ran in an environment other than the proved one")
+    return problems
+
+
+def job_proofs(plan: dict, results: Path) -> tuple[list, list]:
+    """
+    ((the proof records that are this plan's, unedited, and establish the approved
+    image, lock and environment), problems). The match is computed again from what
+    each record observed, never read from its `matches`.
+    """
+    runner = plan["runner"]
+    proofs, problems, seen = [], [], set()
+    for path in sorted(results.glob("proof/*.json")):
+        try:
+            record = json.loads(path.read_text(), parse_constant=_reject_constant)
+        except (OSError, ValueError):
+            problems.append(f"{path.name}: unreadable proof")
+            continue
+        if not isinstance(record, dict) or record.get("schema") != PROOF_SCHEMA:
+            problems.append(f"{path.name}: not a runtime proof")
+            continue
+        try:
+            _verify_digest(path.name, record)
+        except BenchError as error:
+            problems.append(f"{path.name}: {error}")
+            continue
+        rank = record.get("rank")
+        if record.get("plan") != plan["digest"]:
+            problems.append(f"{path.name}: proves another plan")
+            continue
+        if type(rank) is not int or not 0 <= rank < plan["allocation"]["world_size"]:
+            problems.append(f"{path.name}: rank {rank!r} is not one of this allocation's")
+            continue
+        if rank in seen:
+            problems.append(f"rank {rank}: two proofs ({path.name})")
+            continue
+        seen.add(rank)
+        observed = record.get("image") or {}
+        prefix, expected = (
+            (record.get("environment") or {}).get("prefix"),
+            (record.get("environment") or {}).get("expected"),
+        )
+        if (
+            observed.get("sha256") != runner["image"]["sha256"]
+            or (record.get("environment_lock") or {}).get("sha256")
+            != runner["environment_lock"]["sha256"]
+            or prefix is None
+            or prefix != expected
+        ):
+            own = record.get("problems") or ["the proof does not establish the approved runtime"]
+            problems += [f"rank {rank}: {problem}" for problem in own]
+            continue
+        proofs.append(record)
+    missing = [rank for rank in range(plan["allocation"]["world_size"]) if rank not in seen]
+    if missing:
+        problems.append(
+            f"rank(s) {missing} left no proof of this plan: {len(seen)} of "
+            f"{plan['allocation']['world_size']} ranks proved the runtime"
+        )
+    return proofs, problems
+
+
+def proof_summary(proofs: list, problems: list) -> dict:
+    """What a job's proofs establish: the values every matching rank proved."""
+    first = proofs[0] if proofs else None
+    return {
+        "ranks": len(proofs),
+        "image_sha256": first["image"]["sha256"] if first else None,
+        "environment_lock_sha256": first["environment_lock"]["sha256"] if first else None,
+        "environment": first["environment"]["prefix"] if first else None,
+        "matches": not problems,
+        "problems": problems,
+    }
+
+
+def check_job_proof(plan: dict, results: Path) -> tuple[dict, list]:
+    """(the proof summary of the job whose results are in `results`, its problems)."""
+    proofs, problems = job_proofs(plan, results)
+    return proof_summary(proofs, problems), problems
+
+
 def run_step(
     plan: dict,
     results: Path,
@@ -1583,6 +1966,7 @@ def run_step(
         "round": round_index,
         "job_index": _job_index(env, plan),
         "layout": layout,
+        "runtime": None,
         "versions": environment_versions(),
         "status": "ok",
         "metrics": [],
@@ -1591,6 +1975,9 @@ def run_step(
     status = 0
     spec = workloads[workload]
     try:
+        record["runtime"], unproved = runtime_attestation(plan, env)
+        if unproved:
+            raise Unavailable(f"cannot attest the runtime: {unproved}")
         if workload == "cpu-triad":
             record["metrics"] = workload_cpu_triad(spec, plan["warmup"], plan["trials"])
         elif workload == "gpu-matmul":
@@ -1874,12 +2261,14 @@ def check_job(plan: dict, approval: dict, entry: dict, records: list) -> tuple:
 def check_job_results(plan: dict, results: Path, index: int) -> list:
     """
     What one job left in `results/<job>`: every planned step listed in `steps.txt`
-    in order with status 0, and each step's records complete, `ok` and within the
-    rank contract. Problems; empty when the job's evidence is usable.
+    in order with status 0, each step's records complete, `ok` and within the rank
+    contract, a proof from every rank that it ran the approved image, lock and
+    environment, and each record from that runtime. Problems; empty when the job's
+    evidence is usable.
     """
     planned = [f"{s['variant']}.{s['workload']}.{s['round']}" for s in plan["jobs"][index]]
     lines = [line.split() for line in (_read(results / "steps.txt") or "").splitlines()]
-    problems = []
+    proofs, problems = job_proofs(plan, results)
     if [line[0] for line in lines if line] != planned:
         problems.append("steps.txt does not list exactly the planned steps")
     failed = [line[0] for line in lines if len(line) != 2 or line[1] != "0"]
@@ -1907,6 +2296,8 @@ def check_job_results(plan: dict, results: Path, index: int) -> list:
             continue
         violations, _ = check_layout(plan, variants[step["variant"]], records)
         problems += [f"{label}: {v}" for v in violations]
+        if proofs:
+            problems += [f"{label}: {v}" for v in check_attestations(proofs, records)]
     return problems
 
 
@@ -1953,7 +2344,7 @@ def _approvable_plan(directory: Path) -> dict:
     """A re-validated plan whose candidate files on disk are the planned ones."""
     plan = load_checked_plan(directory)
     _check_plan_approvable(plan)
-    verify_candidate_files(plan)
+    verify_runner_files(plan)
     return plan
 
 
@@ -1986,11 +2377,12 @@ def submit_plan(
     Submits an approved plan's jobs one at a time and records each in
     `submissions.json`. Refuses before any `sbatch` unless the approval file is the
     one the GO named (`approval_digest`), matches the plan, is in force, the budget
-    rules hold, the candidate files are the approved ones and the plan has not been
-    claimed in the approval's claims directory. Before each job it reloads the
-    approval and checks the plan directory and candidate files again; after each
-    job it reconciles the job with `sacct`, checks its results and the remaining
-    budget, and stops at the first problem. Nothing is retried or resubmitted.
+    rules hold, the image file and lock are the approved ones and the plan has not
+    been claimed in the approval's claims directory. Before each job it reloads the
+    approval and checks the plan directory and those files again; after each
+    job it reconciles the job with `sacct`, checks its runtime proof and its results
+    and the remaining budget, and stops at the first problem. Nothing is retried or
+    resubmitted.
     """
     plan = load_checked_plan(directory)
     approval = _reload_approval(approval_path, approval_digest, plan)
@@ -2001,7 +2393,7 @@ def submit_plan(
             f"until {approval['expires_at']})"
         )
     verify_plan_directory(directory, plan)
-    verify_candidate_files(plan)
+    verify_runner_files(plan)
     check_budget(plan)
     ledger_path = directory / "submissions.json"
     if ledger_path.exists():
@@ -2041,7 +2433,7 @@ def submit_plan(
             if current["digest"] != plan["digest"]:
                 raise _fail("plan.json changed during the run")
             verify_plan_directory(directory, plan)
-            verify_candidate_files(plan)
+            verify_runner_files(plan)
         except BenchError as error:
             ledger["stopped"] = f"before job {index}: {error}"
             break
@@ -2142,11 +2534,15 @@ def load_submissions(path: Path) -> dict:
     return ledger
 
 
-def reconcile_accounting(plan: dict, approval: dict, ledger: dict, rows: list) -> dict:
+def reconcile_accounting(
+    plan: dict, approval: dict, ledger: dict, rows: list, *, proofs: dict | None = None
+) -> dict:
     """
-    Every submitted job against its `sacct` records (`check_job`), and the run as a
-    whole: one submission per planned job and distinct job IDs, a finished run, one
-    Slurm user for every job, and GPU-hours used within the approved cap.
+    Every submitted job against its `sacct` records (`check_job`) and its runtime
+    proof (`proofs`: per planned job index what `check_job_proof` found; a completed
+    job without one is a problem), and the run as a whole: one submission per
+    planned job and distinct job IDs, a finished run, one Slurm user for every job,
+    and GPU-hours used within the approved cap.
     """
     check_approval(plan, approval)
     if ledger["plan"] != plan["digest"] or ledger["approval"] != approval["digest"]:
@@ -2163,6 +2559,15 @@ def reconcile_accounting(plan: dict, approval: dict, ledger: dict, rows: list) -
             problems.append(f"submission index {entry['index']} is not a planned job")
             continue
         job, found, gpu_seconds = check_job(plan, approval, entry, _current_records(entry, rows))
+        where = f"job {entry['index']}" + (
+            f" (Slurm job {entry['job_id']})" if entry["job_id"] is not None else ""
+        )
+        proof = (proofs or {}).get(entry["index"])
+        if proof is not None:
+            job["proof"] = proof
+            problems += [f"{where}: {problem}" for problem in proof["problems"]]
+        elif job.get("state") == "COMPLETED":
+            problems.append(f"{where}: no proof of the approved image and environment lock")
         jobs.append(job)
         problems += found
         used += gpu_seconds
@@ -2205,11 +2610,19 @@ def reconcile_accounting(plan: dict, approval: dict, ledger: dict, rows: list) -
 
 
 def reconcile_plan(directory: Path, approval: dict) -> dict:
-    """Queries `sacct` for every job in `submissions.json` and reconciles them."""
+    """
+    Queries `sacct` for every job in `submissions.json` and reads each job's
+    runtime proof, then reconciles them.
+    """
     plan = load_checked_plan(directory)
     ledger = load_submissions(directory / "submissions.json")
+    proofs = {}
+    for entry in ledger["entries"]:
+        results = directory / "results" / str(entry["job_id"])
+        if entry["job_id"] is not None and results.is_dir():
+            proofs[entry["index"]], _ = check_job_proof(plan, results)
     ids = sorted({e["job_id"] for e in ledger["entries"] if e["job_id"] is not None})
-    accounting = reconcile_accounting(plan, approval, ledger, sacct_rows(ids))
+    accounting = reconcile_accounting(plan, approval, ledger, sacct_rows(ids), proofs=proofs)
     _write_json(directory / "accounting.json", accounting)
     return accounting
 
@@ -2424,15 +2837,23 @@ def reconcile_jobs(plan: dict, results: Path, records: list) -> dict:
 
 
 def _job_versions(results: Path, job_id: Any) -> list:
-    """The `srun --version` and `apptainer --version` lines a job saved."""
+    """The `srun --version` and container program version lines a job saved."""
     text = _read(results / str(job_id) / "versions.txt") or ""
     return [line.strip() for line in text.splitlines() if line.strip()][:8]
 
 
 def check_accounting(
-    plan: dict, accounting: dict | None, result_jobs: set, observed_indexes: dict | None = None
+    plan: dict,
+    accounting: dict | None,
+    result_jobs: set,
+    observed_indexes: dict | None = None,
+    proofs: dict | None = None,
 ) -> list:
-    """Problems that keep the report from being evidence; empty when it may be used."""
+    """
+    Problems that keep the report from being evidence; empty when it may be used.
+    `proofs` is what each job's results prove, per job ID: the accounting record
+    must say the same.
+    """
     if accounting is None:
         return ["no sacct reconciliation: run `reconcile` and pass --accounting"]
     if accounting["plan"] != plan["digest"]:
@@ -2457,6 +2878,13 @@ def check_accounting(
     )
     if silent:
         problems.append(f"job(s) {silent} completed but left no results")
+    differed = sorted(
+        j["job_id"]
+        for j in accounting["jobs"]
+        if j["job_id"] in result_jobs and j.get("proof") != (proofs or {}).get(j["job_id"])
+    )
+    if differed:
+        problems.append(f"job(s) {differed}: their runtime proof differs from the accounting's")
     return problems
 
 
@@ -2464,8 +2892,10 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
     """
     Aggregates a plan's records. The report is evidence (`verdict: ok`) only with an
     `accounting` record that reconciled every submitted job against `sacct` within
-    the approved budget, and records that match those jobs; otherwise every variant
-    that would be `ok` is `unreconciled`.
+    the approved budget, a proof from every rank of every job that it ran the
+    approved image in the approved environment, records that come from that runtime
+    and match those jobs; otherwise every variant that would be `ok` is
+    `unreconciled`. The proof and how each value was obtained are in `proof`.
     """
     records = []
     for path in sorted(results.rglob("*.json")):
@@ -2484,8 +2914,22 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
         for marker in results.rglob("job-index")
         if marker.parent.name.isdigit()
     }
-    problems = check_accounting(
-        plan, accounting, {j for j in result_jobs if j is not None}, reconciliation["observed"]
+    proofs: dict = {}
+    proved: dict = {}
+    unproved: list = []
+    for job in sorted(result_jobs - {None}, key=str):
+        proofs[job], found = check_job_proof(plan, results / str(job))
+        proved[job], _ = job_proofs(plan, results / str(job))
+        unproved += [f"job {job}: {problem}" for problem in found]
+    problems = (
+        check_accounting(
+            plan,
+            accounting,
+            {j for j in result_jobs if j is not None},
+            reconciliation["observed"],
+            proofs,
+        )
+        + unproved
     )
     if not reconciliation["complete"]:
         problems.append("the jobs that left results do not match the plan's job indexes")
@@ -2549,6 +2993,8 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
             continue
         violations, warnings = check_layout(plan, variants[variant], step)
         where = f"job {job} {workload} round {round_index}"
+        if proved.get(job):
+            violations += check_attestations(proved[job], step)
         entry["violations"].extend(f"{where}: {f}" for f in violations)
         entry["warnings"].extend(f"{where}: {f}" for f in warnings)
         if violations:
@@ -2676,6 +3122,15 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
             else None
         ),
         "provenance": provenance,
+        "proof": {
+            "approved": {
+                "container": plan["runner"]["container"],
+                "image": plan["runner"]["image"],
+                "environment_lock": plan["runner"]["environment_lock"],
+            },
+            "method": PROOF_METHOD,
+            "jobs": {str(job): proofs[job] for job in sorted(proofs, key=str)},
+        },
         "name": plan["name"],
         "profile": plan["profile"],
         "allocation": plan["allocation"],
@@ -2693,7 +3148,8 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
         "workloads, and only when verdict is ok. RDMA devices being visible does not "
         "show NCCL used them; see each variant's nccl_transport. Terminal job states "
         "and AllocTRES under provenance come from sacct; allocations are what each job "
-        "saw when it started.",
+        "saw when it started. Measurements count only from jobs whose proof matches "
+        "the approved image and environment lock.",
     }
     report["digest"] = digest(report)
     return report
@@ -2710,6 +3166,11 @@ def main(argv: list | None = None) -> int:
     plan = commands.add_parser("plan", help="Render a plan and its batch scripts (no submission)")
     plan.add_argument("matrix", type=Path)
     plan.add_argument("--out", type=Path, required=True)
+    prove = commands.add_parser(
+        "prove", help="Prove the image and lock a rank runs (inside srun, once per job)"
+    )
+    prove.add_argument("--plan", type=Path, required=True)
+    prove.add_argument("--results", type=Path, required=True)
     run = commands.add_parser("run", help="Run one rank of one step (inside srun)")
     run.add_argument("--plan", type=Path, required=True)
     run.add_argument("--results", type=Path, required=True)
@@ -2811,6 +3272,9 @@ def main(argv: list | None = None) -> int:
                 for problem in accounting["problems"]:
                     print(f"Unreconciled: {problem}", file=sys.stderr)
                 return 1
+        elif args.command == "prove":
+            _, status = prove_runtime(load_plan(args.plan), args.results)
+            return status
         elif args.command == "run":
             _, status = run_step(
                 load_plan(args.plan), args.results, args.variant, args.workload, args.round

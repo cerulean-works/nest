@@ -1,13 +1,13 @@
 """Approval-gated submission, budget rules and sacct reconciliation of the Slurm
 launch-setting benchmark (benchmarks/slurm-profiles), against FakeHpc. No real
-Slurm command runs: `sbatch`, `srun`, `sacct` and `scontrol` are FakeHpc's shims."""
+Slurm or container command runs: `sbatch`, `srun`, `sacct`, `scontrol`,
+`apptainer` and `uv` are FakeHpc's shims."""
 
 import copy
 import hashlib
 import importlib.util
 import json
 import os
-import shlex
 import subprocess
 import sys
 import unittest
@@ -32,45 +32,65 @@ spec.loader.exec_module(bench)
 
 PLATFORM = "example-gpu"
 CANDIDATE: dict = {}
-RUNNER: list = []
+CANDIDATE_RUNNER: dict = {}
 
 
 def sha256_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_candidate(directory, *, exit_code=None):
+def make_candidate(directory):
     """
-    A runtime file and environment lock on disk, and a runner that uses both: the
-    runtime is a wrapper script standing in for `apptainer exec <sif>`; it drops
-    `--project <environment>` and runs the harness with this Python.
+    A candidate, and a runner whose image file and lock exist on disk: the runner
+    starts `apptainer` (FakeHpc's shim) with the image, and uv (the shim) starts the
+    interpreter in the lock's project, whose environment is a venv of this Python.
     """
     directory = Path(directory)
     environment = directory / "environment"
     environment.mkdir(parents=True, exist_ok=True)
-    runtime = directory / "runtime.sh"
-    body = (
-        f"exit {exit_code}"
-        if exit_code is not None
-        else f'exec {shlex.quote(sys.executable)} -I "$@"'
+    (environment / "pyproject.toml").write_text('[project]\nname = "bench"\nversion = "0"\n')
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(environment / ".venv")],
+        check=True,
+        capture_output=True,
     )
-    runtime.write_text(f"#!/bin/sh\nshift 2\n{body}\n")
+    image = directory / "runtime.sif"
+    image.write_bytes(b"fake image\n")
     lock = environment / "uv.lock"
     lock.write_text("version = 1\n")
-    candidate = {
-        "nest_commit": "a" * 40,
-        "runtime_image": "sha256:" + "c" * 64,
-        "runtime_file": {"path": str(runtime), "sha256": sha256_of(runtime)},
+    candidate = {"nest_commit": "a" * 40, "runtime_image": "sha256:" + "c" * 64}
+    runner = {
+        "container": "apptainer",
+        "image": {"path": str(image), "sha256": sha256_of(image)},
         "environment_lock": {"path": str(lock), "sha256": sha256_of(lock)},
     }
-    return candidate, ["/bin/sh", str(runtime), "--project", str(environment)]
+    return candidate, runner
+
+
+def unit_proof(plan):
+    """What one rank's proof establishes for a plan, without a job having run."""
+    lock = plan["runner"]["environment_lock"]
+    return {
+        "image": {"sha256": plan["runner"]["image"]["sha256"]},
+        "environment_lock": {"sha256": lock["sha256"]},
+        "environment": {"prefix": str(Path(lock["path"]).parent / ".venv")},
+    }
+
+
+def unit_reconcile(plan, approval, ledger, rows):
+    """`reconcile_accounting` after a run whose jobs each proved their runtime."""
+    proofs = {
+        entry["index"]: bench.proof_summary([unit_proof(plan), unit_proof(plan)], [])
+        for entry in ledger["entries"]
+    }
+    return bench.reconcile_accounting(plan, approval, ledger, rows, proofs=proofs)
 
 
 @pytest.fixture(autouse=True, scope="session")
 def _candidate_files(tmp_path_factory):
     candidate, runner = make_candidate(tmp_path_factory.mktemp("candidate"))
     CANDIDATE.update(candidate)
-    RUNNER[:] = runner
+    CANDIDATE_RUNNER.update(runner)
 
 
 def profile():
@@ -96,7 +116,7 @@ def matrix(**changes):
             "memory": "8G",
             "time": "00:10:00",
         },
-        "runner": list(RUNNER),
+        "runner": copy.deepcopy(CANDIDATE_RUNNER),
         "workloads": [{"name": "probe"}],
         "variants": [
             {"name": "native", "srun": {}},
@@ -145,6 +165,10 @@ def now():
 @pytest.fixture
 def hpc(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # never the real claims directory
+    # The job script makes its temporary directory under TMPDIR: each test its own,
+    # as job IDs repeat between tests that run at the same time.
+    (tmp_path / "job-tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "job-tmp"))
     fake = FakeHpc(tmp_path / "hpc", nvidia_driver=False, project_checkout=False)
     fake.accounting_from_request()
     return fake
@@ -267,7 +291,7 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
     )
     assert done.returncode == 0, done.stderr
     report = json.loads(report_path.read_text())
-    assert report["schema"] == "nest.bench.report/v2"
+    assert report["schema"] == "nest.bench.report/v3"
     assert report["verdict"] == "ok" and report["problems"] == []
     assert report["plan"] == plan["digest"]
     assert report["candidate"] == CANDIDATE
@@ -281,6 +305,25 @@ def test_approved_plan_runs_reconciles_and_reports_on_fake_hpc(tmp_path, hpc):
     for variant in ("native", "cores"):
         assert report["variants"][variant]["status"] in ("ok", "binding-not-effective")
         assert report["variants"][variant]["steps"]["complete"] == 2
+    # Every job proved, inside its containers, the image and lock the plan names.
+    assert report["proof"]["approved"] == {
+        "container": "apptainer",
+        "image": CANDIDATE_RUNNER["image"],
+        "environment_lock": CANDIDATE_RUNNER["environment_lock"],
+    }
+    assert report["proof"]["method"] == bench.PROOF_METHOD
+    for index, job_id in enumerate(job_ids):
+        proof = report["proof"]["jobs"][str(job_id)]
+        assert proof["matches"] is True and proof["ranks"] == 2, proof
+        assert proof["image_sha256"] == CANDIDATE_RUNNER["image"]["sha256"]
+        assert proof["environment_lock_sha256"] == CANDIDATE_RUNNER["environment_lock"]["sha256"]
+        assert accounting["jobs"][index]["proof"] == proof
+        job_dir = plan_dir / "results" / str(job_id)
+        assert sorted(p.name for p in (job_dir / "proof").iterdir()) == ["rank0.json", "rank1.json"]
+        for record_path in job_dir.glob("*.rank*.json"):
+            record = json.loads(record_path.read_text())
+            assert record["runtime"]["image_path"] == CANDIDATE_RUNNER["image"]["path"]
+        assert "apptainer version" in (job_dir / "versions.txt").read_text()
 
 
 # ---------------------------------------------------------------- approval refusals
@@ -364,19 +407,15 @@ def test_check_approval_binds_platform_and_budget(field, value, message):
 
 def test_approval_needs_a_real_candidate_and_a_sane_window():
     plan = plan_of(matrix(candidate={"nest_commit": "a" * 40}))
-    with pytest.raises(
-        bench.BenchError, match="no candidate runtime_image or runtime_file or environment_lock"
-    ):
+    with pytest.raises(bench.BenchError, match="no candidate runtime_image"):
         approval_of(
             plan, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
         )
-    no_lock = plan_of(
-        matrix(candidate={k: v for k, v in CANDIDATE.items() if k != "environment_lock"})
-    )
-    with pytest.raises(bench.BenchError, match="no candidate environment_lock"):
-        approval_of(
-            no_lock, approver="operator", approved_at=now(), expires_at=now() + timedelta(days=1)
-        )
+    # Nothing approves an image or a lock the runner does not name.
+    runner = copy.deepcopy(CANDIDATE_RUNNER)
+    runner["image"] = None
+    with pytest.raises(bench.BenchError, match="must name the image file and the environment lock"):
+        plan_of(matrix(runner=runner))
     with pytest.raises(bench.BenchError, match="must be after"):
         approval_of(plan_of(), approver="operator", approved_at=now(), expires_at=now())
     with pytest.raises(bench.BenchError, match="approving operator"):
@@ -560,14 +599,14 @@ def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times(
         unit_row(plan, 100, 0, epoch),
         unit_row(plan, 101, 1, epoch),
     ]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    accounting = unit_reconcile(plan, approval, ledger, rows)
     assert accounting["reconciled"] is True, accounting["problems"]
     assert [j["records"] for j in accounting["jobs"]] == [1, 1]
     iso = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, "2026-01-01T00:00:00")]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, iso)
+    accounting = unit_reconcile(plan, approval, ledger, iso)
     assert any("epoch seconds" in p for p in accounting["problems"])
     late = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, str(int(epoch) + 86400))]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, late)
+    accounting = unit_reconcile(plan, approval, ledger, late)
     assert any("not this submission's" in p for p in accounting["problems"])
 
 
@@ -587,7 +626,7 @@ def test_reconcile_ignores_an_older_job_under_a_reused_id_and_needs_epoch_times(
 def test_reconcile_refuses_wrong_or_malformed_accounting(changes, message):
     plan, approval, ledger, epoch = unit_run()
     rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch, **changes)]
-    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    accounting = unit_reconcile(plan, approval, ledger, rows)
     assert accounting["reconciled"] is False
     assert any(message in p for p in accounting["problems"]), accounting["problems"]
 
@@ -595,16 +634,16 @@ def test_reconcile_refuses_wrong_or_malformed_accounting(changes, message):
 def test_reconcile_refuses_an_inconsistent_ledger():
     plan, approval, ledger, epoch = unit_run(jobs=(42, 42))
     rows = [unit_row(plan, 42, 0, epoch)]
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert any("share a Slurm job ID" in p for p in problems)
     plan, approval, ledger, epoch = unit_run()
     rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch)]
     ledger["finished"] = False
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert "the run did not finish" in problems
     ledger["finished"] = True
     ledger["entries"][1]["argv"] = ["sbatch", "--parsable", "--exclusive"]
-    problems = bench.reconcile_accounting(plan, approval, ledger, rows)["problems"]
+    problems = unit_reconcile(plan, approval, ledger, rows)["problems"]
     assert any("not the planned one" in p for p in problems)
 
 
@@ -757,17 +796,19 @@ def test_an_approval_file_changed_mid_run_stops_before_the_next_sbatch(
     assert len(hpc.calls("sbatch")) == 1
 
 
-@pytest.mark.parametrize("which", ["runtime_file", "environment_lock"])
-def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, which):
+@pytest.mark.parametrize(
+    ("which", "what"), [("image", "image file"), ("environment_lock", "environment lock")]
+)
+def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, which, what):
     candidate, runner = make_candidate(tmp_path / "candidate")
     plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     approval_path, approval = approve(tmp_path, plan_dir)
-    path = Path(candidate[which]["path"])
+    path = Path(runner[which]["path"])
     original = path.read_bytes()
     path.write_bytes(original + b"# replaced\n")
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 2
-    assert f"candidate {which} {path} has SHA-256" in done.stderr
+    assert f"runner {what} {path} has SHA-256" in done.stderr
     path.unlink()
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 2 and "is missing" in done.stderr
@@ -785,7 +826,7 @@ def test_a_candidate_file_replaced_after_approval_is_refused(tmp_path, hpc, whic
         "--out",
         tmp_path / "late.json",
     )
-    assert done.returncode == 2 and f"candidate {which}" in done.stderr
+    assert done.returncode == 2 and f"runner {what}" in done.stderr
 
 
 def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, monkeypatch):
@@ -794,7 +835,7 @@ def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, mon
     approval_path, approval = approve(tmp_path, plan_dir)
     for name, value in hpc.controller_settings().items():
         monkeypatch.setenv(name, value)
-    lock = Path(candidate["environment_lock"]["path"])
+    lock = Path(runner["environment_lock"]["path"])
     calls = []
 
     def clock():
@@ -807,36 +848,43 @@ def test_a_candidate_file_replaced_between_jobs_stops_the_run(tmp_path, hpc, mon
         plan_dir, approval_path, approval["digest"], poll_seconds=0.01, now=clock
     )
     assert [e["state"] for e in ledger["entries"]] == ["COMPLETED"]
-    assert ledger["stopped"].startswith("before job 1: candidate environment_lock")
+    assert ledger["stopped"].startswith("before job 1: runner environment lock")
     assert len(hpc.calls("sbatch")) == 1
 
 
 def test_a_queued_job_refuses_to_run_with_a_replaced_runtime(tmp_path):
-    """The job checks the candidate files' SHA-256 before any step, so a runtime
-    or lock replaced while the job waits in the queue never runs."""
+    """The job checks the image file's and lock's SHA-256 on the host before any
+    container, so either replaced while the job waits in the queue never runs."""
     candidate, runner = make_candidate(tmp_path / "candidate")
     plan_dir, plan = planned(tmp_path, matrix(candidate=candidate, runner=runner))
     script = bench.render_job(plan, 0)
-    assert candidate["runtime_file"]["sha256"] in script
-    assert candidate["environment_lock"]["sha256"] in script
-    runtime = Path(candidate["runtime_file"]["path"])
+    assert runner["image"]["sha256"] in script
+    assert runner["environment_lock"]["sha256"] in script
+    runtime = Path(runner["image"]["path"])
     runtime.write_text("#!/bin/sh\necho swapped\n")
     env = {"PATH": os.environ["PATH"], "SLURM_SUBMIT_DIR": str(plan_dir), "SLURM_JOB_ID": "7"}
     done = subprocess.run(
         ["bash", "-c", script], env=env, capture_output=True, text=True, check=False
     )
     assert done.returncode == 1
-    assert "the candidate runtime or environment lock changed" in done.stderr
+    assert "the approved image file or environment lock changed" in done.stderr
     assert not (plan_dir / "results").exists()
 
 
-def test_the_runner_must_use_the_candidate_runtime_and_environment():
-    for runner, what in (
-        ([sys.executable, "-I"], "runtime file"),
-        (["/bin/sh", CANDIDATE["runtime_file"]["path"], sys.executable], "environment lock"),
-    ):
-        with pytest.raises(bench.BenchError, match=f"does not use the candidate {what}"):
-            approval_of(plan_of(matrix(runner=runner)))
+def test_a_completed_job_without_a_proof_is_not_reconciled():
+    plan, approval, ledger, epoch = unit_run()
+    rows = [unit_row(plan, 100, 0, epoch), unit_row(plan, 101, 1, epoch)]
+    accounting = bench.reconcile_accounting(plan, approval, ledger, rows)
+    assert accounting["reconciled"] is False
+    assert all(
+        "no proof of the approved image and environment lock" in p for p in accounting["problems"]
+    )
+    accounting = bench.reconcile_accounting(
+        plan, approval, ledger, rows, proofs={0: {"matches": False, "problems": ["rank 0: x"]}}
+    )
+    assert accounting["reconciled"] is False
+    assert "job 0 (Slurm job 100): rank 0: x" in accounting["problems"]
+    assert any("job 1 (Slurm job 101)" in p and "no proof" in p for p in accounting["problems"])
 
 
 # ---------------------------------------------------------------- budget rules
@@ -1047,9 +1095,13 @@ def test_a_job_failing_reconciliation_stops_before_the_next_sbatch(tmp_path, hpc
 
 
 def test_a_failed_step_fails_the_job_and_stops_the_run(tmp_path, hpc):
-    candidate, runner = make_candidate(tmp_path / "failing", exit_code=1)
-    plan_dir, _ = planned(tmp_path, matrix(candidate=candidate, runner=runner))
+    plan_dir, _ = planned(tmp_path)
     approval_path, approval = approve(tmp_path, plan_dir)
+    # The proof starts the first container of each rank: a container that cannot
+    # start fails the job before any workload step.
+    hpc.bin.joinpath("apptainer").write_text(
+        "#!/bin/sh\necho 'fake apptainer: exec failed' >&2\nexit 1\n"
+    )
     done = submit(hpc, plan_dir, approval_path, approval["digest"])
     assert done.returncode == 1 and "ended FAILED" in done.stderr
     assert len(hpc.calls("sbatch")) == 1

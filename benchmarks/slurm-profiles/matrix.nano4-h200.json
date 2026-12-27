@@ -1,7 +1,7 @@
 {
-  "schema": "nest.bench.matrix/v1",
+  "schema": "nest.bench.matrix/v2",
   "name": "nano4-h200-binding",
-  "description": "Draft Stage B matrix: one H200 node, eight ranks, Nest's current launch against candidate CPU/NUMA binding, distribution and SMT settings. Six variants give six balanced orders, covered exactly by 2 jobs x 3 rounds. Size time and rounds from an approved dry timing before the Stage B request. Not authorized for submission: the account, budget and runner must be approved by the operator first.",
+  "description": "Draft Stage B matrix: one H200 node, eight ranks, Nest's current launch against candidate CPU/NUMA binding, distribution and SMT settings. Six variants give six balanced orders, covered exactly by 2 jobs x 3 rounds. Size time and rounds from an approved dry timing before the Stage B request. Not authorized for submission: the operator must set the account and the candidate, and the runner's container program (the Platform's CONTAINER_EXECUTABLE), image file and environment lock with their real paths and SHA-256; the zeros here are placeholders.",
   "profile": "profiles/nano4-h200.json",
   "allocation": {
     "partition": "h200_256gpu",
@@ -12,20 +12,87 @@
     "memory": "1600G",
     "time": "00:45:00"
   },
-  "runner": ["python3"],
+  "runner": {
+    "container": "apptainer",
+    "image": {
+      "path": "/path/to/runtime.sif",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "environment_lock": {
+      "path": "/path/to/bench-env/uv.lock",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "options": [
+      "--nv"
+    ],
+    "command": [
+      "python"
+    ]
+  },
   "workloads": [
-    {"name": "probe"},
-    {"name": "cpu-triad", "elements": 20000000},
-    {"name": "gpu-matmul", "size": 8192, "dtype": "bfloat16"},
-    {"name": "nccl-allreduce", "sizes_bytes": [8, 1048576, 67108864, 1073741824]}
+    {
+      "name": "probe"
+    },
+    {
+      "name": "cpu-triad",
+      "elements": 20000000
+    },
+    {
+      "name": "gpu-matmul",
+      "size": 8192,
+      "dtype": "bfloat16"
+    },
+    {
+      "name": "nccl-allreduce",
+      "sizes_bytes": [
+        8,
+        1048576,
+        67108864,
+        1073741824
+      ]
+    }
   ],
   "variants": [
-    {"name": "native", "srun": {}, "note": "scripts/worker.sbatch today"},
-    {"name": "cores", "srun": {"cpu_bind": "cores"}},
-    {"name": "cores-local", "srun": {"cpu_bind": "cores", "mem_bind": "local"}},
-    {"name": "ldoms-local", "srun": {"cpu_bind": "ldoms", "mem_bind": "local"}},
-    {"name": "block-cyclic", "srun": {"cpu_bind": "cores", "distribution": "block:cyclic"}},
-    {"name": "smt-off-6cpu", "srun": {"cpu_bind": "cores", "threads_per_core": 1, "cpus_per_task": 6}}
+    {
+      "name": "native",
+      "srun": {},
+      "note": "scripts/worker.sbatch today"
+    },
+    {
+      "name": "cores",
+      "srun": {
+        "cpu_bind": "cores"
+      }
+    },
+    {
+      "name": "cores-local",
+      "srun": {
+        "cpu_bind": "cores",
+        "mem_bind": "local"
+      }
+    },
+    {
+      "name": "ldoms-local",
+      "srun": {
+        "cpu_bind": "ldoms",
+        "mem_bind": "local"
+      }
+    },
+    {
+      "name": "block-cyclic",
+      "srun": {
+        "cpu_bind": "cores",
+        "distribution": "block:cyclic"
+      }
+    },
+    {
+      "name": "smt-off-6cpu",
+      "srun": {
+        "cpu_bind": "cores",
+        "threads_per_core": 1,
+        "cpus_per_task": 6
+      }
+    }
   ],
   "baseline": "native",
   "jobs": 2,
@@ -33,5 +100,12 @@
   "warmup": 3,
   "trials": 10,
   "threshold": 0.03,
-  "budget": {"max_jobs": 2, "max_gpu_hours": 12}
+  "budget": {
+    "max_jobs": 2,
+    "max_gpu_hours": 12
+  },
+  "candidate": {
+    "nest_commit": null,
+    "runtime_image": null
+  }
 }
