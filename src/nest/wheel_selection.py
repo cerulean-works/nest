@@ -20,11 +20,18 @@ What the child gets, and what each limit is for:
   [`wheel_selection.SelectionLimits`]). The CPU limit and a timer also end a child
   whose Controller has died.
 - A session of its own, killed as a group on every way out.
+- On Linux where the kernel supports Landlock, a deny-by-default filesystem
+  restriction for the child and uv: only the temporary directory, the uv binary, the
+  Python runtime and the system libraries may be opened. A kernel without Landlock
+  keeps the limits above; the child reports that and one warning is logged per
+  Controller process. See `security.md`.
 
 What this does not do:
 
-- The child has the Controller's user ID. A bug in uv's parser could reach the
-  Controller's secret files; the limits don't prevent that.
+- Landlock restricts opening files, not every metadata operation (the kernel doesn't
+  mediate `stat`, `chmod` or `flock`), and it does not restrict network access. On a
+  kernel without Landlock the child has the Controller's user ID, so a bug in uv's
+  parser could reach the Controller's secret files; the limits don't prevent that.
 - `RLIMIT_NPROC` is not a private quota. Linux counts every process and thread of the
   user ID, other containers' included, so the child measures that count and allows a
   few more. Other processes can use up the margin, and then uv can't start, which is
@@ -85,6 +92,18 @@ MIN_PACKAGING = "26.3"
 older ones, since the bound would apply to every project that uses the SDK."""
 
 _CHILD = Path(__file__).with_name("selection_child.py")
+
+# How `selection_child` reports its Landlock restriction in the temporary directory.
+_LANDLOCK_STATUS_FILE = ".landlock"
+_LANDLOCK_UNSUPPORTED = "unsupported"
+_LANDLOCK_FAILED = "failed"
+_LANDLOCK_WARNING = (
+    "Wheel selection child runs without Landlock filesystem restrictions: "
+    "this kernel doesn't support Landlock or the syscall is blocked"
+)
+_LANDLOCK_ERROR = "Wheel selection child could not apply Landlock filesystem restrictions"
+_landlock_reported: set[str] = set()
+_landlock_lock = threading.Lock()
 
 BUSY = "busy"
 COULD_NOT_START = "could_not_start"
@@ -354,7 +373,10 @@ class WheelSelector:
             (project / "uv.lock").write_bytes(uv_lock)
             options = {k: v for k, v in asdict(self.limits).items() if k in _CHILD_LIMITS}
             argv = [sys.executable, "-I", str(_CHILD), self._uv, machine, tmp, json.dumps(options)]
-            return _run_group(argv, project, self.limits, wanted)
+            try:
+                return _run_group(argv, project, self.limits, wanted)
+            finally:
+                _report_landlock(tmp)
 
     def _checked(self, answer: bytes) -> tuple[Wheel, ...]:
         """The child's answer, with every value checked as if the user had sent it."""
@@ -441,6 +463,24 @@ class WheelSelector:
 _CHILD_LIMITS = frozenset(
     {"seconds", "memory_bytes", "file_bytes", "export_bytes", "extra_processes"}
 )
+
+
+def _report_landlock(tmp: str) -> None:
+    """Logs once per process when the child couldn't apply its filesystem restriction."""
+    try:
+        status = Path(tmp, _LANDLOCK_STATUS_FILE).read_text(encoding="ascii").strip()
+    except OSError, UnicodeError:
+        return
+    if status not in {_LANDLOCK_UNSUPPORTED, _LANDLOCK_FAILED}:
+        return
+    with _landlock_lock:
+        if status in _landlock_reported:
+            return
+        _landlock_reported.add(status)
+    if status == _LANDLOCK_UNSUPPORTED:
+        logger.warning(_LANDLOCK_WARNING)
+    else:
+        logger.error(_LANDLOCK_ERROR)
 
 
 # What `selection_child` sends for each entry.

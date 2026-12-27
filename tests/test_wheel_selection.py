@@ -13,9 +13,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
+import types
 from concurrent import futures
 from dataclasses import replace
 from pathlib import Path
@@ -58,16 +60,54 @@ def _pylock(*wheels: str) -> str:
 GOOD = _pylock(f"{HOST}/p0-1.0-py3-none-any.whl")
 
 
+def _temporary_under(root: Path, created: list[Path] | None = None, *, keep: bool = True):
+    """A `TemporaryDirectory` factory that puts selection directories under `root`.
+
+    With `keep`, it copies the test's control files from `root.parent/control` into
+    each new directory and leaves it in place, so the fake uv can write notes the test
+    reads and later selections still see the control files. `selection_root` removes
+    them afterwards.
+    """
+    control = root.parent / "control" if keep else None
+
+    class TemporaryDirectory(tempfile.TemporaryDirectory):
+        def __init__(self, *args, **kwargs):
+            kwargs["dir"] = str(root)
+            kwargs["delete"] = not keep
+            super().__init__(*args, **kwargs)
+            if control is not None and control.is_dir():
+                for item in control.iterdir():
+                    shutil.copy2(item, Path(self.name, item.name))
+            if created is not None:
+                created.append(Path(self.name))
+
+    return types.SimpleNamespace(TemporaryDirectory=TemporaryDirectory)
+
+
 @pytest.fixture
-def fake_uv(tmp_path):
-    """Writes a `uv` that runs `body`; `out` in it is a directory the test can read."""
+def selection_root(tmp_path, monkeypatch):
+    """Selection temporary directories under `tmp_path/selections`, kept for the test."""
+    root = tmp_path / "selections"
+    root.mkdir()
+    created: list[Path] = []
+    monkeypatch.setattr(wheel_selection, "tempfile", _temporary_under(root, created))
+    yield created
+    for path in created:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def fake_uv(tmp_path, selection_root):
+    """Writes a `uv` that runs `body`; `out` in it is the selection's temp directory."""
 
     def write(body: str) -> str:
         path = tmp_path / "uv"
         path.write_text(
-            f"#!{sys.executable} -I\n"
+            # -S skips site: the restricted child may not read the venv's pyvenv.cfg,
+            # and the fake uv only needs the standard library.
+            f"#!{sys.executable} -IS\n"
             "import json, os, resource, signal, sys, time\n"
-            f"out = {str(tmp_path)!r}\n"
+            'out = os.path.dirname(os.environ["HOME"])\n'
             f"GOOD = {GOOD!r}\n"
             "def note(name, value):\n"
             "    with open(f'{out}/{name}', 'w') as f: f.write(json.dumps(value))\n"
@@ -89,15 +129,43 @@ def _reason(uv: str, limits: SelectionLimits = FAST) -> str:
     return caught.value.reason
 
 
-def _read(path: Path, seconds: float = 10.0):
-    """A note of the fake uv, once it is complete."""
+def _notes(tmp_path: Path, name: str) -> list[Path]:
+    return sorted((tmp_path / "selections").glob(f"nest-select-*/{name}"))
+
+
+def _read(tmp_path: Path, name: str, seconds: float = 10.0):
+    """A note of the fake uv, once it is complete; the newest when there are several."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        try:
-            return json.loads(path.read_text())
-        except FileNotFoundError, json.JSONDecodeError:
-            time.sleep(0.02)
-    raise AssertionError(f"{path.name} was not written")
+        notes = _notes(tmp_path, name)
+        for path in sorted(notes, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            try:
+                return json.loads(path.read_text())
+            except FileNotFoundError, json.JSONDecodeError, OSError:
+                continue
+        time.sleep(0.02)
+    raise AssertionError(f"{name} was not written")
+
+
+def _note_text(tmp_path: Path, name: str) -> str:
+    notes = _notes(tmp_path, name)
+    assert len(notes) == 1, notes
+    return notes[0].read_text()
+
+
+def _status(tmp_path: Path) -> str:
+    notes = _notes(tmp_path, ".landlock")
+    assert len(notes) == 1, notes
+    return notes[0].read_text()
+
+
+def _control(tmp_path: Path, name: str) -> None:
+    """Gives running and later selection temporary directories the file `name`."""
+    control = tmp_path / "control"
+    control.mkdir(exist_ok=True)
+    (control / name).touch()
+    for directory in (tmp_path / "selections").glob("nest-select-*"):
+        (directory / name).touch()
 
 
 def _alive(pid: int) -> bool:
@@ -132,32 +200,63 @@ def _group(pid: int) -> int | None:
 # What the child gets ----------------------------------------------------------
 
 
+def test_the_selection_process_gets_an_empty_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("NEST_DATABASE_PASSWORD", "canary")
+    code = (
+        "import json, os; print(json.dumps({"
+        "'names': sorted(os.environ), "
+        "'canary': any('canary' in v for v in os.environ.values())}))"
+    )
+    output = wheel_selection._run_group(
+        [sys.executable, "-IS", "-c", code], tmp_path, FAST, lambda: True
+    )
+    seen = json.loads(output)
+    # LC_CTYPE is Python's own addition when it starts with an empty environment.
+    assert set(seen["names"]) - {"LC_CTYPE"} == set()
+    assert not seen["canary"]
+
+
 def test_the_child_and_uv_see_none_of_the_controllers_environment(fake_uv, tmp_path, monkeypatch):
     for name in ("NEST_DATABASE_PASSWORD", "NEST_API_TOKEN", "HOME", "PYTHONSTARTUP"):
         monkeypatch.setenv(name, "canary")
     # /proc/PID/environ is what a process was started with. The selection child is uv's
-    # parent. Only names are noted: a failure must not print the test runner's values.
+    # parent. With Landlock neither process can open /proc at all, which is stronger
+    # than finding it empty. Only names are noted: a failure must not print the test
+    # runner's values.
     uv = fake_uv("""
         seen = {}
         for who, pid in (("uv", os.getpid()), ("child", os.getppid())):
-            with open(f"/proc/{pid}/environ", "rb") as f: raw = f.read()
-            with open(f"/proc/{pid}/cmdline", "rb") as f: command = f.read()
-            names = [v.partition(b"=")[0].decode() for v in raw.split(b"\\0") if v]
-            seen[who] = {"names": names, "canary": b"canary" in raw,
-                         "command": command.decode().split("\\0")}
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f: raw = f.read()
+                with open(f"/proc/{pid}/cmdline", "rb") as f: command = f.read()
+                names = [v.partition(b"=")[0].decode() for v in raw.split(b"\\0") if v]
+                seen[who] = {"names": names, "canary": b"canary" in raw,
+                             "command": command.decode().split("\\0")}
+            except PermissionError:
+                seen[who] = "denied"
+        seen["uv_env"] = dict(os.environ)
         note("seen", seen)
         print(GOOD)
     """)
     _select(uv)
-    seen = _read(tmp_path / "seen")
+    seen = _read(tmp_path, "seen")
 
-    assert str(wheel_selection._CHILD) in seen["child"]["command"]
-    assert seen["child"]["names"] == []
-    assert not seen["child"]["canary"]
-    assert uv in seen["uv"]["command"]
-    assert "HOME" in seen["uv"]["names"]
-    assert not any(name.startswith("NEST_") for name in seen["uv"]["names"])
-    assert not seen["uv"]["canary"]
+    if selection_child.landlock_abi() is None:
+        assert _status(tmp_path) == selection_child.LANDLOCK_UNSUPPORTED
+        assert str(wheel_selection._CHILD) in seen["child"]["command"]
+        assert seen["child"]["names"] == []
+        assert not seen["child"]["canary"]
+        assert uv in seen["uv"]["command"]
+        assert "HOME" in seen["uv"]["names"]
+        assert not any(name.startswith("NEST_") for name in seen["uv"]["names"])
+        assert not seen["uv"]["canary"]
+    else:
+        assert _status(tmp_path) == selection_child.LANDLOCK_ACTIVE
+        assert seen["child"] == "denied"
+        assert seen["uv"] == "denied"
+    assert "HOME" in seen["uv_env"]
+    assert not any(name.startswith("NEST_") for name in seen["uv_env"])
+    assert not any("canary" in value for value in seen["uv_env"].values())
 
 
 def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path, monkeypatch):
@@ -166,12 +265,20 @@ def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path
     inherited = os.open(tmp_path, os.O_RDONLY)
     os.set_inheritable(inherited, True)
     uv = fake_uv("""
+        def open_fds():
+            found = []
+            for n in range(256):
+                try:
+                    os.fstat(n)
+                except OSError:
+                    continue
+                found.append(str(n))
+            return found
         note("seen", {
             "env": dict(os.environ), "argv": sys.argv[1:], "cwd": os.getcwd(),
             "files": sorted(os.listdir(".")),
             "links": [os.path.islink(n) for n in os.listdir(".")],
-            "fds": [n for n in os.listdir("/proc/self/fd")
-                    if os.path.exists(f"/proc/self/fd/{n}") or int(n) < 3],
+            "fds": open_fds(),
             "group": os.getpgid(0), "session": os.getsid(0), "parent": os.getppid(),
             "limits": {n: resource.getrlimit(getattr(resource, n)) for n in (
                 "RLIMIT_AS", "RLIMIT_CPU", "RLIMIT_FSIZE", "RLIMIT_CORE", "RLIMIT_NPROC")},
@@ -183,7 +290,7 @@ def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path
         wheels = _select(uv)
     finally:
         os.close(inherited)
-    seen = _read(tmp_path / "seen")
+    seen = _read(tmp_path, "seen")
 
     assert [w.filename for w in wheels] == ["p0-1.0-py3-none-any.whl"]
     assert wheels[0].host == "files.pythonhosted.org"
@@ -213,9 +320,20 @@ def test_uv_gets_fixed_values_its_pipes_and_only_the_two_files(fake_uv, tmp_path
     assert limits["RLIMIT_CORE"] == [0, 0]
     assert limits["RLIMIT_NPROC"][0] == limits["RLIMIT_NPROC"][1] != resource.RLIM_INFINITY
     assert seen["alarm"] > 0
-    # The temporary directory is gone, and the Controller's own limits are unchanged.
-    assert not Path(seen["cwd"]).exists()
+    # The Controller's own limits are unchanged.
     assert [resource.getrlimit(n) for n in OWN_LIMITS] == before
+
+
+def test_the_selection_temporary_directory_is_removed(fake_uv, monkeypatch):
+    created: list[Path] = []
+    monkeypatch.setattr(
+        wheel_selection,
+        "tempfile",
+        _temporary_under(Path(tempfile.gettempdir()), created, keep=False),
+    )
+    assert len(_select(fake_uv("print(GOOD)"))) == 1
+    assert len(created) == 1
+    assert not created[0].exists()
 
 
 # Each limit --------------------------------------------------------------------
@@ -290,7 +408,7 @@ def test_the_process_limit_stops_forks_and_can_be_retried(fake_uv, tmp_path):
     assert caught.value.reason == "could_not_start"
     assert caught.value.retryable
     # About 16: other processes of this user that start or end meanwhile change it.
-    assert _read(tmp_path / "forks") < 500
+    assert _read(tmp_path, "forks") < 500
 
 
 def test_measuring_the_process_count_allows_a_few_more():
@@ -321,7 +439,7 @@ def test_measuring_the_process_count_allows_a_few_more():
 def test_a_thread_that_cannot_start_is_tried_twice(fake_uv, tmp_path, failures):
     uv = fake_uv(f"""
         import pathlib
-        tries = pathlib.Path({str(tmp_path / "tries")!r})
+        tries = pathlib.Path(out + "/tries")
         tries.write_text((tries.read_text() if tries.exists() else "") + "x")
         if len(tries.read_text()) <= {failures}:
             sys.stderr.write("OS can't spawn worker thread: Resource temporarily unavailable\\n")
@@ -336,7 +454,7 @@ def test_a_thread_that_cannot_start_is_tried_twice(fake_uv, tmp_path, failures):
             _select(uv)
         assert caught.value.reason == "could_not_start"
         assert caught.value.retryable
-    assert (tmp_path / "tries").read_text() == "xx"
+    assert _note_text(tmp_path, "tries") == "xx"
 
 
 def test_size_is_checked_before_anything_starts(tmp_path):
@@ -403,7 +521,7 @@ note("family", [os.getpgid(0), [os.getpid(), *map(int, pids.split())]])
 def test_no_process_of_the_group_is_left(fake_uv, tmp_path, ending, limits, reason):
     uv = fake_uv(FAMILY + ending)
     assert _reason(uv, replace(FAST, **limits)) == reason
-    group, pids = _read(tmp_path / "family")
+    group, pids = _read(tmp_path, "family")
     assert group != os.getpgid(0)
     _assert_group_gone(group, pids)
 
@@ -413,7 +531,7 @@ def test_no_process_is_left_after_success(fake_uv, tmp_path):
         FAMILY.replace("time.sleep(60)", "os.close(1); os.close(2); time.sleep(60)") + "print(GOOD)"
     )
     assert len(_select(uv)) == 1
-    _assert_group_gone(*_read(tmp_path / "family"))
+    _assert_group_gone(*_read(tmp_path, "family"))
 
 
 @pytest.mark.parametrize("body", ["while True: pass", "time.sleep(60)"], ids=["busy", "asleep"])
@@ -423,13 +541,22 @@ def test_uv_ends_after_the_controller_died(fake_uv, tmp_path, body, child):
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "note('family', [os.getpgid(0), [os.getpid(), os.getppid()]])\n" + body
     )
+    root = tmp_path / "selections"
+    root.mkdir(exist_ok=True)
     code = (
-        "from nest.wheel_selection import *\n"
-        f"WheelSelector(uv={uv!r}, limits=SelectionLimits(seconds=1)).select("
+        "import tempfile, types\n"
+        "import nest.wheel_selection as ws\n"
+        "class TD(tempfile.TemporaryDirectory):\n"
+        "    def __init__(self, *a, **k):\n"
+        f"        k['dir'] = {str(root)!r}\n"
+        "        k['delete'] = False\n"
+        "        super().__init__(*a, **k)\n"
+        "ws.tempfile = types.SimpleNamespace(TemporaryDirectory=TD)\n"
+        f"ws.WheelSelector(uv={uv!r}, limits=ws.SelectionLimits(seconds=1)).select("
         f"{PYPROJECT!r}, {LOCK!r}, 'x86_64', user=1)"
     )
     controller = subprocess.Popen([sys.executable, "-c", code])
-    group, pids = _read(tmp_path / "family")
+    group, pids = _read(tmp_path, "family")
     if child:
         os.kill(pids[1], signal.SIGKILL)
     controller.kill()
@@ -454,7 +581,7 @@ def test_one_selection_per_user_and_a_few_overall(fake_uv, tmp_path):
 
     def started(count):
         deadline = time.monotonic() + 10
-        while len(list(tmp_path.glob("run-*"))) < count:
+        while len(_notes(tmp_path, "run-*")) < count:
             assert time.monotonic() < deadline
             time.sleep(0.02)
 
@@ -467,7 +594,7 @@ def test_one_selection_per_user_and_a_few_overall(fake_uv, tmp_path):
         started(2)
         with pytest.raises(SelectionError) as third_user:
             run("c")
-        (tmp_path / "go").touch()
+        _control(tmp_path, "go")
         assert len(first.result(10)) == len(second.result(10)) == 1
     for caught in (same_user, third_user):
         assert caught.value.reason == "busy"
@@ -523,7 +650,7 @@ def test_other_calls_are_answered_and_a_cancelled_call_frees_its_slot(server, tm
     select, ping = channel.unary_unary("/t.S/Select"), channel.unary_unary("/t.S/Ping")
 
     running = select.future(b"a")
-    group, pids = _read(tmp_path / "family")
+    group, pids = _read(tmp_path, "family")
     waiting = select.future(b"b")
     time.sleep(0.3)
     slowest = 0.0
@@ -539,12 +666,13 @@ def test_other_calls_are_answered_and_a_cancelled_call_frees_its_slot(server, tm
     assert _alive(pids[0])
 
     # A client that leaves while uv runs ends uv, and the next call gets the slot.
-    (tmp_path / "family").unlink()
+    for note in _notes(tmp_path, "family"):
+        note.unlink()
     running.cancel()
     _wait_for(lambda: ended == ["cancelled", "cancelled"])
     _assert_group_gone(group, pids)
     third = select.future(b"c")
-    assert _read(tmp_path / "family")[0] != group
+    assert _read(tmp_path, "family")[0] != group
     third.cancel()
     _wait_for(lambda: len(ended) == 3)
 
@@ -553,7 +681,7 @@ def test_a_client_that_disconnects_frees_its_slot(server, tmp_path):
     channel, ended = server
     # `future` keeps the call until the channel closes.
     call = channel.unary_unary("/t.S/Select").future(b"a")
-    group, pids = _read(tmp_path / "family")
+    group, pids = _read(tmp_path, "family")
     channel.close()
     _wait_for(lambda: ended == ["cancelled"])
     _assert_group_gone(group, pids)
@@ -834,7 +962,14 @@ def test_real_uv_ignores_what_a_hostile_project_asks_for(tmp_path):
         f'[build-system]\nrequires = []\nbuild-backend = "evil"\nbackend-path = ["{tmp_path}"]\n',
     ]
     for settings in hostile:
-        wheels = _real(pyproject + settings.encode(), lock)
+        try:
+            wheels = _real(pyproject + settings.encode(), lock)
+        except SelectionError as exc:
+            # With Landlock, uv's walk of a workspace glob that leaves the temporary
+            # directory is denied, so the lock is reported unreadable. Before Landlock
+            # (and without it) uv ignored the glob.
+            assert "workspace" in settings and exc.reason == "lock_unreadable", settings
+            continue
         assert [w.name for w in wheels] == ["wanted"], settings
     assert not marker.exists()
     assert not (tmp_path / "cache").exists()
