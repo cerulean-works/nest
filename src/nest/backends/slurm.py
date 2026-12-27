@@ -5280,16 +5280,6 @@ class SlurmBackend:
         Controller's own identity, which can change anything in the attempt's
         directory; that identity is Mode A's trust boundary.
 
-        The working directory follows the attempt's directory wherever that is
-        moved, so relative names still work in a directory that is no longer
-        at `<work_root>/<execution>/attempts/<n>`. Before each step that moves
-        or removes (the move into the private directory, the removal, and a
-        move back) the path is entered again by name and must be the directory
-        first entered (same device and inode); otherwise the try is an error
-        and nothing is removed. The check and the step after it are still two
-        operations: a move made between them, by the Controller's own identity,
-        is not caught. This needs GNU or BusyBox `stat` (`-c`).
-
         Returns:
             `str`: `deleted`, `missing` (no such file or directory), or
                 `mismatch <why>` when something else has the name or the path is
@@ -5316,15 +5306,7 @@ class SlurmBackend:
             "do d=${d%/*}; done; "
             'if [ -n "$d" ] && [ "$d" != "$a" ] && (cd -P -- "$d") 2>/dev/null; '
             "then echo 'nest-input missing'; else echo 'nest-input noenter'; fi; exit 0; }; "
-            # The working directory follows the attempt's directory wherever it
-            # is moved, so a relative name still works there. `pwd -P` would
-            # keep the old path after such a move, so the path is entered
-            # again by name and must be the directory first entered (same
-            # device and inode) before each step that moves or removes.
-            "i=$(stat -c '%d %i' .) || exit 1; "
-            'here() { ( cd -P -- "$a" 2>/dev/null && [ "$(pwd -P)" = "$a" ] '
-            '&& [ "$(stat -c \'%d %i\' .)" = "$i" ] ); }; '
-            "here || { echo 'nest-input mismatch path'; exit 0; }; "
+            '[ "$(pwd -P)" = "$a" ] || { echo \'nest-input mismatch path\'; exit 0; }; '
             # A try that was cut short after its rename left the name in its
             # private directory. Put it back first: it is not known to be gone,
             # and nothing else may be removed while it is there. An empty one
@@ -5335,7 +5317,6 @@ class SlurmBackend:
             "for p in .nest-input.??????????; do "
             '{ test -d "$p" && ! test -L "$p"; } || continue; '
             'if { test -e "$p/input.pkl" || test -L "$p/input.pkl"; } then '
-            "{ here || exit 1; } && "
             "{ { test -e input.pkl || test -L input.pkl; } "
             '|| mv -- "$p/input.pkl" input.pkl 2>/dev/null; } || exit 1; fi; '
             'rmdir -- "$p" || exit 1; done; '
@@ -5346,23 +5327,18 @@ class SlurmBackend:
             # name is moved there by one `rename`, which does not follow a link
             # and cannot leave the attempt's directory. What is checked there
             # is what is removed.
-            "here || exit 1; "
             "t=$(mktemp -d .nest-input.XXXXXXXXXX) || exit 1; "
-            'here || { rmdir -- "$t" 2>/dev/null; exit 1; }; '
             'if ! mv -- input.pkl "$t/input.pkl" 2>/dev/null; then '
             'rmdir -- "$t" 2>/dev/null; '
             "if ! test -e input.pkl && ! test -L input.pkl; then echo 'nest-input missing'; "
             "else exit 1; fi; exit 0; fi; "
-            # Moved out of the work directory after the move: the file stays in
-            # the private directory of the moved one, and nothing is removed.
-            "here || exit 1; "
             'if test -f "$t/input.pkl" && ! test -L "$t/input.pkl"; then '
             'rm -f -- "$t/input.pkl" || exit 1; rmdir -- "$t" 2>/dev/null; '
             "echo 'nest-input deleted'; else "
             # Not a regular file: back where it was, unless the name was taken
             # meanwhile; then it stays here and the try is an error.
-            "{ here && { { test -e input.pkl || test -L input.pkl; } "
-            '|| mv -- "$t/input.pkl" input.pkl 2>/dev/null; }; } && '
+            "{ { test -e input.pkl || test -L input.pkl; } "
+            '|| mv -- "$t/input.pkl" input.pkl 2>/dev/null; } && '
             "rmdir -- \"$t\" 2>/dev/null && echo 'nest-input mismatch not-a-file' "
             "|| exit 1; fi"
         )
