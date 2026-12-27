@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -767,8 +768,59 @@ class DeleteVerifiedFileTests(unittest.TestCase):
     def test_the_archived_file_is_deleted(self):
         self.assertEqual(self.delete(), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), [])
-        self.assertEqual(self.delete(), "missing")
+        # The emptied file and its mark stay in the private directory.
+        self.assert_spent(*self.spent())
+        # Asked once more, the emptied and marked file answers `deleted` again.
+        self.assertEqual(self.delete(), "deleted")
+        self.assert_spent(*self.spent())
+
+    def test_a_deletion_removes_no_name_so_no_unverified_bytes_are_removed(self):
+        # No command takes a name away only while it is still the inode that was
+        # checked, so the sweep removes no name on the way to a deletion: the
+        # bytes are destroyed through the checked descriptor alone. This fails
+        # if `rm -f -- "$q" "$qd/t"` and `rmdir -- "$qd"` come back after the
+        # truncation: the stand-in for `rm` is called then, its bytes are
+        # removed and the directory is gone.
+        self.swap_rm()
+        self.assertEqual(self.delete(), "deleted")
+        [left] = self.spent()
+        self.assertEqual(sorted(os.listdir(os.path.join(self.attempt, left))), ["f", "t"])
+
+    def test_the_recovery_of_an_emptied_quarantine_removes_no_name(self):
+        # A marked and emptied quarantine answers `deleted` and nothing is
+        # removed. This fails if `rm -f -- "$qd/f" "$qd/t"` comes back to that
+        # branch: the stand-in's bytes are removed then and the directory is
+        # gone.
+        self.emptied()
+        self.swap_rm()
+        self.assertEqual(self.delete(), "deleted")
+        self.assert_spent(".nest-sweep-user.out.aBcD1234")
+
+    def test_a_file_put_back_at_the_old_name_after_a_deletion_is_kept(self):
+        # The directory a deletion leaves counts as a quarantine, so the sweep
+        # refuses the run rather than pick between the file and it. This fails
+        # if a deletion removes its directory again: the new file is swept
+        # like any other then.
+        self.assertEqual(self.delete(), "deleted")
+        with open(self.path, "wb") as f:
+            f.write(b"written later\n")
+        self.assertEqual(self.delete(b"written later\n"), "mismatch quarantine-busy")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"written later\n")
+
+    def test_the_mark_is_made_only_where_nothing_is(self):
+        # The check of `t` has passed (nothing was there), and `t` is made
+        # with `set -C`. This fails if `: > "$qd/t"` returns in place of that:
+        # the file put under the name after the check is emptied then.
+        self.interrupt()
+        self.race("nest-sweep-verified", 'printf "not ours" > "$qd/t"')
+        self.assertEqual(self.delete(), "deleted")
+        inside = os.path.join(self.attempt, ".nest-sweep-user.out.AbCd1234")
+        self.assertEqual(sorted(os.listdir(inside)), ["f", "t"])
+        with open(os.path.join(inside, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"")
+        with open(os.path.join(inside, "t"), "rb") as f:
+            self.assertEqual(f.read(), b"not ours")
 
     def test_other_bytes_are_kept(self):
         self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
@@ -851,6 +903,33 @@ class DeleteVerifiedFileTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(path) and not os.path.islink(path), path)
             self.assertEqual(os.listdir(path), [])
 
+    def spent(self) -> list[str]:
+        """The directories the sweep left after destroying a file: each holds
+        the emptied file `f` and its mark `t`. Sorted by name."""
+        found = []
+        for name in self.quarantines(".nest-sweep-user.out."):
+            inside = os.path.join(self.attempt, name)
+            if (
+                os.path.isdir(inside)
+                and not os.path.islink(inside)
+                and {"f", "t"} <= set(os.listdir(inside))
+            ):
+                found.append(name)
+        return sorted(found)
+
+    def assert_spent(self, *names: str) -> None:
+        """What is left after the sweep destroyed a file: the private directory
+        with the emptied file and its mark, and nothing in them."""
+        self.assertCountEqual(self.spent(), names)
+        for name in names:
+            inside = os.path.join(self.attempt, name)
+            self.assertEqual(sorted(os.listdir(inside)), ["f", "t"])
+            for part in ("f", "t"):
+                path = os.path.join(inside, part)
+                self.assertTrue(os.path.isfile(path) and not os.path.islink(path), path)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"", path)
+
     def test_a_try_that_stopped_between_mktemp_and_the_rename_does_not_refuse_the_next(self):
         # The try stops after `mktemp -d` and before the rename: an empty directory
         # of the shape `mktemp` leaves beside the intact file. Nothing says that
@@ -868,10 +947,15 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         # The next claim (a newer generation) goes on and deletes the file.
         self.assertEqual(self.delete(generation=2), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), [leftover])
+        # The empty directory stays as it was, and the sweep leaves the directory
+        # of the deleted file beside it.
         self.assert_empty_directories(os.path.join(self.attempt, leftover))
-        self.assertEqual(self.delete(generation=2), "missing")
-        self.assertEqual(self.quarantines(), [leftover])
+        [made] = [name for name in self.quarantines() if name != leftover]
+        self.assert_spent(made)
+        # Asked once more, the emptied and marked file answers `deleted` again.
+        self.assertEqual(self.delete(generation=2), "deleted")
+        self.assert_empty_directories(os.path.join(self.attempt, leftover))
+        self.assert_spent(made)
 
     def test_a_retry_that_stopped_the_same_way_is_also_retried(self):
         leftovers = []
@@ -885,8 +969,9 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(len(leftovers), 2)
         self.assertEqual(self.delete(generation=3), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), sorted(leftovers))
         self.assert_empty_directories(*(os.path.join(self.attempt, n) for n in leftovers))
+        [made] = [name for name in self.quarantines() if name not in leftovers]
+        self.assert_spent(made)
 
     def test_a_stopped_try_with_a_file_that_does_not_match_still_restores_it(self):
         self.drop('mv -- "$n" "$qd/f"')
@@ -914,8 +999,12 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.assertEqual(self.delete(), "deleted")
         self.assertFalse(os.path.exists(self.path))
         self.assert_empty_directories(*paths)
-        self.assertEqual(self.delete(), "missing")
+        [made] = [name for name in self.quarantines() if name not in map(os.path.basename, paths)]
+        self.assert_spent(made)
+        # Asked once more, the emptied and marked file answers `deleted` again.
+        self.assertEqual(self.delete(), "deleted")
         self.assert_empty_directories(*paths)
+        self.assert_spent(made)
 
     def test_a_directory_beside_the_file_that_holds_a_file_still_refuses(self):
         directory = self.empty_directory()
@@ -998,6 +1087,58 @@ exit 99
         self.env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
         return ls
 
+    def tool(self, name: str, text: str) -> str:
+        """Puts a stand-in script with this text, first on the remote shell's
+        PATH. Returns the script's path."""
+        tools = os.path.join(self.root, "tools")
+        os.makedirs(tools, exist_ok=True)
+        path = os.path.join(tools, name)
+        with open(path, "w") as f:
+            f.write(text if text.startswith("#!") else f"#!/bin/sh\n{text}\n")
+        os.chmod(path, 0o755)
+        self.env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+        return path
+
+    def swap_rm(self) -> None:
+        """Puts a stand-in for `rm` first on the remote shell's PATH. Before the
+        real `rm` takes a quarantined name, the stand-in moves what is under
+        that name away and puts other bytes there, as a process running as the
+        HPC identity could between the sweep's last check of the name and its
+        removal. It renames and writes files inside the test's directory only."""
+        self.tool(
+            "rm",
+            f"""
+for name in "$@"; do
+	case $name in
+	*.nest-sweep-*/f|*.nest-sweep-*/t)
+		mv -- "$name" "$name.original" 2>/dev/null && printf UNVERIFIED > "$name";;
+	esac
+done
+exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
+""",
+        )
+
+    def bytes_under(self, path: str) -> set[bytes]:
+        """The bytes of every file below `path`."""
+        found: set[bytes] = set()
+        for directory, _, names in os.walk(path):
+            for name in names:
+                with open(os.path.join(directory, name), "rb") as f:
+                    found.add(f.read())
+        return found
+
+    def emptied(self, mark: bytes = b"") -> str:
+        """The old name is gone and one directory of the quarantine shape holds
+        an empty `f` and a mark `t`: what a sweep leaves after it truncated a
+        file, when `mark` is empty."""
+        os.unlink(self.path)
+        quarantine = os.path.join(self.attempt, ".nest-sweep-user.out.aBcD1234")
+        os.mkdir(quarantine, 0o700)
+        for name in ("f", "t"):
+            with open(os.path.join(quarantine, name), "wb") as f:
+                f.write(mark if name == "t" else b"")
+        return quarantine
+
     def test_the_stand_in_that_is_killed_ends_its_own_shell_and_prints_nothing(self):
         ls = self.stand_in(self.KILLED_LS)
         # Started here by the test and by nothing else: its end is read back.
@@ -1035,7 +1176,11 @@ exit 99
                 self.stand_in(script)
                 self.assertEqual(self.delete(), "deleted", how)
                 self.assertFalse(os.path.lexists(self.path), how)
-                self.assertEqual(self.quarantines(), [], how)
+                self.assert_spent(".nest-sweep-user.out.aBcD1234")
+                # The next listing stand-in starts from a clean directory.
+                for part in ("f", "t"):
+                    os.unlink(os.path.join(quarantine, part))
+                os.rmdir(quarantine)
                 with open(self.path, "wb") as f:
                     f.write(b"the output\n")
 
@@ -1200,7 +1345,7 @@ exit 99
         self.assertEqual(self.delete(), "deleted")
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), b"other")
-        self.assertEqual(self.quarantines(), [])
+        self.assert_spent(*self.spent())
 
     def test_a_quarantined_file_replaced_before_its_check_is_kept(self):
         self.race("nest-sweep-quarantined", 'rm -f -- "$q"; printf other > "$q"')
@@ -1222,6 +1367,18 @@ exit 99
             self.assertEqual(f.read(), b"")
         with open(os.path.join(kept, "f"), "rb") as f:
             self.assertEqual(f.read(), b"UNVERIFIED")
+
+    def test_a_restore_puts_the_file_back_before_the_quarantined_name_is_removed(self):
+        # The restore removes the quarantined name by name, as before: that
+        # window is not closed. By then the file is back under its old name, so
+        # what the removal can take is a file put under the quarantined name
+        # inside the private directory after the link-back. Here that is the
+        # stand-in's file: it is removed, and nothing of the user's is.
+        self.swap_rm()
+        self.assertEqual(self.delete(b"the OUTPUT\n"), "mismatch digest")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
+        self.assertNotIn(b"UNVERIFIED", self.bytes_under(self.root))
 
     def test_a_restore_never_enters_a_directory_that_took_the_old_name(self):
         self.race("nest-sweep-quarantined", f"mkdir {self.path}")
@@ -1256,9 +1413,14 @@ exit 99
             f"mv {attempts}/1 {attempts}/moved && ln -s {other} {attempts}/1",
         )
         self.assertEqual(self.delete(), "deleted")
-        # The checked file, in the pinned directory, is gone; the other is untouched.
-        moved = os.listdir(os.path.join(attempts, "moved"))
-        self.assertFalse([n for n in moved if n.startswith(".nest-sweep-") or n == "user.out"])
+        # The checked file, in the pinned directory, is emptied and left there
+        # with its mark; the other is untouched.
+        moved = os.path.join(attempts, "moved")
+        self.assertFalse(os.path.exists(os.path.join(moved, "user.out")))
+        [left] = [n for n in os.listdir(moved) if n.startswith(".nest-sweep-user.out.")]
+        self.assertEqual(sorted(os.listdir(os.path.join(moved, left))), ["f", "t"])
+        with open(os.path.join(moved, left, "f"), "rb") as f:
+            self.assertEqual(f.read(), b"")
         self.assertTrue(os.path.exists(os.path.join(other, "user.out")))
 
     def interrupt(self) -> str:
@@ -1280,7 +1442,8 @@ exit 99
         self.interrupt()
         self.assertEqual(self.delete(), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), [])
+        # The emptied file and its mark stay in the quarantine directory.
+        self.assert_spent(".nest-sweep-user.out.AbCd1234")
 
     def test_an_empty_quarantine_directory_is_left_alone(self):
         # The file is gone and an empty directory of the quarantine's shape is left:
@@ -1317,7 +1480,7 @@ exit 99
         self.backend._ssh_bounded = real
         self.assertEqual(self.delete(), "deleted")
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.quarantines(), [])
+        self.assert_spent(*self.spent())
 
     def test_a_sweep_interrupted_before_destroying_is_finished_by_the_next(self):
         real = self.backend._ssh_bounded
@@ -1331,7 +1494,8 @@ exit 99
         self.assertFalse(os.path.exists(self.path))
         self.assertEqual(len(self.quarantines()), 1)
         self.assertEqual(self.delete(), "deleted")
-        self.assertEqual(self.quarantines(), [])
+        # Marked and emptied, the file and its mark are left there.
+        self.assert_spent(*self.spent())
 
     def test_a_file_with_another_hard_link_is_kept(self):
         elsewhere = os.path.join(self.root, "elsewhere.out")

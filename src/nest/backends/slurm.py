@@ -3156,16 +3156,27 @@ class SlurmBackend:
            link count and nanosecond times as the moved name before and after
            hashing, exactly that size and sha256, and no other hard link
            (`linked`), since destroying the inode empties every link to it.
-        4. It marks the quarantine directory (`t`), then destroys the bytes
-           through that descriptor (truncating the inode it hashed, by
-           `/proc/$$/fd/3`), not by any name, so a file swapped in under a name
-           after the check is never what is destroyed. Only then does it remove
-           the emptied name and directory, and only while the name is still
-           that inode.
+        4. It marks the quarantine directory (`t`), a name it creates only where
+           nothing is, never writes over. Then it destroys the bytes through
+           that descriptor (truncating the inode it hashed, by `/proc/$$/fd/3`),
+           not by any name, so a file swapped in under a name after the check
+           is never what is destroyed. It removes no name there: no command
+           takes a name away only while it is still the inode that was checked,
+           so a removal by name could take a file put under that name after the
+           check. The emptied file and its mark stay in the private directory,
+           and every later sweep answers `deleted` for them.
 
         On a mismatch it puts the file back with `ln -P -T`, which never replaces
         a file or enters a directory that took the old name meanwhile (then the
-        file stays in its quarantine directory for an operator). A sweep interrupted after step 2
+        file stays in its quarantine directory for an operator). The quarantined
+        name is then removed by name, as before: that window is not closed, and
+        it can take only a file put under that name inside the private directory
+        after the link-back, since the file itself is under its old name by
+        then. Removing no name there would leave the file linked a second time,
+        and every later sweep of it would refuse the run (`mismatch
+        quarantine-busy`), as it does for any file at the old name beside a
+        directory that holds something.
+        A sweep interrupted after step 2
         is finished or restored by the next: one quarantine directory and no
         file at the old name are checked the same way; more than one is refused.
         When that directory holds no file named `f`, the answer is `missing` and
@@ -3175,8 +3186,10 @@ class SlurmBackend:
         A file `t` in that directory counts as Nest's mark only when it is an
         empty regular file. When it is there and is not that, the answer is
         `mismatch quarantine-busy` and nothing in the directory is touched.
-        A marked quarantine is never restored: its file is removed when it is
-        empty (the destruction finished) and otherwise kept for an operator.
+        A marked quarantine is never restored: when its file is empty the
+        destruction finished and the answer is `deleted`, with nothing
+        removed; otherwise the file is checked and destroyed again, or kept for
+        an operator.
         One interrupted between the `mktemp -d` of step 2 and the rename leaves
         an empty directory of the shape `mktemp` makes beside the intact file.
         It is left there and is not a quarantine: only a directory beside the
@@ -3261,11 +3274,14 @@ class SlurmBackend:
             'if e "$qd/t" && ! { test -f "$qd/t" && ! test -L "$qd/t" '
             '&& ! test -s "$qd/t"; }; '
             "then echo 'nest-sweep mismatch quarantine-busy'; exit 0; fi; "
-            # Marked: an earlier sweep verified this file and began destroying
-            # it. Its emptied inode is never put back under the old name.
+            # Marked: an earlier sweep verified this file and destroyed its
+            # bytes. Its emptied inode is never put back under the old name, and
+            # nothing here is removed: no command takes a name away only while
+            # it is still the inode that was checked, so the sweep removes no
+            # name on this path (#431). The emptied file and the mark stay in
+            # the private directory, and every later sweep answers `deleted`.
             'if test -e "$qd/t" && test -f "$qd/f" && ! test -L "$qd/f" '
             f'&& ! test -s "$qd/f" && [ {size} -gt 0 ]; then '
-            'rm -f -- "$qd/f" "$qd/t" && rmdir -- "$qd"; '
             "echo 'nest-sweep deleted'; exit 0; fi; "
             'fi; q="$qd/f"; '
             ": nest-sweep-quarantined; "
@@ -3284,14 +3300,20 @@ class SlurmBackend:
             f'set -- $b; i=$2; [ "$1" = {size} ] && [ "$h" = {sha256} ] || k digest; '
             '[ "$3" = 1 ] || k linked; '
             ": nest-sweep-verified; "
-            ': > "$qd/t" || exit 1; '
+            # The mark is made, never written over: `set -C` lets the shell
+            # create a name only when nothing is there, in a subshell so that
+            # no later redirection inherits it. A `t` that is there is left as
+            # it is: the check above refused every `t` that is not an empty
+            # regular file, and an empty file is Nest's own mark.
+            'test -e "$qd/t" || { ( set -C; : > "$qd/t" ) 2>/dev/null || exit 1; }; '
             ": nest-sweep-marked; "
             f": > {fd} || exit 1; "
             ": nest-sweep-truncated; "
             f"set -- $(stat -L -c '%s %d:%i' {fd}); "
+            # The bytes are destroyed through that descriptor alone. What is
+            # left, the emptied file and its mark, stays: its removal by name
+            # could remove a file put under that name after any check.
             '[ "$1" = 0 ] && [ "$2" = "$i" ] || exit 1; '
-            '[ "$(stat -c \'%d:%i\' -- "$q" 2>/dev/null)" = "$i" ] '
-            '&& rm -f -- "$q" "$qd/t" && rmdir -- "$qd" 2>/dev/null; '
             "echo 'nest-sweep deleted'"
         )
         return self._sweep_answer(command, job_id)
