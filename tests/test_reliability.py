@@ -15,7 +15,6 @@ from nest.backends.slurm import (
     PENDING_BLOCKED,
     PENDING_LIMIT,
     PENDING_QUEUED,
-    SUBMIT_SKEW,
     SlurmBackend,
     SlurmConfig,
     SlurmJobInfo,
@@ -533,12 +532,19 @@ class FinalStatesTests(unittest.TestCase):
         # Wherever it comes among the job's records, by the file's order.
         self.assertEqual(self.final_states(self.OWN + "\n" + self.OLD), {12: "RUNNING"})
 
-    def test_the_clocks_may_differ_by_a_minute(self):
-        within = (self.BEGUN - SUBMIT_SKEW).strftime("%Y-%m-%dT%H:%M:%S")
-        before = (self.BEGUN - SUBMIT_SKEW - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
-        self.assertEqual(self.final_states(f"12|{within}|COMPLETED\n"), {12: "COMPLETED"})
-        self.assertEqual(self.final_states(f"12|{before}|COMPLETED\n"), {})
-        self.assertEqual(SUBMIT_SKEW, timedelta(minutes=1))
+    def test_no_margin_is_allowed_for_a_clock_difference(self):
+        # A wrong final state cannot be taken back: a record dated before the second
+        # of the submission is not the job's, by however little.
+        second_before = (self.BEGUN - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertEqual(self.final_states(f"12|{second_before}|COMPLETED\n"), {})
+        # The database's time may have a fraction of a second; `Submit` has none, so
+        # the job's own record of that same second counts.
+        begun = self.BEGUN.replace(microsecond=130125)
+        same_second = self.BEGUN.strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertEqual(
+            self.final_states(f"12|{same_second}|COMPLETED\n", {12: begun}), {12: "COMPLETED"}
+        )
+        self.assertEqual(self.final_states(f"12|{second_before}|COMPLETED\n", {12: begun}), {})
 
     def test_a_record_without_a_readable_submit_time_leaves_the_job_alone(self):
         for stamp in ("Unknown", "None", "", "not a time", "2026-13-45T99:00:00"):

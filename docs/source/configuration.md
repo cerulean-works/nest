@@ -971,12 +971,18 @@ What it does not change:
   `REQUEUE_HOLD`, `REQUEUE_FED`) is left as it is until its next run has a record:
   the run before it has ended and does not count. Status queries and the recovery
   sweep answer the same.
-- A record Slurm dates from more than a minute before the attempt's own submission
-  began does not count for the attempt: Slurm may have given its job ID to this
-  attempt's job after an older job had it. The minute allows for a clock
-  difference between the database and Slurm. A record without a submit time that
-  can be read leaves the job alone. This check is made by the pass only; a status
-  query and the recovery sweep read the job ID's records as before.
+- A record Slurm dates before the second in which the attempt's own submission began
+  does not count for the attempt: Slurm may have given its job ID to this
+  attempt's job after an older job had it. A record without a submit time that can
+  be read leaves the job alone. This check is made by the pass only; a status query
+  and the recovery sweep read the job ID's records as before. It has two limits:
+  - No margin is allowed for a clock difference. If the cluster's clock runs
+    behind the database's, Slurm dates the job's own record before the
+    submission, the pass leaves the attempt as it is, and the recovery sweep
+    settles it once it has not changed for its usual time.
+  - A record of an older job dated in the same second as the submission cannot
+    be told apart from the job's own by its date. This needs a job ID that Slurm
+    gives out again within one second of the submission.
 - An attempt an `Execute` call of the same Controller is still waiting on is not
   observed by the pass. An attempt whose outcome record is missing stays
   `remote_outcome_pending` for the same grace as with the sweep before it is

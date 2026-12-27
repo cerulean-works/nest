@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
@@ -684,13 +684,6 @@ def _pending_history(reasons: list[str]) -> str:
 REQUEUED_JOB_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
 """States Slurm logs only for a run it requeued: a next run follows under the same
 job ID."""
-
-SUBMIT_SKEW = timedelta(seconds=60)
-"""How much earlier than its own submission a job's `sacct` record may be dated.
-The submission's time is the database's clock; the record's `Submit` is Slurm's,
-printed to the second. A minute covers the clock difference between the two that
-is usual on a run site, and keeps the window short in which a record of an older
-job that had the same ID could pass for this job's."""
 
 _SQUEUE_STATUS = "nest-rc"
 """Name of the line the batched queue query prints after `squeue`'s output, with
@@ -2839,15 +2832,18 @@ class SlurmBackend:
         [`backends.slurm.SlurmBackend.job_info`] still reports such a state.
 
         With `since`, Slurm may have given a job ID to a newer job: a record
-        submitted before that job's own submission does not count, and a record
-        whose submit time is missing or cannot be read leaves the whole job out.
+        submitted before the second in which that job's own submission began does
+        not count, and a record whose submit time is missing or cannot be read
+        leaves the whole job out. No margin is allowed for a clock difference:
+        a wrong final state cannot be taken back, and a record left out only means
+        the job is settled later, by the sweep.
 
         Args:
             job_ids (`list[int]`): Slurm job IDs, each positive.
             since (`Mapping[int, datetime]`, *optional*): For each job ID, when
-                its own submission began. A record Slurm dates before that, less
-                [`backends.slurm.SUBMIT_SKEW`], is not the job's. A job ID that
-                is absent here is left out.
+                its own submission began. A record Slurm dates before the second
+                in which that began is not the job's (`Submit` has no fraction of
+                a second). A job ID that is absent here is left out.
 
         Returns:
             `dict[int, str]`: The state `sacct` reported, by job ID.
@@ -2882,7 +2878,9 @@ class SlurmBackend:
                     if when is None or since.get(job_id) is None:
                         dropped.add(job_id)  # Not known to be the job's own record.
                         continue
-                    if when < since[job_id] - SUBMIT_SKEW:
+                    # Cut to the whole second: `Submit` has no fraction of one, so
+                    # a record of the job's own submission shares its second.
+                    if when < since[job_id].replace(microsecond=0):
                         continue  # A record of a job that had the ID before.
                 states.setdefault(job_id, []).append(state.strip())
         settled = {}
