@@ -863,7 +863,9 @@ def test_a_step_killed_midway_is_continued(node, step):
         ):
             break
         time.sleep(0.02)
-    os.killpg(node.shell.processes[before].pid, signal.SIGKILL)
+    shell = node.shell.processes[before]
+    assert shell.returncode is None  # Not reaped, so its PID is still its own.
+    os.killpg(shell.pid, signal.SIGKILL)
     thread.join()
     assert [e.reason for e in errors if isinstance(e, WheelStoreError)] == ["no_answer"]
     assert not node.final(wheel).exists()
