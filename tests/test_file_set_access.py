@@ -11,7 +11,8 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
 from unittest import mock
 
@@ -231,6 +232,22 @@ class _Base(PostgresTestCase):
             return "not_found"
         except AccessDeniedError as error:
             return f"denied: {error.reason}"
+
+    def signing(self, delay: float = 0) -> tuple[list[datetime], Any]:
+        """A stand-in for the signing of the upload links. It answers a list that gets
+        the time at which each signing ended, and the patch that puts the stand-in
+        in the place of the method of the objects. Each signing waits `delay`
+        seconds first."""
+        signed: list[datetime] = []
+        real = self.objects.upload_links
+
+        def slowly(set_id: str, placed: Sequence[tuple[int, manifest.Entry]]) -> list[Link]:
+            time.sleep(delay)
+            links = real(set_id, placed)
+            signed.append(datetime.now(UTC))
+            return links
+
+        return signed, mock.patch.object(self.objects, "upload_links", side_effect=slowly)
 
     def events(self, event: str) -> list[tuple]:
         return self.conn.execute(
@@ -794,6 +811,92 @@ class RaceTests(_Waiting):
         )
 
 
+class ActivityTests(_Waiting):
+    """The time of the last activity, read while a transaction holds a lock that
+    another act waits for."""
+
+    def test_the_time_of_activity_is_not_before_a_signing_that_waited_for_a_lock(self):
+        """The lock of the Project is held by a transaction that is not committed.
+        The call that asks for upload links waits for it, and its signing ends
+        after the wait. The time of the activity is not before the end of any
+        signing."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        signed, signing = self.signing()
+        outcomes: list[str] = []
+
+        def ask() -> None:
+            try:
+                outcomes.append(f"links: {len(self.service.upload_links(who, made, 0))}")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with signing, connect(self.url) as held:
+            held.autocommit = False
+            held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            )
+            changer = threading.Thread(target=ask)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                time.sleep(0.05)
+            finally:
+                # A lock left open would keep the call waiting after a failed check.
+                held.commit()
+                changer.join(timeout=120)
+        self.assertEqual(self.outcome_in(changer, outcomes), "links: 1")
+        self.assertEqual(len(signed), 1)
+        self.assertGreaterEqual(self.store.get(made).last_activity_at, signed[0])
+
+    def test_a_page_accepted_after_a_wait_writes_no_time_before_the_last_one(self):
+        """A transaction that accepts a page begins, then waits for the lock of
+        the Project's file settings, which a transaction that is not committed
+        holds. Meanwhile upload links are given, which mark the activity. The
+        page is then accepted: its time is not before that one, so the trigger
+        that refuses a time that goes back does not stop it."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        self.store.set_retention_days(self.lab, 7)
+        outcomes: list[str] = []
+
+        def accept() -> None:
+            try:
+                self.store.accept_page(
+                    made, 1, digest(1), files=1, bytes=10, size=16, limits=self.limits, conn=late
+                )
+                outcomes.append("accepted")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held, connect(self.url) as late:
+            held.autocommit = False
+            held.execute(
+                "SELECT project_id FROM project_file_settings WHERE project_id = %s FOR UPDATE",
+                (self.lab,),
+            )
+            # The transaction that accepts begins now: its now() is fixed here.
+            late.autocommit = False
+            late.execute("SELECT 1")
+            changer = threading.Thread(target=accept)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                time.sleep(0.05)
+                links = self.service.upload_links(who, made, 0)
+                marked = self.store.get(made).last_activity_at
+            finally:
+                # A lock left open would keep the page waiting after a failed check.
+                held.commit()
+                changer.join(timeout=120)
+            self.assertEqual(self.outcome_in(changer, outcomes), "accepted")
+            late.commit()
+        after = self.store.get(made)
+        self.assertEqual((len(links), after.pages, after.files), (1, 2, 2))
+        self.assertGreaterEqual(after.last_activity_at, marked)
+
+
 class ExpiryTests(_Waiting):
     """A support grant that ends while its member waits for a lock."""
 
@@ -1179,6 +1282,20 @@ class UploadTests(_Base):
             self.assertEqual(answer.status, 200)
         self.assertEqual(self.service.missing(who, made, 0), [])
         self.assertEqual(self.store.get(made), touched)
+
+    def test_the_time_of_activity_is_read_after_the_last_link_is_signed(self):
+        """The time is that of the clock of the database when it is written, with
+        the row of the set still locked, and not that of the start of the
+        transaction: a signing that takes time ends after that start."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        signed, signing = self.signing(delay=0.02)
+        with signing:
+            self.service.upload_links(who, made, 0)
+        touched = self.store.get(made)
+        self.assertEqual(len(signed), 1)
+        self.assertGreaterEqual(touched.last_activity_at, signed[0])
+        self.assertGreaterEqual(touched.updated_at, touched.last_activity_at)
 
     def test_no_upload_link_and_no_list_of_missing_files_for_a_set_that_is_not_uploading(self):
         who = self.caller("creator")

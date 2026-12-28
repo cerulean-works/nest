@@ -644,6 +644,16 @@ class ListTests(_Base):
         for column in ("state", "files", "bytes", "pages", "manifest_bytes", "label"):
             self.assertEqual(after[column], before[column], column)
         self.assertEqual(self.store.get(made.id), touched)
+        # The time never goes back: one that lies in the future stays, and
+        # the migration that refuses a time that goes back is not tripped.
+        self.conn.execute(
+            "UPDATE file_sets SET last_activity_at = now() + interval '1 hour' WHERE id = %s",
+            (made.id,),
+        )
+        ahead = self.row(made.id)["last_activity_at"]
+        later = self.store.touched(made.id)
+        self.assertEqual(later.last_activity_at, ahead)
+        self.assertEqual(self.row(made.id)["last_activity_at"], ahead)
 
     def test_no_activity_is_marked_on_a_set_that_is_not_uploading(self):
         ready = self.ready()

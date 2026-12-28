@@ -125,9 +125,23 @@ from this table alone, never from a caller."""
 
 _NOW_WRITES = {
     "names_removed_at": sql.SQL("names_removed_at = now()"),
-    "last_activity_at": sql.SQL("last_activity_at = now()"),
 }
-"""The columns `_change` writes with the time of the database."""
+"""The columns `_change` writes with the time of the database, as of the start
+of the transaction."""
+
+_ACTIVITY = sql.SQL("last_activity_at = %s, updated_at = GREATEST(updated_at, %s)")
+"""What a change that marks activity writes: one time, read with the row locked
+right before the statement and given twice. It is the clock of the database at
+that reading and not the start of the transaction, since the act that marks
+the activity (the signing of the links) ends after that start. The old time
+stays when it is later, and `updated_at` is written from the same value."""
+
+_UPDATES = {
+    False: sql.SQL("UPDATE file_sets SET {}, updated_at = now() WHERE id = %s"),
+    True: sql.SQL("UPDATE file_sets SET {} WHERE id = %s"),
+}
+"""The statements of `_change`: the first for any change, the second for one that
+marks activity, which writes `updated_at` itself."""
 
 _NOW = object()
 """A value for `_change` that writes the time of the database."""
@@ -656,16 +670,29 @@ class FileSetStore:
             raise FileSetStateError(f"A file set that is {row['state']} {act}")
         pieces: list[sql.SQL] = []
         args: list[object] = []
+        activity = False
         for column, value in values.items():
+            if value is _NOW and column == "last_activity_at":
+                activity = True
+                continue
             if value is _NOW:
                 pieces.append(_NOW_WRITES[column])
             else:
                 pieces.append(_WRITES[column])
                 args.append(value)
+        if activity:
+            # The row is locked since the top of this method, so the time read here
+            # is that of the row the statement changes right after.
+            read = cursor.execute(
+                "SELECT GREATEST(last_activity_at, clock_timestamp()) FROM file_sets WHERE id = %s",
+                (ident,),
+            ).fetchone()
+            assert read is not None
+            at = read[0]
+            pieces.append(_ACTIVITY)
+            args += [at, at]
         cursor.execute(
-            sql.SQL("UPDATE file_sets SET {}, updated_at = now() WHERE id = %s").format(
-                sql.SQL(", ").join(pieces)
-            ),
+            _UPDATES[activity].format(sql.SQL(", ").join(pieces)),
             (*args, ident),
         )
         return self._read(cursor, ident)
@@ -675,9 +702,10 @@ class FileSetStore:
     ) -> FileSet:
         """
         Marks activity on a file set that is `uploading`: its time of last
-        activity becomes that of the database. The sweep of a later part reads
-        the time to delete a set that was never sealed, so every act that gives
-        an upload link calls this.
+        activity becomes that of the database at the statement that writes it,
+        which comes after the links were signed, and never goes back. The sweep
+        reads the time to delete a set that was never sealed, so every act that
+        gives an upload link calls this.
 
         Raises:
             [`db.FileSetStateError`]: The file set is not `uploading`.

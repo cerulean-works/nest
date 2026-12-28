@@ -421,9 +421,11 @@ class FileSetService:
         size and the SHA-256 of its file and lets the file not be replaced.
 
         Asking marks activity on the file set, so that a set is not deleted as
-        idle while its files are still being sent. The event `file_set.links.issued`
-        is written with the direction `upload`, the number of the page and counts;
-        no link or path is recorded.
+        idle while its files are still being sent. The time of that activity is the
+        clock of the database when it is written, after the last link was signed and
+        in the same transaction, with the row of the set still locked; it never goes
+        back. The event `file_set.links.issued` is written with the direction
+        `upload`, the number of the page and counts; no link or path is recorded.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: The file set is not `uploading`, or the

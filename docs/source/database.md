@@ -492,6 +492,7 @@ and a database upgraded release by release end with the same schema.
 | 0055 | `ended_session_cleanup` | **Sessions of ended logins (#508):** `user_last_active`, each User's last sign-in or session refresh kept current by a trigger on `user_sessions` and filled from existing sessions; indexes for session families, Users and references; with `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set, the Controller deletes a login's sessions once every one is revoked or expired. Additive: no existing row changes or is deleted by the upgrade |
 | 0056 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report: node numbers and `NCCL_*` variable names only, never hostnames, image paths, interface names, topology lines or `NCCL_*` values; at most 512 KiB from the Controller, JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at` (the Controller's collection time, not the worker's clock). All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
 | 0057 | `file_sets` | **File sets of #527, part 3a:** `project_file_settings` (the days of retention a Project sets for itself, from 1 to 90), `file_sets` (each batch of files: its Project, inputs or artifacts, its state, the User who made it, a label, the totals, the hash of the manifest, when it expires and when it was last active), `file_set_pages` (each accepted page of a manifest: number, hash, files, bytes and size; append-only). Triggers hold the moves of a state and refuse a change of a sealed set. Additive: no existing table and no existing row changes. |
+| 0058 | `file_set_activity` | **The time of activity of a page accepted (#527, part 4a):** `nest_file_set_page_counted()` is replaced. It writes the time of the last activity as the clock of the database at the statement, or the time that stands when that is later, and `updated_at` from the same value, where it wrote `now()`. No table and no column change, and no row is rewritten. |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -500,6 +501,14 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0058: The time of activity of a page accepted
+
+**Upgrade.** `nest-db upgrade` replaces one trigger function, `nest_file_set_page_counted()` (migration 0057). No table, no column and no row changes.
+
+**What changed.** The function wrote the time of the last activity of a file set with `now()`, which the database fixes at the start of the transaction. A page is accepted in a transaction that can begin before another act marks the activity of the same file set and get its lock later; it then wrote a time before the last one, and the trigger that refuses a time that goes back stopped the page. The time is now read while the row of the file set is locked, right before it is written: the clock of the database at that reading, or the time that stands when that is later. `updated_at` is written from the same value. `FileSetStore.touched` writes the time of an upload the same way, in the transaction that signs the links.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every migration.
 
 #### 0057: File sets
 
