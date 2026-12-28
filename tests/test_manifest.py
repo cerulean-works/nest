@@ -4,6 +4,7 @@ temporary directory; no store, no stand-in, no network."""
 
 import hashlib
 import os
+import tracemalloc
 from typing import cast
 
 import pytest
@@ -277,6 +278,12 @@ def test_pages_that_are_over_128_mib_together_are_refused():
         under.append(data)
     assert len(under) == 200
     assert len(manifest.check_manifest(under)) == 200
+    # The total is checked before a page is read: a page that is not a page at all
+    # takes the total over the limit and is refused for the total, not for its form.
+    over = under + [b" " * manifest.PAGE_BYTES]
+    assert sum(len(data) for data in over) > manifest.SET_MANIFEST_BYTES
+    with pytest.raises(manifest.InvalidManifest, match="over 134217728 bytes together"):
+        manifest.check_manifest(over)
 
 
 GOOD = manifest.page([entry("a")], 0)
@@ -669,3 +676,49 @@ def test_hash_file_stops_reading_when_the_file_gives_more_bytes_than_it_named(
     monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Once(real_fdopen(handle, mode)))
     with pytest.raises(manifest.ManifestRefused, match="changed"):
         manifest.hash_file(path, "growing.txt")
+
+
+def test_a_page_of_deep_paths_is_read_without_holding_every_folder():
+    # The page of the first review: 100 paths of 500 folders each. The Controller
+    # reads it with the limits of the format and keeps the entries only.
+    data = manifest.page(
+        [entry(f"{number:04d}/" + "a/" * 500 + "file") for number in range(100)], 1
+    )
+    assert len(data) < manifest.PAGE_BYTES
+    found = manifest.check_manifest([manifest.page([], 0), data])
+    assert len(found) == 100 and len(found[0].parts) == 0
+    # The rule of a file and its folder still holds with deep paths, on both sides:
+    # `0000` is a file, and every deep path then has that file for its folder.
+    deep = "0000/" + "a/" * 500 + "file"
+    with pytest.raises(manifest.ManifestRefused, match="file and also a folder"):
+        list(manifest.pages([entry("0000"), entry(deep)]))
+    with pytest.raises(manifest.InvalidManifest, match="file and also a folder"):
+        manifest.check_manifest([manifest.page([entry("0000")], 0), data])
+
+
+def test_deep_paths_are_read_and_written_under_a_memory_bound():
+    # The page of the second review: 900 paths of 1,024 bytes, each `NNNNNN/a/a/...`,
+    # about 1 MB to a page; three pages. The code that kept every folder of every
+    # path in a set took 339 MB of memory for one such page. The bound has room:
+    # 50 MB for each page, for the Controller's reading and for the sender's writing.
+    def deep(number):
+        path = f"{number:06d}/" + "a/" * 508 + "a"
+        assert len(path.encode()) == manifest.PATH_BYTES
+        return entry(path)
+
+    entries = [deep(number) for number in range(2_700)]
+    made = [manifest.page(entries[sheet * 900 : (sheet + 1) * 900], sheet) for sheet in range(3)]
+    assert all(manifest.PAGE_BYTES // 2 < len(data) <= manifest.PAGE_BYTES for data in made)
+    bound = 50 * MIB * len(made)
+    for work, count in (
+        (lambda: manifest.check_manifest(made), 2_700),
+        (lambda: list(manifest.pages(entries)), 3),
+    ):
+        tracemalloc.start()
+        try:
+            found = work()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert len(found) == count
+        assert peak < bound, peak

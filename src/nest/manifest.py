@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import itertools
 import json
 import os
 import stat
@@ -116,36 +117,47 @@ def check_path(path: str) -> str:
 
 
 class _Order:
-    """The checks between the paths of one file set, held across its pages."""
+    """The order of the paths of one file set and their spellings, held across its pages."""
 
     def __init__(self) -> None:
         self.last: str | None = None
+        self.last_bytes = b""
         self.spelled: dict[str, str] = {}
-        self.files: set[str] = set()
-        self.folders: set[str] = set()
 
     def add(self, path: str) -> None:
-        """Take one more path; `ValueError` when the rules between paths do not hold."""
+        """Take one more path; `ValueError` when the rules between paths do not hold.
+
+        The path must come after the last one in the order of UTF-8 bytes, and no
+        earlier path may be the same text after Unicode normalization.
+        """
         check_path(path)
+        encoded = path.encode("utf-8")
         if self.last is not None:
             if path == self.last:
                 raise ValueError(f"The path {path} is in the manifest twice.")
-            if path.encode("utf-8") < self.last.encode("utf-8"):
+            if encoded < self.last_bytes:
                 raise ValueError(f"The path {path} comes before the path {self.last}.")
-        for letter in range(1, len(path)):
-            if path[letter - 1] == "/":
-                parent = path[: letter - 1]
-                self.folders.add(parent)
-                if parent in self.files:
-                    raise ValueError(f"The path {parent} is a file and also a folder.")
         plain = unicodedata.normalize("NFC", path)
-        if plain in self.spelled and self.spelled[plain] != path:
+        if self.spelled.get(plain, path) != path:
             raise ValueError(
                 f"The paths {self.spelled[plain]} and {path} are the same after normalization."
             )
         self.spelled[plain] = path
-        self.files.add(path)
-        self.last = path
+        self.last, self.last_bytes = path, encoded
+
+
+def _no_file_is_a_folder(paths: Iterable[str]) -> None:
+    """The rule of a file and a folder for paths in any order among themselves.
+
+    With `/` replaced by U+0000, which no path holds, a file stands right before
+    everything inside a folder of the same name once the paths are sorted, so two
+    neighbours are enough. No folder is kept.
+    """
+    keys = sorted(path.replace("/", "\0") for path in paths)
+    for first, second in itertools.pairwise(keys):
+        if second.startswith(first + "\0"):
+            name = first.replace("\0", "/")
+            raise ValueError(f"The path {name} is a file and also a folder.")
 
 
 def _text(value: object) -> str:
@@ -172,27 +184,16 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
     """The pages of a file set, in the order of the entries.
 
     The entries come in the order of their paths as UTF-8 bytes. A page ends at
-    `PAGE_FILES` entries or `PAGE_BYTES`; a record is never split. Raises
-    `ManifestRefused`, naming the path, for two paths the rules between paths refuse
-    and when the file set is over its limits.
+    `PAGE_FILES` entries or `PAGE_BYTES`; a record is never split. All pages are
+    made before the first is given out, as the rules between paths hold over the
+    whole file set: nothing is given out for a file set that is refused. Raises
+    `ManifestRefused`, naming the path, for a path the rules refuse and when the
+    file set is over its limits.
     """
     order = _Order()
-    batch: list[Entry] = []
+    held: list[Entry] = []
+    batches: list[list[Entry]] = [[]]
     used = len(page([], 999))
-    total = made = count = 0
-
-    def close() -> bytes:
-        nonlocal total, made
-        data = page(batch, made)
-        total += len(data)
-        made += 1
-        if total > SET_MANIFEST_BYTES or made > SET_PAGES:
-            raise ManifestRefused(
-                f"The pages of the file set are over {SET_MANIFEST_BYTES} bytes"
-                f" or over {SET_PAGES} pages."
-            )
-        return data
-
     for count, entry in enumerate(entries, 1):
         if count > SET_FILES:
             raise ManifestRefused(f"The file set has more than {SET_FILES} files.")
@@ -200,13 +201,25 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
             order.add(entry.path)
         except ValueError as refused:
             raise ManifestRefused(str(refused)) from None
+        held.append(entry)
         need = len(_text(_record(entry)).encode("utf-8")) + 1
+        batch = batches[-1]
         if len(batch) == PAGE_FILES or (batch and used + need > PAGE_BYTES):
-            yield close()
             batch, used = [], len(page([], 999))
+            batches.append(batch)
         batch.append(entry)
         used += need
-    yield close()
+    try:
+        _no_file_is_a_folder(entry.path for entry in held)
+    except ValueError as refused:
+        raise ManifestRefused(str(refused)) from None
+    made = [page(batch, number) for number, batch in enumerate(batches)]
+    if len(made) > SET_PAGES or sum(map(len, made)) > SET_MANIFEST_BYTES:
+        raise ManifestRefused(
+            f"The pages of the file set are over {SET_MANIFEST_BYTES} bytes"
+            f" or over {SET_PAGES} pages."
+        )
+    return iter(made)
 
 
 def hash_file(path: Path, relative: str) -> Entry:
@@ -383,6 +396,7 @@ def _read_page(data: bytes) -> tuple[list[Entry], int]:
         order = _Order()
         for entry in entries:
             order.add(entry.path)
+        _no_file_is_a_folder(entry.path for entry in entries)
         if page(entries, doc["page"]) != data:
             raise InvalidManifest("A page of the manifest is not in the exact form.")
     except InvalidManifest:
@@ -415,6 +429,10 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     for seen, data in enumerate(pages):
         if seen == SET_PAGES:
             raise InvalidManifest(f"The manifest has more than {SET_PAGES} pages.")
+        if total + len(data) > SET_MANIFEST_BYTES:
+            raise InvalidManifest(
+                f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together."
+            )
         found, number = _read_page(data)
         if number != seen:
             raise InvalidManifest(f"Page {number} of the manifest comes where page {seen} is due.")
@@ -427,10 +445,10 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
         total += len(data)
         if len(entries) > SET_FILES:
             raise InvalidManifest(f"The file set has more than {SET_FILES} files.")
-        if total > SET_MANIFEST_BYTES:
-            raise InvalidManifest(
-                f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together."
-            )
+    try:
+        _no_file_is_a_folder(entry.path for entry in entries)
+    except ValueError as refused:
+        raise InvalidManifest(str(refused)) from None
     return entries
 
 
