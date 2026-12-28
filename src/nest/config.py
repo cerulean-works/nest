@@ -657,6 +657,7 @@ SECRET_SETTINGS = (
     "NEST_GOOGLE_CLIENT_SECRET",
     "NEST_TAILSCALE_AUTHKEY",
     "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "NEST_FILES_S3_SECRET_ACCESS_KEY",
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
