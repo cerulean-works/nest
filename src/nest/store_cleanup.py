@@ -537,6 +537,8 @@ class StoreCleaner(Steps):
         self._freed = 0
         self._helped: list[_Request] = []
         """Those that the pass has made room for."""
+        self._left_out: list[_Request] = []
+        """Those that don't fit beside them, whatever is deleted."""
         self._chosen: list[_Request] = []
         """Those that the next files are for."""
         self._nothing: _Nothing | None = None
@@ -697,19 +699,28 @@ class StoreCleaner(Steps):
         """Tells every run that waits. `possible` is what could still be freed; `None`
         after a failure."""
         with self._changed:
+            gone = [request for request in self._helped if request not in self._requests]
             for request in self._helped:
                 # Otherwise one that needs more could take the room of several.
-                if request in self._requests:
+                if request not in gone:
                     self.space.promise(request.run, request.needed)
-            self._helped = []
+            # Only beside runs that have their room. Once one of those is cancelled, that
+            # room is there for the others.
+            left_out = self._left_out if self._helped and not gone else []
+            self._helped, self._left_out = [], []
             waiting = self._requests
             for request in list(waiting):
-                if self._freed > request.freed or self._freed >= request.goal:
+                beyond = possible is not None and (
+                    request.goal - self._freed > possible or request in left_out
+                )
+                if beyond and self._unsure():
+                    # Before the next one: what was deleted for another run says nothing
+                    # about this one.
+                    request.answer = "unsure"
+                elif self._freed > request.freed or self._freed >= request.goal:
                     request.answer = "freed"
                 elif possible is None:
                     request.answer = "failed"
-                elif request.goal - self._freed > possible and self._unsure():
-                    request.answer = "unsure"
                 elif request.goal - self._freed > possible:
                     request.answer = "nothing"
                     self._nothing = (
@@ -806,8 +817,9 @@ class StoreCleaner(Steps):
                 file for file in group if states.get(file.job) == "unclear" and file.age >= IDLE
             ]
             ended = [file for file in group if states.get(file.job) == "ended"]
-            waiting += len(group) - len(ended)
-            self._collect_all(ended, reason)
+            # Also those that stay although they had ended: Slurm may have started the job
+            # again since, or say nothing now.
+            waiting += len(group) - self._collect_all(ended, reason)
         # A cancelled run's job may end only later, or accounting may be late.
         self._building = waiting > len(unclear)
         if reason == "ended" and unclear:
@@ -832,9 +844,12 @@ class StoreCleaner(Steps):
             after = found.files[-1].path
         return files
 
-    def _collect_all(self, files: Sequence[StoreFile], reason: str) -> None:
-        for start in range(0, len(files), ASIDE_FILES):
-            self._collect(files[start : start + ASIDE_FILES], reason)
+    def _collect_all(self, files: Sequence[StoreFile], reason: str) -> int:
+        """Returns how many were deleted."""
+        return sum(
+            len(self._collect(files[start : start + ASIDE_FILES], reason).deleted)
+            for start in range(0, len(files), ASIDE_FILES)
+        )
 
     def _make_room(self) -> int:
         """Deletes unused files until there is room for as many of the runs that wait as can
@@ -889,6 +904,7 @@ class StoreCleaner(Steps):
                     helped.append(request)
             self._chosen = helped
             self._helped = helped if goal <= self._freed else []
+            self._left_out = [request for request in self._requests if request not in helped]
             return goal - self._freed
 
     def _collect(
@@ -896,7 +912,7 @@ class StoreCleaner(Steps):
         files: Sequence[StoreFile],
         reason: str,
         check: Callable[[], None] = lambda: None,
-    ) -> None:
+    ) -> Collected:
         """`check` is called right before anything is deleted, and may raise."""
         self._check_open()
 
@@ -915,7 +931,7 @@ class StoreCleaner(Steps):
                 jobs=self.jobs,
             )
 
-        self._settled(work, reason)
+        return self._settled(work, reason)
 
     def _settled(
         self,
