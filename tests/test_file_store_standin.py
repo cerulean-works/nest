@@ -218,7 +218,11 @@ def test_the_listing_of_versions_is_in_pages():
 def test_a_removal_reads_every_page_and_deletes_in_batches(store, state):
     # Ruling on #549: every page is read first, then the versions are deleted.
     # The listing is read again from its start for each page otherwise, and the
-    # entries of the later pages are never reached.
+    # entries of the later pages are never reached. This test shows the reading
+    # of every page and the deletion in batches; it does not fail on the code of
+    # `86b2dc70`, as that code reaches every version on a store that goes on
+    # after the marker's position. The old failure is shown by the moto test
+    # `test_a_removal_reads_every_page_of_the_versions`.
     store.versioning = state
     store.page_size = 2
     for body in (b"1", b"2", b"3", b"4", b"5"):
