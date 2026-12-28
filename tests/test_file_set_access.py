@@ -201,7 +201,7 @@ class _Base(PostgresTestCase):
                 size=len(PAGE),
                 limits=self.limits,
             )
-            self.bucket.put(f"sets/{ident}/files/0", body_of())
+            self.bucket.put(f"sets/{ident}/files/000000", body_of())
         if act == "keep":
             self.store.seal(ident, SEALED, retention_days=30)
         if act == "names.remove":
@@ -1459,7 +1459,7 @@ class FileListTests(_Base):
         who = self.caller("creator")
         ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
         for place, path in enumerate(("a.txt", "b.txt", "c.txt")):
-            self.bucket.put(f"sets/{ident}/files/{place}", body_of(path))
+            self.bucket.put(f"sets/{ident}/files/{place:06d}", body_of(path))
         before = self.store.get(ident)
         time.sleep(0.002)
         links = self.service.download_links(who, ident, 0) + self.service.download_links(
@@ -1686,7 +1686,7 @@ class SealTests(_Base):
         return manifest.manifest_hash([manifest.page_hash(page_of(0, *paths))])
 
     def put_file(self, ident: uuid.UUID, place: int, path: str, body: bytes | None = None) -> None:
-        self.bucket.put(f"sets/{ident}/files/{place}", body_of(path) if body is None else body)
+        self.bucket.put(f"sets/{ident}/files/{place:06d}", body_of(path) if body is None else body)
 
     def gate_taken(self, service: FileSetService) -> bool:
         """Whether a check of a seal runs in the gate of `service`."""

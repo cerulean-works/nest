@@ -372,8 +372,8 @@ def test_a_file_of_another_size_is_named_before_the_files_that_are_missing(full,
     cannot be sent again: the set cannot be sealed. With files missing as well,
     the error is for the size and says nothing about sending a file again."""
     made, _pages, hashes = full
-    store._delete(f"sets/{SET}/files/0", "null")
-    store._store(f"sets/{SET}/files/2", b"short")
+    store._delete(f"sets/{SET}/files/000000", "null")
+    store._store(f"sets/{SET}/files/000002", b"short")
     with pytest.raises(FileSetFilesError) as refused:
         made.check(SET, hashes)
     error = refused.value
@@ -388,7 +388,7 @@ def test_a_file_of_another_size_is_named_before_the_files_that_are_missing(full,
     )
     assert "ask for the seal again" not in str(error)
     # The file that was missing is sent: the seal still cannot pass.
-    store.put(f"sets/{SET}/files/0", body_of("a.txt"))
+    store.put(f"sets/{SET}/files/000000", body_of("a.txt"))
     with pytest.raises(FileSetFilesError) as refused:
         made.check(SET, hashes)
     assert refused.value.reason == "size"
@@ -416,9 +416,9 @@ def test_the_pages_and_the_parsed_manifest_are_freed_before_the_check_answers(fu
             self.handed.append(data)
             return data
 
-        def list_objects(self, prefix):
+        def list_objects(self, prefix, **bounds):
             self.held_while_listed = [sys.getrefcount(page) for page in self.handed]
-            return self.real.list_objects(prefix)
+            return self.real.list_objects(prefix, **bounds)
 
         def __getattr__(self, name):
             return getattr(self.real, name)
