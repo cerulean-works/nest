@@ -408,6 +408,27 @@ def test_runs_are_dropped_while_uv_does_not_answer_and_the_next_ones_go_on(make,
     assert set(registry.links) == {1, 3}
 
 
+def test_an_answer_is_not_recorded_when_uv_changed_after_the_link(make, tmp_path):
+    program = uv(tmp_path, "echo 'uv 1.2.3'")
+    selector = WheelSelector(uv=program)
+    calls = []
+
+    def select(*files, **rest):
+        calls.append(files)
+        if len(calls) == 1:
+            uv(tmp_path, "echo 'uv 1.2.4'")
+        return ()
+
+    cast(Any, selector).select = select
+    checks, registry = make(selector)
+    checks.offer(1, FILES, key())
+    until(lambda: registry.claimed and empty(checks))
+    assert registry.results == {}
+    checks.offer(2, FILES, key())
+    until(lambda: registry.results and empty(checks))
+    assert (len(calls), registry.results) == (2, {2: ()})
+
+
 def test_a_controller_with_an_older_packaging_starts_and_has_no_policy():
     # `packaging.pylock` came with 26.0; `pyproject.toml` allows older versions.
     code = """
