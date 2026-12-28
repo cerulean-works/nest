@@ -36,7 +36,9 @@ The acts on the objects of a set in the bucket (PR 4a) take a
 [`file_objects.FileSetObjects`]. A page is written to the bucket outside any
 transaction, after a short read of the right and checks that need no bucket; the
 row of the page is accepted after that in a transaction, as before. A link is
-given only for a file of an accepted page, read from the bucket. A failure of
+given only for a file of an accepted page, read from the bucket. The bucket is
+never read or listed while a transaction is open: a slow bucket then holds no
+connection of the pool, and other acts of the Controller go on. A failure of
 the bucket changes nothing and writes no row of the audit log.
 """
 
@@ -440,9 +442,12 @@ class FileSetService:
                 principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
             )
             if allowed:
-                placed = self._placed_page(read.found, number, read.conn)
+                # What the rows of the pages say is read in the transaction; the
+                # page itself is read from the bucket after it, outside it.
+                accepted = self._accepted_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
+        placed = self._placed_page(read.found, number, accepted)
         with self._allowed(
             principal, ident, Action.FILE_SET_PAGE_PUT, "give upload links"
         ) as grant:
@@ -493,24 +498,25 @@ class FileSetService:
                     raise FileSetStateError(
                         f"A file set that is {read.found.state} {_NO_UPLOADING}"
                     )
-                placed = self._placed_page(read.found, number, read.conn)
-                found = self._objects().listed(str(read.found.id))
-                absent = [
-                    MissingFile(place, entry.path, entry.size, entry.sha256)
-                    for place, entry in placed
-                    if found.get(place) != entry.size
-                ]
+                accepted = self._accepted_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
-        return absent
+        # Outside the transaction: the page is read and the objects are listed.
+        placed = self._placed_page(read.found, number, accepted)
+        sizes = self._objects().listed(str(read.found.id))
+        return [
+            MissingFile(place, entry.path, entry.size, entry.sha256)
+            for place, entry in placed
+            if sizes.get(place) != entry.size
+        ]
 
-    def _placed_page(
+    def _accepted_page(
         self, found: FileSet, number: int, conn: psycopg.Connection
-    ) -> builtins.list[tuple[int, Entry]]:
-        """The records of page `number` of the manifest of a file set, each with
-        the place of its file in the file set, read from the bucket and checked
-        against the hash the Controller accepted. The pages are read in the
-        transaction that read the role, on its connection.
+    ) -> tuple[str, int]:
+        """What the rows of the pages say of page `number` of the manifest of a file
+        set: the hash the Controller accepted and the place of its first file. Read
+        in the transaction of the caller, on its connection. A page that was accepted
+        never changes, so the bucket can be read after the transaction.
 
         Raises [`db.FileSetStateError`]: No page with that number was accepted.
         """
@@ -519,11 +525,20 @@ class FileSetService:
         accepted = [page for page in pages if page.number == number]
         if not accepted:
             raise FileSetStateError(f"Page {number} of the manifest was not accepted")
+        return accepted[0].sha256, before
+
+    def _placed_page(
+        self, found: FileSet, number: int, accepted: tuple[str, int]
+    ) -> builtins.list[tuple[int, Entry]]:
+        """The records of the page `accepted` names, each with the place of its file
+        in the file set, read from the bucket and checked against the hash the
+        Controller accepted. Called outside any transaction.
+        """
         from ..file_objects import check_page
 
-        data = self._objects().page(str(found.id), number, accepted[0].sha256)
+        data = self._objects().page(str(found.id), number, accepted[0])
         entries, _ = check_page(data)
-        return [(before + place, entry) for place, entry in enumerate(entries)]
+        return [(accepted[1] + place, entry) for place, entry in enumerate(entries)]
 
     # Changes -----------------------------------------------------------------
 

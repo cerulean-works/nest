@@ -586,7 +586,11 @@ locks and reads itself, after the row of the file settings; for a page the lock
 of the Project is enough, and the role is read after that lock. A caller who
 is not a member of the Project gets the answer of a file set that does not exist.
 The service records the event of each allowed act in the same transaction, so
-the event is written if and only if the act is. The store itself writes no
+the event is written if and only if the act is. The file store is never read
+or listed while a transaction is open: the rows of the pages are read in a
+short transaction, and the page in the store is read, or the objects of the
+set listed, after it has ended, so a slow store holds no connection of the
+pool. The store itself writes no
 event: a change made with the store alone, or with plain SQL, is not in the
 security audit log. No table changes in part 3b and there is no migration.
 

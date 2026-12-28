@@ -13,7 +13,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import psycopg
@@ -1323,3 +1323,81 @@ class UploadTests(_Base):
                 act()
         self.assertEqual(self.store.get(empty), before_empty)
         self.assertEqual(self.audit_rows(), rows)
+
+    def test_no_transaction_is_open_while_the_store_holds_its_answer_back(self):
+        """While the stand-in holds back the page that is read, or the listing of
+        the objects, no transaction of the act is open: another connection sees
+        none in `pg_stat_activity`."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        open_now = (
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND state IN ('idle in transaction', 'idle in transaction (aborted)') "
+            "AND pid <> pg_backend_pid()"
+        )
+        acts = (
+            (
+                "the links of an upload, reading the page",
+                "get",
+                lambda: self.service.upload_links(who, made, 0),
+            ),
+            (
+                "the files missing, reading the page",
+                "get",
+                lambda: self.service.missing(who, made, 0),
+            ),
+            (
+                "the files missing, listing the objects",
+                "list_objects",
+                lambda: self.service.missing(who, made, 0),
+            ),
+        )
+        for act, held_back, call in acts:
+            with self.subTest(act=act):
+                held = _HeldAnswers(self.objects.bucket, held_back)
+                outcomes: list[str] = []
+
+                def ask(call=call, outcomes=outcomes) -> None:
+                    try:
+                        call()
+                        outcomes.append("answered")
+                    except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                        outcomes.append(f"error: {type(error).__name__}: {error}")
+
+                with mock.patch.object(self.objects, "bucket", held):
+                    changer = threading.Thread(target=ask)
+                    changer.start()
+                    try:
+                        self.assertTrue(held.asking.wait(30), "the store was not asked")
+                        opened = self.conn.execute(open_now).fetchone()[0]
+                        self.assertEqual(opened, 0)
+                    finally:
+                        # An answer held back would keep the act waiting after a failed check.
+                        held.go.set()
+                        changer.join(timeout=120)
+                self.assertEqual(outcomes, ["answered"])
+
+
+class _HeldAnswers:
+    """The bucket of a test, where one call waits until the test lets it go."""
+
+    def __init__(self, real: FileBucketClient, held_back: str):
+        self.real = real
+        self.held_back = held_back
+        self.asking = threading.Event()
+        self.go = threading.Event()
+
+    def get(self, key: str) -> bytes:
+        return cast(bytes, self._held("get", key))
+
+    def list_objects(self, prefix: str) -> list[tuple[str, int]]:
+        return cast(list[tuple[str, int]], self._held("list_objects", prefix))
+
+    def _held(self, call: str, argument: str) -> object:
+        if call == self.held_back:
+            self.asking.set()
+            assert self.go.wait(30)
+        return getattr(self.real, call)(argument)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
