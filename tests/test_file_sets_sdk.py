@@ -15,6 +15,7 @@ from file_set_servicer import FileSetServicer
 from test_file_set_rpc import LIMITS, PRINCIPAL, SET, URL, links, page, record, sets, view
 from test_project_limits_rpc import _serve
 
+import nest
 from nest import client, db, file_objects, file_set_calls
 from nest.authz.file_sets import MissingFile
 from nest.authz.policy import Decision
@@ -1379,3 +1380,116 @@ def test_a_field_of_a_seal_over_its_bound_sends_nothing(refusing, args, kwargs, 
 
     assert str(raised.value) == said
     assert (refusing.requests, refusing.service.calls) == ([], [])
+
+
+THE_NAMES = ("file_set", "file_sets", "project_file_days")
+
+
+def test_nest_exports_the_three_names_a_user_calls_on_file_sets():
+    for name in THE_NAMES:
+        assert name in nest.__all__
+        assert getattr(nest, name) is getattr(file_set_calls, name)
+    assert "file_set_calls" not in nest.__all__
+
+
+def test_file_set_names_the_project_of_the_call_and_answers_the_set(refusing):
+    refusing.service.answers["get"] = view()
+
+    found = nest.file_set(str(SET))
+
+    assert found == a_set()
+    assert refusing.requests == [
+        ("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+    ]
+    assert refusing.service.calls == [("get", (PRINCIPAL, str(SET)), {})]
+
+
+def test_file_sets_names_the_project_of_the_call_and_answers_the_page(refusing):
+    refusing.service.answers["list"] = sets(2)
+    refusing.service.answers["held_bytes"] = 4096
+    project = UUID(os.environ["NEST_PROJECT_ID"])
+
+    found = nest.file_sets()
+
+    assert found.held_bytes == 4096
+    assert [set_.file_set_id for set_ in found.file_sets] == [str(SET), str(UUID(int=SET.int + 1))]
+    assert refusing.requests == [("ListFileSets", execution_pb2.ListFileSetsRequest())]
+    assert refusing.service.calls == [
+        ("list", (PRINCIPAL, project), {"after": None}),
+        ("held_bytes", (PRINCIPAL, project), {}),
+    ]
+
+
+def test_file_sets_names_the_set_before_the_page_it_asks_for(refusing):
+    refusing.service.answers["list"] = []
+    later = str(UUID(int=SET.int + 1))
+
+    found = nest.file_sets(after=later)
+
+    assert (found.file_sets, found.held_bytes) == ((), None)
+    assert refusing.requests == [("ListFileSets", execution_pb2.ListFileSetsRequest(after=later))]
+
+
+def test_project_file_days_names_the_project_of_the_call_and_answers_the_days(refusing):
+    refusing.service.answers["days"] = 7
+    project = UUID(os.environ["NEST_PROJECT_ID"])
+
+    found = nest.project_file_days()
+
+    assert found == file_set_calls.ProjectFileDays(7, True)
+    assert refusing.requests == [("GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest())]
+    assert refusing.service.calls == [("days", (PRINCIPAL, project), {})]
+
+
+class Kept:
+    """A channel of a test: it notes that it was closed and gives the rest to the
+    channel it holds."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+        self.channel.close()
+
+    def __getattr__(self, name):
+        return getattr(self.channel, name)
+
+
+def test_a_call_of_each_name_opens_one_channel_and_closes_it(refusing, monkeypatch):
+    refusing.service.answers["get"] = view()
+    refusing.service.answers["list"] = []
+    refusing.service.answers["days"] = None
+    refusing.service.answers["held_bytes"] = 0
+    opened = []
+    real = client._channel
+    monkeypatch.setattr(
+        client, "_channel", lambda config: opened.append(Kept(real(config))) or opened[-1]
+    )
+
+    nest.file_set(str(SET))
+    nest.file_sets()
+    nest.project_file_days()
+
+    assert len(opened) == 3
+    assert [channel.closed for channel in opened] == [1, 1, 1]
+    assert [name for name, _ in refusing.requests] == [
+        "GetFileSet",
+        "ListFileSets",
+        "GetProjectFileDays",
+    ]
+
+
+def test_a_name_with_a_field_over_its_bound_sends_nothing_and_opens_no_channel(
+    refusing, monkeypatch
+):
+    opened = []
+    monkeypatch.setattr(client, "_channel", lambda config: opened.append(config))
+
+    with pytest.raises(ValueError):
+        nest.file_set("no ID")
+    with pytest.raises(ValueError):
+        nest.file_sets(after="no ID")
+
+    assert (opened, refusing.requests) == ([], [])

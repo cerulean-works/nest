@@ -635,3 +635,72 @@ def seal(act: _Act, file_set_id: str, manifest_sha256: str, *, kept: bool = Fals
         if left > 0:
             done += 1
             _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
+
+
+def file_set(file_set_id: str) -> FileSet:
+    """The file set `file_set_id` of your Project, as you may see it.
+
+    Args:
+        file_set_id (`str`): The ID of the file set.
+
+    Returns:
+        `FileSet`: The file set.
+
+    Raises:
+        `ValueError`: If `file_set_id` is no UUID; nothing was sent then.
+        [`errors.FileSetNotFoundError`]: If there is no such file set for you.
+        [`errors.FileSetUnavailableError`]: If the Controller has the file
+            store off, or its file store cannot be reached.
+        [`errors.UnsupportedFeatureError`]: If the Controller predates the
+            calls on file sets.
+        [`errors.AuthenticationRequiredError`]: If the Controller requires a
+            Nest session and none was accepted.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+    ident = _id(file_set_id)
+    with _Act() as act:
+        return get(act, ident)
+
+
+def file_sets(*, after: str | None = None) -> FileSetPage:
+    """The file sets of your Project, newest first, 100 at a time.
+
+    Args:
+        after (`str`, *optional*): The ID of the last file set of the page
+            before; the first page comes when it is not given.
+
+    Returns:
+        `FileSetPage`: The page. A full page names its last file set in
+        `next_after`, to ask for the page after it.
+
+    Raises:
+        `ValueError`: If `after` is no ID of a file set; nothing was sent then.
+        [`errors.FileSetUnavailableError`]: If the Controller has the file
+            store off, or its file store cannot be reached.
+        [`errors.UnsupportedFeatureError`]: If the Controller predates the
+            calls on file sets.
+        [`errors.AuthenticationRequiredError`]: If the Controller requires a
+            Nest session and none was accepted.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+    before = None if after is None else _list_after(after)
+    with _Act() as act:
+        return list(act, after=before)
+
+
+def project_file_days() -> ProjectFileDays:
+    """How many days a file set of your Project that is not kept stays: what
+    the Project set, or what the deployment sets when the Project set nothing.
+
+    Returns:
+        `ProjectFileDays`: The days and whether the Project set its own.
+
+    Raises:
+        [`errors.UnsupportedFeatureError`]: If the Controller predates the
+            calls on file sets.
+        [`errors.AuthenticationRequiredError`]: If the Controller requires a
+            Nest session and none was accepted.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+    with _Act() as act:
+        return days(act)
