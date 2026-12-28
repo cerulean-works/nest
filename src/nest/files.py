@@ -45,7 +45,7 @@ from uuid import uuid4
 
 from .archive import check_key
 
-__all__ = ["PASSED", "REFUSED", "UNREACHABLE", "FileBucketClient"]
+__all__ = ["PASSED", "REFUSED", "UNREACHABLE", "FileBucketClient", "StoreFailed"]
 
 PASSED = "passed"
 REFUSED = "refused"
@@ -85,6 +85,23 @@ that two Controllers starting at the same time never touch each other's objects.
 class NotAllRemoved(Exception):
     """A store answered that it did not remove every version it was asked to. Its
     text is empty: what the store said about each version is not shown."""
+
+
+class StoreFailed(Exception):
+    """A call the Controller makes to the store itself did not answer what was
+    asked: the store could not be reached, refused the call or answered a wrong
+    way. Its text says what the error is, an HTTP status or the name of the type
+    of the SDK's error, never a bucket name, a key or a link. `status` is the
+    HTTP status of the answer when there was one.
+
+    Attributes:
+        status (`int | None`): The HTTP status of the store's answer, or `None`
+            when the store answered none.
+    """
+
+    def __init__(self, described: str, status: int | None = None):
+        super().__init__(described)
+        self.status = status
 
 
 class NotAnAnswer(Exception):
@@ -353,6 +370,83 @@ class FileBucketClient:
             "get_object",
             Params={"Bucket": self.bucket, "Key": check_key(key)},
             ExpiresIn=self.link_seconds,
+        )
+
+    def _asked(self, call: Callable[[], Any]) -> Any:
+        """What one call of the SDK answers. An error of the SDK, or a connection
+        error, is `StoreFailed` that says what it is and nothing the store chose
+        to send: neither its text nor a key is shown."""
+        try:
+            return call()
+        except (OSError, *self._errors) as exc:
+            raise StoreFailed(_describe(exc), _status(exc)) from None
+
+    def put(self, key: str, body: bytes, *, sha256: str) -> bool:
+        """Writes `body` to `key` as the Controller does, with `sha256` and "don't
+        overwrite": an object at the key already is never replaced.
+
+        Returns:
+            `bool`: Whether the body was written; `False` when an object is at
+            the key already.
+
+        Raises:
+            `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: For any other wrong answer, or a store that could not be
+                reached.
+        """
+        full = check_key(key)
+        try:
+            self._asked(
+                lambda: self._client.put_object(
+                    Bucket=self.bucket,
+                    Key=full,
+                    Body=body,
+                    ContentLength=len(body),
+                    ChecksumAlgorithm="SHA256",
+                    ChecksumSHA256=base64.b64encode(bytes.fromhex(sha256)).decode(),
+                    IfNoneMatch="*",
+                )
+            )
+        except StoreFailed as exc:
+            # The store has an object at the key: "don't overwrite" was refused.
+            if exc.status == 412:
+                return False
+            raise
+        return True
+
+    def get(self, key: str) -> bytes:
+        """Reads the object at `key`.
+
+        Raises:
+            `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: When there is no object at the key, the answer was wrong,
+                or the store could not be reached.
+        """
+        full = check_key(key)
+        answer = self._asked(lambda: self._client.get_object(Bucket=self.bucket, Key=full))
+        return self._asked(lambda: answer["Body"].read())
+
+    def list_objects(self, prefix: str) -> list[tuple[str, int]]:
+        """Every key that starts with `prefix`, in order, with its size, over every
+        page of the store's listing. An object written or removed while the pages
+        are read may be listed or left out.
+
+        Raises:
+            `ValueError`: If `prefix` is not a key the bucket may hold, or one
+                followed by a slash.
+            `StoreFailed`: When an answer was wrong or the store could not be reached.
+        """
+        # A prefix is a key, or a key and a slash: the start of the keys of a folder.
+        check_key(prefix.removesuffix("/"))
+        pages = self._client.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=prefix
+        )
+        return self._asked(
+            lambda: [
+                (entry["Key"], entry["Size"])
+                for page in pages
+                for entry in page.get("Contents", ())
+            ]
         )
 
     def remove(self, keys: list[str]) -> None:

@@ -22,12 +22,16 @@ a check out);
 `GetBucketVersioning`, `GetBucketEncryption` and `GetObjectLockConfiguration`
 as a test sets them; the listing of versions; and `DeleteObject`, with or
 without a version ID, in one call for up to a thousand of them; and one page of
-the listing of versions at a time when `page_size` is set. It knows path-style
+the listing of versions at a time when `page_size` is set.
+
+For the acts of the Controller on the files of a file set (#527, PR 4a) it
+also answers `Get Object`; a `Put Object` the Controller makes itself, with
+its checksum and "don't overwrite"; and `ListObjectsV2` by prefix, in pages
+of the size the request asks for. It knows path-style
 addressing, one bucket, the checksum
 header `x-amz-checksum-sha256` and "don't overwrite" as `*` only. It does not
-answer `Get Object`, the other calls of a multipart upload, a paginated
-listing of objects, chunked uploads or security tokens; a request it does not
-know gets 501. A delete follows the documentation of S3: by version ID, and a delete
+answer the other calls of a multipart upload, chunked uploads or security
+tokens; a request it does not know gets 501. A delete follows the documentation of S3: by version ID, and a delete
 without one inserts a delete marker where versioning is enabled or suspended.
 """
 
@@ -105,6 +109,13 @@ class FileStore:
         listing goes on after the markers of its request even then."""
         self.made = 0
         """How many versions and delete markers were made."""
+        self.objects_page: int | None = None
+        """The most keys one page of the listing of objects holds when the request
+        asks for none; every key is on one page when it is unset."""
+        self.refusal: int | None = None
+        """The status sent in place of any answer to a request on an object or on
+        the listing of objects: a store that cannot be reached (503) or that
+        refuses the credentials (403)."""
         self.parts: dict[tuple[str, str, int], bytes] = {}
         self.failures: list[str] = []
         self.now = _now
@@ -308,21 +319,36 @@ class FileStore:
             "</ObjectLockConfiguration>"
         )
 
-    def objects_xml(self, prefix: str) -> str:
-        """The answer to the listing of objects: the newest version of each key
-        that is not a delete marker."""
+    def objects_xml(self, prefix: str, token: str = "", most: int | None = None) -> str:
+        """One page of the answer to the listing of objects by prefix: the keys
+        that start with `prefix`, in order, each with the size of its newest
+        version, when that is not a delete marker (a key whose newest version is
+        a marker is left out). The page holds the keys after the one `token`
+        names, as many as `most` says, or as `objects_page` says when the
+        request asks for none. The token of the next page is the last key of
+        this one, when there is a next page."""
         latest: dict[str, Any] = {}
         for v in self.versions:
             latest[v["key"]] = v
-        out = [
-            f"<Contents><Key>{escape(key)}</Key><Size>{len(v['body'])}</Size></Contents>"
-            for key, v in latest.items()
-            if key.startswith(prefix) and v["body"] is not None
-        ]
-        return (
-            f"{XML_HEAD}<ListBucketResult>{''.join(out)}"
-            "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        keys = sorted(
+            key for key, v in latest.items() if key.startswith(prefix) and v["body"] is not None
         )
+        if token:
+            keys = [key for key in keys if key > token]
+        size = self.objects_page if most is None else most
+        page = keys if size is None else keys[:size]
+        out = [
+            f"<Contents><Key>{escape(key)}</Key><Size>{len(latest[key]['body'])}</Size></Contents>"
+            for key in page
+        ]
+        more = len(page) < len(keys)
+        end = (
+            "<IsTruncated>true</IsTruncated>"
+            f"<NextContinuationToken>{escape(page[-1])}</NextContinuationToken>"
+            if more
+            else "<IsTruncated>false</IsTruncated>"
+        )
+        return f"{XML_HEAD}<ListBucketResult>{''.join(out)}{end}</ListBucketResult>"
 
     def versions_xml(self, prefix: str, key_marker: str = "", version_marker: str = "") -> str:
         """One page of the answer to the listing of versions: the entries that
@@ -443,15 +469,31 @@ class _Handler(BaseHTTPRequestHandler):
         if code is not None:
             self._send(403, _error(code, "The request is not signed right."))
             return
+        listed = self.command == "GET" and not key and query.get("list-type") == "2"
+        if (key or listed) and store.refusal is not None:
+            code = "AccessDenied" if store.refusal == 403 else "SlowDown"
+            self._send(store.refusal, _error(code, "The request is refused."))
+            return
+        if self.command == "GET" and key and "uploadId" not in query:
+            self._get(store, key)
+            return
+        if listed:
+            asked = query.get("max-keys", "")
+            self._send(
+                200,
+                store.objects_xml(
+                    query.get("prefix", ""),
+                    query.get("continuation-token", ""),
+                    int(asked) if asked.isdigit() else None,
+                ),
+            )
+            return
         if self.command == "GET" and not key:
             for name in ("object-lock", "encryption", "versioning"):
                 if name in query:
                     status, text = store.bucket_answer(name, query)
                     self._send(status, text)
                     return
-            if query.get("list-type") == "2":
-                self._send(200, store.objects_xml(query.get("prefix", "")))
-                return
             if "versions" in query:
                 self._send(
                     200,
@@ -474,6 +516,21 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(501, _error("NotImplemented", "A header you provided is not implemented."))
         return
+
+    def _get(self, store: FileStore, key: str) -> None:
+        """`GetObject`: the newest version of the key, or `NoSuchKey` when the
+        key has none or its newest version is a delete marker."""
+        latest = [w for w in store.versions if w["key"] == key][-1:]
+        if not latest or latest[0]["body"] is None:
+            self._send(404, _error("NoSuchKey", "The specified key does not exist."))
+            return
+        body = latest[0]["body"]
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _delete_many(self, store: FileStore, body: bytes) -> None:
         """`DeleteObjects`: every version named in the body is removed, except the
