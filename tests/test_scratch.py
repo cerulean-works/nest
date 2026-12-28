@@ -1174,6 +1174,66 @@ class MaintainerTests(unittest.TestCase):
             2 * MAX_GC_CHUNK,
         )
 
+    def groups(self, ids, change):
+        """A maintainer of three groups; `change(index, n)` runs after the n-th command."""
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ids
+        index = _FakeIndex(idle=ids, expired=ids)
+        asked: list[tuple[list[str], list[str]]] = []
+
+        def collect(*, expired, idle, days):
+            asked.append((expired, idle))
+            change(index, len(asked))
+            return EnvironmentCollection(removed=list(expired), done=True)
+
+        backend.collect_environments.side_effect = collect
+        audit = mock.Mock()
+        return self.maintainer(index, backend, env_gc_days=30, audit=audit), asked, audit
+
+    def test_the_database_is_read_again_right_before_each_group(self):
+        ids = sorted(f"{i:064x}" for i in range(3 * MAX_GC_CHUNK))
+        first, second, third = (ids[i : i + MAX_GC_CHUNK] for i in range(0, len(ids), MAX_GC_CHUNK))
+
+        def change(index, n):
+            if n == 1:
+                index.idle.discard(second[0])  # A run asked for it.
+                index.expired -= {second[0], second[1]}  # One for this ended just now.
+
+        maintainer, asked, _ = self.groups(ids, change)
+        with self.assertLogs("nest.scratch", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), len(ids) - 2)
+        self.assertEqual(asked, [(first, first), (second[2:], second[1:]), (third, third)])
+        self.assertIn(
+            f"found={len(ids)} idle={len(ids)} considered={len(ids)} expired={len(ids) - 2} "
+            f"removed={len(ids) - 2} ",
+            logs.output[-1],
+        )
+
+    def test_a_group_that_is_all_in_use_by_now_is_passed_over(self):
+        ids = sorted(f"{i:064x}" for i in range(4 * MAX_GC_CHUNK))
+        used = {*ids[MAX_GC_CHUNK : 2 * MAX_GC_CHUNK], *ids[-MAX_GC_CHUNK:]}
+        maintainer, asked, _ = self.groups(ids, lambda index, n: index.idle.difference_update(used))
+        self.assertEqual(maintainer.collect_environments(), 2 * MAX_GC_CHUNK)
+        self.assertEqual([idle[0] for _, idle in asked], [ids[0], ids[2 * MAX_GC_CHUNK]])
+        self.assertEqual(maintainer._gc_cursor, ids[-1])
+
+    def test_a_database_that_is_away_in_the_middle_ends_the_pass(self):
+        ids = sorted(f"{i:064x}" for i in range(3 * MAX_GC_CHUNK))
+
+        def change(index, n):
+            index.collectable_environments = mock.Mock(side_effect=DatabaseError("down"))
+
+        maintainer, asked, audit = self.groups(ids, change)
+        with self.signals() as logs:
+            maintainer.run_once()
+        self.assertEqual(asked, [(ids[:MAX_GC_CHUNK], ids[:MAX_GC_CHUNK])])
+        self.assertEqual(
+            audit.record.call_args.kwargs["details"], {"environments": MAX_GC_CHUNK, "runtimes": 0}
+        )
+        audit.record.assert_called_once()
+        self.assertEqual(logs.records[-1].getMessage(), "signal env_gc outcome=failed")
+        self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
+
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()
         index = _FakeIndex()

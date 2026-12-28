@@ -214,9 +214,17 @@ class ScratchMaintainer:
         ordered = sorted(idle)
         start = next((i for i, env in enumerate(ordered) if env > self._gc_cursor), 0)
         considered = (ordered[start:] + ordered[:start])[:ENV_GC_PER_PASS]
-        result = EnvironmentCollection(done=True)
+        result, due = EnvironmentCollection(done=True), 0
         for i in range(0, len(considered), MAX_GC_CHUNK):
-            chunk = considered[i : i + MAX_GC_CHUNK]
+            asked = considered[i : i + MAX_GC_CHUNK]
+            # Read again right before the command: a run may have been admitted since.
+            idle, expired = self.index.collectable_environments(
+                self.platform_id, asked, days=self.env_gc_days
+            )
+            chunk = [env for env in asked if env in idle]
+            if not chunk:
+                self._gc_cursor = asked[-1]
+                continue
             try:
                 part = self.backend.collect_environments(
                     expired=[env for env in chunk if env in expired],
@@ -228,7 +236,8 @@ class ScratchMaintainer:
                 # is recorded, then the failure is raised.
                 self._record_gc(self.backend.arrived(exc))
                 raise
-            self._gc_cursor = chunk[-1]
+            self._gc_cursor = asked[-1]
+            due += len(expired)
             result.removed += part.removed
             result.runtimes += part.runtimes
             result.kept.update(part.kept)
@@ -240,9 +249,9 @@ class ScratchMaintainer:
             "Environment GC found=%s idle=%s considered=%s expired=%s removed=%s "
             "runtimes_removed=%s kept_unmarked=%s kept_recent=%s image=%s",
             len(found),
-            len(idle),
+            len(ordered),
             len(considered),
-            len(expired),
+            due,
             len(result.removed),
             len(result.runtimes),
             sum(1 for why in result.kept.values() if why == "unmarked"),

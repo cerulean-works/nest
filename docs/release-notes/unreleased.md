@@ -705,6 +705,14 @@
     stops at 20,000 names without saying so; and `environments/.gc-trash` can
     be replaced after its check.
 
+- **Environment GC looks twice (#435).** This changes `NEST_ENV_GC_DAYS` on
+  every Platform; it stays off by default and behind
+  `NEST_MAINTENANCE_ALLOW_UNSAFE`. After an environment or a runtime is moved
+  away, its use mark is read again, and it is put back if a run renewed the mark
+  since the first look. The database is read again before each login-node command
+  (at most 400 environments) instead of once for the whole pass. If a directory
+  can't be put back, the command fails and deletes nothing.
+
 ## Platforms
 
 - **SingularityCE (#485).** A new per-Platform setting,

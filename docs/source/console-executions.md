@@ -675,7 +675,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
      mark under a shared `flock` on `environments/.gc.lock`, which GC holds
      exclusively while it checks and moves, so a submission that has just found
      the environment ready always wins. An environment with no mark (never used
-     by a Controller of this release) is kept.
+     by a Controller of this release) is kept. The mark is read again after the
+     move described below: if it was renewed in between, which takes a `flock`
+     that doesn't exclude, the environment is put back at once.
+
+  1 to 3 are read from the database for the whole pass and again right before
+  each login-node command.
 
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)
@@ -686,8 +691,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   since. Without a readable image, or when the image changed between hashing
   it and taking the lock, no runtime is removed. What GC removes is
   first moved into `environments/.gc-trash/` under the lock and deleted after
-  it, in the background. A removed environment costs a rebuild the next time a
-  run asks for it. Removals are audited as `environment.collected` (counts
+  it, in the background. A runtime is put back like an environment when the mark
+  was renewed before the move. Putting back never replaces what a run has made
+  anew under the same name; the old directory is deleted then. If a directory
+  can't be put back, the command fails and deletes nothing: what it has moved
+  stays in `.gc-trash/` and a pass at least 24 hours later deletes it. A removed
+  environment costs a rebuild the next time a run asks for it. Removals are audited as `environment.collected` (counts
   only), once for each login-node command as soon as its answer arrives. One
   command removes at most 16 stale runtimes of an environment and leaves the
   rest for a later pass, so its answer holds a line for each removal and cannot
