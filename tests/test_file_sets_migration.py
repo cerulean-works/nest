@@ -69,7 +69,7 @@ def catalog(conn: psycopg.Connection) -> dict[str, list[tuple]]:
     found["functions"] = conn.execute(
         "SELECT proname, pg_get_function_identity_arguments(oid), md5(prosrc) "
         "FROM pg_proc WHERE pronamespace = 'public'::regnamespace "
-        "AND proname LIKE 'nest%%file_set%%' ORDER BY 1, 2"
+        "AND proname LIKE 'nest%file_set%' ORDER BY 1, 2"
     ).fetchall()
     return found
 
@@ -101,18 +101,22 @@ class _Base(PostgresTestCase):
         assert row is not None
         return row[0]
 
-    def project(
-        self, owner: uuid.UUID, name: str = "lab", *, conn: psycopg.Connection | None = None
-    ) -> uuid.UUID:
-        row = (
-            (conn or self.conn)
-            .execute(
+    def project(self, owner: uuid.UUID, name: str = "lab", *, conn=None) -> uuid.UUID:
+        """Makes a Project with its Owner, as `ProjectStore.create_project` does: both
+        rows in one transaction, as the database checks that a Project has one Owner
+        when the transaction commits."""
+        conn = conn or self.conn
+        with conn.transaction():
+            row = conn.execute(
                 "INSERT INTO projects (name, created_by_user_id) VALUES (%s, %s) RETURNING id",
                 (name, owner),
+            ).fetchone()
+            assert row is not None
+            conn.execute(
+                "INSERT INTO project_memberships (project_id, user_id, role) "
+                "VALUES (%s, %s, 'owner')",
+                (row[0], owner),
             )
-            .fetchone()
-        )
-        assert row is not None
         return row[0]
 
     def refused(self, statement: LiteralString, params: tuple = ()) -> str | None:
