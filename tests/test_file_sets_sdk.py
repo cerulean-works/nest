@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from datetime import UTC, datetime
+from typing import cast
 from unittest import mock
 from uuid import UUID
 
@@ -1215,6 +1216,166 @@ def test_a_field_of_a_call_that_changes_over_its_bound_sends_nothing(
 ):
     with _Act() as act, pytest.raises(ValueError) as raised:
         call(act, *args, **kwargs)
+
+    assert str(raised.value) == said
+    assert (refusing.requests, refusing.service.calls) == ([], [])
+
+
+LOST = (grpc.StatusCode.UNAVAILABLE, "overloaded", ())
+BUSY = (grpc.StatusCode.UNAVAILABLE, BUSY_SAID, ((ERROR_KIND_METADATA, "busy"),))
+DEADLINE = (grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ())
+SEALED = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64)
+A_HASH = "a" * 64
+
+
+def seal_clock(monkeypatch):
+    """The clock of a seal as a test moves it: no real second passes."""
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    return clock
+
+
+def timed(act, clock):
+    """Stands in for the call of a seal on the act and keeps the deadline it was
+    given: a call that ends with a deadline took the seconds it was given."""
+    real = act.stub.SealFileSet
+
+    def send(request, timeout=None, metadata=None):
+        clock.sent_at.append(timeout)
+        try:
+            return real(request, timeout=timeout, metadata=metadata)
+        except grpc.RpcError as exc:
+            if cast(grpc.Call, exc).code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                clock.now += timeout
+            raise
+
+    act.stub.SealFileSet = send
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_seal_sends_the_set_the_hash_and_the_mark_with_a_deadline_of_300_seconds(
+    refusing, monkeypatch, kept
+):
+    refusing.service.answers["seal"] = view()
+    clock = seal_clock(monkeypatch)
+    wanted = execution_pb2.SealFileSetRequest(
+        file_set_id=str(SET), manifest_sha256=A_HASH, kept=kept
+    )
+
+    with _Act() as act:
+        timed(act, clock)
+        found = file_set_calls.seal(act, str(SET), A_HASH, kept=kept)
+
+    assert found == a_set()
+    assert (clock.sent_at, clock.waits) == ([300.0], [])
+    assert refusing.requests == [("SealFileSet", wanted)]
+    assert refusing.service.calls == [
+        ("seal", (PRINCIPAL, SET, A_HASH), {"limits": LIMITS, "kept": kept})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("endings", "waits"),
+    [
+        ([LOST], [2]),
+        ([DEADLINE], [2]),
+        ([BUSY], [2]),
+        ([LOST, BUSY, DEADLINE, BUSY], [2, 4, 8, 16]),
+    ],
+)
+def test_the_same_seal_is_asked_again_after_a_lost_answer_a_deadline_and_a_busy_gate(
+    refusing, monkeypatch, endings, waits
+):
+    refusing.endings["SealFileSet"] = endings
+    refusing.service.answers["seal"] = view()
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        timed(act, clock)
+        found = file_set_calls.seal(act, str(SET), A_HASH)
+
+    assert found == a_set()
+    sent = asked(refusing, "SealFileSet")
+    assert len(sent) == len(endings) + 1
+    assert all(request == SEALED for request in sent)
+    assert clock.waits == waits
+
+
+def test_no_answer_to_the_same_seal_in_20_minutes_raises_the_error(refusing, monkeypatch):
+    refusing.endings["SealFileSet"] = [DEADLINE] * 9
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        timed(act, clock)
+        with pytest.raises(FileSetStateError) as raised:
+            file_set_calls.seal(act, str(SET), A_HASH)
+
+    # Four calls with a deadline, each given what is left of the 20 minutes.
+    assert clock.sent_at == [300.0, 300.0, 300.0, 286.0]
+    assert clock.waits == [2, 4, 8]
+    assert clock.now == 1200
+    assert len(asked(refusing, "SealFileSet")) == 4
+    assert str(raised.value) == file_set_calls.SEAL_UNSURE.format(file_set_id=str(SET))
+
+
+def test_no_answer_to_the_same_seal_from_a_busy_gate_in_20_minutes_raises_the_error(
+    refusing, monkeypatch
+):
+    refusing.endings["SealFileSet"] = [BUSY] * 60
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        timed(act, clock)
+        with pytest.raises(FileSetStateError):
+            file_set_calls.seal(act, str(SET), A_HASH)
+
+    # 2, 4, 8 and 16 seconds, then 30 seconds each time: 39 more waits make 20 minutes.
+    assert len(clock.waits) == 43
+    assert clock.waits[:5] == [2, 4, 8, 16, 30]
+    assert (clock.now, len(asked(refusing, "SealFileSet"))) == (1200, 43)
+
+
+def test_the_error_after_20_minutes_says_what_may_be_and_how_to_look_and_to_go_on():
+    text = file_set_calls.SEAL_UNSURE.format(file_set_id=str(SET))
+
+    assert "may still be sealed" in text
+    assert f"`nest.file_set({SET})`" in text
+    assert f"`nest files upload DIR --resume {SET}`" in text
+    assert text == text.format(file_set_id=str(SET))
+    for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
+        assert word not in text.lower(), word
+    assert (file_set_calls.SEAL_PATIENCE, file_set_calls.SEAL_DEADLINE) == (1200.0, 300.0)
+
+
+def test_a_seal_the_controller_refuses_is_not_asked_again(refusing, monkeypatch):
+    refused_state = (
+        grpc.StatusCode.FAILED_PRECONDITION,
+        STATE_PAGE,
+        ((ERROR_KIND_METADATA, "state"),),
+    )
+    refusing.endings["SealFileSet"] = [refused_state]
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act, pytest.raises(FileSetStateError) as raised:
+        file_set_calls.seal(act, str(SET), A_HASH)
+
+    assert str(raised.value) == STATE_PAGE
+    assert (len(asked(refusing, "SealFileSet")), clock.waits) == (1, [])
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "said"),
+    [
+        ((str(SET), "A" * 64), {}, "The hash of a manifest is 64 lowercase hex letters."),
+        ((str(SET), "a" * 63), {}, "The hash of a manifest is 64 lowercase hex letters."),
+        (("no ID", "a" * 64), {}, "file_set_id is not a valid UUID"),
+        ((str(SET), "a" * 64), {"kept": 1}, "kept is True or False."),
+    ],
+)
+def test_a_field_of_a_seal_over_its_bound_sends_nothing(refusing, args, kwargs, said):
+    with _Act() as act, pytest.raises(ValueError) as raised:
+        file_set_calls.seal(act, *args, **kwargs)
 
     assert str(raised.value) == said
     assert (refusing.requests, refusing.service.calls) == ([], [])

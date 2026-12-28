@@ -1,4 +1,4 @@
-"""The frame of the SDK for the calls on file sets (#527, PR 4b-2a).
+"""The frame of the SDK for the calls on file sets and its lower calls (#527, PR 4b-2a).
 
 A send or a download makes hundreds of calls, so an act on the file sets of a Project
 opens one channel and keeps one session for the whole act. Before each call the session
@@ -6,7 +6,12 @@ is read again, as `client.poll_metadata` reads it before a poll: an access token
 15 minutes and is refreshed when needed. On a terminal the act signs in first when the
 Controller needs a session and none is stored, as `execution._connected` does.
 
-Nothing of a request or of an answer reaches a logger or the text of an error.
+Nothing of a request or of an answer reaches a logger or the text of an error,
+and no link reaches a log.
+
+Each lower call takes an open act first. Every call checks its fields before anything
+is sent and answers `ValueError` then. A caller that has no act of its own opens one for
+its call, as `nest.usage.project_limits` opens a channel for one call.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from .errors import (
     FileSetStateError,
     FileSetUnavailableError,
     RemoteAccessDeniedError,
+    RpcTimeoutError,
     UnsupportedFeatureError,
     rpc_context,
 )
@@ -87,6 +93,20 @@ UNMARKED_TRIES = 3
 """How many times a call refused with `RESOURCE_EXHAUSTED` and no kind of the Controller
 is sent again. Such a refusal comes from the gateway or from gRPC, which name no time to
 wait: the SDK waits 2, 4 and 8 seconds."""
+
+SEAL_DEADLINE = 300.0
+"""The deadline of one call of a seal, in seconds, as the ruling on the SDK names it."""
+
+SEAL_PATIENCE = 1200.0
+"""How long in all, in seconds, the SDK asks for the same seal again from its first
+call, as the ruling on the SDK names it."""
+
+SEAL_FIRST_WAIT = 2.0
+"""The first wait before the same seal is asked again, in seconds; it doubles each
+time, up to `SEAL_WAIT_CAP`."""
+
+SEAL_WAIT_CAP = 30.0
+"""The longest wait before the same seal is asked again, in seconds."""
 
 _now = time.monotonic
 _sleep = time.sleep
@@ -578,3 +598,40 @@ def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSe
         file_set_id=str(_id(file_set_id)), remove_names=_flag("remove_names", remove_names)
     )
     return FileSet._read(act.send("DeleteFileSet", asked))
+
+
+SEAL_UNSURE = (
+    "The seal of the file set {file_set_id} got no answer in 20 minutes, so the set may "
+    "still be sealed. Read it with `nest.file_set({file_set_id})`: its state is `ready` "
+    "when it is sealed. To go on from what was sent, run `nest files upload DIR --resume "
+    "{file_set_id}`."
+)
+"""What the SDK says when the same seal got no answer in `SEAL_PATIENCE` seconds."""
+
+
+def seal(act: _Act, file_set_id: str, manifest_sha256: str, *, kept: bool = False) -> FileSet:
+    """Seals the file set whose manifest has the hash `manifest_sha256`, kept when
+    `kept` is true, and answers the set ready. One call has [`SEAL_DEADLINE`]
+    seconds. After a lost answer, a deadline or a busy gate the same seal is asked
+    again: the Controller answers it with the set sealed. After [`SEAL_PATIENCE`]
+    seconds in all, `FileSetStateError` says that the set may still be sealed. Nothing
+    is sent when a field is over its bound (`ValueError`)."""
+    asked = execution_pb2.SealFileSetRequest(
+        file_set_id=str(_id(file_set_id)),
+        manifest_sha256=_hash(manifest_sha256),
+        kept=_flag("kept", kept),
+    )
+    begun = _now()
+    done = 0
+    while True:
+        left = SEAL_PATIENCE - (_now() - begun)
+        if left <= 0:
+            raise FileSetStateError(SEAL_UNSURE.format(file_set_id=str(file_set_id)))
+        try:
+            return FileSet._read(act.send("SealFileSet", asked, timeout=min(SEAL_DEADLINE, left)))
+        except FileSetBusyError, RpcTimeoutError, ConnectionError:
+            pass
+        left = SEAL_PATIENCE - (_now() - begun)
+        if left > 0:
+            done += 1
+            _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
