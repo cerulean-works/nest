@@ -29,6 +29,7 @@ from .db import (
     FileSetNotFoundError,
     FileSetStateError,
 )
+from .db.file_sets import LIST_ROWS
 from .errors import ERROR_KIND_METADATA
 from .file_objects import (
     FileSetBusyError,
@@ -58,6 +59,7 @@ PAGE_MESSAGE = f"A page of the manifest is over {PAGE_BYTES} bytes."
 NUMBER_MESSAGE = f"The number of a page is a whole number from 0 to {SET_PAGES - 1}."
 HASH_MESSAGE = "The hash of a manifest is 64 lowercase hex letters."
 AFTER_MESSAGE = "after is the place of a file in the file set, from 0."
+LIST_AFTER_MESSAGE = "after is the file_set_id of the last file set of the page before."
 
 MANIFEST_MESSAGE = (
     "The page sent is not one the Controller takes: it is not in the exact form of a page "
@@ -139,6 +141,18 @@ def _set_id(context: grpc.ServicerContext, text: str) -> UUID:
         raise AssertionError("context.abort raises") from None
 
 
+def _after_id(context: grpc.ServicerContext, text: str) -> UUID | None:
+    """The ID of the last file set of the page before a list, checked before the
+    service is asked; `None` asks for the first page."""
+    if not text:
+        return None
+    try:
+        return UUID(text)
+    except ValueError:
+        _refused(context, grpc.StatusCode.INVALID_ARGUMENT, LIST_AFTER_MESSAGE)
+        raise AssertionError("context.abort raises") from None
+
+
 def _link(made: execution_pb2.FileLink, link: Link) -> None:
     """One link of the store as the protocol carries it: the record of the file, the link
     and the headers signed with it. They go into the answer and nowhere else."""
@@ -164,19 +178,23 @@ def _link_added(answer: execution_pb2.FileSetLinks, link: Link) -> int:
 
 
 def _answer(view: FileSetView) -> execution_pb2.FileSet:
-    """A file set as the protocol carries it. `label` is absent for a caller who may
-    not read the names of the set: it is never an empty string that looks like one."""
-    made = execution_pb2.FileSet(
-        file_set_id=str(view.id),
-        project_id=str(view.project_id),
-        kind=view.kind,
-        state=view.state,
-        files=view.files,
-        bytes=view.bytes,
-        pages=view.pages,
-        manifest_bytes=view.manifest_bytes,
-        created_at=view.created_at.isoformat(),
-    )
+    """A file set as the protocol carries it."""
+    return _fill(execution_pb2.FileSet(), view)
+
+
+def _fill(made: execution_pb2.FileSet, view: FileSetView) -> execution_pb2.FileSet:
+    """Puts a file set as its caller may see it into `made`. `label` is absent for
+    a caller who may not read the names of the set: it is never an empty string that
+    looks like one."""
+    made.file_set_id = str(view.id)
+    made.project_id = str(view.project_id)
+    made.kind = view.kind
+    made.state = view.state
+    made.files = view.files
+    made.bytes = view.bytes
+    made.pages = view.pages
+    made.manifest_bytes = view.manifest_bytes
+    made.created_at = view.created_at.isoformat()
     if view.label is not None:
         made.label = view.label
     return made
@@ -389,3 +407,29 @@ class FileSetRpc:
             self._failed(context, exc)
         logger.info("File set read file_set_id=%s", found.id)
         return _answer(found)
+
+    def list(
+        self, principal: Principal, request: execution_pb2.ListFileSetsRequest, context
+    ) -> execution_pb2.FileSetList:
+        """`ListFileSets`: the file sets of the Project, newest first, at most
+        `LIST_ROWS` at a time. A page that is full names its last file set in
+        `next_after`. The bytes the file sets of the Project hold together come with
+        the first page only."""
+        after = _after_id(context, request.after)
+        project_id = self._project_of(context)
+        try:
+            found = self.service.list(principal, project_id, after=after)
+            held = None if after is not None else self.service.held_bytes(principal, project_id)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetList()
+        for view in found[:LIST_ROWS]:
+            _fill(answer.file_sets.add(), view)
+        if len(found) >= LIST_ROWS:
+            answer.next_after = answer.file_sets[-1].file_set_id
+        if held is not None:
+            answer.held_bytes = held
+        logger.info(
+            "File sets listed project_id=%s file_sets=%d", project_id, len(answer.file_sets)
+        )
+        return answer

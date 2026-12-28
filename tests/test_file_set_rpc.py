@@ -28,6 +28,7 @@ from nest.authz.workload import (
     ServiceCaller,
     ServiceDeniedError,
 )
+from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES
 from nest.controller import ExecutionService
 from nest.db import (
     DatabaseError,
@@ -37,6 +38,7 @@ from nest.db import (
     FileSetNotFoundError,
     FileSetStateError,
 )
+from nest.db.file_sets import LIST_ROWS
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import (
     FileSetBusyError,
@@ -346,6 +348,7 @@ CALLS = [
     ),
     ("GetFileSetUploadLinks", "upload_links", lambda: _links_request(str(SET))),
     ("GetFileSetMissingFiles", "missing", lambda: _missing_request(str(SET))),
+    ("ListFileSets", "list", lambda: _list_request()),
     (
         "SealFileSet",
         "seal",
@@ -400,6 +403,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
         "upload_links": links(2),
         "missing": [MissingFile(0, MARKER, 1, "0" * 64)],
         "seal": view(label=MARKER),
+        "list": [view(label=MARKER)],
     }
     # The page refused is the case to watch: the text of the service names the file.
     failures = {
@@ -414,6 +418,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
             for name, act, make in CALLS:
                 service = FileSetServiceStandIn()
                 service.answers[act] = answers[act]
+                service.answers["held_bytes"] = 0
                 answered, _, _ = call(name, make(), service=service)
                 service.raises[act] = failures.get(
                     act, FileSetStoreUnavailableError(f"HTTP 503 of {MARKER}")
@@ -805,7 +810,149 @@ def test_missing_ends_on_an_error_of_the_service_with_its_status_and_kind(error,
     assert context.trailers == ((ERROR_KIND_METADATA, kind),)
 
 
+# ListFileSets -------------------------------------------------------------------------------
+
+OTHER = UUID("00000000-0000-4000-8000-000000000004")
+LIST_MESSAGE = "after is the file_set_id of the last file set of the page before."
+
+
+def _list_request(after=""):
+    return execution_pb2.ListFileSetsRequest(after=after)
+
+
+def sets(count, *, label=""):
+    """`count` file sets of the Project, newest first, with a label of at most 200
+    characters."""
+    return [
+        FileSetView(
+            UUID(int=SET.int + number),
+            PROJECT,
+            "inputs",
+            "uploading",
+            0,
+            0,
+            0,
+            0,
+            datetime(2026, 12, 1, tzinfo=UTC),
+            label,
+        )
+        for number in range(count)
+    ]
+
+
+def test_list_hands_the_project_and_the_page_before_to_the_service_and_answers_the_bytes():
+    service = FileSetServiceStandIn()
+    service.answers["list"] = sets(2, label=MARKER)
+    service.answers["held_bytes"] = 4096
+
+    answer, context, service = call("ListFileSets", _list_request(), service=service)
+
+    assert context.status is None
+    assert service.calls == [
+        ("list", (PRINCIPAL, PROJECT), {"after": None}),
+        ("held_bytes", (PRINCIPAL, PROJECT), {}),
+    ]
+    assert [found.file_set_id for found in answer.file_sets] == [str(found.id) for found in sets(2)]
+    assert [found.label for found in answer.file_sets] == [MARKER, MARKER]
+    assert (answer.HasField("next_after"), answer.held_bytes) == (False, 4096)
+
+
+def test_list_hands_the_page_after_to_the_service_and_answers_no_bytes():
+    service = FileSetServiceStandIn()
+    service.answers["list"] = []
+
+    answer, context, service = call("ListFileSets", _list_request(str(OTHER)), service=service)
+
+    assert (context.status, service.calls) == (
+        None,
+        [("list", (PRINCIPAL, PROJECT), {"after": OTHER})],
+    )
+    assert (len(answer.file_sets), answer.HasField("next_after")) == (0, False)
+    assert answer.HasField("held_bytes") is False
+
+
+@pytest.mark.parametrize("after", [MARKER, "0000000g-000b-400c-800d-00000000000e", "0" * 36])
+def test_an_after_that_is_not_a_uuid_ends_the_list_before_the_service_is_asked(after):
+    answer, context, service = call("ListFileSets", _list_request(after))
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        LIST_MESSAGE,
+    )
+    assert (context.trailers, service.calls) == ((), [])
+
+
+@pytest.mark.parametrize("more", [0, 2])
+def test_a_page_that_is_full_names_its_last_file_set_and_holds_no_more_than_list_rows(more):
+    """The page is full when the service answers `LIST_ROWS` file sets or more; the
+    ones over `LIST_ROWS` are not answered."""
+    service = FileSetServiceStandIn()
+    service.answers["list"] = sets(LIST_ROWS + more)
+    service.answers["held_bytes"] = 4096
+
+    answer, context, service = call("ListFileSets", _list_request(), service=service)
+
+    assert context.status is None
+    assert len(answer.file_sets) == LIST_ROWS
+    assert answer.next_after == str(UUID(int=SET.int + LIST_ROWS - 1))
+    assert answer.held_bytes == 4096
+
+
+def test_the_largest_page_stays_under_the_bound_of_a_message():
+    """100 file sets whose labels are as long as a label may be."""
+    service = FileSetServiceStandIn()
+    service.answers["list"] = sets(LIST_ROWS, label="x" * 200)
+    service.answers["held_bytes"] = 0
+
+    answer, context, _ = call("ListFileSets", _list_request(), service=service)
+
+    assert context.status is None
+    assert len(answer.file_sets) == LIST_ROWS
+    assert all(found.label == "x" * 200 for found in answer.file_sets)
+    assert answer.ByteSize() < DEFAULT_GRPC_MAX_MESSAGE_BYTES
+
+
+@pytest.mark.parametrize(
+    "act, error, status, kind, text",
+    [
+        ("list", FileSetNotFoundError("No Project with that ID"), "NOT_FOUND", "not_found", None),
+        ("list", REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            "list",
+            FileSetStoreUnavailableError("HTTP 503"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+        (
+            "held_bytes",
+            DatabaseError("SELECT " + MARKER),
+            "UNAVAILABLE",
+            "database_unavailable",
+            DATABASE_MESSAGE,
+        ),
+    ],
+)
+def test_list_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    act, error, status, kind, text
+):
+    """The bytes of the Project are asked after the page: an error of either act ends the
+    call, and no file set is answered."""
+    service = FileSetServiceStandIn()
+    service.answers["list"] = sets(2)
+    service.raises[act] = error
+
+    answer, context, _ = call("ListFileSets", _list_request(), service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
 # SealFileSet --------------------------------------------------------------------------------
+
 
 HASH = "a" * 64
 
