@@ -536,6 +536,44 @@ class MoveTests(_Base):
             (later.state, later.label, later.names_removed_at is None), ("deleting", "", False)
         )
 
+    def test_a_deletion_asked_again_on_a_deleting_set_answers_the_set_and_changes_nothing(
+        self,
+    ):
+        """The Commander ruled on a deletion asked again: "The set is answered, and nothing
+        is written, since nothing changed." The row of the set does not change either."""
+        deleting = self.store.request_deletion(self.sealed("run 4").id)
+        again = self.store.request_deletion(deleting.id)
+        self.assertEqual(again, deleting)
+        self.assertEqual(self.store.get(deleting.id), deleting)
+
+    def test_a_deletion_asked_again_takes_the_names_alone_where_they_are_still_there(self):
+        """With `remove_names`, on a set that is `deleting` or `deleted` whose names are
+        still there, the names go and nothing else changes. A set that is `deleted` is
+        not deleted again, and its names are not asked for a second time."""
+        deleting = self.store.request_deletion(self.sealed("run 4").id)
+        named = self.store.request_deletion(deleting.id, remove_names=True)
+        self.assertEqual(
+            (named.state, named.label, named.files, named.pages, named.manifest_sha256),
+            ("deleting", "", 1, 1, whole(0)),
+        )
+        again = self.store.request_deletion(deleting.id, remove_names=True)
+        self.assertEqual(again, named)
+        self.assertEqual(self.store.get(deleting.id), named)
+        deleted = self.store.mark_deleted(deleting.id)
+        with self.assertRaises(FileSetStateError):
+            self.store.request_deletion(deleted.id, remove_names=True)
+        fresh = self.store.request_deletion(self.sealed("later").id)
+        deleted = self.store.mark_deleted(fresh.id)
+        with self.assertRaises(FileSetStateError):
+            self.store.request_deletion(deleted.id)
+        named = self.store.request_deletion(deleted.id, remove_names=True)
+        self.assertEqual(
+            (named.state, named.label, named.names_removed_at is None), ("deleted", "", False)
+        )
+        with self.assertRaises(FileSetStateError):
+            self.store.request_deletion(deleted.id, remove_names=True)
+        self.assertEqual(self.store.get(deleted.id), named)
+
     def test_the_days_of_a_project_are_set_from_1_to_90(self):
         self.assertIsNone(self.store.retention_days(self.lab))
         self.store.set_retention_days(self.lab, 7)

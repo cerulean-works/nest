@@ -1123,8 +1123,14 @@ class FileSetService:
         Asks for the deletion of a file set, with or without its names. The User who made
         the file set, whoever their role is now, and the Owners and Admins.
 
+        A deletion asked again is answered as the set stands, and no row is written,
+        as nothing changed. With the names, when they are still there on a set that is
+        `deleting` or `deleted`, they are removed and `file_set.names_removed` is
+        written alone. The right is checked first in every case.
+
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
-        Raises [`db.FileSetStateError`]: As `FileSetStore.request_deletion`.
+        Raises [`db.FileSetStateError`]: The file set is `deleted` and its names are
+            not asked for. No row is written.
         """
         with self._allowed(
             principal,
@@ -1137,14 +1143,21 @@ class FileSetService:
             found = self.store.request_deletion(
                 grant.found.id, remove_names=remove_names, conn=grant.conn
             )
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.delete_requested",
-                found.project_id,
-                {"from_state": grant.found.state, "remove_names": remove_names, **_totals(found)},
-                resource_id=str(found.id),
-            )
+            # A deletion asked again changes nothing and is recorded by no row;
+            # the names, when they go, are recorded alone.
+            if grant.found.state != found.state:
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.delete_requested",
+                    found.project_id,
+                    {
+                        "from_state": grant.found.state,
+                        "remove_names": remove_names,
+                        **_totals(found),
+                    },
+                    resource_id=str(found.id),
+                )
             self._names_removed(principal, grant, found)
         self.audit.seal()
         return FileSetView.of(found, names=True)

@@ -694,6 +694,13 @@
   writes none either, since its answer holds no name of a file; the other
   four write the rows the parts before named, with where the call came
   from. No migration.
+- **File transfer, part 4b-1b: a deletion asked again (#527).** `DeleteFileSet`
+  on a file set whose deletion was asked answers the set as it stands and writes
+  no row in the audit log, as nothing changed. With `remove_names`, when the
+  names are still there on a file set that is `deleting` or `deleted`, the names
+  are removed and `file_set.names_removed` is written alone. A file set that is
+  `deleted` is not deleted again, unless the call removes names that are still
+  there. The right is checked first in every case. No migration.
 
 ## Run archive
 

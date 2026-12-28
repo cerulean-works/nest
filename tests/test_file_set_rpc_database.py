@@ -1005,41 +1005,133 @@ class SevenCallsTests(_Base):
         )
         self.assertEqual(len(self.events()), before + 1)
 
-    def test_delete_asked_again_on_a_deleting_set_answers_the_set_and_records_it_again(self):
-        """The store refuses a set that is `deleted` alone. A second call on a set
-        whose deletion was asked answers the set as it stands and writes a second
-        row, which names the state the set was in: `deleting`."""
+    def deleting_or_deleted(self, state: str) -> str:
+        """A file set sealed and asked for deletion, or marked deleted when `state` is
+        `deleted`. Its names are still there."""
         ident = self.sealed((FILE,))
-        request = execution_pb2.DeleteFileSetRequest(file_set_id=ident)
-        self.call("DeleteFileSet", request)
-        before = len(self.events())
-        again = self.call("DeleteFileSet", request)
+        self.store.request_deletion(ident)
+        if state == "deleted":
+            self.store.mark_deleted(ident)
+        self.assertEqual(self.store.get(ident).state, state)
+        return ident
+
+    def names_row(self, state: str) -> dict:
+        """What the details of the one row of `file_set.names_removed` hold."""
+        return {"client_address": "127.0.0.1", "state": state, **self.totals()}
+
+    def test_delete_asked_again_on_a_deleting_set_answers_the_set_and_writes_no_row(self):
+        """The Commander ruled: "The set is answered, and nothing is written, since nothing
+        changed." The row of the set does not change either."""
+        ident = self.deleting_or_deleted("deleting")
+        before, row = len(self.events()), self.store.get(ident)
+
+        again = self.call("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+
         self.assertEqual((again.state, again.label, again.files), ("deleting", LABEL, 1))
-        [row, *more] = self.events()[before:]
-        self.assertEqual(more, [])
-        self.assertEqual(
-            row[:9],
-            (
-                "file_set.delete_requested",
-                "succeeded",
-                "grpc",
-                self.maker,
-                self.session_ids[self.maker],
-                self.lab,
-                "file_set",
-                ident,
-                None,
-            ),
-        )
-        self.assertEqual(
-            row[9],
-            {
-                "client_address": "127.0.0.1",
-                "from_state": "deleting",
-                "remove_names": False,
-                **self.totals(),
-            },
-        )
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
+    def test_delete_on_a_deleted_set_is_refused_and_writes_no_row_of_an_allowed_act(self):
+        """A set that is `deleted` is not deleted again, as before."""
+        ident = self.deleting_or_deleted("deleted")
+        before, row = len(self.events()), self.store.get(ident)
+
+        error = self.refused("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"})
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
+    def test_delete_with_the_names_on_a_deleting_or_a_deleted_set_removes_them_alone(self):
+        """With `remove_names`, on a set that is `deleting` or `deleted` whose names are
+        still there, the names are removed, and one row `file_set.names_removed` is written
+        alone."""
+        for state in ("deleting", "deleted"):
+            with self.subTest(state=state):
+                ident = self.deleting_or_deleted(state)
+                before = len(self.events())
+
+                answer = self.call(
+                    "DeleteFileSet",
+                    execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
+                )
+
+                self.assertEqual((answer.state, answer.label, answer.files), (state, "", 1))
+                stored = self.store.get(ident)
+                self.assertEqual((stored.label, stored.names_removed_at is not None), ("", True))
+                [names, *more] = self.events()[before:]
+                self.assertEqual(more, [])
+                self.assertEqual(
+                    names[:9],
+                    (
+                        "file_set.names_removed",
+                        "succeeded",
+                        "grpc",
+                        self.maker,
+                        self.session_ids[self.maker],
+                        self.lab,
+                        "file_set",
+                        ident,
+                        None,
+                    ),
+                )
+                self.assertEqual(names[9], self.names_row(state))
+                self.assertEqual(len(self.events()), before + 1)
+
+    def test_delete_with_the_names_on_a_set_whose_names_are_gone_answers_it_and_writes_no_row(
+        self,
+    ):
+        """With `remove_names`, on a set whose names are gone, the set is answered and
+        nothing is written, in each state that a deletion leaves."""
+        for state in ("deleting", "deleted"):
+            with self.subTest(state=state):
+                ident = self.deleting_or_deleted(state)
+                self.store.request_deletion(ident, remove_names=True)
+                before, row = len(self.events()), self.store.get(ident)
+
+                answer = self.call(
+                    "DeleteFileSet",
+                    execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
+                )
+
+                self.assertEqual((answer.state, answer.label), (state, ""))
+                self.assertEqual(self.store.get(ident), row)
+                self.assertEqual(len(self.events()), before)
+
+    def test_delete_is_refused_for_one_who_may_not_ask_before_the_state_is_looked_at(self):
+        """The Commander ruled: "The right is checked first in every case." A viewer who
+        is not the maker is refused on a set that is `deleting` and on one that is
+        `deleted`, with and without the names; the names stay and no row of an
+        allowed act is written."""
+        self.projects.set_role(self.lab, self.member, "viewer")
+        for state in ("deleting", "deleted"):
+            ident = self.deleting_or_deleted(state)
+            before, row = len(self.events()), self.store.get(ident)
+            for names in (False, True):
+                with self.subTest(state=state, remove_names=names):
+                    request = execution_pb2.DeleteFileSetRequest(
+                        file_set_id=ident, remove_names=names
+                    )
+
+                    error = self.refused("DeleteFileSet", request, token=self.token(self.member))
+
+                    self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+                    self.assertEqual(
+                        dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"}
+                    )
+            self.assertEqual(self.store.get(ident), row)
+            self.assertEqual(
+                (row.state, row.label, row.names_removed_at is None), (state, LABEL, True)
+            )
+            # One row by refusal, under the right that was refused, and no other.
+            rows = self.events()[before:]
+            self.assertEqual([row[0] for row in rows], ["file_set.delete", "file_set.names.remove"])
+            for refused in rows:
+                self.assertEqual(
+                    (refused[1], refused[3], refused[8]),
+                    ("denied", self.member, "role"),
+                )
 
     def test_delete_with_the_names_removes_the_names_of_a_set_asked_for_deletion(self):
         ident = self.sealed((FILE,))

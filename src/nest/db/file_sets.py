@@ -859,15 +859,34 @@ class FileSetStore:
         pages of the manifest from the store. The totals, the hash and the audit
         events stay.
 
-        Raises [`db.FileSetStateError`]: The file set is `deleted` already.
+        A set whose deletion was asked is answered as it stands: its row does not
+        change and no time of activity is marked, as nothing changed. If the names
+        are asked for again and are still there, they are removed; the same holds
+        for a set that is `deleted`. The Commander ruled on a deletion asked again:
+        "The set is answered, and nothing is written, since nothing changed."
+
+        Raises [`db.FileSetStateError`]: The file set is `deleted` and its names
+            are not asked for, or are gone already.
         """
         ident = as_uuid(file_set_id, "file_set_id")
         with transaction(self.database, conn, "ask for the deletion of a file set") as cursor:
             row = self._read(cursor, ident, lock=True)
-            if row["state"] == "deleted":
-                raise FileSetStateError("A file set that is deleted is not deleted again")
+            names_go = remove_names and row["names_removed_at"] is None
+            if row["state"] in ("deleting", "deleted"):
+                if row["state"] == "deleted" and not names_go:
+                    raise FileSetStateError("A file set that is deleted is not deleted again")
+                if names_go:
+                    row = self._change(
+                        cursor,
+                        ident,
+                        ("deleting", "deleted"),
+                        "is not changed",
+                        label="",
+                        names_removed_at=_NOW,
+                    )
+                return _file_set(row)
             changes: dict[str, object] = {"state": "deleting", "failure": None}
-            if remove_names and row["names_removed_at"] is None:
+            if names_go:
                 changes.update(label="", names_removed_at=_NOW)
             found = self._change(cursor, ident, _ALL_BUT_DELETED, "is not deleted again", **changes)
         return _file_set(found)

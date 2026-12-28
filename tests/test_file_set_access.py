@@ -890,11 +890,11 @@ class RaceTests(_Waiting):
         committed. It holds the row of the file set. The deletion asked by another
         caller through the service reads the file set, takes the lock of the Project,
         and is then seen waiting for a lock on the row of the file set. After the
-        first commits, its event names the state of the set by then, and the
-        removal of the names is not recorded a second time.
+        first commits, the second call finds the names gone and the set `deleting`
+        as before: it changes nothing, and no row of an event is written.
 
         With the code that reads the row only before the lock of the Project, the
-        event would say `uploading` and a second row of `file_set.names_removed`
+        names would be taken as still there and a row of `file_set.names_removed`
         would be written.
         """
         ident = self.prepared("names.remove", self.users["creator"])
@@ -915,16 +915,9 @@ class RaceTests(_Waiting):
             changer.start()
             self.wait_for_lock(held, changer, outcomes)
         self.assertEqual(self.outcome_in(changer, outcomes), "allowed")
-        [asked, *more] = self.events("file_set.delete_requested")
-        self.assertEqual(more, [])
-        self.assertEqual(
-            (asked[1], asked[9]["from_state"], asked[9]["remove_names"]),
-            (
-                "succeeded",
-                "deleting",
-                True,
-            ),
-        )
+        # The first call removed the names before the second took its locks: the
+        # second call changed nothing and is recorded by no row.
+        self.assertEqual(self.events("file_set.delete_requested"), [])
         self.assertEqual(self.events("file_set.names_removed"), [])
         after = self.store.get(ident)
         self.assertEqual(
