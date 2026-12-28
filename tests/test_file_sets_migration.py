@@ -80,6 +80,7 @@ class _Base(PostgresTestCase):
     def setUp(self):
         super().setUp()
         self.url = self.database()
+        self.fresh()
 
     def open(self) -> psycopg.Connection:
         conn = connect(self.url)
@@ -153,16 +154,18 @@ class UpgradeTests(_Base):
         self.assertIn(MIGRATION, labels)
         place = labels.index(MIGRATION)
         with connect(old_url) as old:
+            # On an empty database the chain up to 0056 is applied as it is.
             self.assertNotIn(MIGRATION, [m.label for m in upgrade(old, chain[:place])])
-            self.assertEqual(
-                [m.label for m in upgrade(old, chain[place:])],
-                labels[place:],
-                "0057 and each later migration were applied after the migration before",
-            )
-        self.fresh()
-        with connect(old_url) as old:
             owner = self.user(old)
             project = self.project(owner, "kept", conn=old)
+            # A database that has those migrations is upgraded by the whole chain:
+            # `upgrade` applies the ones the database lacks, and refuses a list that
+            # lacks a migration the database has.
+            self.assertEqual([m.label for m in upgrade(old, chain)], labels[place:])
+            old.execute(
+                "UPDATE projects SET deleted_at = now(), deleted_by_user_id = %s WHERE id = %s",
+                (owner, project),
+            )
             old.execute(
                 "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, 7)",
                 (project,),
@@ -172,21 +175,21 @@ class UpgradeTests(_Base):
                 "VALUES (%s, %s, 'inputs', %s)",
                 (uuid.uuid4(), project, owner),
             )
-            old.execute(
-                "UPDATE projects SET deleted_at = now(), deleted_by_user_id = %s WHERE id = %s",
-                (owner, project),
-            )
             self.assertEqual(
                 catalog(old),
                 catalog(self.conn),
                 "an upgraded database and a fresh one describe the tables alike",
             )
+            kept = old.execute(
+                "SELECT retention_days FROM project_file_settings WHERE project_id = %s",
+                (project,),
+            ).fetchall()
+            self.assertEqual(kept, [(7,)])
 
 
 class SchemaTests(_Base):
     def setUp(self):
         super().setUp()
-        self.fresh()
         self.owner = self.user()
         self.project_id = self.project(self.owner)
         self.other = self.project(self.owner, "other")
