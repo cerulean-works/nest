@@ -24,7 +24,6 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import botocore.exceptions
-import requests
 from botocore.exceptions import ClientError
 
 from nest import files
@@ -42,6 +41,7 @@ try:  # moto is a dev dependency; the Controller image's test run has boto3 only
     import moto
 except ImportError:
     boto3 = moto = None
+# `requests` is a dev dependency as well, used by one test only; it is imported there.
 
 BUCKET = "nest-files-test"
 # The same dummy credentials, named as the product's client and as boto3 name them.
@@ -154,6 +154,12 @@ class MotoTests(unittest.TestCase):
         # Why the sender is replaced, for these checks only: moto catches `requests`
         # and nothing else. The product's own sender would not reach it, and the
         # refusal is in what moto answers, not in who sends.
+        # `requests` is a dev dependency too, and only this test uses it: the import
+        # is made here, so that the file is loaded where it is not installed.
+        try:
+            import requests
+        except ImportError:
+            self.skipTest("needs requests (a dev dependency)")
         self.s3.put_bucket_encryption(Bucket=BUCKET, ServerSideEncryptionConfiguration=RULE)
 
         def send_on_requests(url: str, headers: dict[str, str], body: bytes) -> int:
