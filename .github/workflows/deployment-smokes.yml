@@ -1,0 +1,75 @@
+name: Deployment smokes
+
+# The Compose and Dokploy deployment smoke tests, side by side in one job on one
+# Controller image. Pull requests run them when they change a deployment file, the
+# database, the configuration, or how the Controller serves gRPC and reaches the login
+# node; pushes to dev and main always do.
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - uv.lock
+      - compose*.yaml
+      - deploy/**
+      - "!deploy/monitoring/**"
+      - docker/**
+      - scripts/nest-deploy-doctor.py
+      - scripts/verify-*
+      - scripts/run-parallel.sh
+      - src/nest/db/**
+      - src/nest/proto/**
+      - src/nest/config*.py
+      - src/nest/controller*.py
+      - src/nest/healthcheck.py
+      - src/nest/rpc_guard.py
+      - src/nest/service_auth.py
+      - src/nest/backends/transport.py
+      - src/nest/auth/__init__.py
+      - src/nest/auth/google.py
+      - src/nest/auth/web.py
+      - tests/smoke_*
+      - tests/compose.*
+      - tests/run_deployment_smoke.sh
+      - tests/kill_marked.sh
+      - tests/*_probe.py
+      - .github/workflows/deployment-smokes.yml
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new commit on a pull request cancels that pull request's superseded run. Pushes to
+# main or dev and manual runs get a group of their own (the run ID), so they are never cancelled.
+concurrency:
+  group: deployment-smokes-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: Deployment smokes
+    # Evergreen CI for trusted events, GitHub-hosted for forks (tests/test_ci_routing.py).
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-8vcpu-16gbram' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    # tests/run_deployment_smoke.sh adds the group, so every Compose project, network,
+    # container and image tag has a name of this run and group.
+    env:
+      NEST_SMOKE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      NEST_CONTROLLER_IMAGE: nest-controller:ci-${{ github.run_id }}-${{ github.run_attempt }}-deployment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the Controller image with Compose
+        run: docker compose build --pull controller
+      # One smoke per vCPU at a time. The longest start first.
+      - name: Run every deployment smoke test
+        run: >-
+          scripts/run-parallel.sh --jobs "$(nproc)" tests/run_deployment_smoke.sh
+          two-environments public-grpc-networks postgres-tls postgres-upgrade postgres
+          postgres-internal-ca env-only redeploy-reclone tailnet-ssh
+      # The scripts remove their own Compose projects; this removes the image tag.
+      - name: Remove this job's image
+        if: always()
+        run: docker image rm "$NEST_CONTROLLER_IMAGE" >/dev/null 2>&1 || true

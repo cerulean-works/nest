@@ -5,6 +5,11 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+    paths:
+      - console/**
+      - src/nest/auth/console_assets/**
+      - scripts/drop-microsoft-apt-source.sh
+      - .github/workflows/console.yml
   # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
   workflow_dispatch:
 
@@ -16,17 +21,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted for forks, Evergreen CI for trusted events.
-  route:
-    uses: ./.github/workflows/ci-route.yml
-    with:
-      hosted: ubuntu-latest
-      evergreen: evergreen-ci-4vcpu-8gbram
-
   console:
-    needs: route
     name: Check, test and build the Console
-    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
+    # Evergreen CI for trusted events, GitHub-hosted for forks (tests/test_ci_routing.py).
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-4vcpu-8gbram' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -60,13 +58,13 @@ jobs:
       # outside Azure sometimes get 403 from; see the script for what it removes. The
       # self-hosted pool has no sudo; its runner image has Chromium's system libraries.
       - name: Drop the unused Microsoft apt source
-        if: needs.route.outputs.self-hosted != 'true'
+        if: runner.environment != 'self-hosted'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
 
       # The component tests measure layout in a real browser.
       - name: Install the test browser
         env:
-          WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
+          WITH_DEPS: ${{ runner.environment != 'self-hosted' && '--with-deps' || '' }}
         run: pnpm exec playwright install $WITH_DEPS --only-shell chromium
 
       - name: Unit tests

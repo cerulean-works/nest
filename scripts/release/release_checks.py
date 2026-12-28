@@ -36,6 +36,7 @@ REQUIRED_WORKFLOWS = (
     "Console",
     "Docs",
     "Controller container",
+    "Deployment smokes",
     "HPC runtime image",
     "Deploy images",
 )

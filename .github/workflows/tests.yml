@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on GitHub-hosted runners or Evergreen CI.
   workflow_dispatch:
 
 permissions: {}
@@ -18,17 +18,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted for forks, Evergreen CI for trusted events.
-  route:
-    uses: ./.github/workflows/ci-route.yml
-    with:
-      hosted: ubuntu-latest
-      evergreen: evergreen-ci-8vcpu-16gbram
-
   test:
-    needs: route
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/${{ strategy.job-total }})
-    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
+    # Evergreen CI for trusted events, GitHub-hosted for forks (tests/test_ci_routing.py).
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-8vcpu-16gbram' || 'ubuntu-latest' }}
     timeout-minutes: 20
     # The suite is split into disjoint shards, balanced by measured duration, that run
     # in parallel (tests/sharding.py); coverage is combined by the coverage job. Each
@@ -75,7 +68,7 @@ jobs:
       # inherited setgid turns 0700/0750 directories into 2700/2750. A plain directory
       # on _work with g-s keeps DinD bind mounts and ext4 hardlinks working cleanly.
       - name: Use a clean temporary directory on Evergreen
-        if: needs.route.outputs.self-hosted == 'true'
+        if: runner.environment == 'self-hosted'
         run: |
           dir="/home/runner/_work/tmp"
           mkdir -p "$dir"
@@ -94,10 +87,10 @@ jobs:
       # self-hosted pool has no sudo; its runner image has these packages instead
       # (scripts/ci-runner/image/Dockerfile).
       - name: Drop the unused Microsoft apt source
-        if: needs.route.outputs.self-hosted != 'true'
+        if: runner.environment != 'self-hosted'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
       - name: Install PostgreSQL 17 client tools for the backup and restore test
-        if: needs.route.outputs.self-hosted != 'true'
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-common
@@ -192,7 +185,7 @@ jobs:
       # self-hosted runner image has Chromium's system libraries already and no sudo.
       - name: Install Chromium for the real-browser tests
         env:
-          WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
+          WITH_DEPS: ${{ runner.environment != 'self-hosted' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
       # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, as
       # many as the self-hosted runner's CPU set allows): more workers than cores
@@ -215,7 +208,7 @@ jobs:
       # runner's user, who can't, so its real-Docker test takes the ALERT path. This
       # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
       - name: Test the runner pool's kill outside Docker as root
-        if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
+        if: runner.environment != 'self-hosted' && matrix.shard == 1
         run: >-
           sudo env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 NEST_TEST_DOCKER_REQUIRED=1
           "NEST_CI_JOB_ID=$NEST_CI_JOB_ID-root"
@@ -274,8 +267,8 @@ jobs:
           EOF
 
   coverage:
-    needs: [route, test]
-    runs-on: ${{ needs.route.outputs.self-hosted == 'true' && 'evergreen-ci-2vcpu-4gbram' || 'ubuntu-latest' }}
+    needs: test
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-2vcpu-4gbram' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
