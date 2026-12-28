@@ -770,6 +770,49 @@ def test_a_501_answer_to_any_upload_is_refused(store, code, where):
     assert store.failures == []
 
 
+@pytest.mark.parametrize(
+    "code, upload",
+    [
+        ("BadDigest", "bytes whose sha256 is not the one the link signed"),
+        ("SignatureDoesNotMatch", "an upload whose signed header was left out"),
+    ],
+)
+def test_a_412_to_an_upload_that_is_not_an_overwrite_is_refused(store, code, upload):
+    # 412 says that the condition of a request failed. It is the answer to an
+    # upload that would overwrite an object, and to no other: to any other it is
+    # a wrong answer, although it is a 4xx.
+    product = client(store)
+    store.uploads[code] = 412
+    assert product.check_store() == (
+        REFUSED,
+        (
+            f"The file store is refused: the store answered HTTP 412 to {upload}, "
+            "an answer that belongs to a refused overwrite"
+        ),
+    )
+    assert store.failures == []
+
+
+@pytest.mark.parametrize(
+    "where, status",
+    [("taken", 302), ("BadDigest", 307), ("SignatureDoesNotMatch", 308)],
+)
+def test_a_redirect_at_any_upload_is_refused(store, where, status):
+    # A store that answers a redirect to an upload through a link, whether it
+    # would take it or refuse it. The request is not sent on to another address:
+    # a redirect is a wrong answer at every probe.
+    product = client(store)
+    if where == "taken":
+        store.redirect = status
+    else:
+        store.uploads[where] = status
+    assert product.check_store() == (
+        REFUSED,
+        f"The file store is refused: the store answered an upload through a link with a redirect (HTTP {status})",
+    )
+    assert store.failures == []
+
+
 def test_a_link_made_while_another_is_signed_is_its_own():
     # Only links are made here, so no store is needed. The other link is made
     # after the client's own hook of the first link ran and before the first

@@ -75,6 +75,9 @@ class FileStore:
         self.versioning: Any = "off"
         self.encryption: Any = None
         self.object_lock: Any = False
+        self.redirect: int | None = None
+        """The status sent to any upload the stand-in would take, in place of 200:
+        a store that answers a redirect."""
         self.uploads: dict[str, int] = {}
         """The status sent to an upload in place of its refusal, by the error code
         of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
@@ -439,4 +442,4 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return
         store._store(key, body)
-        self._send(200)
+        self._send(200 if store.redirect is None else store.redirect)

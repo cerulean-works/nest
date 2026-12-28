@@ -35,6 +35,7 @@ import http.client
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
@@ -433,7 +434,7 @@ class FileBucketClient:
             """The HTTP status of one upload through a link, or the outcome that
             ends the checks: the store could not be reached, its answer is not
             an HTTP answer, or it answers 501, so it does not support what a link
-            uses, whatever the upload was.
+            uses, or a redirect, whatever the upload was.
             Without `condition`, the signed header that says "don't overwrite"
             is left out."""
             link, headers = self.upload_link(key, size=len(good), sha256=sha)
@@ -450,37 +451,66 @@ class FileBucketClient:
                 return UNREACHABLE, "the uploads through a link could not reach the store"
             if status == NOT_SUPPORTED:
                 return REFUSED, "the store does not support an upload through a link (HTTP 501)"
+            if 300 <= status < 400:
+                return REFUSED, (
+                    f"the store answered an upload through a link with a redirect (HTTP {status})"
+                )
             return status
 
         def refused(what: str) -> tuple[str, str]:
             return REFUSED, f"the store {what}"
 
+        def not_refused(
+            send: Callable[[], int | tuple[str, str]],
+            upload: str,
+            taken: str,
+            *,
+            overwrite: bool = False,
+        ) -> tuple[str, str] | None:
+            """The outcome when the store did not refuse, as it must, the upload of
+            `upload` that `send` makes; `None` when it refused. A refusal is an
+            answer of 4xx. 412 says that the condition of a request failed, so
+            it is a refusal of an upload that would overwrite an object only
+            (`overwrite`): to any other upload it is a wrong answer, like an
+            answer that takes the upload is."""
+            answer = send()
+            if isinstance(answer, tuple):
+                return answer
+            if answer < 400:
+                return refused(taken)
+            if answer == 412 and not overwrite:
+                return refused(
+                    f"answered HTTP 412 to {upload}, an answer that belongs to a refused overwrite"
+                )
+            return None
+
         sha = hashlib.sha256(good).hexdigest()
-        answer = put(probes[0], other)
-        if isinstance(answer, tuple):
+        signed = "a file whose sha256 the link signed"
+        answer = not_refused(
+            lambda: put(probes[0], other),
+            "bytes whose sha256 is not the one the link signed",
+            "accepted bytes whose sha256 is not the one the link signed",
+        )
+        if answer is not None:
             return answer
-        status = answer
-        if status < 400:
-            return refused("accepted bytes whose sha256 is not the one the link signed")
         answer = put(probes[0], good)
         if isinstance(answer, tuple):
             return answer
-        status = answer
-        if status >= 400:
-            return refused(f"refused a file whose sha256 the link signed (HTTP {status})")
-        answer = put(probes[0], good)
-        if isinstance(answer, tuple):
+        if answer >= 400:
+            return refused(f"refused {signed} (HTTP {answer})")
+        answer = not_refused(
+            lambda: put(probes[0], good),
+            f"{signed}, a second time",
+            "replaced an object although the link said not to",
+            overwrite=True,
+        )
+        if answer is not None:
             return answer
-        status = answer
-        if status < 400:
-            return refused("replaced an object although the link said not to")
-        answer = put(probes[1], good, condition=False)
-        if isinstance(answer, tuple):
+        answer = not_refused(
+            lambda: put(probes[1], good, condition=False),
+            "an upload whose signed header was left out",
+            "does not check a link's signature: it accepted an upload whose signed header was left out",
+        )
+        if answer is not None:
             return answer
-        status = answer
-        if status < 400:
-            return refused(
-                "does not check a link's signature: it accepted an upload whose signed "
-                "header was left out"
-            )
         return PASSED, ""
