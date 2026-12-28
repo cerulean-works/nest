@@ -554,15 +554,23 @@
   `s3` also needs `NEST_FILES_S3_ENCRYPTION_AT_REST=true`, the operator's statement that the
   storage service encrypts stored data at rest, which no API call can show. A client for the
   file store is new: it makes links for one file, signed for its key, its size and its sha256,
-  that cannot overwrite an existing file, and it checks the store (Object Lock, versioning,
+  that cannot overwrite an existing file, and it checks the store: Object Lock, versioning,
   the default encryption rule, and whether uploads through a link follow what the link
-  signed). A check ends in `passed`, `refused` (a wrong or unsupported answer, 501 among them)
-  or `not reachable` (a connection error, a timeout or an answer of 500 or above). The check
-  is not run at the Controller's start yet, and with `NEST_FILES_BACKEND=s3` the Controller
-  refuses to start until file transfer is complete; no setting turns the refusal off.
+  signed (wrong bytes, a second upload of the file, a signed header left out, a changed
+  signature and a body longer than the link was signed for). It removes the files the check
+  wrote with all their versions, after reading every page of their listing. A check ends in
+  `passed`, `refused` (a wrong or unsupported answer: 501, a redirect, an answer that cannot
+  be read, or a store that accepts an upload a link did not sign) or `not reachable` (a
+  connection error, a timeout or an answer of 500 or above). The loggers of the SDK's
+  libraries are kept at `INFO` or stricter, as their DEBUG records hold a link's signature.
+  The check is not run at the Controller's start yet, and with `NEST_FILES_BACKEND=s3` the
+  Controller refuses to start until file transfer is complete; no setting turns the
+  refusal off.
 - **S3 endpoints (#527).** An endpoint that names a port which is not a number from 1 to
-  65535 (`:0`, `:99999`, `:abc`) is refused with a message, for the run archive and for
-  the file store alike. Before, the port was not checked when the settings were read.
+  65535 (`:0`, `:99999`, `:abc`), or a host in brackets that is not closed
+  (`https://[::1`), is refused with a message, for the run archive and for the file store
+  alike. Before, the port was not checked when the settings were read, and the host in
+  brackets raised an error.
 
 ## Run archive
 
