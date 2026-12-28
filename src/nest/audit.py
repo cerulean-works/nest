@@ -6,9 +6,9 @@ each security-relevant event the Controller handles itself: authorization
 decisions on the gRPC execution service and the Projects API, and the
 Controller's start. Identity, session, CLI sign-in, invitation, Invite Link and
 Provider Profile changes are recorded by database triggers into the same table,
-whoever makes them. Every event is also logged as one JSON line on the
-`nest.audit` logger: one written in the transaction of the caller
-([`audit.AuditLog.record_on`]) once that transaction has committed.
+whoever makes them. Every event is also logged as one JSON line on the `nest.audit`
+logger. `record` writes its line when it is called. An event written by `record_on` in
+the transaction of the caller is logged once that transaction has committed.
 
 Records never hold secrets. Details are reduced to short scalar values by
 [`audit.redact_details`], which masks anything that looks like a token, key,
