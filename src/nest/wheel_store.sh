@@ -711,7 +711,7 @@ set_changed() {
 # Which files of one kind are there: at most LIMIT, by name, after the one called AFTER.
 # A name that a look misses because it is just being changed is found by the next pass.
 survey() {
-    local dir found path inode time size links entries="" count=0 more=0 other
+    local dir found path inode time size blocks links entries="" count=0 more=0 other
     local -a dirs=()
     name_entries
     check_store
@@ -722,20 +722,20 @@ survey() {
     done
     found=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f \
         -user "$EUID" -regextype posix-extended -regex ".*/($ENTRIES)" \
-        -printf '%p %i %T@ %s %n\n') || result tool_failed tool=find
+        -printf '%p %i %T@ %s %b %n\n') || result tool_failed tool=find
     # What has no name that a step gives.
     other=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
         -regextype posix-extended ! \( -type f -user "$EUID" \
         -regex ".*/($ENTRIES|$ASIDE|$PRIVATE)" \) -printf x) || result tool_failed tool=find
     found=$(printf '%s\n' "$found" | sort) || result tool_failed tool=sort
-    while read -r path inode time size links; do
+    while read -r path inode time size blocks links; do
         path=${path#"$STORE/"}
         [[ -n "$path" && "$path" > "$AFTER" ]] || continue
         if (( count == LIMIT )); then
             more=1
             break
         fi
-        entries+="${entries:+,}$path:$inode:$time:$size:$links:"
+        entries+="${entries:+,}$path:$inode:$time:$size:$(( blocks * 512 )):$links:"
         entries+=$(( NOW > ${time%%.*} ? NOW - ${time%%.*} : 0 ))
         count=$(( count + 1 ))
     done < <(printf '%s\n' "$found")
@@ -845,7 +845,7 @@ settle() {
 # Their age is that of the last change of any kind: a rename doesn't change the
 # modification time, and a wheel that was just set aside may still be a good one.
 sweep() {
-    local path size changed status count=0 bytes=0 found
+    local path size blocks changed status count=0 bytes=0 kept=0 found
     WHAT=aside
     name_entries
     check_store
@@ -855,8 +855,8 @@ sweep() {
     found=$(find "$STORE/wheels" "$STORE/partial" "$STORE/lists" \
         -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user "$EUID" \
         -regextype posix-extended -regex ".*/($PRIVATE)" \
-        -printf '%p %s %T@ %C@\n') || result tool_failed tool=find
-    while read -r path size changed status; do
+        -printf '%p %s %b %T@ %C@\n') || result tool_failed tool=find
+    while read -r path size blocks changed status; do
         [[ -n "$path" ]] || continue
         # A receipt is empty.
         [[ "$path" != */.checked.* || "$size" == 0 ]] || continue
@@ -864,15 +864,15 @@ sweep() {
         (( NOW - CHANGED >= AGE )) || continue
         check_marker
         remove "$path"
-        count=$(( count + 1 )) bytes=$(( bytes + size ))
+        count=$(( count + 1 )) bytes=$(( bytes + blocks * 512 ))
     done < <(printf '%s\n' "$found")
     sweep_claims
-    result ok "removed=$count" "bytes=$bytes"
+    result ok "removed=$count" "bytes=$bytes" "kept=$kept"
 }
 
-# Removes what `claim_store` left, and adds to `count`. The store has its name by now, so
+# Removes what `claim_store` left, and adds to `count` and `kept`. The store has its name by now, so
 # no claim that is still going on can win. Only `rmdir` is used: a directory that anything
-# else is in stays, and doesn't keep the rest from being cleaned.
+# else is in stays, and doesn't keep the rest from being cleaned. `kept` counts those.
 sweep_claims() {
     local name changed status id ids found
     found=$(find "$STORE" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type d \
@@ -884,13 +884,17 @@ sweep_claims() {
         set_changed "$changed $status"
         (( NOW - CHANGED >= AGE )) || continue
         ids=$(find "$STORE/$name" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
-            -regex '.*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -printf '%f\n') || continue
+            -regex '.*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -printf '%f\n') || ids=""
         for id in $ids; do
             check_marker
             rmdir -- "$STORE/$name/$id"
         done
         check_marker
-        if rmdir -- "$STORE/$name"; then count=$(( count + 1 )); fi
+        if rmdir -- "$STORE/$name"; then
+            count=$(( count + 1 ))
+        elif [[ -d "$STORE/$name" ]]; then
+            kept=$(( kept + 1 ))
+        fi
     done < <(printf '%s\n' "$found")
 }
 

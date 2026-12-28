@@ -44,6 +44,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -61,6 +62,7 @@ __all__ = [
     "StoreFile",
     "StoreState",
     "Survey",
+    "Swept",
     "WheelStore",
     "WheelStoreError",
     "aside_path",
@@ -69,6 +71,7 @@ __all__ = [
     "download_record",
     "new_check",
     "new_token",
+    "partial_name",
     "wheel_list",
 ]
 
@@ -175,7 +178,7 @@ _SUCCESS = {
     "survey": {"files", "more", "other"},
     "take": {"taken"},
     "settle": {"ended"},
-    "sweep": {"removed", "bytes"},
+    "sweep": {"removed", "bytes", "kept"},
 }
 """The fields of each step's `ok`. A `partial` fetch also has `curl`."""
 
@@ -201,7 +204,7 @@ _PARTIAL = rf"{_HASH}\.[0-9a-f]{{32}}\.[A-Za-z0-9_-]{{1,64}}"
 _GC = r"\.gc\.[0-9a-f]{32}\."
 _FILE = (
     rf"(?:(?:wheels|lists)/(?:{_GC})?{_HASH}|partial/(?:{_GC})?{_PARTIAL})"
-    rf":{_NUMBER}:[0-9]{{1,18}}\.[0-9]{{1,12}}:{_NUMBER}:{_NUMBER}:{_NUMBER}"
+    rf":{_NUMBER}:[0-9]{{1,18}}\.[0-9]{{1,12}}:{_NUMBER}:{_NUMBER}:{_NUMBER}:{_NUMBER}"
 )
 _VALUES = {
     "used": rf"-|{_NUMBER}",
@@ -221,6 +224,7 @@ _VALUES = {
     "ended": "-|[dbgs]+",
     "removed": _NUMBER,
     "bytes": _NUMBER,
+    "kept": _NUMBER,
 }
 """What each field may hold. `state` and `rule` depend on the step and the reason."""
 
@@ -294,6 +298,8 @@ class StoreFile:
         path (`str`): Below the store, such as `wheels/<sha256>`.
         inode (`str`), modified (`str`), size (`int`): Which file it was: one that has
             the name later is another.
+        disk (`int`): The bytes that deleting it frees, as the store's limit counts them.
+            A small file takes a whole block, and one with holes less than its size.
         links (`int`): More than 1 while a build uses it.
         age (`timedelta`): Since its last modification, by the clock of the server that
             keeps the store.
@@ -303,6 +309,7 @@ class StoreFile:
     inode: str
     modified: str
     size: int
+    disk: int
     links: int
     age: timedelta
 
@@ -327,6 +334,15 @@ class Survey:
     files: tuple[StoreFile, ...]
     more: bool
     other: int
+
+
+class Swept(NamedTuple):
+    """How many files and claims `sweep` removed, the files' `bytes` on disk, and how many old
+    claims it `kept` because something else is in them."""
+
+    removed: int
+    bytes: int
+    kept: int
 
 
 @dataclass(frozen=True)
@@ -378,6 +394,11 @@ def new_check() -> str:
 def new_token() -> str:
     """Names what one [`wheel_store.WheelStore.set_aside`] sets aside."""
     return secrets.token_hex(16)
+
+
+def partial_name(sha256: str, size: int | None, url: str) -> str:
+    """How the names of a wheel's partial files begin. A login node's name follows."""
+    return f"{_sha256(sha256)}.{_tag(size, url)}."
 
 
 def aside_path(path: str, token: str) -> str:
@@ -459,7 +480,9 @@ class WheelStore:
         """
         if len(wheels) > _MAX_WHEELS:
             raise ValueError("Too many wheels")
-        wanted = "\n".join(f"{_sha256(w.sha256)} {_size(w.size)} {_tag(w)}" for w in wheels)
+        wanted = "\n".join(
+            f"{_sha256(w.sha256)} {_size(w.size)} {_tag(w.size, w.url)}" for w in wheels
+        )
         fields = self._step("prepare", {"WANTED": wanted}, timeout=PREPARE_SECONDS)
         # `-` only stands for an empty request.
         have = fields["have"] if wheels else fields["have"].removeprefix("-")
@@ -560,8 +583,10 @@ class WheelStore:
         fields = self._step("survey", {"WHAT": what, "AFTER": after, "LIMIT": str(limit)})
         files = [part.split(":") for part in fields["files"].split(",") if part != "-"]
         found = tuple(
-            StoreFile(path, inode, modified, int(size), int(links), timedelta(seconds=int(age)))
-            for path, inode, modified, size, links, age in files
+            StoreFile(
+                path, inode, modified, int(size), int(disk), int(links), timedelta(seconds=int(age))
+            )
+            for path, inode, modified, size, disk, links, age in files
         )
         if len(found) > limit or any(
             (what != "aside" and file.kind != what) or ("/.gc." in file.path) != (what == "aside")
@@ -622,27 +647,24 @@ class WheelStore:
         ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
         return tuple(ends[letter] for letter in fields["ended"])
 
-    def sweep(self, age: timedelta = SWEEP_AGE) -> tuple[int, int]:
+    def sweep(self, age: timedelta = SWEEP_AGE) -> Swept:
         """
         Deletes what killed steps left and nobody can need, when nothing changed there for
         `age`: files that a check found damaged, receipts, unfinished lists, and the
         directories of claims to the store.
-
-        Returns:
-            `tuple[int, int]`: How many files and claims, and the files' bytes.
 
         Raises:
             [`wheel_store.WheelStoreError`]: `too_young`, as for `set_aside`.
         """
         values = {"AGE": str(int(age.total_seconds()))} | _marker_age()
         fields = self._step("sweep", values, timeout=SETTLE_SECONDS)
-        return int(fields["removed"]), int(fields["bytes"])
+        return Swept(int(fields["removed"]), int(fields["bytes"]), int(fields["kept"]))
 
     def _wheel(self, wheel: Wheel) -> dict[str, str]:
         return {
             "SHA": _sha256(wheel.sha256),
             "WANTED_SIZE": _size(wheel.size),
-            "TAG": _tag(wheel),
+            "TAG": _tag(wheel.size, wheel.url),
             "MAX_BYTES": str(self.max_wheel_bytes),
         }
 
@@ -758,7 +780,7 @@ def _marker_age() -> dict[str, str]:
     return {"MARKER_AGE": str(int(MARKER_AGE.total_seconds()))}
 
 
-def _tag(wheel: Wheel) -> str:
+def _tag(size: int | None, url: str) -> str:
     """In the partial file's name: only runs whose locks give the same size and URL
     continue each other's download."""
-    return hashlib.sha256(f"{_size(wheel.size)} {wheel.url}".encode()).hexdigest()[:32]
+    return hashlib.sha256(f"{_size(size)} {url}".encode()).hexdigest()[:32]

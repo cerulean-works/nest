@@ -154,6 +154,9 @@ each write one bounded signal per outcome, counted with no run, path or host:
   plain file in the attempt's own directory) or `retry`.
 - `nest_env_gc_total{outcome}`: `removed` and `runtime_removed` per environment
   or runtime, `failed` per pass that did not finish.
+- `nest_wheel_store_gc_total{outcome}`, one per pass and outcome of the package store's
+  cleanup: `removed`, `put_back` (a run needed a file again), `kept` (a file could neither
+  be deleted nor put back) or `failed`.
 - `nest_disk_checks_total{level}`: `ok`, `high`, `critical` or `unknown`, one per
   check of the fullest work file system.
 

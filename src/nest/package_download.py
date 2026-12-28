@@ -20,6 +20,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from typing import Literal
 from uuid import UUID
 
 from ._logging import get_logger
@@ -29,10 +30,12 @@ from .errors import InfrastructureError
 from .wheel_selection import Wheel
 from .wheel_store import (
     FetchResult,
+    StoreFile,
     StoreState,
     WheelStore,
     WheelStoreError,
     new_check,
+    partial_name,
     wheel_list,
 )
 
@@ -64,12 +67,28 @@ TOOL_TRIES = 3
 filesystem that can pass, and every run that waits would fail with it. Steps can be
 repeated: one that is cut off is, too."""
 
+ROOM_TRIES = 3
+"""How many cleanups in a row may fail before a run that needs room gets `store_busy`: there
+may be room to make, so the store isn't said to be full."""
+
+ROOM_PASSES = 5
+"""How many cleanups that deleted something a run waits for. Each makes room for all that
+wait, so usually one is enough. Others can be faster every time, so there is an end."""
+
+ROOM_STEP = 1000**3
+"""How much room a wheel of unknown size asks for at once."""
+
 DATABASE_TRIES = 5
 
 PAUSE_AGE = 15.0
 """How old, in seconds, the answer to "does anyone still wait?" may be in a pause."""
 
 _FIRST_PAUSE, _LONGEST_PAUSE = 2.0, 15.0
+
+
+Room = Literal["freed", "nothing", "failed"]
+"""What a cleanup did for a run that needs room: `freed` something, so another look is
+worth it, or `nothing`, because what is unused isn't enough. After `failed` nobody knows."""
 
 
 class DownloadStopped(Exception):
@@ -177,12 +196,13 @@ class Space:
         self._lock = threading.Lock()
         self._used = 0
         self._files: dict[tuple[str, int | None, str], _File] = {}
+        self._promised: dict[object, int] = {}
 
-    def admit(self, run: object, state: StoreState, wheels: Sequence[Wheel]) -> bool:
+    def admit(self, run: object, state: StoreState, wheels: Sequence[Wheel]) -> int:
         """
-        Whether what `run` still needs fits, beside the other downloads. Then it is
-        reserved until [`package_download.Space.end`]. What another run fetches too is
-        needed only once.
+        How many bytes are missing for what `run` still needs, beside the other downloads.
+        With 0 it fits, and is reserved until [`package_download.Space.end`]. What another
+        run fetches too is needed only once.
 
         When there was no time to measure (`state.used` is `None`), what was known before
         stays: the last measurement, and what this Controller's downloads added since. It
@@ -202,6 +222,7 @@ class Space:
             unsized = unsized or wheel.size is None
             parts[_key(wheel)] = _File(part, _still_needed(wheel, part), {run})
         with self._lock:
+            self._promised.pop(run, None)
             # A measurement can lower the number. Not knowing can't: other downloads have
             # added bytes that their reservations don't hold any more.
             used = max(self._used, here) if state.used is None else state.used
@@ -210,11 +231,11 @@ class Space:
                 file.needed
                 for key, file in self._files.items()
                 if key not in parts and file.runs != {run}
-            )
+            ) + sum(self._promised.values())
             # A wheel of unknown size needs room for at least one byte.
             more = need + unsized
-            fits = not more or (used + others + more <= self.limit and others + more <= state.free)
-            if fits:
+            short = max(used - self.limit, -state.free) + others + more if more else 0
+            if short <= 0:
                 self._forget(run)
                 for key, file in parts.items():
                     if key in self._files:
@@ -222,7 +243,7 @@ class Space:
                     self._files[key] = file
         if state.used is None:
             logger.warning("Wheel store's size is not known: measuring it took too long")
-        if not fits:
+        if short > 0:
             logger.warning(
                 "Wheel store has no room used=%s measured=%s limit=%s free=%s needed=%s "
                 "other_downloads=%s",
@@ -233,7 +254,7 @@ class Space:
                 need,
                 others,
             )
-        return fits
+        return max(short, 0)
 
     def holds(self, run: object, wheel: Wheel, size: int) -> None:
         """A step of `run` found so many bytes of the wheel's partial file."""
@@ -254,10 +275,36 @@ class Space:
         with self._lock:
             self._join(run, wheel)
 
-    def exceeded(self) -> bool:
-        """Whether the store is over its limit, or will be by what is reserved."""
+    def exceeded(self, run: object) -> int:
+        """
+        By how many bytes the store is over its limit, or will be by what is reserved for
+        others and for `run`'s other wheels. What was promised to `run` ends with this: from
+        now on its bytes count as they arrive.
+        """
         with self._lock:
-            return self._used + sum(f.needed for f in self._files.values()) > self.limit
+            self._promised.pop(run, None)
+            used = self._used + sum(file.needed for file in self._files.values())
+            return max(used + sum(self._promised.values()) - self.limit, 0)
+
+    def promise(self, run: object, needed: int) -> None:
+        """The cleanup made room for so many bytes that `run` needs. Nobody else gets it
+        until `run` looks again, or ends."""
+        with self._lock:
+            self._promised[run] = needed
+
+    def removed(self, bytes: int, files: Sequence[StoreFile] = ()) -> None:
+        """
+        The cleanup deleted so many bytes: `files`, or some that it has no names for.
+
+        A cancelled download can still be in its last step when its partial file goes. Its
+        next answer must not take the same bytes off again.
+        """
+        with self._lock:
+            self._used = max(self._used - bytes, 0)
+            paths = [file.path for file in files if file.kind == "partial"]
+            for key, file in self._files.items():
+                if any(partial_name(*key) in path for path in paths):
+                    file.on_disk, file.needed = 0, key[1] or 0
 
     def end(self, run: object) -> None:
         with self._lock:
@@ -271,6 +318,7 @@ class Space:
         return file
 
     def _forget(self, run: object) -> None:
+        self._promised.pop(run, None)
         for file in self._files.values():
             file.runs.discard(run)
         self._files = {key: file for key, file in self._files.items() if file.runs}
@@ -284,7 +332,13 @@ class PackageDownloader:
         store ([`wheel_store.WheelStore`]): The store.
         registry ([`db.packages.PackageRegistry`]): Has the marks.
         platform_id (`UUID`): The catalog Platform.
-        turns ([`package_download.Turns`]): Shared by the Platform's downloads.
+        turns ([`package_download.Turns`]): Shared by the Platform's downloads and its
+            cleanup.
+        space ([`package_download.Space`], *optional*): Shared in the same way.
+        make_room (`Callable`, *optional*): Deletes unused files for a run that is so many
+            bytes short of so many that it needs, and waits for that; see
+            [`store_cleanup.StoreCleaner.make_room`]. Never called during a turn, because
+            it needs turns itself. Without it, a full store stays full.
         clock, sleep (`Callable`): Replaced only in tests.
     """
 
@@ -295,6 +349,10 @@ class PackageDownloader:
         platform_id: UUID,
         turns: Turns,
         *,
+        space: Space | None = None,
+        make_room: Callable[
+            [object, int, int, Callable[[float], bool]], Room
+        ] = lambda run, short, needed, wanted: "nothing",
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ):
@@ -302,7 +360,8 @@ class PackageDownloader:
         self.registry = registry
         self.platform_id = platform_id
         self.turns = turns
-        self.space = Space(store.max_store_bytes)
+        self.space = space or Space(store.max_store_bytes)
+        self.make_room = make_room
         self.clock = clock
         self.sleep = sleep
 
@@ -360,6 +419,8 @@ class _Run:
         self.progress = progress
         self.gained = gained
         self.marks: dict[str, int] = {}
+        self.passes = 0
+        self.asked: dict[str, int] = {}
         self.done: dict[str, int] = {}
         self.fetched: dict[str, tuple[Wheel, int]] = {}
 
@@ -371,7 +432,7 @@ class _Run:
         if not self._database(lambda: begin(digest, hashes, total)):
             raise DownloadStopped
         for _ in range(ROUNDS):
-            present = self._patiently(self._look)
+            present = self._find_room()
             # Read before any check starts, so a mark made during one stays.
             self.marks = self._database(
                 lambda: self.owner.registry.marks(self.owner.platform_id, hashes)
@@ -391,16 +452,71 @@ class _Run:
         # Every wheel was right when it was checked, and each time one was gone again.
         raise DownloadFailed("store_busy")
 
+    # Room. None of this runs during a turn ---------------------------------------------
+
+    def _find_room(self) -> tuple[bool, ...]:
+        """Which wheels are there, once there is room for the others."""
+        while True:
+            present, short, needed = self._patiently(self._look)
+            if not short:
+                return present
+            if self.passes >= ROOM_PASSES:
+                logger.warning("Other downloads took the room each time passes=%s", self.passes)
+                raise DownloadFailed("store_full")
+            self._make_room(short, needed)
+            self.passes += 1
+
+    def _keep_room(self, wheel: Wheel) -> None:
+        """For a wheel of unknown size, after each slice. Nobody could know before how much
+        it needs, so it asks for a fixed amount, or for what is missing when there isn't
+        that much. All that it asks for never passes the size of the largest wheel. If more
+        is missing than what is left of that, other runs took the room."""
+        while short := self.owner.space.exceeded(self):
+            logger.warning("Wheel store went over its limit with a wheel of unknown size")
+            asked = self.asked.get(wheel.sha256, 0)
+            left = self.store.max_wheel_bytes - asked
+            if short > left:
+                raise DownloadFailed("store_busy")
+            step = min(ROOM_STEP, left)
+            # Less than a step may be all it needs, and all there is.
+            if short < step and self._ask_for_room(step, step):
+                self.asked[wheel.sha256] = asked + step
+            else:
+                self._make_room(short, short)
+                self.asked[wheel.sha256] = asked + short
+
+    def _make_room(self, short: int, needed: int) -> None:
+        if not self._ask_for_room(short, needed):
+            raise DownloadFailed("store_full")
+
+    def _ask_for_room(self, short: int, needed: int) -> bool:
+        """Whether anything was deleted."""
+        for count in range(ROOM_TRIES):
+            if count:
+                self._pause(_LONGEST_PAUSE)
+            answer = self.owner.make_room(self, short, needed, self.wanted)
+            if answer != "failed":
+                return answer == "freed"
+        raise DownloadFailed("store_busy")
+
     # Space. Each of these runs during a turn ------------------------------------------
 
-    def _look(self) -> tuple[bool, ...]:
-        """Which wheels are there. Reserves the space for the others."""
+    def _look(self) -> tuple[tuple[bool, ...], int, int]:
+        """Which wheels are there, how many bytes of room are missing for the others, and
+        how many those need. With no room missing, it is reserved."""
         state = self.store.prepare(self.wheels)
         if all(state.present):
             self.owner.space.end(self)
-        elif not self.owner.space.admit(self, state, self.wheels):
-            raise DownloadFailed("store_full")
-        return state.present
+            return state.present, 0, 0
+        short = self.owner.space.admit(self, state, self.wheels)
+        needed = sum(
+            _still_needed(wheel, part)
+            for wheel, there, part in zip(self.wheels, state.present, state.partial, strict=True)
+            if not there
+        )
+        if short and needed > self.owner.space.limit:
+            raise DownloadFailed("store_full")  # Even an empty store is too small.
+        return state.present, short, needed
 
     def _fetch(self, wheel: Wheel) -> FetchResult:
         found = self.store.fetch(wheel)
@@ -553,10 +669,8 @@ class _Run:
             self.fetched[wheel.sha256] = (wheel, before + found.gained)
             self.gained(wheel, found.gained)
         self._tell("downloading", found.size)
-        if wheel.size is None and found.state != "present" and self.owner.space.exceeded():
-            # Nobody could know before how much it needs.
-            logger.warning("Wheel store went over its limit with a wheel of unknown size")
-            raise DownloadFailed("store_full")
+        if wheel.size is None and found.state != "present":
+            self._keep_room(wheel)
         return found
 
     # Steps, pauses and the database --------------------------------------------------

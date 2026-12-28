@@ -83,6 +83,10 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     # Environment GC: an environment removed, a stale runtime of one removed, or
     # a pass that failed before it finished (`failed`).
     "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
+    # The wheel store's cleanup, one line per pass and outcome: it `removed` something,
+    # `put_back` files that a run needed again, `kept` files aside that it could neither
+    # delete nor put back, or `failed` before it finished.
+    "wheel_store_gc": {"outcome": ("removed", "put_back", "kept", "failed")},
     # A disk check of the served Platform's work file systems: the fullest one's
     # level against NEST_DISK_HIGH_PERCENT and NEST_DISK_CRITICAL_PERCENT, or
     # `unknown` when the login node did not answer.

@@ -645,6 +645,37 @@ class StoreUseTests(_PackagesBase):
             with self.assertRaises(DatabaseError):
                 ask(self.alpha.id, [name])
 
+    def test_whether_a_run_has_ended_since(self):
+        def ended(seconds: float = 60, platform=None) -> bool:
+            return self.packages.ended_since(platform or self.alpha.id, seconds)
+
+        self.cancel(self.attempt())  # Without packages, it leaves no file.
+        attempt = self.listed()
+        self.assertFalse(ended())
+        self.assertTrue(self.packages.finish_downloads([attempt], reason="no_progress"))
+        self.assertFalse(ended())  # Its files are protected as long as it is open.
+        self.cancel(attempt)
+        self.assertFalse(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+        self.assertEqual((ended(), ended(platform=self.beta.id)), (True, False))
+        self.age(attempt)
+        # An hour ago, and a minute more counts.
+        self.assertEqual((ended(), ended(3500), ended(3550)), (False, False, True))
+
+    def test_a_run_that_was_ending_already_counts(self):
+        """Its last transaction began before the time that is asked about, and was committed
+        after it. Until then its files were in use."""
+        attempt = self.listed()
+        with connect(self.url) as holder:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM execution_attempts WHERE id = %s FOR UPDATE", (attempt,))
+            finish = self.when_blocked(holder, lambda: self.cancel(attempt))
+            began = time.monotonic()
+            self.assertTrue(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+            holder.execute("COMMIT")
+            finish()
+        self.assertFalse(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+        self.assertTrue(self.packages.ended_since(self.alpha.id, time.monotonic() - began))
+
     def test_each_reading_sees_what_was_committed_before_it(self):
         attempt = self.attempt()
         self.packages.join_download(attempt, ENV)

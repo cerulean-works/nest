@@ -44,8 +44,8 @@ from .db.packages import PackageRegistry
 from .detached import DetachedRunner
 from .environment_checks import EnvironmentChecks
 from .errors import InfrastructureError, SlurmJobError
-from .package_audit import DownloadAudit, Requester
-from .package_download import PackageDownloader, Turns
+from .package_audit import CleanupAudit, DownloadAudit, Requester
+from .package_download import PackageDownloader, Space, Turns
 from .package_errors import (
     build_error,
     check_error,
@@ -65,6 +65,7 @@ from .shared_preparation import (
     TooManyStarts,
     WaitingFull,
 )
+from .store_cleanup import StoreCleaner
 from .wheel_selection import Wheel, WheelSelector
 from .wheel_store import WheelStore, build_end
 
@@ -453,10 +454,26 @@ class PackageRuns:
         rate = limits.submissions_per_minute if limits is not None else 0
         self._starts = TokenBuckets(rate, burst=rate, clock=clock)
         self._login_architecture: str | None = None
+        turns, space = Turns(), Space(store.max_store_bytes)
+        self.cleaner = StoreCleaner(
+            store,
+            self._registry,
+            admission.platform_id,
+            turns,
+            space,
+            CleanupAudit(admission.audit, admission.platform_id),
+        )
         self.preparations = Preparations(
             self._ready,
             self._select,
-            PackageDownloader(store, self._registry, admission.platform_id, Turns()),
+            PackageDownloader(
+                store,
+                self._registry,
+                admission.platform_id,
+                turns,
+                space=space,
+                make_room=self.cleaner.make_room,
+            ),
             self._registry,
             admission.platform_id,
             DownloadSlots(downloads),
@@ -472,19 +489,21 @@ class PackageRuns:
         self._wake = threading.Event()
 
     def start(self) -> None:
-        """Starts the timer of the waiting runs, the thread that starts detached ones and
-        the background check."""
+        """Starts the timer of the waiting runs, the thread that starts detached
+        ones, the store's cleanup and the background check."""
         for name, target in (
             ("nest-package-timer", self.preparations.serve),
             ("nest-package-runs", self._serve),
         ):
             threading.Thread(target=target, name=name, daemon=True).start()
+        self.cleaner.start()
         self.checks.start()
 
     def close(self) -> None:
         """Ends every wait and the background check. Waits for nothing that runs."""
         self.preparations.close()
         self._wake.set()
+        self.cleaner.close()
         self.checks.close()
 
     def join(self, timeout: float) -> bool:
