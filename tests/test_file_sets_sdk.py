@@ -2,9 +2,17 @@
 Controller answers. That each row on the wire gives its own error is read by
 another file."""
 
+import os
+from unittest import mock
+from uuid import UUID
+
 import grpc
 import pytest
+from file_set_servicer import FileSetServicer
+from test_file_set_rpc import LIMITS, PRINCIPAL, SET, view
+from test_project_limits_rpc import _serve
 
+from nest import client
 from nest.errors import (
     FileSetBusyError,
     FileSetError,
@@ -16,7 +24,9 @@ from nest.errors import (
     FileSetUnavailableError,
     UnsupportedFeatureError,
 )
+from nest.file_set_calls import _Act
 from nest.file_set_rpc import STORE_OFF_MESSAGE
+from nest.proto import execution_pb2
 
 NOT_FOUND = "No file set with that ID"
 WIRE_NAMES = tuple(code.name for code in grpc.StatusCode)
@@ -157,3 +167,55 @@ def test_a_controller_without_the_file_sets_is_named_by_the_error_of_a_missing_f
     error = UnsupportedFeatureError(NO_FILE_SETS, ("file_sets",))
     assert error.features == ("file_sets",)
     assert str(error) == NO_FILE_SETS
+
+
+@pytest.fixture
+def controller():
+    """A stand-in Controller with the file store on, served as in `test_file_set_servicer.py`."""
+    yield from _serve(FileSetServicer())
+
+
+def test_an_act_opens_one_channel_and_reads_the_session_again_before_each_call(
+    controller, monkeypatch
+):
+    controller.service.answers["get"] = view()
+    opened = mock.Mock(side_effect=client._channel)
+    read = mock.Mock(side_effect=client.poll_metadata)
+    monkeypatch.setattr(client, "_channel", opened)
+    monkeypatch.setattr(client, "poll_metadata", read)
+
+    with _Act() as act:
+        first = act.send("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+        second = act.send("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+
+    assert (first.file_set_id, second.label) == (str(SET), view().label)
+    assert (opened.call_count, read.call_count) == (1, 2)
+    assert [asked[0] for asked in controller.service.calls] == ["get", "get"]
+
+
+def test_the_channel_is_closed_when_the_act_ends(controller, monkeypatch):
+    channel = mock.Mock()
+
+    monkeypatch.setattr(client, "_channel", lambda config: channel)
+
+    with _Act():
+        pass
+
+    channel.close.assert_called_once_with()
+
+
+def test_each_call_names_the_project_of_the_act_in_its_metadata(controller):
+    controller.service.answers["create"] = view()
+    made = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    with _Act() as act:
+        answer = act.send("CreateFileSet", made)
+
+    assert answer.state == "uploading"
+    assert controller.service.calls == [
+        (
+            "create",
+            (PRINCIPAL, UUID(os.environ["NEST_PROJECT_ID"]), "inputs"),
+            {"limits": LIMITS, "label": ""},
+        )
+    ]
