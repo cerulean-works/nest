@@ -2,6 +2,7 @@
 Controller answers. That each row on the wire gives its own error is read by
 another file."""
 
+import grpc
 import pytest
 
 from nest.errors import (
@@ -13,10 +14,12 @@ from nest.errors import (
     FileSetNotFoundError,
     FileSetStateError,
     FileSetUnavailableError,
+    UnsupportedFeatureError,
 )
 from nest.file_set_rpc import STORE_OFF_MESSAGE
 
 NOT_FOUND = "No file set with that ID"
+WIRE_NAMES = tuple(code.name for code in grpc.StatusCode)
 
 
 def test_a_file_set_that_is_not_there_raises_the_error_under_the_base():
@@ -113,3 +116,44 @@ def test_a_controller_with_the_file_store_off_and_one_whose_store_does_not_answe
     assert (off.reason, kept.reason) == ("file_store_off", "file_store")
     assert str(off) == STORE_OFF_MESSAGE
     assert str(kept) == LATER
+
+
+SIZE = "2 files in the file store have another size than their record: at places 0 and 3."
+PAGE = "Page 2 in the file store is not the page that was accepted."
+PLACE = "1 object of the file set that is not at a place."
+UNKNOWN = "1 object at a place the manifest does not list: at place 5."
+NO_FILE_SETS = "This Nest Controller has no file sets. Ask the operator to update it."
+ROWS = [
+    (FileSetNotFoundError, "not_found", "NOT_FOUND", NOT_FOUND),
+    (FileSetStateError, "state", "FAILED_PRECONDITION", STATE),
+    (FileSetLimitError, "limit", "FAILED_PRECONDITION", LIMIT.format("limit")),
+    (FileSetLimitError, "sets", "FAILED_PRECONDITION", LIMIT.format("sets")),
+    (FileSetHashError, "manifest_hash", "FAILED_PRECONDITION", HASH),
+    (FileSetFilesError, "missing", "FAILED_PRECONDITION", MISSING),
+    (FileSetFilesError, "size", "FAILED_PRECONDITION", SIZE),
+    (FileSetFilesError, "page", "FAILED_PRECONDITION", PAGE),
+    (FileSetFilesError, "place", "FAILED_PRECONDITION", PLACE),
+    (FileSetFilesError, "unknown", "FAILED_PRECONDITION", UNKNOWN),
+    (FileSetBusyError, "busy", "UNAVAILABLE", LATER),
+    (FileSetUnavailableError, "file_store", "UNAVAILABLE", LATER),
+    (FileSetUnavailableError, "file_store_off", "UNAVAILABLE", STORE_OFF_MESSAGE),
+]
+
+
+@pytest.mark.parametrize(("cls", "reason", "status", "message"), ROWS)
+def test_the_text_of_every_error_shows_no_status_no_key_and_no_bucket(cls, reason, status, message):
+    text = str(cls(message, reason, status))
+    assert text == message
+    lowered = text.lower()
+    for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
+        assert word not in lowered, word
+    # The name of a status as the wire writes it. The Controller's own text
+    # "unavailable, try again" has that word in small letters by design.
+    for name in WIRE_NAMES:
+        assert name not in text, name
+
+
+def test_a_controller_without_the_file_sets_is_named_by_the_error_of_a_missing_feature():
+    error = UnsupportedFeatureError(NO_FILE_SETS, ("file_sets",))
+    assert error.features == ("file_sets",)
+    assert str(error) == NO_FILE_SETS
