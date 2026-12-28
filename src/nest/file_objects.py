@@ -100,8 +100,9 @@ class SealGate:
     side by side. The gate is taken without waiting: a caller that finds it taken
     gets [`FileSetBusyError`]. It is given back on every way out, errors included.
 
-    In PR 4a the check runs on the thread that calls the service. PR 4b moves it
-    to a thread of the server's pool that serves no other request.
+    No caller runs the check before PR 4a-2. The PR that calls it says which
+    thread it runs on: no thread of its own if the check runs in a worker thread
+    of the server's pool and never on a thread that serves other requests.
     """
 
     def __init__(self) -> None:
