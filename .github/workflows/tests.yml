@@ -18,11 +18,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-8vcpu-16gbram
 
   test:
     needs: route
@@ -53,6 +54,7 @@ jobs:
         ports:
           - 127.0.0.1::5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=2g
           --health-cmd "pg_isready --username=postgres"
           --health-interval 2s
           --health-timeout 5s
@@ -118,22 +120,22 @@ jobs:
           done
           echo "::error::the PostgreSQL service did not take fsync, synchronous_commit and full_page_writes off"
           exit 1
-      # The runner kit's test_shellcheck reports what this version does, here and on
-      # the pool, whose image installs it with the same script.
+      # The runner kit's test_shellcheck reports what this version does. Evergreen's
+      # runner image does not preinstall shellcheck, so install it on both hosted and
+      # Evergreen runners.
       - name: Install the pinned shellcheck
-        if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
-      # The self-hosted runner image has zsh already.
+      # Evergreen's runner image clears apt lists and does not preinstall zsh.
       - name: Install zsh for the submission shell tests
-        if: needs.route.outputs.self-hosted != 'true'
-        run: sudo apt-get install -y zsh
+        run: command -v zsh >/dev/null || { sudo apt-get update && sudo apt-get install -y zsh; }
       # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
           docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=512m \
             -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
             bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
           for _ in $(seq 60); do
@@ -256,9 +258,11 @@ jobs:
           EOF
 
   coverage:
-    needs: test
-    runs-on: ubuntu-latest
+    needs: [route, test]
+    runs-on: ${{ needs.route.outputs.self-hosted == 'true' && 'evergreen-ci-2vcpu-4gbram' || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version

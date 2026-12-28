@@ -16,11 +16,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-4vcpu-8gbram
 
   console:
     needs: route
