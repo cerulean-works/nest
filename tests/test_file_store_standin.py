@@ -578,3 +578,24 @@ def test_a_body_that_is_not_xml_on_the_wire(store):
             "The file store could not be checked: the files the check wrote could not be removed (HTTP 500)",
         )
     assert store.failures == []
+
+
+@pytest.mark.parametrize(
+    "code, where",
+    [
+        ("BadDigest", "bytes whose sha256 is not the one the link signed"),
+        ("PreconditionFailed", "the second upload of the file whose sha256 the link signed"),
+        ("SignatureDoesNotMatch", "an upload whose signed header was left out"),
+    ],
+)
+def test_a_501_answer_to_any_upload_is_refused(store, code, where):
+    # The store says it does not support what a link uses, at the upload of `where`.
+    # The other uploads are answered as a good store answers them, so without this
+    # rule the check would pass.
+    product = client(store)
+    store.uploads[code] = 501
+    assert product.check_store() == (
+        REFUSED,
+        "The file store is refused: the store does not support an upload through a link (HTTP 501)",
+    )
+    assert store.failures == []

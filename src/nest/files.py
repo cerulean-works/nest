@@ -396,37 +396,48 @@ class FileBucketClient:
         return False
 
     def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:
-        def put(key: str, body: bytes, *, condition: bool = True) -> int | None:
-            """The HTTP status of one upload through a link, or `None` when the
-            store could not be reached. Without `condition`, the signed header
-            that says "don't overwrite" is left out."""
+        def put(key: str, body: bytes, *, condition: bool = True) -> int | tuple[str, str]:
+            """The HTTP status of one upload through a link, or the outcome that
+            ends the checks: the store could not be reached, or it answers 501,
+            so it does not support what a link uses, whatever the upload was.
+            Without `condition`, the signed header that says "don't overwrite"
+            is left out."""
             link, headers = self.upload_link(key, size=len(good), sha256=sha)
             if not condition:
                 del headers["if-none-match"]
-            return _status_of_put(link, headers, body)
+            status = _status_of_put(link, headers, body)
+            if status is None:
+                return UNREACHABLE, "the uploads through a link could not reach the store"
+            if status == NOT_SUPPORTED:
+                return REFUSED, "the store does not support an upload through a link (HTTP 501)"
+            return status
 
         def refused(what: str) -> tuple[str, str]:
             return REFUSED, f"the store {what}"
 
         sha = hashlib.sha256(good).hexdigest()
-        status = put(probes[0], other)
-        if status is None:
-            return UNREACHABLE, "the uploads through a link could not reach the store"
+        answer = put(probes[0], other)
+        if isinstance(answer, tuple):
+            return answer
+        status = answer
         if status < 400:
             return refused("accepted bytes whose sha256 is not the one the link signed")
-        status = put(probes[0], good)
-        if status is None:
-            return UNREACHABLE, "the uploads through a link could not reach the store"
+        answer = put(probes[0], good)
+        if isinstance(answer, tuple):
+            return answer
+        status = answer
         if status >= 400:
             return refused(f"refused a file whose sha256 the link signed (HTTP {status})")
-        status = put(probes[0], good)
-        if status is None:
-            return UNREACHABLE, "the uploads through a link could not reach the store"
+        answer = put(probes[0], good)
+        if isinstance(answer, tuple):
+            return answer
+        status = answer
         if status < 400:
             return refused("replaced an object although the link said not to")
-        status = put(probes[1], good, condition=False)
-        if status is None:
-            return UNREACHABLE, "the uploads through a link could not reach the store"
+        answer = put(probes[1], good, condition=False)
+        if isinstance(answer, tuple):
+            return answer
+        status = answer
         if status < 400:
             return refused(
                 "does not check a link's signature: it accepted an upload whose signed "

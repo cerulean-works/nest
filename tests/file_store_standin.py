@@ -75,6 +75,10 @@ class FileStore:
         self.versioning: Any = "off"
         self.encryption: Any = None
         self.object_lock: Any = False
+        self.uploads: dict[str, int] = {}
+        """The status sent to an upload in place of its refusal, by the error code
+        of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
+        answer 400."""
         self.versions: list[dict[str, Any]] = []
         self.parts: dict[tuple[str, str, int], bytes] = {}
         self.failures: list[str] = []
@@ -358,6 +362,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, _error("InternalError", "The stand-in failed."))
 
     def _send(self, status: int, text: str = "") -> None:
+        if status in (400, 403, 412) and self.command == "PUT":
+            # The status a test set for an upload refused with this error code.
+            code = text.partition("<Code>")[2].partition("</Code>")[0]
+            status = cast(_Server, self.server).store.uploads.get(code, status)
         data = text.encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
