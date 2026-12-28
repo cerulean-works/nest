@@ -86,3 +86,34 @@ verify that version. See [Python version mismatch](../remote-errors#python-versi
 [[autodoc]] errors.ExecutionTimeoutError
 
 [[autodoc]] errors.RpcTimeoutError
+
+## File sets
+
+A call on a file set ([File sets](client#file-sets)) raises `FileSetError` or
+one of its classes below. The text is the message of the Controller as it was
+sent: the SDK adds no address, no status and no kind to it. Each error holds
+the kind the Controller answered in `reason` and the name of its status in
+`status`, or `None` when it answered none.
+
+A refusal for which the Controller has no class here raises
+`ControllerRefusalError`. The errors of the other calls of the SDK come as
+they do there: for example `AuthenticationRequiredError` when a Nest session
+is needed and none was accepted, `RemoteAccessDeniedError` when you may not
+do what you asked, and `RpcTimeoutError` or `ConnectionError` when the
+Controller does not answer.
+
+[[autodoc]] errors.FileSetError
+
+[[autodoc]] errors.FileSetNotFoundError
+
+[[autodoc]] errors.FileSetStateError
+
+[[autodoc]] errors.FileSetLimitError
+
+[[autodoc]] errors.FileSetHashError
+
+[[autodoc]] errors.FileSetFilesError
+
+[[autodoc]] errors.FileSetBusyError
+
+[[autodoc]] errors.FileSetUnavailableError
