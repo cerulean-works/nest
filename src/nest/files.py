@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
 import urllib.error
 import urllib.request
 from typing import Any
@@ -191,6 +192,10 @@ class FileBucketClient:
         self._client = client
         self.bucket = bucket
         self.link_seconds = link_seconds
+        self._links = threading.Lock()
+        """Held while a link is made. The client signs a link through a hook its
+        event bus calls, and that hook is shared by all the calls of this client:
+        the signing of another link made at the same time would write into it."""
         self.versioning = "off"
         """The bucket's versioning state as the last check or removal read it:
         `Enabled`, `Suspended` or `off`."""
@@ -207,34 +212,36 @@ class FileBucketClient:
             `ValueError`: If `key` is not a key the bucket may hold.
         """
         full = check_key(key)
-        held: dict[str, Any] = {}
+        # One link is made at a time: see `_links`.
+        with self._links:
+            held: dict[str, Any] = {}
 
-        def hold(request, **_):
-            held["request"] = request
+            def hold(request, **_):
+                held["request"] = request
 
-        self._client.meta.events.register_first("before-sign.s3.PutObject", hold)
-        try:
-            self._client.generate_presigned_url(
-                "put_object",
-                Params={
-                    "Bucket": self.bucket,
-                    "Key": full,
-                    "ContentLength": size,
-                    "ChecksumAlgorithm": "SHA256",
-                    "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
-                    "IfNoneMatch": "*",
-                },
-                ExpiresIn=self.link_seconds,
-            )
-        finally:
-            self._client.meta.events.unregister("before-sign.s3.PutObject", hold)
-        request = held["request"]
-        headers = {
-            name.lower(): str(value)
-            for name, value in request.headers.items()
-            if name.lower() != "content-type"
-        }
-        return request.url, headers
+            self._client.meta.events.register_first("before-sign.s3.PutObject", hold)
+            try:
+                self._client.generate_presigned_url(
+                    "put_object",
+                    Params={
+                        "Bucket": self.bucket,
+                        "Key": full,
+                        "ContentLength": size,
+                        "ChecksumAlgorithm": "SHA256",
+                        "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
+                        "IfNoneMatch": "*",
+                    },
+                    ExpiresIn=self.link_seconds,
+                )
+            finally:
+                self._client.meta.events.unregister("before-sign.s3.PutObject", hold)
+            request = held["request"]
+            headers = {
+                name.lower(): str(value)
+                for name, value in request.headers.items()
+                if name.lower() != "content-type"
+            }
+            return request.url, headers
 
     def download_link(self, key: str) -> str:
         """A link that downloads `key`, for `link_seconds`. Log it never."""

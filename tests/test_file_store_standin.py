@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import socket
+import threading
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
+import botocore.auth
 import botocore.exceptions
 import pytest
 from botocore.exceptions import ClientError
@@ -25,6 +27,13 @@ from nest import files
 from nest.files import PASSED, REFUSED, UNREACHABLE, FileBucketClient
 
 BUCKET = "nest-files-test"
+
+
+def sha_of(size=10):
+    """The sha256 of a file of that many zero bytes, as a link is made for it."""
+    return hashlib.sha256(bytes(size)).hexdigest()
+
+
 KEY_ID = "testing"
 SECRET = "testing-secret"
 RULES = [{"SSEAlgorithm": "AES256"}]
@@ -599,3 +608,36 @@ def test_a_501_answer_to_any_upload_is_refused(store, code, where):
         "The file store is refused: the store does not support an upload through a link (HTTP 501)",
     )
     assert store.failures == []
+
+
+def test_a_link_made_while_another_is_signed_is_its_own():
+    # Only links are made here, so no store is needed. The other link is made
+    # after the client's own hook of the first link ran and before the first
+    # link is read: that is where its signing can write into the hold of the
+    # first call. The SDK adds the signature right after that hook, so the other
+    # thread is started around that step of the first link.
+    product = client(store=None)
+    here = threading.current_thread()
+    made: list[str] = []
+    add_signature = botocore.auth.SigV4Auth.add_auth
+
+    def make_the_other():
+        made.append(product.upload_link("dir/other", size=10, sha256=sha_of())[0])
+
+    other = threading.Thread(target=make_the_other)
+
+    def adding(self, request):
+        if threading.current_thread() is here:
+            other.start()
+            # The other thread ends inside this call, or waits for the first
+            # link to be made: one second is waited for it.
+            other.join(timeout=1)
+        add_signature(self, request)
+
+    with mock.patch.object(botocore.auth.SigV4Auth, "add_auth", adding):
+        url, _headers = product.upload_link("dir/first", size=10, sha256=sha_of())
+    other.join(timeout=10)
+    assert urlsplit(url).path.endswith("/dir/first"), (
+        "the first call gave the link of the other key"
+    )
+    assert made and urlsplit(made[0]).path.endswith("/dir/other")
