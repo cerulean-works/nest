@@ -1,5 +1,5 @@
-"""The six calls on file sets of the protocol (#527, part 4b), served as the Controller
-serves them.
+"""The calls on file sets of the protocol (#527, parts 4b-1a and 4b-1b), served as the
+Controller serves them.
 
 The tests need a PostgreSQL server and run in CI. Each call goes to a real gRPC server
 of the test, which serves the real `ExecutionService` with session authentication, the
@@ -958,3 +958,143 @@ class SevenCallsTests(_Base):
                 "not_a_member",
             ),
         )
+
+    def totals(self) -> dict:
+        """What a row of the audit says a set of one file holds."""
+        return {
+            "kind": "inputs",
+            "files": 1,
+            "bytes": len(body_of()),
+            "pages": 1,
+            "manifest_bytes": len(PAGE),
+        }
+
+    def test_delete_asks_for_the_deletion_and_records_it(self):
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        answer = self.call("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+        self.assertEqual((answer.state, answer.label, answer.files), ("deleting", LABEL, 1))
+        # The names stay until the names are removed with the deletion or after it.
+        self.assertEqual(
+            (self.store.get(ident).label, self.store.get(ident).names_removed_at), (LABEL, None)
+        )
+        [row, *more] = self.events("file_set.delete_requested")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.delete_requested",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+                None,
+            ),
+        )
+        self.assertEqual(
+            row[9],
+            {
+                "client_address": "127.0.0.1",
+                "from_state": "ready",
+                "remove_names": False,
+                **self.totals(),
+            },
+        )
+        self.assertEqual(len(self.events()), before + 1)
+
+    def test_delete_with_the_names_removes_the_names_of_a_set_asked_for_deletion(self):
+        ident = self.sealed((FILE,))
+        self.store.request_deletion(ident)
+        before = len(self.events())
+        request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True)
+        answer = self.call("DeleteFileSet", request)
+        # The names are gone: the label is empty and the totals stay.
+        self.assertEqual((answer.state, answer.label, answer.files), ("deleting", "", 1))
+        stored = self.store.get(ident)
+        self.assertEqual((stored.label, stored.names_removed_at is not None), ("", True))
+        [row, *more] = self.events("file_set.names_removed")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:8],
+            (
+                "file_set.names_removed",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+            ),
+        )
+        self.assertEqual(
+            row[9], {"client_address": "127.0.0.1", "state": "deleting", **self.totals()}
+        )
+        # Asked again with the names, the set is answered as it stands and no row is written.
+        again = self.call("DeleteFileSet", request)
+        self.assertEqual((again.state, again.label), ("deleting", ""))
+        self.assertEqual(len(self.events()), before + 1)
+
+    def test_delete_with_the_names_on_a_ready_set_asks_once_for_the_deletion_with_the_names(self):
+        """The names of a set that is not asked for deletion are not removed by
+        themselves: the store refuses, and the deletion is asked with the names."""
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        with mock.patch.object(
+            self.service, "request_deletion", wraps=self.service.request_deletion
+        ) as asked:
+            answer = self.call(
+                "DeleteFileSet",
+                execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
+            )
+        self.assertEqual((answer.state, answer.label), ("deleting", ""))
+        self.assertEqual((asked.call_count, asked.call_args.kwargs), (1, {"remove_names": True}))
+        [asked_row, names_row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(asked_row[0], "file_set.delete_requested")
+        self.assertEqual(
+            asked_row[9],
+            {
+                "client_address": "127.0.0.1",
+                "from_state": "ready",
+                "remove_names": True,
+                **self.totals(),
+            },
+        )
+        self.assertEqual(names_row[0], "file_set.names_removed")
+        self.assertEqual(
+            names_row[9], {"client_address": "127.0.0.1", "state": "deleting", **self.totals()}
+        )
+
+    def test_delete_is_refused_for_a_viewer_who_is_not_the_maker_and_the_set_stays(self):
+        ident = self.sealed((FILE,))
+        self.projects.set_role(self.lab, self.member, "viewer")
+        unchanged = self.store.get(ident)
+        before = len(self.events())
+        for names in (False, True):
+            request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=names)
+            error = self.refused("DeleteFileSet", request, token=self.token(self.member))
+            self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+            self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        # One row by refusal, each under the right that was refused.
+        rows = self.events()[before:]
+        self.assertEqual([row[0] for row in rows], ["file_set.delete", "file_set.names.remove"])
+        for row in rows:
+            self.assertEqual(
+                row[:9],
+                (
+                    row[0],
+                    "denied",
+                    "grpc",
+                    self.member,
+                    self.session_ids[self.member],
+                    self.lab,
+                    None,
+                    None,
+                    "role",
+                ),
+            )
+        self.assertEqual(self.store.get(ident), unchanged)
