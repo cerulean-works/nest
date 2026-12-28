@@ -25,6 +25,7 @@ from unittest import mock
 from test_detached import payload
 from test_execution_logs import _LogBase
 
+from nest import signals
 from nest.audit import AuditLog
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
@@ -754,11 +755,12 @@ class EnvironmentGcRaceTests(_Shell):
             f'else {shutil.which("mv")} "$@"; e=$?; fi',
             "stop after; exit $e",
         )
-        # `foreign` and `silent` hold a path, as GC names it: it and what is below it.
+        # `foreign` and `silent` hold a path, as GC names it: it and what is below it. An
+        # empty file means every path.
         self.tool(
             "stat",
             f"cd_={self.tools}; for a; do name=$a; done",
-            'is() { [ -e "$cd_/$1" ] || return 1; p=/$(cat "$cd_/$1"); '
+            'is() { [ -e "$cd_/$1" ] || return 1; [ -s "$cd_/$1" ] || return 0; p=/$(cat "$cd_/$1"); '
             'case "/$name" in *"$p" | *"$p"/*) true ;; *) false ;; esac; }',
             "is silent && exit 1",
             'if is foreign; then case "$*" in *%d:%i*) echo 1:1 ;; *) echo 1 ;; esac; exit; fi',
@@ -868,7 +870,8 @@ class EnvironmentGcRaceTests(_Shell):
         )
         with (
             mock.patch("nest.scratch.MAX_GC_CHUNK", group),
-            mock.patch("nest.scratch.signals.emit") as emit,
+            mock.patch("nest.scratch.signals.emit", wraps=signals.emit) as emit,
+            self.assertNoLogs("nest.signals", logging.WARNING),
         ):
             self.collect(steps, run=maintainer.run_once)
         records = [(c.args[1], c.kwargs["details"]) for c in audit.record.call_args_list]
@@ -1119,6 +1122,7 @@ class EnvironmentGcRaceTests(_Shell):
                 ("foreign", "."),
                 ("silent", ".gc-trash"),
                 ("silent", "."),
+                ("silent", ""),
             ):
                 with self.subTest(whole=whole, fake=fake, name=name):
                     self.reset()
@@ -1156,6 +1160,27 @@ class EnvironmentGcRaceTests(_Shell):
                         self.assertFalse(runtime.exists())
                         self.assertEqual((self.tools / "count").read_text(), "1\n")
                         self.assertTrue(all((r / "ours").exists() for r in self.stale))
+
+    def test_a_mounted_environment_without_runtimes_is_kept(self):
+        for fake in ("foreign", "silent"):
+            with self.subTest(fake):
+                self.reset()
+                shutil.rmtree(self.env / "runtimes")
+                (self.tools / fake).write_text(self.env.name)
+                result = self.collect()
+                self.assertEqual((result.removed, result.kept), ([], {self.env.name: "otherfs"}))
+                self.assertTrue((self.env / "ours").exists())
+
+    def test_a_mounted_runtime_is_not_moved_and_the_next_one_is(self):
+        first, second = self.stale
+        for fake in ("foreign", "silent"):
+            with self.subTest(fake):
+                self.reset()
+                (self.tools / fake).write_text(first.name)
+                result = self.collect(whole=False)
+                self.assertEqual(result.runtimes, [(self.env.name, second.name)])
+                self.assertTrue((first / "ours").exists())
+                self.assertEqual((self.tools / "count").read_text(), "1\n")
 
     def test_only_a_whole_line_says_that_something_is_stranded(self):
         a, b = "a" * 64, "b" * 64
