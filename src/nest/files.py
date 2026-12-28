@@ -63,6 +63,13 @@ store that cannot be reached."""
 
 SEND_SECONDS = 30.0
 """Seconds a request sent through a link may take."""
+_LINKS = threading.Lock()
+"""Held while a link is made, by every client of this module: two clients of one
+S3 client, and two threads of one client, make their links one after the other.
+A link is signed through a hook on the event bus of the S3 client that holds the
+request being signed, and that hook is shared by every call of that client, so a
+link made at the same time by another caller would write its request into it."""
+
 PROBE_PREFIX = "nest-check"
 """The checks write below this prefix, under a random name made for each start, so
 that two Controllers starting at the same time never touch each other's objects."""
@@ -219,10 +226,6 @@ class FileBucketClient:
         self._client = client
         self.bucket = bucket
         self.link_seconds = link_seconds
-        self._links = threading.Lock()
-        """Held while a link is made. The client signs a link through a hook its
-        event bus calls, and that hook is shared by all the calls of this client:
-        the signing of another link made at the same time would write into it."""
         self.versioning = "off"
         """The bucket's versioning state as the last check or removal read it:
         `Enabled`, `Suspended` or `off`."""
@@ -239,8 +242,8 @@ class FileBucketClient:
             `ValueError`: If `key` is not a key the bucket may hold.
         """
         full = check_key(key)
-        # One link is made at a time: see `_links`.
-        with self._links:
+        # One link is made at a time: see `_LINKS`.
+        with _LINKS:
             held: dict[str, Any] = {}
 
             def hold(request, **_):

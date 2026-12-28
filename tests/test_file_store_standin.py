@@ -813,19 +813,24 @@ def test_a_redirect_at_any_upload_is_refused(store, where, status):
     assert store.failures == []
 
 
-def test_a_link_made_while_another_is_signed_is_its_own():
-    # Only links are made here, so no store is needed. The other link is made
-    # after the client's own hook of the first link ran and before the first
-    # link is read: that is where its signing can write into the hold of the
-    # first call. The SDK adds the signature right after that hook, so the other
-    # thread is started around that step of the first link.
-    product = client(store=None)
+def test_a_link_made_while_another_is_signed_is_its_own(store):
+    # Two clients of one S3 client, each on a thread of its own. The other link
+    # is made after the hook of the first link ran and before the first link is
+    # read: that is where its signing can write into the hold of the first call.
+    # The SDK adds the signature right after that hook, so the other thread is
+    # started around that step of the first link.
+    product = client(store)
+    other_product = client(store=None, client=product._client)
+    bodies = {"dir/first": b"the first body", "dir/other": b"the body of the other file"}
+    links: dict[str, tuple[str, dict[str, str]]] = {}
     here = threading.current_thread()
-    made: list[str] = []
     add_signature = botocore.auth.SigV4Auth.add_auth
 
     def make_the_other():
-        made.append(product.upload_link("dir/other", size=10, sha256=sha_of())[0])
+        body = bodies["dir/other"]
+        links["dir/other"] = other_product.upload_link(
+            "dir/other", size=len(body), sha256=hashlib.sha256(body).hexdigest()
+        )
 
     other = threading.Thread(target=make_the_other)
 
@@ -838,9 +843,16 @@ def test_a_link_made_while_another_is_signed_is_its_own():
         add_signature(self, request)
 
     with mock.patch.object(botocore.auth.SigV4Auth, "add_auth", adding):
-        url, _headers = product.upload_link("dir/first", size=10, sha256=sha_of())
+        body = bodies["dir/first"]
+        links["dir/first"] = product.upload_link(
+            "dir/first", size=len(body), sha256=hashlib.sha256(body).hexdigest()
+        )
     other.join(timeout=10)
-    assert urlsplit(url).path.endswith("/dir/first"), (
-        "the first call gave the link of the other key"
-    )
-    assert made and urlsplit(made[0]).path.endswith("/dir/other")
+    for key, body in bodies.items():
+        url, headers = links[key]
+        # Each link is for its own key and its own checksum: the stand-in, which
+        # makes the signature again and checks the checksum, takes each upload.
+        assert urlsplit(url).path.endswith(f"/{key}"), "a call gave the link of another key"
+        assert answer(url, headers, body) == (200, ""), key
+    assert sorted(store.keys()) == sorted(bodies)
+    assert store.failures == []
