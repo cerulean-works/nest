@@ -1432,6 +1432,16 @@ def test_a_claim_stays_when_another_deployment_comes(cleaned):
     assert (claim / str(PLATFORM)).is_dir()
 
 
+@pytest.mark.parametrize("removed", [1, 2])
+def test_a_claim_is_removed_no_further_when_another_deployment_comes(cleaned, removed):
+    """Between its two names, and between the last one and the directory itself."""
+    claim = _claim(cleaned, 1, PLATFORM, uuid4())
+    _claimed(cleaned, "rmdir", after=removed)
+    _days_later(cleaned, 2)
+    _refused([lambda: cleaned.store.sweep()], "platform")
+    assert len(list(claim.iterdir())) == 2 - removed
+
+
 def test_a_claim_that_vanishes_during_the_look_is_no_failure(cleaned):
     """Another login node sweeps the same store."""
     claim, find = _claim(cleaned, 1, PLATFORM), shutil.which("find", path=SYSTEM)

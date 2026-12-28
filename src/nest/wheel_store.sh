@@ -885,10 +885,11 @@ sweep_claims() {
         (( NOW - CHANGED >= AGE )) || continue
         ids=$(find "$STORE/$name" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
             -regex '.*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -printf '%f\n') || continue
-        check_marker
         for id in $ids; do
+            check_marker
             rmdir -- "$STORE/$name/$id"
         done
+        check_marker
         if rmdir -- "$STORE/$name"; then count=$(( count + 1 )); fi
     done < <(printf '%s\n' "$found")
 }

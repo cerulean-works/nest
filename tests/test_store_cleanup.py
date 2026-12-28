@@ -4,6 +4,7 @@ and a real PostgreSQL named by `NEST_TEST_DATABASE_URL`.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import tempfile
@@ -26,6 +27,11 @@ from nest.wheel_store import StoreFile, WheelStore, WheelStoreError, aside_path
 DATA = b"data"
 WHEEL, OTHER = _wheel(DATA), _wheel(b"other", "other-1.0-py3-none-any.whl")
 LIST = "1" * 64
+
+
+def _same(file: StoreFile) -> StoreFile:
+    """What tells whether it is the same file: all but its age, which moves on."""
+    return dataclasses.replace(file, age=timedelta())
 
 
 class _Store(WheelStore):
@@ -385,6 +391,59 @@ class FailureTests(_CleanupBase):
         self.assertEqual(caught.exception.reason, "busy")
         self.assertNotIn("settle", self.store.steps)
 
+    def test_a_step_that_fails_after_it_set_a_file_aside(self):
+        """With an answer. It says nothing about the first file, so that one goes back too."""
+        count, real = self.root / "count", shutil.which("mv", path=SYSTEM)
+        count.touch()
+        # Another file has the second one's name when it is renamed, and that one can't be
+        # put back: `ln` and the third `mv` fail.
+        for name, script in {
+            "ln": f"(( $(wc -l < {count}) != 2 )) || exit 1",
+            "mv": f"""echo >> {count}
+case $(wc -l < {count}) in
+    2) cp -- "$3" "$3.new"; {real} -T -- "$3.new" "$3" ;;
+    3) exit 1 ;;
+esac""",
+        }.items():
+            tool = self.root / "tools" / name
+            tool.write_text(f'#!/bin/bash\n{script}\nexec {shutil.which(name, path=SYSTEM)} "$@"\n')
+            tool.chmod(0o755)
+        with self.assertRaises(WheelStoreError) as caught:
+            self.collect()
+        self.assertEqual(
+            (caught.exception.reason, caught.exception.fields), ("tool_failed", {"tool": "mv"})
+        )
+        self.assertEqual(self.told, [])
+        self.assert_all_back()
+
+    def test_a_deployment_that_comes_between_two_files(self):
+        """One is aside by then. Nobody may touch it any more, and that is said."""
+        theirs = self.path / ".nest-store" / str(self.beta.id)
+        tool = self.root / "tools/mv"
+        tool.write_text(
+            f'#!/bin/bash\n{shutil.which("mv", path=SYSTEM)} "$@" && mkdir -m 700 {theirs}\n'
+        )
+        tool.chmod(0o755)
+        with self.assertRaises(UnsettledError) as caught:
+            self.collect()
+        cause = caught.exception.__cause__
+        assert isinstance(cause, WheelStoreError)
+        self.assertEqual((cause.reason, cause.fields["rule"]), ("unsafe", "platform"))
+        self.assertEqual(len(list((self.path / "wheels").glob(".gc.*"))), 1)
+        theirs.rmdir()
+        tool.unlink()
+        self.assertEqual(len(self.leftovers().deleted), 1)
+
+    def test_a_leftover_that_a_build_has_linked_is_not_announced(self):
+        [first, second] = self.files()
+        token = "7" * 32
+        self.assertEqual(self.store.set_aside([first, second], token), (True, True))
+        os.link(self.path / aside_path(first.path, token), self.root / "build")
+        done = self.leftovers()
+        self.assertEqual([file.sha256 for file in done.deleted], [second.sha256])
+        self.assertEqual((done.back, self.told), (1, [[aside_path(second.path, token)]]))
+        self.assertTrue((self.path / first.path).samefile(self.root / "build"))
+
     def test_files_that_could_not_go_back_are_ended_later(self):
         first = RuntimeError("no audit")
 
@@ -427,7 +486,17 @@ class FailureTests(_CleanupBase):
             self.collect(files=files)
         self.assertEqual(caught.exception.reason, "too_young")
         self.assertEqual((self.store.steps, self.told), (["survey", "take"], []))
-        self.assertEqual((self.files(), self.files("aside")), (files, []))
+        # The age of a file moves on, here by at least a minute.
+        touch = self.root / "tools/touch"
+        touch.write_text(
+            f'#!/bin/bash\nexec {shutil.which("touch", path=SYSTEM)} -d "+90 sec" "$@"\n'
+        )
+        touch.chmod(0o755)
+        after = self.files()
+        self.assertTrue(all(file.age >= timedelta(minutes=1) for file in after))
+        self.assertEqual(
+            ([_same(f) for f in after], self.files("aside")), ([_same(f) for f in files], [])
+        )
 
     def test_what_was_aside_goes_back_when_the_store_looks_new(self):
         """A restored copy of a store, for example."""
