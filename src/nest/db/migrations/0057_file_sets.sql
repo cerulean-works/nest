@@ -138,16 +138,20 @@ BEGIN
     END IF;
     -- The totals are grown by nest_file_set_page_counted() alone. A statement
     -- that writes other totals than the pages of the set give is refused, also
-    -- on a set that is open: a page could otherwise be added after them.
-    SELECT COALESCE(sum(files), 0), COALESCE(sum(bytes), 0),
-           count(*), COALESCE(sum(size), 0)
-      INTO page_files, page_bytes, page_pages, page_manifest_bytes
-      FROM file_set_pages
-     WHERE file_set_id = NEW.id;
+    -- on a set that is open: a page could otherwise be added after them. The
+    -- pages are read only when a total changes, so other changes stay cheap.
     IF (NEW.files, NEW.bytes, NEW.pages, NEW.manifest_bytes)
-        IS DISTINCT FROM (page_files, page_bytes, page_pages, page_manifest_bytes) THEN
-        RAISE EXCEPTION 'the totals of a file set are those of its pages'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_pages_totals';
+        IS DISTINCT FROM (OLD.files, OLD.bytes, OLD.pages, OLD.manifest_bytes) THEN
+        SELECT COALESCE(sum(files), 0), COALESCE(sum(bytes), 0),
+               count(*), COALESCE(sum(size), 0)
+          INTO page_files, page_bytes, page_pages, page_manifest_bytes
+          FROM file_set_pages
+         WHERE file_set_id = NEW.id;
+        IF (NEW.files, NEW.bytes, NEW.pages, NEW.manifest_bytes)
+            IS DISTINCT FROM (page_files, page_bytes, page_pages, page_manifest_bytes) THEN
+            RAISE EXCEPTION 'the totals of a file set are those of its pages'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_pages_totals';
+        END IF;
     END IF;
     IF NEW.state <> OLD.state AND NOT (
         NEW.state = 'deleting'
