@@ -15,15 +15,18 @@ from urllib.parse import urlsplit
 
 import pytest
 from file_store_standin import LOOPBACK, FileStore
+from file_transfer_service_standin import TransferServicer
+from test_project_limits_rpc import _serve
 
-from nest import file_transfer, files, manifest
+from nest import file_set_calls, file_transfer, files, manifest
 from nest.errors import (
     FileChangedError,
     FileSetBusyError,
+    FileSetFilesError,
     FileTransferError,
     InvalidManifestError,
 )
-from nest.file_set_calls import FileLink
+from nest.file_set_calls import FileLink, _Act
 from nest.files import FileBucketClient
 
 BUCKET = "nest-files-test"
@@ -337,3 +340,74 @@ def test_what_send_file_answers_when_the_store_refuses_before_it_reads_the_body(
         assert part not in repr(vars(refused.value)) + str(refused.value) + repr(refused.value)
     assert (store.refuse_unread, store.made) == (0, 0)
     assert versions_at(store, link) == []
+
+
+@pytest.fixture
+def served(store):
+    """A stand-in Controller that keeps one file set, over the stand-in of the
+    store of the test."""
+    yield from _serve(TransferServicer(store))
+
+
+IDENT = "00000000-0000-4000-8000-000000000003"
+"""The ID of the one file set the stand-in of the service keeps."""
+
+
+def set_with(served, walked: file_transfer.Walked) -> tuple[str, tuple[str, ...]]:
+    """A new file set on the stand-in with the pages of `walked` in it: its ID
+    and the hash of each of its pages."""
+    with _Act() as act:
+        made = file_set_calls.create(act)
+        for data in walked.pages:
+            file_set_calls.put_page(act, made.file_set_id, data)
+    return made.file_set_id, tuple(served.service.hashes)
+
+
+def test_the_stand_in_answers_the_files_missing_of_a_page_and_a_link_for_each(served, tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"faces")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "c.txt").write_bytes(b"of the test")
+    walked = file_transfer.walk(tmp_path)
+
+    ident, hashes = set_with(served, walked)
+
+    assert (ident, hashes) == (IDENT, tuple(manifest.page_hash(data) for data in walked.pages))
+    with _Act() as act:
+        absent = file_set_calls.missing(act, ident, 0)
+        links, after = file_set_calls.upload_links(act, ident, 0)
+    assert [(miss.place, miss.path) for miss in absent] == [(0, "a.bin"), (1, "b/c.txt")]
+    assert [(link.place, link.path) for link in links] == [(0, "a.bin"), (1, "b/c.txt")]
+    assert after is None
+    assert [name for name, _, _ in served.service.calls] == [
+        "create",
+        "put_page",
+        "missing",
+        "upload_links",
+    ]
+
+
+def test_the_stand_in_seals_a_set_whose_files_the_store_holds(served, tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"faces")
+    walked = file_transfer.walk(tmp_path)
+    ident, hashes = set_with(served, walked)
+
+    with _Act() as act:
+        links, _ = file_set_calls.upload_links(act, ident, 0)
+        file_transfer.send_file(links[0], tmp_path / "a.bin")
+        sealed = file_set_calls.seal(act, ident, manifest.manifest_hash(hashes))
+
+    assert (sealed.file_set_id, sealed.state, sealed.files) == (IDENT, "ready", 1)
+    assert [name for name, _, _ in served.service.calls][-1] == "seal"
+
+
+def test_the_stand_in_refuses_a_seal_while_a_file_is_missing(served, tmp_path):
+    (tmp_path / "a.bin").write_bytes(b"faces")
+    walked = file_transfer.walk(tmp_path)
+    ident, hashes = set_with(served, walked)
+
+    with _Act() as act, pytest.raises(FileSetFilesError) as fault:
+        file_set_calls.seal(act, ident, manifest.manifest_hash(hashes))
+
+    said = fault.value
+    assert (said.reason, said.places, said.start_again) == ("missing", (0,), False)
+    assert served.service.state == "uploading"

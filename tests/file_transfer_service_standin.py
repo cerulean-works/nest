@@ -1,0 +1,182 @@
+"""A stand-in of the service of the Controller that keeps a file set in its
+memory, for the tests of a send of a folder (#527, PR 4b-2b).
+
+Why it exists: the acts of a send depend on one another (a page accepted, the
+files that are missing, the seal), which the stand-in of one act at a time
+(`file_set_service_standin.py`) cannot hold. This one keeps one file set: its
+pages accepted, the records of their files and its state. For the acts that need
+the file store it calls the real `nest.file_objects.FileSetObjects` over the
+store of the test, so the links, the sizes and the faults of the files are those
+of the real code.
+
+What it is not: the service. No SQL is made, no right is checked and one set
+alone is kept.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, cast
+
+import grpc
+from file_set_service_standin import FileSetServiceStandIn
+from file_store_standin import FileStore
+from test_file_set_rpc import LIMITS, PRINCIPAL, PROJECT, SET
+
+from nest import file_objects, manifest
+from nest.authz import FileSetService, FileSetView
+from nest.authz.file_sets import MissingFile
+from nest.db.file_sets import Page
+from nest.errors import FileSetHashError, FileSetStateError
+from nest.file_set_rpc import FileSetRpc
+from nest.files import FileBucketClient
+from nest.proto import execution_pb2_grpc
+
+ACTS = {
+    "CreateFileSet": "create",
+    "GetFileSet": "get",
+    "PutFileSetPage": "put_page",
+    "GetFileSetUploadLinks": "upload_links",
+    "GetFileSetMissingFiles": "missing",
+    "SealFileSet": "seal",
+    "GetFileSetPages": "pages",
+}
+"""The act of the service behind each call of the protocol a send makes; a test
+may end any of them by itself."""
+
+
+def client_of(store: FileStore) -> FileBucketClient:
+    """The client of the bucket over the stand-in of the store."""
+    return FileBucketClient(
+        bucket=store.bucket,
+        region="us-east-1",
+        access_key_id="testing",
+        secret_access_key="secret",
+        endpoint_url=store.endpoint_url,
+        path_style=True,
+        link_seconds=900,
+    )
+
+
+class TransferService(FileSetServiceStandIn):
+    """The service of a send for one file set of inputs, in the memory."""
+
+    def __init__(self, store: FileStore) -> None:
+        super().__init__()
+        self.objects_kept = file_objects.FileSetObjects(client_of(store))
+        self.hashes: list[str] = []
+        self.entries: list[manifest.Entry] = []
+        self.state = "uploading"
+        self.label = ""
+
+    def _kept(self, name: str, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((name, args, kwargs))
+
+    def _view(self) -> FileSetView:
+        sizes = sum(entry.size for entry in self.entries)
+        return FileSetView(
+            SET,
+            PROJECT,
+            "inputs",
+            self.state,
+            len(self.entries),
+            sizes,
+            len(self.hashes),
+            sizes,
+            datetime(2026, 12, 1, tzinfo=UTC),
+            self.label,
+        )
+
+    def create(
+        self, principal: Any, project_id: Any, kind: str, *, limits: Any, label: str = ""
+    ) -> Any:
+        self._kept("create", principal, project_id, kind, limits=limits, label=label)
+        self.label = label
+        return self._view()
+
+    def get(self, principal: Any, file_set_id: Any) -> Any:
+        self._kept("get", principal, file_set_id)
+        return self._view()
+
+    def pages(self, principal: Any, file_set_id: Any) -> Any:
+        self._kept("pages", principal, file_set_id)
+        when = datetime(2026, 12, 1, tzinfo=UTC)
+        return [Page(number, sha256, 0, 0, 0, when) for number, sha256 in enumerate(self.hashes)]
+
+    def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
+        self._kept("put_page", principal, file_set_id, data, limits=limits)
+        entries, number = file_objects.check_page(data)
+        if number != len(self.hashes):
+            raise FileSetStateError("A page of the manifest is not the next page of the set.")
+        if self.objects_kept.put_page(str(file_set_id), number, data):
+            self.hashes.append(manifest.page_hash(data))
+            self.entries.extend(entries)
+        return self._view()
+
+    def _missing(self, set_id: str, number: int) -> list[MissingFile]:
+        first, last = number * manifest.PAGE_FILES, (number + 1) * manifest.PAGE_FILES
+        found = self.objects_kept.listed(set_id, first, last)
+        return [
+            MissingFile(place, entry.path, entry.size, entry.sha256)
+            for place, entry in enumerate(self.entries)
+            if first <= place < last and found.get(place) != entry.size
+        ]
+
+    def missing(self, principal: Any, file_set_id: Any, number: int) -> Any:
+        self._kept("missing", principal, file_set_id, number)
+        return self._missing(str(file_set_id), number)
+
+    def upload_links(self, principal: Any, file_set_id: Any, number: int) -> Any:
+        self._kept("upload_links", principal, file_set_id, number)
+        set_id = str(file_set_id)
+        absent = {miss.place for miss in self._missing(set_id, number)}
+        placed = [(place, entry) for place, entry in enumerate(self.entries) if place in absent]
+        return self.objects_kept.upload_links(set_id, placed)
+
+    def seal(
+        self,
+        principal: Any,
+        file_set_id: Any,
+        manifest_sha256: str,
+        *,
+        limits: Any,
+        kept: bool = False,
+    ) -> Any:
+        self._kept("seal", principal, file_set_id, manifest_sha256, kept=kept, limits=limits)
+        if self.state == "ready":
+            return self._view()
+        if manifest_sha256 != manifest.manifest_hash(self.hashes):
+            raise FileSetHashError("The hash is not the hash of the pages accepted.")
+        # The error of the files is the one the wire ends on, as in the service.
+        self.objects_kept.check(str(file_set_id), self.hashes)
+        self.state = "ready"
+        return self._view()
+
+
+class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
+    """The calls a send makes, served over the stand-in with a state as
+    `FileSetServicer` serves them. `endings` gives, by the name of a call, how
+    its first calls end, in order: a status and a message. `requests` holds
+    every request that came, by the name of its call."""
+
+    def __init__(self, store: FileStore) -> None:
+        self.service = TransferService(store)
+        self.rpc = FileSetRpc(cast(FileSetService, self.service), LIMITS)
+        self.endings: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
+        self.requests: list[tuple[str, object]] = []
+
+    def __getattribute__(self, name: str) -> Any:
+        if name not in ACTS:
+            return super().__getattribute__(name)
+
+        def served(request: Any, context: grpc.ServicerContext) -> Any:
+            endings = object.__getattribute__(self, "endings").get(name, [])
+            kept = object.__getattribute__(self, "requests")
+            kept.append((name, request))
+            done = sum(asked == name for asked, _ in kept)
+            if done <= len(endings):
+                context.abort(*endings[done - 1])
+            rpc = object.__getattribute__(self, "rpc")
+            return getattr(rpc, ACTS[name])(PRINCIPAL, request, context)
+
+        return served
