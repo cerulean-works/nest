@@ -1060,6 +1060,9 @@ class _Silent:
     def begin(self) -> None:
         self.silent = False
 
+    def look(self, jobs):
+        return self.states(jobs)
+
     def states(self, jobs):
         self.silent = True
         self.asked += 1

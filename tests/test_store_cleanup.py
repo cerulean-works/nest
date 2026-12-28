@@ -406,11 +406,14 @@ class _Slurm:
         self.final: dict[int, str] = {}
         self.since: dict[int, datetime] = {}
         self.asked: list[str] = []
+        self.named: list[int] = []
+        """The jobs that `squeue` was asked about."""
         self.on: Callable[[str], object] = lambda question: None
         self.now = self.seconds = 0.0
         """The time, and how long each question takes."""
 
     def queue_batch(self, job_ids):
+        self.named += job_ids
         self._ask("queue", job_ids)
         return {job: "RUNNING" for job in job_ids if job in self.queued}
 
@@ -741,6 +744,7 @@ class BuildTests(_CleanupBase):
                 answer = cleaner.make_room(object(), 10**7, 10**7, lambda age: True)
                 self.assertEqual(answer, "nothing")
                 self.slurm.queued = set()
+                self.slurm.now += 60  # That the job was queued is forgotten.
                 cleaner.close()
 
     def test_what_is_freed_is_what_a_new_measurement_says(self):
@@ -817,6 +821,78 @@ class BuildTests(_CleanupBase):
             self.slurm.seconds = 0
             self.cleaner().clean(room=False)
         self.assertEqual(self.files("builds"), [])
+
+    def test_a_job_that_is_queued_is_asked_about_every_thirty_seconds(self):
+        """However often passes come. In between it still counts as one that may end."""
+        path = self.build()
+        self.slurm.queued = {7}
+        cleaner = self.cleaner()
+        for now, asked in ((0, 1), (20, 0), (29.9, 0), (30, 1), (59.9, 0)):
+            with self.subTest(now=now):
+                self.slurm.now = now
+                self.slurm.asked.clear()
+                request = _Request(object(), 10**7, cleaner._freed + 10**7, cleaner._freed)
+                cleaner._requests.append(request)
+                cleaner.clean(room=True)
+                self.assertEqual(self.slurm.asked, ["queue"] * asked)
+                self.assertEqual((request.answer, cleaner._nothing), ("nothing", None))
+                self.assert_stays(path)
+        # It has ended. The next pass that asks finds out.
+        self.slurm.queued = set()
+        cleaner.clean(room=False)
+        self.assert_stays(path)
+        self.slurm.now = 60
+        cleaner.clean(room=False)
+        self.assertFalse(path.exists())
+
+    def test_other_jobs_are_asked_about_as_usual(self):
+        queued = self.build()
+        self.slurm.queued = {7}
+        cleaner = self.cleaner()
+        cleaner.clean(room=False)
+        ended, unclear = self.build(8), self.build(9, "NODE_FAIL")
+        self.slurm.now = 10
+        self.slurm.named.clear()
+        cleaner.clean(room=False)
+        # The first look, and both proofs for the one that has ended.
+        self.assertEqual(self.slurm.named, [8, 9, 8, 8])
+        self.assertEqual((queued.exists(), ended.exists()), (True, False))
+        self.assertEqual(self.jobs.look([7, 9]), {7: "queued", 9: "unclear"})
+        # What isn't clear can be clear a moment later.
+        self.slurm.final[9] = "COMPLETED"
+        cleaner.clean(room=False)
+        self.assertEqual((queued.exists(), unclear.exists()), (True, False))
+
+    def test_what_is_aside_is_always_asked_about(self):
+        """Also when the job was queued a moment ago."""
+        path = self.build()
+        self.slurm.queued = {7}
+        cleaner = self.cleaner()
+        cleaner.clean(room=False)
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True,))
+        self.slurm.queued = set()
+        cleaner.clean(room=False)
+        self.assertEqual((path.exists(), self.files("aside")), (False, []))
+
+    def test_no_answer_makes_an_older_one_last_no_longer(self):
+        path = self.build()
+        self.slurm.queued = {7}
+        cleaner = self.cleaner()
+        cleaner.clean(room=False)
+        self.slurm.now = 30
+
+        def fail(question: str) -> None:
+            raise SSHTimeoutError("cut off")
+
+        self.slurm.on = fail
+        with self.assertLogs("nest", "WARNING"):
+            cleaner.clean(room=False)
+        self.assert_stays(path)
+        self.slurm.queued = set()
+        self.slurm.on = lambda question: None
+        self.slurm.now = 31
+        cleaner.clean(room=False)
+        self.assertFalse(path.exists())
 
     def test_slurm_is_not_asked_on_once_it_gives_no_answer(self):
         for job in range(1, 42):

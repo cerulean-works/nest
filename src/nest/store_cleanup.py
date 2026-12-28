@@ -101,6 +101,11 @@ it ends, so that the daily pass gets its turn. Runs that wait get the next one."
 SLURM_SECONDS = 60.0
 """How long a pass may wait for Slurm in all. The question that runs then still ends."""
 
+QUEUED_SECONDS = 30.0
+"""How long a job that Slurm still had is taken for one in the first look of later passes.
+While the store is full, each run that doesn't fit may start one, and Slurm answers for
+everyone on the cluster."""
+
 JOBS_ASKED = 200
 """How many build jobs one question to Slurm names: as many as one `squeue` takes."""
 
@@ -161,12 +166,28 @@ class BuildJobs:
         self._slurm = slurm
         self._platform_id = platform_id
         self._clock = clock
+        self._queued: dict[int, float] = {}
+        """When Slurm said that it still had these jobs. That a job has ended is never kept:
+        only a new answer proves it."""
         self.begin()
 
     def begin(self) -> None:
-        """A new pass begins."""
+        """A new pass begins. Which jobs were queued a moment ago stays known."""
         self.silent = False
         self._waited = 0.0
+
+    def look(self, jobs: Iterable[int]) -> dict[int, str]:
+        """
+        As [`store_cleanup.BuildJobs.states`], for the first look of a pass. Slurm isn't asked
+        about a job that it had in the last [`store_cleanup.QUEUED_SECONDS`]: at worst, its
+        directory goes a little later.
+        """
+        since = self._clock() - QUEUED_SECONDS
+        self._queued = {job: when for job, when in self._queued.items() if when > since}
+        asked = set(jobs)
+        known = asked & self._queued.keys()
+        states = self.states(asked - known) if asked - known else {}
+        return states | dict.fromkeys(known, "queued")
 
     def states(self, jobs: Iterable[int]) -> dict[int, str]:
         """
@@ -192,6 +213,7 @@ class BuildJobs:
             # In this order. Asked the other way round, a job could look final and only then
             # go back into the queue.
             queued = self._ask(lambda: self._slurm.queue_batch(list(begun)))
+            now = self._clock()
             left = [job for job in begun if job not in queued]
             # An older job may have had the same ID.
             final = self._ask(lambda: self._slurm.final_states(left, since=begun)) if left else {}
@@ -202,6 +224,7 @@ class BuildJobs:
             self.silent = True
             return {}
         states |= dict.fromkeys(queued.keys() & begun.keys(), "queued")
+        self._queued |= dict.fromkeys(queued.keys() & begun.keys(), now)
         for job, state in final.items():
             if state.split()[0] in SETTLED_JOB_STATES:
                 states[job] = "ended"
@@ -778,7 +801,7 @@ class StoreCleaner(Steps):
         waiting = 0
         for start in range(0, len(builds), JOBS_ASKED):
             group = builds[start : start + JOBS_ASKED]
-            states = self.jobs.states(file.job for file in group)
+            states = self.jobs.look(file.job for file in group)
             unclear += [
                 file for file in group if states.get(file.job) == "unclear" and file.age >= IDLE
             ]
