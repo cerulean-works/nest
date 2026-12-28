@@ -567,3 +567,14 @@ def test_a_page_nested_within_what_the_json_reader_reads_is_refused(shape):
     for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
         with pytest.raises(manifest.InvalidManifest):
             read(data)
+
+
+@pytest.mark.parametrize("size", [0, 1, manifest.PART_BYTES])
+def test_a_file_of_one_part_with_a_list_of_parts_is_refused(size):
+    # The format has one way to write a file of one part: no part_size and no parts,
+    # even when both agree with the size of the file.
+    assert manifest.cut(size) == (1, size)
+    data = manifest.page([manifest.Entry("a", size, ZERO, size, (ZERO,))], 0)
+    for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
+        with pytest.raises(manifest.InvalidManifest, match="one part and has a list of parts"):
+            read(data)

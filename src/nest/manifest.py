@@ -326,6 +326,8 @@ def _entry(record: object) -> Entry:
     if type(size) is not int or size < 0:
         raise InvalidManifest(f"The size of the file {path} is not a number of bytes.")
     count, part_size = cut(size)
+    if with_parts and count == 1:
+        raise InvalidManifest(f"The file {path} is one part and has a list of parts.")
     if not with_parts:
         if count != 1:
             raise InvalidManifest(f"The file {path} is over one part and has no list of parts.")
