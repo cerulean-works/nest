@@ -760,3 +760,41 @@ class GetProjectLimitsResponse(_message.Message):
     usage: ResourceUsage
     platform_usage: ResourceUsage
     def __init__(self, platform: _Optional[str] = ..., admission_policy: _Optional[str] = ..., limits: _Optional[_Iterable[_Union[ProjectLimit, _Mapping]]] = ..., usage: _Optional[_Union[ResourceUsage, _Mapping]] = ..., platform_usage: _Optional[_Union[ResourceUsage, _Mapping]] = ...) -> None: ...
+
+class FileSet(_message.Message):
+    __slots__ = ("file_set_id", "project_id", "kind", "state", "files", "bytes", "pages", "manifest_bytes", "created_at", "label")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    FILES_FIELD_NUMBER: _ClassVar[int]
+    BYTES_FIELD_NUMBER: _ClassVar[int]
+    PAGES_FIELD_NUMBER: _ClassVar[int]
+    MANIFEST_BYTES_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    project_id: str
+    kind: str
+    state: str
+    files: int
+    bytes: int
+    pages: int
+    manifest_bytes: int
+    created_at: str
+    label: str
+    def __init__(self, file_set_id: _Optional[str] = ..., project_id: _Optional[str] = ..., kind: _Optional[str] = ..., state: _Optional[str] = ..., files: _Optional[int] = ..., bytes: _Optional[int] = ..., pages: _Optional[int] = ..., manifest_bytes: _Optional[int] = ..., created_at: _Optional[str] = ..., label: _Optional[str] = ...) -> None: ...
+
+class CreateFileSetRequest(_message.Message):
+    __slots__ = ("kind", "label")
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    kind: str
+    label: str
+    def __init__(self, kind: _Optional[str] = ..., label: _Optional[str] = ...) -> None: ...
+
+class GetFileSetRequest(_message.Message):
+    __slots__ = ("file_set_id",)
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
