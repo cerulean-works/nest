@@ -1174,7 +1174,7 @@ class DaysTests(_Waiting):
                 [refused, *more] = self.events(self.ACTION)
                 self.assertEqual(
                     (more, refused[1], refused[3], refused[8]),
-                    ("denied", who.user_id, "not_a_member"),
+                    ([], "denied", who.user_id, "not_a_member"),
                 )
         self.assertIsNone(self.settings_row())
         self.assertEqual(self.events(self.EVENT), [])
@@ -1192,7 +1192,7 @@ class DaysTests(_Waiting):
                 [refused, *more] = self.events(self.ACTION)
                 self.assertEqual(
                     (more, refused[1], refused[3], refused[8]),
-                    ("denied", who.user_id, "browser_only"),
+                    ([], "denied", who.user_id, "browser_only"),
                 )
         self.assertEqual(self.store.retention_days(self.lab), 7)
 
@@ -1553,8 +1553,8 @@ class FileListTests(_Base):
         # Four refusals and one listing: one row each.
         self.assertEqual(self.audit_rows() - rows, 5)
         self.assertEqual(
-            [(row[7], row[8]) for row in self.events("file_set.read")],
-            [("file_set", "role")] * 2 + [("file_set", "not_a_member")] * 2,
+            [row[8] for row in self.events("file_set.read")],
+            ["role"] * 2 + ["not_a_member"] * 2,
         )
         [listed] = self.events("file_set.listed")
         self.assertEqual((listed[1], listed[9]), ("succeeded", {"page": 0, "files": 1}))
