@@ -312,7 +312,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
 | `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule that holds over all of them (below) |
 | `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
-| `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses |
+| `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses. A Controller with the file store off gets its own kind, `file_store_off`, with a later part of #527 |
 | `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |
 | `UNIMPLEMENTED` | None | The Controller predates these calls |
 
@@ -343,6 +343,12 @@ answers as before. The four other calls ask the service, which answers
 `UNAVAILABLE` (`file_store`) when it needs the file store, with "unavailable,
 try again" in the message. A file store that cannot be reached or that
 refuses answers the same. Nothing changes on the file set.
+
+One kind answers the two cases on this version. The Commander ruled on #527
+that a Controller with the file store off has its own kind, `file_store_off`,
+with a message that says to ask the operator to turn the file store on, so that
+nobody asks again for what only the operator can change. That kind comes with a
+later part of #527; until then "try again" is said for both.
 
 ### What is written to a log
 

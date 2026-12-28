@@ -617,6 +617,67 @@ def test_the_links_of_a_page_are_answered_in_pieces_that_stay_under_the_bound(mo
     assert service.calls == [("upload_links", (PRINCIPAL, SET, 0), {})] * 3
 
 
+def _pieces(service) -> list[list[int]]:
+    """The places of the links of every piece of one page, as a caller asks for
+    them one after the other."""
+    pieces, after = [], 0
+    while after is not None:
+        request = execution_pb2.GetFileSetUploadLinksRequest(
+            file_set_id=str(SET), number=0, after=after
+        )
+        answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+        assert context.status is None
+        pieces.append([link.place for link in answer.links])
+        after = answer.next_after if answer.HasField("next_after") else None
+    return pieces
+
+
+def test_the_sizes_of_the_single_links_add_up_to_the_size_of_the_whole_answer():
+    """What each link adds to an answer, counted alone, is what it costs in the
+    list: their sum is the size of the whole answer. So the answer is never
+    measured as a whole while it grows, which took time that grew with the
+    square of the number of its links."""
+    answer = execution_pb2.FileSetLinks()
+    used = 0
+    for link in links(1000):
+        used += file_set_rpc._link_added(answer, link)
+
+    assert used == answer.ByteSize()
+    assert len(answer.links) == 1000
+    assert answer.links[999].path == f"folder/{MARKER}-999"
+
+
+def _first(count: int) -> int:
+    """The size of an answer of the first `count` links of the test, the one at
+    the place 0 among them, as gRPC encodes it."""
+    piece = execution_pb2.FileSetLinks()
+    for link in links(count):
+        made = piece.links.add(
+            place=link.place, path=link.path, size=link.size, sha256=link.sha256, url=link.url
+        )
+        made.headers.update(link.headers)
+    return piece.ByteSize()
+
+
+@pytest.mark.parametrize(
+    "bound, pieces",
+    [
+        (_first(3) - 1, [[0, 1], [2, 3], [4]]),
+        (_first(3), [[0, 1, 2], [3, 4]]),
+        (_first(3) + 1, [[0, 1, 2], [3, 4]]),
+    ],
+)
+def test_the_cut_comes_where_the_whole_answer_goes_over_the_bound(monkeypatch, bound, pieces):
+    """The sizes of the single links are added up, where the size of the whole
+    answer was measured after each link. The cut is the same: a byte under the
+    size of the first three links cuts after two, and a byte more does not."""
+    monkeypatch.setattr(file_set_rpc, "ANSWER_BYTES", bound)
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(5)
+
+    assert _pieces(service) == pieces
+
+
 @pytest.mark.parametrize(
     "error, status, kind, text",
     [

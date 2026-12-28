@@ -67,8 +67,11 @@ MANIFEST_MESSAGE = (
 of the page that is refused, and no file name reaches a log: the status is logged."""
 
 FILE_STORE = "file_store"
-"""The kind of an answer for a file store that is off on this Controller or did not
-answer: one kind, as the plan of #527 says, and the caller can do nothing about either."""
+"""The kind of an answer for a file store that is off on this Controller, that
+cannot be reached or that refuses: this version answers one kind for the three,
+with "unavailable, try again". The Commander ruled on #527 that a Controller with
+the file store off has its own kind, `file_store_off`, with a message that says
+to ask the operator: it comes with the part that tells the two cases apart."""
 
 DATABASE_MESSAGE = (
     "The Controller database is unavailable, so the call was not run. Try again later."
@@ -147,6 +150,17 @@ def _link(made: execution_pb2.FileLink, link: Link) -> None:
         link.url,
     )
     made.headers.update(link.headers)
+
+
+def _link_added(answer: execution_pb2.FileSetLinks, link: Link) -> int:
+    """Puts `link` at the end of `answer` and answers how many bytes it added to
+    the answer as gRPC encodes it: the link, with the bytes its entry in the list
+    costs. The size of the whole answer is the sum of what its links added, so
+    the answer is measured once by link and never as a whole while it grows."""
+    one = execution_pb2.FileSetLinks()
+    _link(one.links.add(), link)
+    answer.links.append(one.links[0])
+    return one.ByteSize()
 
 
 def _answer(view: FileSetView) -> execution_pb2.FileSet:
@@ -298,11 +312,12 @@ class FileSetRpc:
         except _ENDED as exc:
             self._failed(context, exc)
         answer = execution_pb2.FileSetLinks()
+        used = 0
         for link in links:
             if link.place < request.after:
                 continue
-            _link(answer.links.add(), link)
-            if answer.ByteSize() > ANSWER_BYTES and len(answer.links) > 1:
+            used += _link_added(answer, link)
+            if used > ANSWER_BYTES and len(answer.links) > 1:
                 answer.links.pop()
                 answer.next_after = link.place
                 break
