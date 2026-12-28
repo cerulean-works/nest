@@ -3176,6 +3176,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.file_sets.list(principal, request, context)
 
     @_logged_rpc
+    def GetFileSetPages(self, request, context):
+        """Answers the hash of each page of the manifest of a file set, through
+        [`file_set_rpc.FileSetRpc.pages`] (#527). A service principal is refused."""
+        principal = self._authenticate_user(context, "GetFileSetPages")
+        assert self.file_sets is not None and principal is not None
+        return self.file_sets.pages(principal, request, context)
+
+    @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
         Reports the limits admission enforces for the `x-nest-project-id` Project

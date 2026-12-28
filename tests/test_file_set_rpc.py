@@ -1,4 +1,4 @@
-"""The calls of the file sets on gRPC (#527, PR 4b-1a), with no server and no database.
+"""The calls of the file sets on gRPC (#527, PRs 4b-1a and 4b-1b), no server, no database.
 
 `ExecutionService` is called as the tests of its other calls do, with a stand-in of the
 context of gRPC, a stand-in of the access check and a stand-in of the service
@@ -38,7 +38,7 @@ from nest.db import (
     FileSetNotFoundError,
     FileSetStateError,
 )
-from nest.db.file_sets import LIST_ROWS
+from nest.db.file_sets import LIST_ROWS, Page
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import (
     FileSetBusyError,
@@ -56,7 +56,7 @@ from nest.file_set_rpc import (
     START_AGAIN_METADATA,
     FileSetRpc,
 )
-from nest.manifest import InvalidManifest
+from nest.manifest import SET_PAGES, InvalidManifest
 from nest.proto import execution_pb2
 
 USER = UUID("00000000-0000-4000-8000-000000000001")
@@ -349,13 +349,14 @@ CALLS = [
     ("GetFileSetUploadLinks", "upload_links", lambda: _links_request(str(SET))),
     ("GetFileSetMissingFiles", "missing", lambda: _missing_request(str(SET))),
     ("ListFileSets", "list", lambda: _list_request()),
+    ("GetFileSetPages", "pages", lambda: _pages_request()),
     (
         "SealFileSet",
         "seal",
         lambda: execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64),
     ),
 ]
-"""The six calls of a sender: the name of the call, the act of the service it runs and a
+"""The eight calls of a sender: the name of the call, the act of the service it runs and a
 request of it that reaches the service."""
 
 
@@ -404,6 +405,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
         "missing": [MissingFile(0, MARKER, 1, "0" * 64)],
         "seal": view(label=MARKER),
         "list": [view(label=MARKER)],
+        "pages": [page(MARKER)],
     }
     # The page refused is the case to watch: the text of the service names the file.
     failures = {
@@ -944,6 +946,82 @@ def test_list_ends_on_an_error_of_the_service_with_its_status_and_kind(
     service.raises[act] = error
 
     answer, context, _ = call("ListFileSets", _list_request(), service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+def _pages_request(ident=str(SET)):
+    return execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+
+
+def page(sha256="a" * 64):
+    """A page of a manifest the Controller accepted."""
+    return Page(0, sha256, 1, 4, 4, datetime(2026, 12, 1, tzinfo=UTC))
+
+
+def test_pages_hands_the_set_to_the_service_and_answers_the_hash_of_each_page():
+    service = FileSetServiceStandIn()
+    hashes = ["a", "b", "c", "d"]
+    service.answers["pages"] = [page(sha256 * 64) for sha256 in hashes]
+
+    answer, context, service = call("GetFileSetPages", _pages_request(), service=service)
+
+    assert context.status is None
+    assert service.calls == [("pages", (PRINCIPAL, SET), {})]
+    assert list(answer.page_sha256) == [sha256 * 64 for sha256 in hashes]
+
+
+def test_an_id_that_is_not_a_uuid_ends_pages_before_the_service_is_asked():
+    answer, context, service = call("GetFileSetPages", _pages_request(MARKER))
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        "file_set_id is not a valid UUID",
+    )
+    assert service.calls == []
+
+
+def test_no_more_than_set_pages_are_answered_and_the_largest_answer_stays_under_the_bound():
+    """1,000 hashes of 64 characters, about 66 KB: under the bound of a message."""
+    service = FileSetServiceStandIn()
+    service.answers["pages"] = [page(f"{number:064x}") for number in range(SET_PAGES + 1)]
+
+    answer, context, _ = call("GetFileSetPages", _pages_request(), service=service)
+
+    assert context.status is None
+    assert len(answer.page_sha256) == SET_PAGES
+    assert answer.page_sha256[0] == "0" * 64
+    assert answer.ByteSize() < DEFAULT_GRPC_MAX_MESSAGE_BYTES
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStoreUnavailableError("HTTP 503"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+        (
+            DatabaseError("SELECT " + MARKER),
+            "UNAVAILABLE",
+            "database_unavailable",
+            DATABASE_MESSAGE,
+        ),
+    ],
+)
+def test_pages_ends_on_an_error_of_the_service_with_its_status_and_kind(error, status, kind, text):
+    service = FileSetServiceStandIn()
+    service.raises["pages"] = error
+
+    answer, context, _ = call("GetFileSetPages", _pages_request(), service=service)
 
     assert answer is None
     assert context.status == getattr(grpc.StatusCode, status)

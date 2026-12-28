@@ -49,6 +49,9 @@ class FileSetServiceStandIn:
     def get(self, principal: Any, file_set_id: Any) -> Any:
         return self._asked("get", principal, file_set_id)
 
+    def pages(self, principal: Any, file_set_id: Any) -> Any:
+        return self._asked("pages", principal, file_set_id)
+
     def list(self, principal: Any, project_id: Any, *, after: Any = None) -> Any:
         return self._asked("list", principal, project_id, after=after)
 

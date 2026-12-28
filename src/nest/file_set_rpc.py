@@ -433,3 +433,19 @@ class FileSetRpc:
             "File sets listed project_id=%s file_sets=%d", project_id, len(answer.file_sets)
         )
         return answer
+
+    def pages(
+        self, principal: Principal, request: execution_pb2.GetFileSetPagesRequest, context
+    ) -> execution_pb2.FileSetPages:
+        """`GetFileSetPages`: the hash of each page of the manifest the Controller
+        accepted, by number of page. The answer holds no path."""
+        ident = _set_id(context, request.file_set_id)
+        try:
+            found = self.service.pages(principal, ident)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetPages()
+        for page in found[:SET_PAGES]:
+            answer.page_sha256.append(page.sha256)
+        logger.info("File set pages read file_set_id=%s pages=%d", ident, len(found))
+        return answer
