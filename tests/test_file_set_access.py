@@ -1830,21 +1830,29 @@ class FileListTests(_Base):
 
 class _HeldAfterCheck:
     """The objects of a service, where a call that checked the files waits, after
-    the check, until the test lets the seal go on to its last transaction."""
+    the check, until the test lets that call go on to its last transaction."""
 
     def __init__(self, real: FileSetObjects):
         self.real = real
         self.done = threading.Condition()
         self.checks = 0
-        self.go = threading.Event()
+        self.held: list[threading.Event] = []
+        """The gate of each call that waits, in the order in which their checks
+        ended."""
 
     def check(self, *args: Any) -> int:
         found = self.real.check(*args)
         with self.done:
+            own = threading.Event()
+            self.held.append(own)
             self.checks += 1
             self.done.notify_all()
-        assert self.go.wait(60)
+        assert own.wait(60)
         return found
+
+    def let_go(self, count: int) -> None:
+        """Lets the `count`-th call that waits go on; `waiting(count)` was true."""
+        self.held[count - 1].set()
 
     def waiting(self, count: int) -> bool:
         """Whether `count` checks ended and now wait, as the test asks; it waits
@@ -2353,21 +2361,25 @@ class SealTests(_Base):
         the sealed set, with no change and no event, so there is one
         `file_set.sealed` row. With another mark of keeping it is refused."""
         who = self.caller("creator")
-        service, _page = self.held_service()
+        # A service with a gate of its own, on the bucket that holds nothing:
+        # the hold of this test is after the check, not on the read of a page.
+        service = FileSetService(
+            self.db, objects=FileSetObjects(self.objects.bucket, gate=SealGate())
+        )
         checked = service.objects
         assert checked is not None, "the service has the file store on"
-        held = _HeldAfterCheck(checked)
-        with mock.patch.object(service, "objects", held):
-            for asked, first_kept, again_kept, answered in (
-                ("the same mark", False, False, ["sealed", "sealed"]),
-                ("the same mark, kept", True, True, ["sealed", "sealed"]),
-                ("another mark", True, False, ["sealed", "FileSetStateError"]),
-            ):
-                with self.subTest(asked=asked):
-                    ident = self.open_with("a.txt")
-                    self.put_file(ident, 0, "a.txt")
-                    expected = self.expected("a.txt")
-                    held.go.clear()
+        for asked, first_kept, again_kept, answered in (
+            ("the same mark", False, False, ["sealed", "sealed"]),
+            ("the same mark, kept", True, True, ["sealed", "sealed"]),
+            ("another mark", True, False, ["sealed", "FileSetStateError"]),
+        ):
+            with self.subTest(asked=asked):
+                ident = self.open_with("a.txt")
+                self.put_file(ident, 0, "a.txt")
+                expected = self.expected("a.txt")
+                # A hold of its own for each subtest, so that its counts are its own.
+                held = _HeldAfterCheck(checked)
+                with mock.patch.object(service, "objects", held):
                     first, outcomes = self.ask_to_seal(
                         service, who, ident, expected, kept=first_kept
                     )
@@ -2376,11 +2388,14 @@ class SealTests(_Base):
                     again, others = self.ask_to_seal(service, who, ident, expected, kept=again_kept)
                     self.assertTrue(held.waiting(2), "the seal asked again was not checked")
                     self.assertTrue(again.is_alive())
-                    # Both seals go on: the one under the locks first seals the set.
-                    held.go.set()
-                    for seal in (first, again):
-                        seal.join(timeout=120)
-                        self.assertFalse(seal.is_alive(), "the seal did not end")
+                    # The first seal goes and ends before the one asked again
+                    # goes: the first is the one that seals the set.
+                    held.let_go(1)
+                    first.join(timeout=120)
+                    self.assertFalse(first.is_alive(), "the first seal did not end")
+                    held.let_go(2)
+                    again.join(timeout=120)
+                    self.assertFalse(again.is_alive(), "the seal asked again did not end")
                     self.assertEqual(sorted(outcomes + others), answered)
                     sealed = self.store.get(ident)
                     self.assertEqual((sealed.state, sealed.kept), ("ready", first_kept))
