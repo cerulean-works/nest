@@ -84,6 +84,8 @@ from .executions import (
 from .file_sets import (
     FILE_SET_BYTES,
     FILE_SET_FILES,
+    FILE_SET_PAGE_BYTES,
+    FILE_SET_PAGE_FILES,
     FILE_SET_PAGES,
     FILE_SET_STATES,
     OPEN_FILE_SETS,
@@ -213,6 +215,8 @@ __all__ = [
     "FILE_SET_BYTES",
     "FILE_SET_FILES",
     "FILE_SET_PAGES",
+    "FILE_SET_PAGE_BYTES",
+    "FILE_SET_PAGE_FILES",
     "FILE_SET_STATES",
     "GITHUB_ACTIONS_ISSUER",
     "GOOGLE_ISSUERS",

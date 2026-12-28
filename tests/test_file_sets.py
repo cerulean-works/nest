@@ -12,8 +12,14 @@ from datetime import timedelta
 from postgres_fixture import PostgresTestCase, connect
 from psycopg.rows import dict_row
 
+from nest import manifest
 from nest.config import load_database_config
 from nest.db import (
+    FILE_SET_BYTES,
+    FILE_SET_FILES,
+    FILE_SET_PAGE_BYTES,
+    FILE_SET_PAGE_FILES,
+    FILE_SET_PAGES,
     FILE_SET_STATES,
     Database,
     FileLimits,
@@ -50,6 +56,26 @@ class LimitTests(unittest.TestCase):
         self.assertEqual(
             FILE_SET_STATES,
             ("uploading", "collecting", "ready", "pending", "failed", "deleting", "deleted"),
+        )
+
+    def test_the_limits_of_a_set_are_those_of_the_manifest(self):
+        """The store keeps copies of five numbers of `nest.manifest` (importing it here
+        is a cycle); a copy that differs from its number fails here."""
+        self.assertEqual(
+            (
+                FILE_SET_FILES,
+                FILE_SET_PAGES,
+                FILE_SET_BYTES,
+                FILE_SET_PAGE_FILES,
+                FILE_SET_PAGE_BYTES,
+            ),
+            (
+                manifest.SET_FILES,
+                manifest.SET_PAGES,
+                manifest.SET_MANIFEST_BYTES,
+                manifest.PAGE_FILES,
+                manifest.PAGE_BYTES,
+            ),
         )
 
 

@@ -43,6 +43,8 @@ __all__ = [
     "FILE_SET_BYTES",
     "FILE_SET_FILES",
     "FILE_SET_PAGES",
+    "FILE_SET_PAGE_BYTES",
+    "FILE_SET_PAGE_FILES",
     "FILE_SET_STATES",
     "OPEN_FILE_SETS",
     "UPLOADING_IDLE_DAYS",
@@ -68,13 +70,25 @@ FILE_SET_STATES = (
 """Every state of a file set, as the check of the migration holds them."""
 
 FILE_SET_FILES = 100_000
-"""The most files one file set holds: a limit of the manifest format."""
+"""The most files one file set holds: the `SET_FILES` of `nest.manifest`."""
 
 FILE_SET_PAGES = 1_000
-"""The most pages the manifest of one file set holds."""
+"""The most pages the manifest of one file set holds: the `SET_PAGES` of
+`nest.manifest`."""
 
 FILE_SET_BYTES = 128 * 1024 * 1024
-"""The most bytes the pages of one manifest hold together."""
+"""The most bytes the pages of one manifest hold together: the `SET_MANIFEST_BYTES`
+of `nest.manifest`."""
+
+FILE_SET_PAGE_FILES = 1_000
+"""The most files one page of a manifest lists: the `PAGE_FILES` of `nest.manifest`."""
+
+FILE_SET_PAGE_BYTES = 1024 * 1024
+"""The most bytes one page of a manifest holds: the `PAGE_BYTES` of `nest.manifest`."""
+
+# The five numbers above are copies, not imports: `nest.manifest` imports
+# `nest.archive`, which imports this package, so importing it here is a cycle.
+# A test fails when a copy differs from the number it copies.
 
 OPEN_FILE_SETS = 100
 """The most file sets in `uploading` one Project has at a time."""
@@ -414,7 +428,7 @@ class FileSetStore:
         digest = _digest(sha256, "sha256")
         if files < 0 or bytes < 0 or size < 1:
             raise ValueError("A page lists a count from 0 and has a size from 1 byte")
-        if files > 1_000 or size > 1024 * 1024:
+        if files > FILE_SET_PAGE_FILES or size > FILE_SET_PAGE_BYTES:
             raise FileSetStateError("A page lists at most 1,000 files and is at most 1 MiB")
         refused: str | None = None
         with transaction(self.database, conn, "accept a page of a manifest") as cursor:
@@ -631,11 +645,10 @@ class FileSetStore:
                         "The names of a file set are removed with its deletion or after it: "
                         f"this one is {row['state']}"
                     )
-                if row["state"] != "deleted":
-                    cursor.execute(
-                        "UPDATE file_sets SET state = 'deleting', updated_at = now() WHERE id = %s",
-                        (ident,),
-                    )
+                cursor.execute(
+                    "UPDATE file_sets SET state = 'deleting', updated_at = now() WHERE id = %s",
+                    (ident,),
+                )
             found = self._change(
                 cursor,
                 ident,
