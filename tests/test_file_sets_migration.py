@@ -1,0 +1,414 @@
+"""Migration 0057 of #527 (file sets): the tables, what the database refuses, and that an
+older database with its rows upgrades to the same schema as a fresh one.
+
+Nothing here runs a Controller. The rows are written with SQL, as a sweep would write
+them; each statement is its own transaction."""
+
+import hashlib
+import uuid
+from typing import LiteralString
+
+import psycopg
+from postgres_fixture import PostgresTestCase, connect
+
+from nest.db import load_migrations, upgrade
+
+MIGRATION = "0057_file_sets"
+TABLES = (
+    "project_file_settings",
+    "file_sets",
+    "file_set_pages",
+    "file_set_uploads",
+    "attempt_file_set_inputs",
+    "file_set_cluster_copies",
+)
+STATES = ("uploading", "collecting", "ready", "pending", "failed", "deleting", "deleted")
+# The moves the trigger allows. Every state but `deleted` goes to `deleting` as well.
+MOVES = {
+    ("pending", "collecting"),
+    ("uploading", "ready"),
+    ("collecting", "ready"),
+    ("collecting", "failed"),
+    ("failed", "collecting"),
+    ("deleting", "deleted"),
+}
+
+CATALOG: dict[str, LiteralString] = {
+    "columns": """
+        SELECT table_name, column_name, data_type, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = ANY(%s)
+        ORDER BY table_name, ordinal_position""",
+    "constraints": """
+        SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE connamespace = 'public'::regnamespace
+          AND conrelid IN (SELECT oid FROM pg_class WHERE relname = ANY(%s))
+        ORDER BY 1, 2""",
+    "indexes": """
+        SELECT tablename, indexname, indexdef FROM pg_indexes
+        WHERE schemaname = 'public' AND tablename = ANY(%s)
+        ORDER BY 1, 2""",
+    "triggers": """
+        SELECT tgrelid::regclass::text, tgname, pg_get_triggerdef(oid) FROM pg_trigger
+        WHERE NOT tgisinternal
+          AND tgrelid IN (SELECT oid FROM pg_class WHERE relname = ANY(%s))
+        ORDER BY 1, 2""",
+}
+
+
+def digest(number: int) -> str:
+    """A hash of a page or of a manifest: 64 lowercase hex letters."""
+    return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+def catalog(conn: psycopg.Connection) -> dict[str, list[tuple]]:
+    """What the database says about the tables and functions of the migration."""
+    names = list(TABLES)
+    found = {name: conn.execute(query, (names,)).fetchall() for name, query in CATALOG.items()}
+    found["functions"] = conn.execute(
+        "SELECT proname, pg_get_function_identity_arguments(oid), md5(prosrc) "
+        "FROM pg_proc WHERE pronamespace = 'public'::regnamespace "
+        "AND proname LIKE 'nest%%file_set%%' ORDER BY 1, 2"
+    ).fetchall()
+    return found
+
+
+class _Base(PostgresTestCase):
+    """A connection to a database with every migration applied, in autocommit mode."""
+
+    def setUp(self):
+        super().setUp()
+        self.url = self.database()
+
+    def open(self) -> psycopg.Connection:
+        conn = connect(self.url)
+        self.addCleanup(conn.close)
+        return conn
+
+    def fresh(self) -> None:
+        """Applies every migration, then opens the connection the tests write with."""
+        with self.open() as conn:
+            upgrade(conn)
+        self.conn = self.open()
+
+    def user(self, conn: psycopg.Connection | None = None, name: str = "u") -> uuid.UUID:
+        row = (
+            (conn or self.conn)
+            .execute("INSERT INTO users (display_name) VALUES (%s) RETURNING id", (name,))
+            .fetchone()
+        )
+        assert row is not None
+        return row[0]
+
+    def project(
+        self, owner: uuid.UUID, name: str = "lab", *, conn: psycopg.Connection | None = None
+    ) -> uuid.UUID:
+        row = (
+            (conn or self.conn)
+            .execute(
+                "INSERT INTO projects (name, created_by_user_id) VALUES (%s, %s) RETURNING id",
+                (name, owner),
+            )
+            .fetchone()
+        )
+        assert row is not None
+        return row[0]
+
+    def refused(self, statement: LiteralString, params: tuple = ()) -> str | None:
+        """
+        Runs one statement and returns the name of the constraint that refused
+        it, or `None` when the database took it.
+        """
+        try:
+            self.conn.execute(statement, params)
+        except psycopg.Error as exc:
+            name = exc.diag.constraint_name
+            self.assertIsNotNone(
+                name, f"refused without a constraint name: {exc.diag.message_primary}"
+            )
+            assert name is not None
+            return name
+        return None
+
+    def assert_refused(self, constraint: str, statement: LiteralString, params: tuple = ()) -> None:
+        """The database refuses the statement, and `constraint` names why."""
+        self.assertEqual(
+            self.refused(statement, params),
+            constraint,
+            f"the database did not refuse this statement with {constraint}: {statement} {params!r}",
+        )
+
+
+class UpgradeTests(_Base):
+    def test_an_older_database_with_rows_upgrades_to_the_schema_of_a_fresh_one(self):
+        """A database at 0056, with a User and a Project, upgrades as a fresh one."""
+        old_url = self.database()
+        chain = load_migrations()
+        labels = [m.label for m in chain]
+        self.assertIn(MIGRATION, labels)
+        place = labels.index(MIGRATION)
+        with connect(old_url) as old:
+            self.assertNotIn(MIGRATION, [m.label for m in upgrade(old, chain[:place])])
+            self.assertEqual(
+                [m.label for m in upgrade(old, chain[place:])],
+                labels[place:],
+                "0057 and each later migration were applied after the migration before",
+            )
+        self.fresh()
+        with connect(old_url) as old:
+            owner = self.user(old)
+            project = self.project(owner, "kept", conn=old)
+            old.execute(
+                "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, 7)",
+                (project,),
+            )
+            old.execute(
+                "INSERT INTO file_sets (id, project_id, kind, created_by_user_id) "
+                "VALUES (%s, %s, 'inputs', %s)",
+                (uuid.uuid4(), project, owner),
+            )
+            old.execute(
+                "UPDATE projects SET deleted_at = now(), deleted_by_user_id = %s WHERE id = %s",
+                (owner, project),
+            )
+            self.assertEqual(
+                catalog(old),
+                catalog(self.conn),
+                "an upgraded database and a fresh one describe the tables alike",
+            )
+
+
+class SchemaTests(_Base):
+    def setUp(self):
+        super().setUp()
+        self.fresh()
+        self.owner = self.user()
+        self.project_id = self.project(self.owner)
+        self.other = self.project(self.owner, "other")
+
+    def make_set(self, *, kind: str = "inputs", label: str = "") -> uuid.UUID:
+        """Makes a file set with SQL and returns its ID: `uploading` for inputs,
+        `pending` for artifacts."""
+        row = self.conn.execute(
+            "INSERT INTO file_sets (id, project_id, kind, state, created_by_user_id, label) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                uuid.uuid4(),
+                self.project_id,
+                kind,
+                "uploading" if kind == "inputs" else "pending",
+                self.owner,
+                label,
+            ),
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def page(self, ident: uuid.UUID, number: int = 0, *, size: int = 16) -> None:
+        """Adds a page that lists one file of 10 bytes."""
+        self.conn.execute(
+            "INSERT INTO file_set_pages (file_set_id, number, sha256, files, bytes, size) "
+            "VALUES (%s, %s, %s, 1, 10, %s)",
+            (ident, number, digest(number), size),
+        )
+
+    def in_state(self, state: str) -> uuid.UUID:
+        """An artifact set in `pending`, `collecting` or `failed`, else an input set,
+        moved there by the moves the database allows."""
+        kind = "artifacts" if state in ("pending", "collecting", "failed") else "inputs"
+        ident = self.make_set(kind=kind)
+        if state == "ready":
+            self.page(ident)
+            self.conn.execute(
+                "UPDATE file_sets SET state = 'ready', sealed_at = now(), "
+                "manifest_sha256 = %s WHERE id = %s",
+                (digest(99), ident),
+            )
+        steps = {
+            "collecting": ["collecting"],
+            "failed": ["collecting", "failed"],
+            "deleting": ["deleting"],
+            "deleted": ["deleting", "deleted"],
+        }
+        for to in steps.get(state, []):
+            self.conn.execute(
+                "UPDATE file_sets SET state = %s, failure = %s WHERE id = %s",
+                (to, "limit" if to == "failed" else None, ident),
+            )
+        return ident
+
+    def state(self, ident: uuid.UUID) -> str:
+        row = self.conn.execute("SELECT state FROM file_sets WHERE id = %s", (ident,)).fetchone()
+        assert row is not None
+        return row[0]
+
+    def test_a_move_that_is_not_allowed_is_refused(self):
+        allowed = MOVES | {(state, "deleting") for state in STATES if state != "deleted"}
+        for source in STATES:
+            for target in STATES:
+                if source == target or (source, target) in allowed:
+                    continue
+                with self.subTest(move=f"{source} to {target}"):
+                    ident = self.in_state(source)
+                    self.assert_refused(
+                        "file_sets_move",
+                        "UPDATE file_sets SET state = %s WHERE id = %s",
+                        (target, ident),
+                    )
+                    self.assertEqual(self.state(ident), source)
+
+    def test_each_allowed_move_passes(self):
+        for source, target in sorted(MOVES):
+            with self.subTest(move=f"{source} to {target}"):
+                ident = self.in_state(source)
+                seal = ", sealed_at = now(), manifest_sha256 = %s" if target == "ready" else ""
+                self.assertIsNone(
+                    self.refused(
+                        f"UPDATE file_sets SET state = %s, failure = NULL{seal} WHERE id = %s",
+                        (target, digest(99), ident) if seal else (target, ident),
+                    )
+                )
+                self.assertEqual(self.state(ident), target)
+        with self.subTest(move="ready to deleting"):
+            ident = self.in_state("ready")
+            self.assertIsNone(
+                self.refused("UPDATE file_sets SET state = 'deleting' WHERE id = %s", (ident,))
+            )
+
+    def test_a_sealed_set_keeps_its_seal_its_totals_and_its_state(self):
+        ident = self.in_state("ready")
+        for constraint, change, params in (
+            ("file_sets_sealed_once", "manifest_sha256 = %s", (digest(1),)),
+            ("file_sets_sealed_once", "sealed_at = NULL", ()),
+            ("file_sets_sealed_once", "sealed_at = now()", ()),
+            ("file_sets_contents", "files = files + 1", ()),
+            ("file_sets_contents", "bytes = bytes + 1", ()),
+            ("file_sets_contents", "pages = pages + 1", ()),
+            ("file_sets_totals", "files = files - 1", ()),
+            ("file_sets_fixed", "project_id = %s", (self.other,)),
+            ("file_sets_fixed", "created_by_user_id = %s", (self.user(name="x"),)),
+            ("file_sets_names", "names_removed_at = now(), label = ''", ()),
+        ):
+            with self.subTest(change=change):
+                self.assert_refused(
+                    constraint,
+                    f"UPDATE file_sets SET {change} WHERE id = %s",
+                    (*params, ident),
+                )
+        row = self.conn.execute(
+            "SELECT state, files, bytes, pages, manifest_sha256, names_removed_at "
+            "FROM file_sets WHERE id = %s",
+            (ident,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(
+            tuple(row),
+            ("ready", 1, 10, 1, digest(99), None),
+            "the sealed set is as it was after the refused changes",
+        )
+
+    def test_an_accepted_page_never_changes_or_goes(self):
+        ident = self.make_set()
+        self.page(ident)
+        self.assert_refused(
+            "file_set_pages_append_only",
+            "UPDATE file_set_pages SET sha256 = %s WHERE file_set_id = %s",
+            (digest(7), ident),
+        )
+        self.assert_refused(
+            "file_set_pages_append_only",
+            "DELETE FROM file_set_pages WHERE file_set_id = %s",
+            (ident,),
+        )
+        row = self.conn.execute(
+            "SELECT files, bytes, pages, manifest_bytes FROM file_sets WHERE id = %s",
+            (ident,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(tuple(row), (1, 10, 1, 16), "the totals stay as the page made them")
+
+    def test_a_page_is_the_next_one_of_a_set_that_takes_pages(self):
+        ident = self.make_set()
+        self.assert_refused(
+            "file_set_pages_order",
+            "INSERT INTO file_set_pages (file_set_id, number, sha256, files, bytes, size) "
+            "VALUES (%s, 1, %s, 1, 10, 16)",
+            (ident, digest(1)),
+        )
+        self.page(ident, size=100)
+        row = self.conn.execute(
+            "SELECT files, bytes, pages, manifest_bytes FROM file_sets WHERE id = %s",
+            (ident,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(
+            tuple(row), (1, 10, 1, 100), "the page grew the totals and the size counts"
+        )
+        for state in ("ready", "pending", "deleting"):
+            with self.subTest(state=state):
+                closed = self.in_state(state)
+                self.assert_refused(
+                    "file_set_pages_state",
+                    "INSERT INTO file_set_pages (file_set_id, number, sha256, files, bytes, size) "
+                    "VALUES (%s, 0, %s, 1, 10, 16)",
+                    (closed, digest(0)),
+                )
+        self.page(self.in_state("collecting"))
+
+    def test_a_run_input_and_a_cluster_copy_need_a_ready_set(self):
+        """The trigger refuses first; with a ready set the foreign key refuses next,
+        as no attempt and no Platform exist in this database."""
+        uploading = self.make_set()
+        ready = self.in_state("ready")
+        statement = (
+            "INSERT INTO attempt_file_set_inputs (attempt_id, place, file_set_id, name) "
+            "VALUES (1, 0, %s, 'data')"
+        )
+        self.assert_refused("attempt_file_set_inputs_ready", statement, (uploading,))
+        self.assert_refused("attempt_file_set_inputs_attempt_id_fkey", statement, (ready,))
+        statement = (
+            "INSERT INTO file_set_cluster_copies (file_set_id, platform_id, state) "
+            "VALUES (%s, %s, 'copying')"
+        )
+        self.assert_refused("file_set_cluster_copies_ready", statement, (uploading, uuid.uuid4()))
+        self.assert_refused(
+            "file_set_cluster_copies_platform_id_fkey", statement, (ready, uuid.uuid4())
+        )
+
+    def test_the_settings_of_a_project_hold_its_days_from_1_to_90(self):
+        insert = "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, %s)"
+        for days in (1, 90, None):
+            with self.subTest(days=days):
+                self.assertIsNone(self.refused(insert, (self.project_id, days)))
+        for days in (0, 91):
+            with self.subTest(days=days):
+                self.assert_refused(
+                    "project_file_settings_retention_days_check", insert, (self.other, days)
+                )
+        self.assert_refused("project_file_settings_project_id_fkey", insert, (uuid.uuid4(), 30))
+
+    def test_a_project_is_deleted_as_before_with_its_file_sets(self):
+        """A Project is marked deleted, never removed; its file sets stay as they are."""
+        for state in STATES:
+            self.in_state(state)
+        self.conn.execute(
+            "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, 7)",
+            (self.project_id,),
+        )
+        self.assertIsNone(
+            self.refused(
+                "UPDATE projects SET deleted_at = now(), deleted_by_user_id = %s WHERE id = %s",
+                (self.owner, self.project_id),
+            )
+        )
+        rows = self.conn.execute(
+            "SELECT state FROM file_sets WHERE project_id = %s ORDER BY state",
+            (self.project_id,),
+        ).fetchall()
+        self.assertEqual(sorted(row[0] for row in rows), sorted(STATES))
+        for project in (self.project_id, self.other):
+            with self.subTest(project=project):
+                self.assert_refused(
+                    "projects_soft_delete_only", "DELETE FROM projects WHERE id = %s", (project,)
+                )
