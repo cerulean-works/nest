@@ -453,21 +453,12 @@ def test_hash_file_cuts_at_64_mib(tmp_path):
 
 
 def test_hash_file_refuses_a_file_over_the_largest_size(tmp_path, monkeypatch):
-    # No file of that size is made: it is over what a file system here takes. The
-    # sender looks at the file's size before it reads a byte; that look is
-    # replaced by one that reports one byte over the largest size.
-    path = tmp_path / "too-big.bin"
-    path.write_bytes(b"not that large")
-    real = os.fstat
-
-    def fstat(fd):
-        info = real(fd)
-        return os.stat_result(info[:6] + (manifest.MAX_FILE_BYTES + 1,) + info[7:])
-
-    monkeypatch.setattr(manifest.os, "fstat", fstat)
-    with pytest.raises(manifest.ManifestRefused, match="No file over"):
-        manifest.hash_file(path, "too-big.bin")
-    assert path.stat().st_size == 14
+    # No file of the largest size can be made on the file system here, so the
+    # largest size is lowered to 1 MiB. The file is real, and so is its look.
+    monkeypatch.setattr(manifest, "MAX_FILE_BYTES", MIB)
+    with pytest.raises(manifest.ManifestRefused, match="No file over 1048576 bytes"):
+        manifest.hash_file(sparse(tmp_path / "too.big", MIB + 1), "too.big")
+    assert manifest.hash_file(sparse(tmp_path / "fits", MIB), "fits").size == MIB
 
 
 def test_hash_file_refuses_a_link(tmp_path):
@@ -492,41 +483,6 @@ def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
         manifest.hash_file(path, "data//notes.txt")
     with pytest.raises(FileNotFoundError):
         manifest.hash_file(tmp_path / "gone.txt", "gone.txt")
-
-
-def test_hash_file_refuses_a_file_that_grows_after_its_size_was_read(tmp_path, monkeypatch):
-    # The size read first says the file is empty; a byte is then read all the same.
-    path = tmp_path / "growing.txt"
-    path.write_bytes(b"a byte")
-    real = os.fstat
-
-    def fstat(fd):
-        info = real(fd)
-        return os.stat_result(info[:6] + (0,) + info[7:])
-
-    monkeypatch.setattr(manifest.os, "fstat", fstat)
-    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "growing.txt")
-
-
-def test_hash_file_refuses_a_file_that_changes_while_it_is_read(tmp_path, monkeypatch):
-    path = tmp_path / "changing.txt"
-    path.write_bytes(b"first")
-    real = os.fstat
-    calls = []
-
-    def fstat(fd):
-        info = real(fd)
-        calls.append(fd)
-        if len(calls) == 2:
-            # The second look at the file, after the last byte was read, sees another time.
-            return os.stat_result(info[:8] + (info[8] + 1,) + info[9:])
-        return info
-
-    monkeypatch.setattr(manifest.os, "fstat", fstat)
-    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "changing.txt")
-    assert len(calls) == 2
 
 
 def test_the_keys_of_a_file_set_pass_the_key_check():
@@ -637,30 +593,27 @@ def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(tmp_path,
     assert path.stat().st_ctime_ns != before.st_ctime_ns
 
 
-def test_hash_file_stops_reading_when_the_file_gives_more_bytes_than_it_named(
-    tmp_path, monkeypatch
-):
-    # The size read first is replaced by one that is a byte short of the file, and
-    # the reading by one that fails the test if it is asked for a second block: the
-    # module must stop at the block that goes past the size, not read to the end.
+def test_hash_file_stops_reading_when_the_file_grows_during_the_read(tmp_path, monkeypatch):
+    # A stand-in for the reading of the file makes the file grow for real after the
+    # first block was read, by bytes written to its end. The look at the file is
+    # the module's own. The reading stops at the block that goes past the size
+    # read first: a third read would fail the test.
     path = tmp_path / "growing.txt"
-    path.write_bytes(b"abc")
-    real_fstat, real_fdopen = os.fstat, os.fdopen
+    path.write_bytes(b"ab")
+    real_fdopen = os.fdopen
+    reads = []
 
-    def fstat(fd):
-        info = real_fstat(fd)
-        return os.stat_result(info[:6] + (2,) + info[7:])
-
-    class Once:
+    class Growing:
         def __init__(self, handle):
-            self.handle = handle
-            self.reads = 0
+            self.handle = real_fdopen(handle, "rb")
 
         def read(self, count):
-            self.reads += 1
-            if self.reads > 1:
-                raise AssertionError("the file was read past the size read first")
-            return self.handle.read(count)
+            data = self.handle.read(count)
+            reads.append(data)
+            if len(reads) == 1:
+                with open(path, "ab") as writer:
+                    writer.write(b"cde")
+            return data
 
         def fileno(self):
             return self.handle.fileno()
@@ -672,10 +625,11 @@ def test_hash_file_stops_reading_when_the_file_gives_more_bytes_than_it_named(
         def __exit__(self, *args):
             return self.handle.__exit__(*args)
 
-    monkeypatch.setattr(manifest.os, "fstat", fstat)
-    monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Once(real_fdopen(handle, mode)))
-    with pytest.raises(manifest.ManifestRefused, match="changed"):
+    monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Growing(handle))
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
         manifest.hash_file(path, "growing.txt")
+    assert reads == [b"ab", b"cde"]
+    assert path.read_bytes() == b"abcde"
 
 
 def test_a_page_of_deep_paths_is_read_without_holding_every_folder():
