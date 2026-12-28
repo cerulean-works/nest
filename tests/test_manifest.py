@@ -546,3 +546,24 @@ def test_a_key_with_another_id_or_a_negative_place_is_refused():
             manifest.page_key("abc", number)
         with pytest.raises(ValueError, match="whole number from 0"):
             manifest.object_key("abc", number)
+
+
+@pytest.mark.parametrize("shape", ["arrays", "objects"])
+def test_a_page_nested_too_deeply_for_the_json_reader_is_refused(shape):
+    # 100,000 levels, in 200,001 bytes or so, under 1 MiB. Where the reader of
+    # Python stops with RecursionError itself, both readers answer InvalidManifest.
+    open_bytes, close_bytes = (b"[", b"]") if shape == "arrays" else (b'{"a":', b"}")
+    data = open_bytes * 100_000 + b"0" + close_bytes * 100_000
+    assert len(data) < manifest.PAGE_BYTES
+    for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
+        with pytest.raises(manifest.InvalidManifest, match="nested"):
+            read(data)
+
+
+@pytest.mark.parametrize("shape", ["arrays", "objects"])
+def test_a_page_nested_within_what_the_json_reader_reads_is_refused(shape):
+    open_bytes, close_bytes = (b"[", b"]") if shape == "arrays" else (b'{"a":', b"}")
+    data = open_bytes * 2_000 + b"0" + close_bytes * 2_000
+    for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
+        with pytest.raises(manifest.InvalidManifest):
+            read(data)

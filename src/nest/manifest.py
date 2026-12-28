@@ -375,6 +375,10 @@ def _read_page(data: bytes) -> tuple[list[Entry], int]:
             raise InvalidManifest("A page of the manifest is not in the exact form.")
     except InvalidManifest:
         raise
+    except RecursionError:
+        raise InvalidManifest(
+            "A page of the manifest is nested more deeply than its reader reads."
+        ) from None
     except ValueError as refused:
         raise InvalidManifest(str(refused)) from None
     return entries, doc["page"]
