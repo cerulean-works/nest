@@ -8,6 +8,9 @@ import os
 import socket
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from functools import partial
+from typing import IO, Self, cast
 from urllib.parse import urlsplit
 
 import pytest
@@ -247,3 +250,69 @@ def test_what_cannot_be_opened_as_a_regular_file_is_refused_and_nothing_is_sent(
 
 def test_the_time_one_call_may_take_is_the_one_of_the_controller():
     assert file_transfer.SEND_SECONDS == files.SEND_SECONDS == 30.0
+
+
+class _Keeping:
+    """An opener of a test that stands for a store which takes anything: it
+    reads the body the SDK gives it, block by block, keeps every byte, and
+    looks at no length and no checksum. `change` is called after the first
+    block was read."""
+
+    status = 200
+
+    def __init__(self) -> None:
+        self.kept = b""
+        self.change: Callable[[], None] | None = None
+        self.length: str | None = None
+        """The length the request says its body has."""
+
+    def open(self, request: urllib.request.Request, timeout: float) -> _Keeping:
+        self.length = request.get_header("Content-length")
+        body = cast(IO[bytes], request.data)
+        self.kept = body.read(BLOCK)
+        if self.change is not None:
+            self.change()
+        while True:
+            more = body.read(BLOCK)
+            if not more:
+                return self
+            self.kept += more
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def test_a_store_that_takes_anything_keeps_the_bytes_of_a_file_that_did_not_change(store, tmp_path):
+    body = body_of(2 * BLOCK + 1000)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    keeping = _Keeping()
+
+    file_transfer.send_file(
+        link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+    )
+
+    assert keeping.kept == body
+    assert keeping.length == str(len(body))
+
+
+def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_takes_anything(
+    store, tmp_path
+):
+    body = body_of(3 * BLOCK)
+    other = b"\x00" * len(body)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    keeping = _Keeping()
+    keeping.change = partial(where.write_bytes, other)
+
+    with pytest.raises(FileChangedError, match="changed while the folder was sent"):
+        file_transfer.send_file(
+            link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+        )
+
+    # The store got all but the last block: neither the file nor what it became.
+    assert len(keeping.kept) < len(body) and keeping.kept not in (body, other)
