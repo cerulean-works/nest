@@ -5,6 +5,7 @@ for the tests; no store, bucket or cluster is reached."""
 
 import hashlib
 import threading
+import time
 import unittest
 import uuid
 from datetime import timedelta
@@ -291,14 +292,20 @@ class StoreTests(_Base):
         )
         self.assertEqual(self.store.mark_deleted(asked.id).state, "deleted")
 
-    def test_two_transactions_that_accept_a_page_at_the_limit_pass_one(self):
+    def test_a_page_that_waits_for_the_settings_row_is_refused_at_the_limit(self):
+        """The test is certain: the first transaction stays open and holds the row of
+        the settings of the Project, and the second is seen waiting for a lock before
+        the first commits.
+
+        The second transaction is the backend that waits for a lock in this
+        database, other than the connection of the first transaction and the one
+        the test asks with. No other statement runs in this database.
+        """
         limits = FileLimits(1_001, 30)
         first, second = self.set(), self.set()
-        gate = threading.Barrier(2)
         outcomes: dict[uuid.UUID, str] = {}
 
         def send(ident: uuid.UUID) -> None:
-            gate.wait(timeout=60)
             try:
                 self.page(ident, bytes=500, size=1, limits=limits)
                 outcomes[ident] = "accepted"
@@ -308,15 +315,34 @@ class StoreTests(_Base):
                 # Without this, pytest only warns and the test sees an empty outcome.
                 outcomes[ident] = f"error: {type(error).__name__}: {error}"
 
-        senders = [threading.Thread(target=send, args=(made.id,)) for made in (first, second)]
-        for sender in senders:
+        with connect(self.url) as held:
+            held.autocommit = False
+            asking = (
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND pid <> %s"
+            )
+            # The first transaction accepts a page and stays open.
+            self.assertEqual(
+                self.page(first.id, bytes=500, size=1, limits=limits, conn=held).pages, 1
+            )
+            sender = threading.Thread(target=send, args=(second.id,))
             sender.start()
-        for sender in senders:
-            sender.join(timeout=120)
-        self.assertFalse([sender for sender in senders if sender.is_alive()])
-        self.assertCountEqual(
-            outcomes.values(), ["accepted", "refused: limit"], f"what the senders got: {outcomes}"
-        )
+            try:
+                deadline = time.monotonic() + 30
+                seen = False
+                while time.monotonic() < deadline and not seen:
+                    seen = bool(self.conn.execute(asking, (held.info.backend_pid,)).fetchone()[0])
+                    if not seen and not sender.is_alive():
+                        self.fail(f"B ended without being seen waiting for a lock: {outcomes}")
+                    time.sleep(0.05)
+                self.assertTrue(seen, "B was not seen waiting for a lock in 30 seconds")
+                held.commit()
+            finally:
+                # A lock left open would keep B waiting after a failed assertion.
+                held.rollback()
+                sender.join(timeout=120)
+            self.assertFalse(sender.is_alive(), "B did not end after the first transaction ended")
+        self.assertCountEqual(outcomes.values(), ["refused: limit"], f"what B got: {outcomes}")
         self.assertEqual(self.store.held_bytes(self.lab), 501)
 
     def test_the_settings_row_is_made_in_the_transaction_that_locks_it(self):
