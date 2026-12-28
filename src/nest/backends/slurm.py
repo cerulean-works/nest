@@ -5535,7 +5535,12 @@ class SlurmBackend:
           removing it whole. Without a readable image, or when the image changed
           between hashing it and taking the lock, no runtime is removed.
         - A directory is moved into `environments/.gc-trash/` under the lock, and
-          deleted after the lock is released, in the background.
+          deleted after the lock is released, in the background. After the move
+          the use mark is read again: if it was renewed since the first look
+          (possible only where `flock` doesn't work between the nodes), the
+          directory is put back in the same command. If a run has made it anew
+          meanwhile, the new one stays. If it can't be put back, the command fails
+          and deletes nothing; a pass after 24 hours deletes what it moved.
 
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
@@ -5585,15 +5590,25 @@ class SlurmBackend:
             "|| keep=; "
             "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
             f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            'aged() { test -f "$1" && ! test -L "$1" && '
+            f'[ -n "$(find "$1" -maxdepth 0 -mmin +{minutes} -print)" ]; }}; '
+            # Puts a directory back, never over another. Fails when a run has made
+            # the name anew: then ours is deleted. When it is neither back nor
+            # replaced, the command ends before it deletes anything.
+            'back() { mv -nT -- "$1" "$2"; '
+            '{ test -e "$2" || test -L "$2"; } || exit 1; ! test -e "$1"; }; '
             f"for id in {' '.join(expired)}; do "
             '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
             f'm="$id/{mark}"; '
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
-            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] '
-            '|| { echo "nest-gc recent $id"; continue; }; '
+            'aged "$m" || { echo "nest-gc recent $id"; continue; }; '
+            'mv -- "$id" "$t/$id" || continue; '
+            # A run may have renewed the mark between the look and the move.
+            f'if ! aged "$t/$id/{mark}" && back "$t/$id" "$id"; '
+            'then echo "nest-gc recent $id" || exit 1; continue; fi; '
             # A removal whose line cannot be written ends the command: what
             # was removed before is in the lines that arrived.
-            'mv -- "$id" "$t/$id" && { echo "nest-gc removed $id" || exit 1; }; '
+            'echo "nest-gc removed $id" || exit 1; '
             "done; "
             'if [ -n "$keep" ]; then '
             f"for id in {' '.join(idle)}; do "
@@ -5601,8 +5616,7 @@ class SlurmBackend:
             "|| continue; "
             # Only in an environment no Controller staged a run for within the
             # period, as for removing it whole.
-            f'm="$id/{mark}"; {{ test -f "$m" && ! test -L "$m"; }} || continue; '
-            f'[ -n "$(find "$m" -maxdepth 0 -mmin +{minutes} -print)" ] || continue; '
+            f'm="$id/{mark}"; aged "$m" || continue; '
             "n=0; "
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
@@ -5615,8 +5629,10 @@ class SlurmBackend:
             # the whole command: no more moves, no `nest-gc done`, and a
             # failure for the caller. The one directory moved before it has
             # no line; it stays in the trash and a later pass deletes it.
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" '
-            '&& { n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; }; '
+            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" || continue; '
+            # As for an environment. Its other runtimes are in use then, too.
+            'if ! aged "$m" && back "$t/$id/$rid" "$r"; then break; fi; '
+            'n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; '
             f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "
             "exec 9>&-; "

@@ -707,6 +707,255 @@ class EnvironmentGcShellTests(_Shell):
             self.backend.collect_environments(expired=[], idle=[], days=0)
 
 
+class EnvironmentGcRaceTests(_Shell):
+    """
+    A run that comes while environment GC works, without a `flock` that excludes it.
+
+    GC and the run are real shells. GC's `mv` stops before and after each move until the
+    test has done its part, or for at most ten seconds.
+    """
+
+    def setUp(self):
+        self.run_backend = self.make_backend(ssh_timeout=20)
+        workdir, image = self.workdir, self.image
+        self.tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tools, True)
+        self.gc_backend = self.make_backend(
+            ssh_timeout=20, env={"PATH": f"{self.tools}:{os.environ['PATH']}"}
+        )
+        self.gc_backend.config = self.run_backend.config
+        self.workdir, self.image = workdir, image
+        self.tool("flock", "exit 0")
+        # A change time can't be moved back: read as the modification time.
+        self.tool(
+            "find",
+            'for a; do shift; [ "$a" = -cmin ] && a=-mmin; set -- "$@" "$a"; done',
+            f'exec {shutil.which("find")} "$@"',
+        )
+        self.tool(
+            "mv",
+            f"cd_={self.tools}",
+            'n=$(($(cat "$cd_/count" 2>/dev/null || echo 0) + 1)); echo $n > "$cd_/count"',
+            'stop() { : > "$cd_/$1.$n"; i=0; while [ -e "$cd_/$1.$n" ] && [ $i -lt 1000 ]; '
+            "do sleep 0.01; i=$((i + 1)); done; }",
+            f'stop before; e=1; test -e "$cd_/broken.$n" || {{ {shutil.which("mv")} "$@"; e=$?; }}',
+            "stop after; exit $e",
+        )
+        old(self.image)
+        self.envs = self.workdir / "environments"
+        self.trash = self.envs / ".gc-trash"
+        self.env = Path(
+            self.run_backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        (self.env / "ours").touch()
+        self.stale = [self.env / "runtimes" / (c * 64) for c in "ef"]
+        for runtime in self.stale:
+            runtime.mkdir(parents=True)
+            (runtime / "ours").touch()
+        old(self.env / ENVIRONMENT_USE_MARK)
+
+    def tool(self, name: str, *lines: str) -> None:
+        (self.tools / name).write_text("\n".join(("#!/bin/sh", *lines, "")))
+        (self.tools / name).chmod(0o755)
+
+    def use(self) -> None:
+        """What a run does on the login node with its environment."""
+        self.run_backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+
+    def collect(self, steps=None, *, others=(), whole=True):
+        """GC's answer or error. `steps` are done at GC's stops, such as `before.1`."""
+        steps = dict(steps or {})
+        names = [*others, self.env.name]
+        answer: list = []
+
+        def gc():
+            try:
+                answer.append(
+                    self.gc_backend.collect_environments(
+                        expired=names if whole else [], idle=names, days=30
+                    )
+                )
+            except InfrastructureError as error:
+                answer.append(error)
+
+        thread = threading.Thread(target=gc)
+        thread.start()
+        try:
+            while thread.is_alive():
+                for stop in (*self.tools.glob("before.*"), *self.tools.glob("after.*")):
+                    if stop.name in steps:
+                        steps.pop(stop.name)()
+                    stop.unlink()
+                time.sleep(0.005)
+        finally:
+            thread.join(30)
+        self.assertEqual(steps, {}, "GC never came to these stops")
+        return answer[0]
+
+    def moved(self) -> list[str]:
+        """The names in the trash directories."""
+        return sorted(p.name for p in self.trash.glob("*/*"))
+
+    def emptied(self) -> None:
+        deadline = time.monotonic() + 10
+        while any(self.trash.iterdir()):
+            self.assertLess(time.monotonic(), deadline, "the trash was not deleted")
+            time.sleep(0.01)
+
+    def broken_put_back(self) -> None:
+        (self.tools / "broken.2").touch()
+
+    # Whole environments
+
+    def test_an_environment_used_between_the_look_and_the_move_is_put_back(self):
+        inode = self.env.stat().st_ino
+        result = self.collect({"before.1": self.use})
+        self.assertEqual((result.removed, result.kept), ([], {self.env.name: "recent"}))
+        self.assertEqual(self.env.stat().st_ino, inode)
+        self.assertTrue((self.env / "ours").exists())
+        self.assertTrue(all(r.is_dir() for r in self.stale), "its runtimes are in use, too")
+        self.emptied()
+        self.assertTrue((self.env / "ours").exists())
+
+    def test_an_environment_whose_mark_is_no_plain_file_after_the_move_is_put_back(self):
+        mark = self.env / ENVIRONMENT_USE_MARK
+        target = self.root / "old-file"
+        target.touch()
+        old(target)
+
+        def link():
+            mark.unlink()
+            mark.symlink_to(target)
+            then = target.stat().st_mtime
+            os.utime(mark, (then, then), follow_symlinks=False)
+
+        def directory():
+            mark.unlink()
+            mark.mkdir()
+            old(mark)
+
+        for change in (link, directory, mark.unlink):
+            result = self.collect({"before.1": change})
+            self.assertEqual(result.removed, [])
+            self.assertTrue((self.env / "ours").exists())
+            (self.tools / "count").unlink()
+            if mark.is_dir() and not mark.is_symlink():
+                mark.rmdir()
+            mark.unlink(missing_ok=True)
+            mark.touch()
+            old(mark)
+
+    def test_nothing_is_moved_while_the_mark_is_young(self):
+        self.use()
+        result = self.collect()
+        self.assertEqual((result.removed, result.runtimes), ([], []))
+        self.assertEqual(result.kept, {self.env.name: "recent"})
+        self.assertFalse((self.tools / "count").exists())
+
+    def test_what_could_not_be_moved_is_not_reported(self):
+        for whole in (True, False):
+            with self.subTest(whole=whole):
+                for n in (1, 2, 3):
+                    (self.tools / f"broken.{n}").touch()
+                result = self.collect(whole=whole)
+                self.assertEqual((result.removed, result.runtimes, result.kept), ([], [], {}))
+                self.assertTrue(all((r / "ours").exists() for r in self.stale))
+                (self.tools / "count").unlink()
+
+    def test_nothing_is_deleted_before_the_second_look(self):
+        seen: list = []
+        result = self.collect(
+            {"after.1": lambda: seen.extend(self.trash.glob(f"*/{self.env.name}/ours"))}
+        )
+        self.assertEqual((len(seen), result.removed), (1, [self.env.name]))
+        self.emptied()
+        self.assertFalse(self.env.exists())
+
+    def test_an_environment_that_a_run_makes_anew_is_never_replaced(self):
+        def restage():
+            self.use()
+            (self.env / "new").touch()
+
+        for name, stop, make in (
+            ("staged", "after.1", restage),
+            ("staged late", "before.2", restage),
+            ("empty", "after.1", self.env.mkdir),
+            ("empty late", "before.2", self.env.mkdir),
+        ):
+            with self.subTest(name):
+                result = self.collect({"before.1": self.use, stop: make})
+                self.assertEqual(result.removed, [self.env.name])
+                self.assertFalse((self.env / "ours").exists())
+                self.assertEqual((self.env / "new").exists(), make is restage)
+                self.emptied()
+                self.assertTrue(self.env.is_dir())
+                (self.tools / "count").unlink()
+                self.use()
+                (self.env / "new").unlink(missing_ok=True)
+                (self.env / "ours").touch()
+                old(self.env / ENVIRONMENT_USE_MARK)
+
+    def test_after_a_failed_put_back_nothing_is_deleted_until_a_day_later(self):
+        def used():
+            self.use()
+            (self.tools / "broken.3").touch()
+
+        # The first one is removed as always; the second one can't be put back.
+        other = self.envs / ("0" * 64)
+        other.mkdir()
+        (other / ENVIRONMENT_USE_MARK).touch()
+        old(other / ENVIRONMENT_USE_MARK)
+        error = self.collect({"before.2": used}, others=[other.name])
+        self.assertIsInstance(error, InfrastructureError)
+        self.assertEqual(self.moved(), sorted((other.name, self.env.name)))
+        # The next pass leaves both alone, too.
+        self.assertTrue(self.collect().done)
+        time.sleep(0.2)
+        self.assertEqual(self.moved(), sorted((other.name, self.env.name)))
+        [kept] = [p for p in self.trash.iterdir() if any(p.iterdir())]
+        old(kept, days=2)
+        self.assertTrue(self.collect().done)
+        self.emptied()
+
+    # Runtimes
+
+    def test_a_runtime_of_an_environment_used_since_the_look_is_put_back(self):
+        result = self.collect({"before.1": self.use}, whole=False)
+        self.assertEqual(result.runtimes, [])
+        # The mark is young: the second one is not even moved.
+        self.assertEqual((self.tools / "count").read_text(), "2\n")
+        self.emptied()
+        self.assertTrue(all((r / "ours").exists() for r in self.stale))
+
+    def test_a_runtime_that_a_build_makes_anew_is_never_replaced(self):
+        first, second = self.stale
+
+        def rebuild():
+            first.mkdir()
+
+        for stop in ("after.1", "before.2"):
+            with self.subTest(stop):
+                result = self.collect({"before.1": self.use, stop: rebuild}, whole=False)
+                self.assertEqual(result.runtimes, [(self.env.name, first.name)])
+                self.emptied()
+                self.assertEqual(list(first.iterdir()), [])
+                self.assertTrue((second / "ours").exists())
+                (self.tools / "count").unlink()
+                (first / "ours").touch()
+                old(self.env / ENVIRONMENT_USE_MARK)
+
+    def test_after_a_failed_put_back_of_a_runtime_nothing_is_deleted(self):
+        def used():
+            self.use()
+            self.broken_put_back()
+
+        error = self.collect({"before.1": used}, whole=False)
+        self.assertIsInstance(error, InfrastructureError)
+        time.sleep(0.2)
+        self.assertEqual(len(list(self.trash.glob(f"*/*/{self.stale[0].name}/ours"))), 1)
+        self.assertTrue((self.stale[1] / "ours").exists())
+
+
 class BoundedAnswerTests(unittest.TestCase):
     def test_an_answer_over_its_limit_carries_what_arrived(self):
         transport = object.__new__(SlurmTransport)
