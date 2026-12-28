@@ -669,7 +669,11 @@
   files, how many there are and whether sending them again can help. A file
   store that is off, cannot be reached or refuses answers "unavailable, try
   again". An answer of upload links is cut in pieces of at most 3 MiB. The
-  seven other calls, the SDK and the CLI come with the next parts. No migration.
+  row of an allowed act on a file set now says where its call came from, as
+  the row of a refusal does: `grpc` over gRPC, with the ID of the request
+  and the address of the client, and `controller` when the Controller does
+  the act on its own. Before, it said `database`. The seven other calls,
+  the SDK and the CLI come with the next parts. No migration.
 
 ## Run archive
 

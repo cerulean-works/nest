@@ -63,6 +63,12 @@ platform role history in `platform_audit_events` (see
 | `file_set.artifacts_retried` | Not written yet | Nothing writes it: no collection of artifacts starts again today. Part 7 of #527 writes it and removes this mark. |
 | `file_set.deleted` | Not written yet | Nothing writes it: no sweep deletes a file set today. Part 9 of #527 writes it and removes this mark. |
 
+An allowed act on a file set also says where its call came from, as a refusal
+does. Over gRPC its row holds `grpc` in `interface`, the ID of the request and,
+in its details, the address of the client. An act the Controller does on its own
+says `controller` without anything more. The line on `nest.audit` is written
+after the transaction of the act commits, never when the act is rolled back.
+
 The days of a Project (`project_file_settings.retention_days`) are not recorded
 when they are changed with plain SQL: only a change made through the service of
 the Controller records `project.file_settings.updated`.
