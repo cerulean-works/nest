@@ -658,7 +658,23 @@ class StoreUseTests(_PackagesBase):
         self.assertFalse(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
         self.assertEqual((ended(), ended(platform=self.beta.id)), (True, False))
         self.age(attempt)
-        self.assertEqual((ended(), ended(3700)), (False, True))
+        # An hour ago, and a minute more counts.
+        self.assertEqual((ended(), ended(3500), ended(3550)), (False, False, True))
+
+    def test_a_run_that_was_ending_already_counts(self):
+        """Its last transaction began before the time that is asked about, and was committed
+        after it. Until then its files were in use."""
+        attempt = self.listed()
+        with connect(self.url) as holder:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM execution_attempts WHERE id = %s FOR UPDATE", (attempt,))
+            finish = self.when_blocked(holder, lambda: self.cancel(attempt))
+            began = time.monotonic()
+            self.assertTrue(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+            holder.execute("COMMIT")
+            finish()
+        self.assertFalse(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+        self.assertTrue(self.packages.ended_since(self.alpha.id, time.monotonic() - began))
 
     def test_each_reading_sees_what_was_committed_before_it(self):
         attempt = self.attempt()

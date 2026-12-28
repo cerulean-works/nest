@@ -916,30 +916,93 @@ def _slices(world: World, sizes: list[int]) -> None:
     world.fetch = fetch
 
 
-@pytest.mark.parametrize(("spare", "answer"), [(0, None), (1, None), (GB, "store_full")])
-def test_a_wheel_of_unknown_size_asks_in_steps(world, spare, answer):
-    """It gets what the largest wheel can need, and then no more."""
+@pytest.fixture
+def asked(world, monkeypatch):
+    """The requests for room that were met."""
+    met: list[int] = []
+    real = world.cleaner.make_room
+
+    def ask(run, short, needed, wanted):
+        assert 0 < short <= needed
+        answer = real(run, short, needed, wanted)
+        met.extend([short] if answer == "freed" else [])
+        return answer
+
+    monkeypatch.setattr(world.cleaner, "make_room", ask)
+    return met
+
+
+def _others_take(world: World, monkeypatch, part: Callable[[int], int]) -> None:
+    """Of what a pass frees, other runs take so much at once."""
+    real = world.space.removed
+
+    def removed(bytes, files=()):
+        real(bytes, files)
+        real(-part(bytes))
+
+    monkeypatch.setattr(world.space, "removed", removed)
+
+
+@pytest.mark.parametrize("steps", [2, 3])
+@pytest.mark.parametrize(("taken", "answer"), [(0, None), (2, "store_busy"), (GB, "store_busy")])
+def test_a_wheel_of_unknown_size_asks_in_steps(world, asked, monkeypatch, steps, taken, answer):
+    """It gets what the largest wheel can need, and never asks for more."""
     step = package_download.ROOM_STEP
-    world.max_wheel_bytes = 3 * step
+    world.max_wheel_bytes = steps * step
     # Two of them for each step.
     for number in range(2, 22):
         world.wheel(number, step // 2)
     # Room for one byte.
     world.wheel(50, LIMIT - world.used - 1, protected=True)
-    # Meanwhile others take what was made: only then does it ask more often.
-    taken = [spare] * 9
-    real = world.space.removed
-
-    def removed(bytes, files=()):
-        real(bytes, files)
-        real(-taken.pop(0))
-
-    world.space.removed = removed
-    _slices(world, [2, step + 1, 2 * step + 1, 3 * step + 1])
+    _others_take(world, monkeypatch, lambda bytes: taken)
+    _slices(world, [number * step + 2 for number in range(steps)] + [steps * step])
     world.cleaner.start()
     assert world.download(_new(1, None)) == answer
-    # Three steps are what the largest wheel can need, and only what passes that is refused.
-    assert len(world.deleted) == (8 if spare else 6)
+    assert asked == [step] * steps and len(world.deleted) == 2 * steps
+
+
+@pytest.mark.parametrize(
+    ("last", "size", "answer"), [(10, 24, None), (4, 24, None), (4, 25, "store_full")]
+)
+def test_the_last_step_is_what_is_left_of_the_largest_wheel(world, asked, last, size, answer):
+    """2.5 GB are allowed. When less than the last half is unused, that can be enough too."""
+    tenth = package_download.ROOM_STEP // 10
+    world.max_wheel_bytes = 25 * tenth
+    for number, tenths in ((9, 10), (8, 10), (7, last)):
+        world.wheel(number, tenths * tenth)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [2, 10 * tenth + 2, 20 * tenth + 2, size * tenth])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) == answer
+    assert asked[:2] == [10 * tenth] * 2 and sum(asked) <= world.max_wheel_bytes
+    assert len(world.deleted) == 3
+
+
+def test_exactly_what_is_left_can_still_be_asked_for(world, asked, monkeypatch):
+    """Another run took the byte that was free before."""
+    step = package_download.ROOM_STEP
+    world.max_wheel_bytes = 2 * step
+    for number in range(2, 4):
+        world.wheel(number, step)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    taken = [1, 0]
+    _others_take(world, monkeypatch, lambda bytes: taken.pop(0))
+    _slices(world, [2, 2 * step])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None
+    assert asked == [step, step]
+
+
+def test_more_than_a_step_is_asked_for_at_once(world, asked):
+    step = package_download.ROOM_STEP
+    world.max_wheel_bytes = 3 * step
+    for number in range(2, 5):
+        world.wheel(number, step)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [1, 5 * step // 2])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None
+    assert asked == [5 * step // 2 - 1]
 
 
 def test_small_wheels_are_enough_for_one_of_unknown_size(world):
@@ -956,37 +1019,18 @@ def test_small_wheels_are_enough_for_one_of_unknown_size(world):
     assert len(world.deleted) == 5
 
 
-def test_the_last_request_may_pass_the_size_of_the_largest_wheel(world):
-    """A wheel that is allowed gets its room: `too_large` is for `fetch` to say."""
-    step = package_download.ROOM_STEP
-    world.max_wheel_bytes = 5 * step // 2
-    for number in range(2, 5):
-        world.wheel(number, step)
-    world.wheel(50, LIMIT - world.used - 1, protected=True)
-    _slices(world, [2, step + 2, 2 * step + 2, 12 * step // 5])
-    world.cleaner.start()
-    assert world.download(_new(1, None)) is None
-    assert len(world.deleted) == 3
-
-
-def test_small_asks_count_too(world):
-    """Others take the room each time. It ends, although there are more unused wheels."""
+def test_small_asks_count_too(world, asked, monkeypatch):
+    """There is never as much as a step asks for, and others take the room each time."""
     small = 100 * 1000**2
-    world.max_wheel_bytes = 2 * small + 1
-    for number in range(2, 11):
+    world.max_wheel_bytes = 5 * small // 2
+    for number in range(2, 4):
         world.wheel(number, small)
     world.wheel(50, LIMIT - world.used - 1, protected=True)
-    real = world.space.removed
-
-    def removed(bytes, files=()):
-        real(bytes, files)
-        real(-bytes)
-
-    world.space.removed = removed
+    _others_take(world, monkeypatch, lambda bytes: bytes)
     _slices(world, [small, 2 * small])
     world.cleaner.start()
-    assert world.download(_new(1, None)) == "store_full"
-    assert len(world.deleted) == 3
+    assert world.download(_new(1, None)) == "store_busy"
+    assert asked == [small - 1] * 2 and len(world.deleted) == 2
 
 
 def test_a_wheel_of_unknown_size_takes_what_there_is(world):

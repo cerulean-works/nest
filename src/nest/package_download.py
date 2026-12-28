@@ -469,17 +469,18 @@ class _Run:
     def _keep_room(self, wheel: Wheel) -> None:
         """For a wheel of unknown size, after each slice. Nobody could know before how much
         it needs, so it asks for a fixed amount, or for what is missing when there isn't
-        that much. Once all that it asked for is more than the largest wheel, it asks no
-        more: others take the room each time. The last request may pass that size, because
-        it can also hold what others took. A wheel that is too large is refused by `fetch`."""
+        that much. All that it asks for never passes the size of the largest wheel. If more
+        is missing than what is left of that, other runs took the room."""
         while short := self.owner.space.exceeded(self):
             logger.warning("Wheel store went over its limit with a wheel of unknown size")
             asked = self.asked.get(wheel.sha256, 0)
-            if asked > self.store.max_wheel_bytes:
-                raise DownloadFailed("store_full")
+            left = self.store.max_wheel_bytes - asked
+            if short > left:
+                raise DownloadFailed("store_busy")
+            step = min(ROOM_STEP, left)
             # Less than a step may be all it needs, and all there is.
-            if short < ROOM_STEP and self._ask_for_room(ROOM_STEP, ROOM_STEP):
-                self.asked[wheel.sha256] = asked + ROOM_STEP
+            if short < step and self._ask_for_room(step, step):
+                self.asked[wheel.sha256] = asked + step
             else:
                 self._make_room(short, short)
                 self.asked[wheel.sha256] = asked + short
