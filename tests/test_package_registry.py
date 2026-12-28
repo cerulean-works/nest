@@ -796,8 +796,9 @@ class EnvironmentUseTests(_PackagesBase):
         self.used("cpu,big")
         self.assertEqual(self.uses()[ENV].partitions, {"gpu", "cpu,big"})
         self.used()  # Without a record of its partition.
-        self.used(7)
         self.assertEqual(self.uses()[ENV].partitions, {"gpu", "cpu,big", None})
+        self.used(7, env="d" * 64)
+        self.assertEqual(self.uses("d" * 64)["d" * 64].partitions, {None})
         self.assertEqual(self.uses("f" * 64), {})
         self.assertEqual(self.packages.environment_uses(self.beta.id, [ENV], policy=POLICY), {})
 
@@ -814,6 +815,15 @@ class EnvironmentUseTests(_PackagesBase):
             self.assertIsNone(self.propose(architecture=architecture))
         self.assertEqual(self.uses()[ENV].results, {"x86_64": "supported", "aarch64": "refused"})
         self.assertEqual(self.uses(policy="0" * 64)[ENV].results, {"x86_64": "supported"})
+
+    def test_only_results_of_this_platform_count(self):
+        self.used("gpu")
+        check = self.packages.propose_selection(
+            self.beta.id, ENV, architecture="x86_64", policy=POLICY
+        )
+        assert check is not None
+        self.packages.decide_selection(check, ())
+        self.assertEqual(self.uses()[ENV].results, {})
 
     def test_a_check_for_no_run_is_the_same_as_for_one(self):
         attempt = self.used("gpu")

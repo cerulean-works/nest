@@ -1752,6 +1752,7 @@ class EnvironmentGcTests(_StoreBase):
         self.checked()
         error = SelectionError("unavailable")
         with mock.patch.object(self.background, "policy", side_effect=error):
+            self.assertIsNone(self.runs.rebuildable([self.env]))
             self.assertEqual(self.gc.collect_environments(), 0)
         self.assertTrue(self.directory.is_dir())
         self.assertEqual(self.gc.collect_environments(), 1)
