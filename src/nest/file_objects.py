@@ -13,6 +13,14 @@ the locks, and records the events; this module writes and reads the objects:
   never reads a file;
 - the listing of these objects at a seal, compared with the pages.
 
+The Commander ruled on PR 4a-2 of #527: the error of a failed check "says what is
+wrong, how many files it concerns, and the first few by their place in the set,
+never the whole list; `missing` gives the rest. It holds no key and no bucket
+name." And: "If a page in the bucket isn't the page that was accepted, or there is an
+object the manifest doesn't have, sending again doesn't help: the error then says to
+delete the set and start a new one, and the Controller logs a warning with the ID of
+the set." The warning holds that ID and nothing else.
+
 The errors say what went wrong and never a bucket name, a key, a path or a link.
 """
 
@@ -25,9 +33,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import manifest
+from ._logging import get_logger
 from .files import StoreFailed
 
+logger = get_logger(__name__)
+
 __all__ = [
+    "FIRST_PLACES",
     "LARGEST_FILE_BYTES",
     "FileSetBusyError",
     "FileSetFilesError",
@@ -44,6 +56,9 @@ LARGEST_FILE_BYTES = 64 * 1024 * 1024
 larger file has parts in the manifest, and a page that lists one is refused."""
 
 _MIB = 1024 * 1024
+FIRST_PLACES = 5
+"""How many places a [`FileSetFilesError`] names: the first of those it concerns."""
+_START_AGAIN = " Sending again does not help: delete the file set and start a new one."
 
 
 class FileSetFilesError(ValueError):
@@ -51,12 +66,29 @@ class FileSetFilesError(ValueError):
     which: `page` (a page read is not the page that was accepted), `missing` (a
     file is not in the store), `size` (a file has another size than its record),
     `unknown` (an object is at a place the manifest does not list) or `place`
-    (an object is not at a place at all). `place` is the place it speaks of."""
+    (an object is not at a place at all).
 
-    def __init__(self, reason: str, place: int = 0):
+    The error says how many files it concerns (`count`) and the first of them by
+    their place (`places`, at most [`FIRST_PLACES`]; `place` is the first, and for
+    `page` the number of the page). It never holds the whole list, a key or a
+    bucket name. `start_again` is true when sending again cannot help: the set
+    is to be deleted and a new one started."""
+
+    def __init__(
+        self,
+        reason: str,
+        places: Sequence[int] = (),
+        *,
+        count: int | None = None,
+        start_again: bool = False,
+    ):
+        ordered = sorted(places)
         self.reason = reason
-        self.place = place
-        super().__init__(_SAYS[reason].format(place=place))
+        self.places = tuple(ordered[:FIRST_PLACES])
+        self.place = self.places[0] if self.places else 0
+        self.count = len(ordered) if count is None else count
+        self.start_again = start_again
+        super().__init__(_says(reason, ordered, self.count) + (_START_AGAIN if start_again else ""))
 
 
 class FileSetTooLargeError(ValueError):
@@ -84,13 +116,48 @@ class FileSetStoreUnavailableError(Exception):
         super().__init__(f"The file store is not available now ({described}); try again later.")
 
 
-_SAYS = {
-    "page": "Page {place} in the file store is not the page that was accepted.",
-    "missing": "A file of the manifest is not in the file store: the one at place {place}.",
-    "size": "A file in the file store has another size than its record: the one at place {place}.",
-    "unknown": "The file store holds an object at place {place}, which the manifest does not list.",
-    "place": "The file store holds an object of the file set that is not at a place.",
-}
+def _at(places: list[int]) -> str:
+    """The first places of a list, as a text: never more than [`FIRST_PLACES`]."""
+    first = places[:FIRST_PLACES]
+    if len(first) == 1:
+        return f"at place {first[0]}"
+    return f"at places {', '.join(map(str, first[:-1]))} and {first[-1]}"
+
+
+def _says(reason: str, places: list[int], count: int) -> str:
+    """What a [`FileSetFilesError`] says: the fault, how many files or objects it
+    concerns and the first of them by their place."""
+    one = count == 1
+    if reason == "page":
+        return f"Page {places[0]} in the file store is not the page that was accepted."
+    if reason == "place":
+        return (
+            f"The file store holds {_counted('object', count)} of the file set that "
+            f"{'is' if one else 'are'} not at a place."
+        )
+    said = {
+        "missing": (
+            f"{_counted('file', count).capitalize()} of the manifest "
+            f"{'is' if one else 'are'} not in the file store: {_at(places)}. "
+            f"Send {'it' if one else 'them'} and ask for the seal again; the list of "
+            "the files missing gives the rest."
+        ),
+        "size": (
+            f"{_counted('file', count).capitalize()} in the file store "
+            f"{'has' if one else 'have'} another size than {'its' if one else 'their'} "
+            f"record: {_at(places)}."
+        ),
+        "unknown": (
+            f"{_counted('object', count).capitalize()} at "
+            f"{'a place' if one else 'places'} the manifest does not list: {_at(places)}."
+        ),
+    }[reason]
+    return said
+
+
+def _counted(thing: str, count: int) -> str:
+    """`1 file`, `2 files`, `1 object`, `2 objects`."""
+    return f"1 {thing}" if count == 1 else f"{count} {thing}s"
 
 
 class SealGate:
@@ -100,9 +167,11 @@ class SealGate:
     side by side. The gate is taken without waiting: a caller that finds it taken
     gets [`FileSetBusyError`]. It is given back on every way out, errors included.
 
-    No caller runs the check before PR 4a-2. The PR that calls it says which
-    thread it runs on: no thread of its own if the check runs in a worker thread
-    of the server's pool and never on a thread that serves other requests.
+    The check runs on the thread that serves the call, under the gate. The
+    Commander ruled on PR 4a-2 of #527: "on the thread that serves the call, under
+    the gate", and "at most one of the four `nest-rpc` threads is busy with a
+    check, and a second seal gets "try again" at once." So a seal of a large set
+    can hold one thread of the server for a while.
     """
 
     def __init__(self) -> None:
@@ -195,8 +264,19 @@ class FileSetObjects:
         except StoreFailed as exc:
             raise self._unavailable(exc) from None
         if manifest.page_hash(data) != sha256:
-            raise FileSetFilesError("page", number)
+            raise self._start_again(FileSetFilesError("page", [number], start_again=True), set_id)
         return data
+
+    def _start_again(self, error: FileSetFilesError, set_id: str) -> FileSetFilesError:
+        """Logs a warning for an error whose set is to be deleted and started
+        again, and answers the error to raise. The warning holds the ID of the
+        set and nothing else: no key, no path and no link."""
+        logger.warning(
+            "File set %s: the file store does not hold the manifest of the set; "
+            "the set is to be deleted and a new one started",
+            set_id,
+        )
+        return error
 
     def upload_links(self, set_id: str, placed: Sequence[tuple[int, manifest.Entry]]) -> list[Link]:
         """A link for each file, at its place: signed for the key, the size and
@@ -257,7 +337,7 @@ class FileSetObjects:
         for key, size in listed:
             tail = key[len(prefix) :]
             if len(tail) != manifest.PLACE_DIGITS or not (tail.isascii() and tail.isdigit()):
-                raise FileSetFilesError("place")
+                raise FileSetFilesError("place", count=1)
             sizes[int(tail)] = size
         return sizes
 
@@ -275,6 +355,9 @@ class FileSetObjects:
         Raises:
             `FileSetBusyError`: Another check runs in this Controller.
             `FileSetFilesError`: A page or the files are not those of the pages.
+                It says how many files are wrong and the first of them; for a page
+                that is not the page accepted and for an object the manifest does
+                not list, it says to delete the set and to start a new one.
             `FileSetStoreUnavailableError`: The store did not answer.
             `manifest.InvalidManifest`: As `manifest.check_manifest`.
         """
@@ -285,12 +368,15 @@ class FileSetObjects:
             # one check holds at most one parsed manifest while it runs.
             del pages
             found = self.listed(set_id)
-            for place, entry in enumerate(entries):
-                if place not in found:
-                    raise FileSetFilesError("missing", place)
-                if found[place] != entry.size:
-                    raise FileSetFilesError("size", place)
-            for place in sorted(found):
-                if place >= len(entries):
-                    raise FileSetFilesError("unknown", place)
+            missing = [place for place in range(len(entries)) if place not in found]
+            if missing:
+                raise FileSetFilesError("missing", missing)
+            sized = [place for place, entry in enumerate(entries) if found.get(place) != entry.size]
+            if sized:
+                raise FileSetFilesError("size", sized)
+            unknown = [place for place in sorted(found) if place >= len(entries)]
+            if unknown:
+                raise self._start_again(
+                    FileSetFilesError("unknown", unknown, start_again=True), set_id
+                )
             return len(entries)

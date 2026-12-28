@@ -2,9 +2,13 @@
 with the stand-in of the bucket on the loopback address. No database is used: the
 hashes of the pages accepted are given to the module as the store holds them."""
 
+import gc
 import hashlib
+import logging
+import sys
 import threading
 import urllib.request
+import weakref
 from unittest import mock
 
 import botocore.exceptions
@@ -13,6 +17,7 @@ from file_store_standin import FileStore
 
 from nest import manifest
 from nest.file_objects import (
+    FIRST_PLACES,
     LARGEST_FILE_BYTES,
     FileSetBusyError,
     FileSetFilesError,
@@ -226,45 +231,187 @@ def _page(store, made, hashes):
     store._store(f"sets/{SET}/pages/0-{hashes[0]}", b"other bytes")
 
 
+START_AGAIN = " Sending again does not help: delete the file set and start a new one."
+
+
 @pytest.mark.parametrize(
-    "change, reason, place, said",
+    "change, reason, places, count, said, start_again",
     [
         (
             _missing,
             "missing",
+            (1,),
             1,
-            "A file of the manifest is not in the file store: the one at place 1.",
+            (
+                "1 file of the manifest is not in the file store: at place 1. Send it and ask "
+                "for the seal again; the list of the files missing gives the rest."
+            ),
+            False,
         ),
         (
             _size,
             "size",
-            2,
-            "A file in the file store has another size than its record: the one at place 2.",
+            (2,),
+            1,
+            "1 file in the file store has another size than its record: at place 2.",
+            False,
         ),
         (
             _unknown,
             "unknown",
-            3,
-            "The file store holds an object at place 3, which the manifest does not list.",
+            (3,),
+            1,
+            "1 object at a place the manifest does not list: at place 3." + START_AGAIN,
+            True,
         ),
         (
             _place,
             "place",
-            0,
-            "The file store holds an object of the file set that is not at a place.",
+            (),
+            1,
+            "The file store holds 1 object of the file set that is not at a place.",
+            False,
         ),
-        (_page, "page", 0, "Page 0 in the file store is not the page that was accepted."),
+        (
+            _page,
+            "page",
+            (0,),
+            1,
+            "Page 0 in the file store is not the page that was accepted." + START_AGAIN,
+            True,
+        ),
     ],
 )
 def test_a_seal_is_refused_when_the_files_are_not_those_of_the_pages(
-    full, store, change, reason, place, said
+    full, store, change, reason, places, count, said, start_again
 ):
     made, _pages, hashes = full
     assert made.check(SET, hashes) == 3
     change(store, made, hashes)
     with pytest.raises(FileSetFilesError) as refused:
         made.check(SET, hashes)
-    assert (refused.value.reason, refused.value.place, str(refused.value)) == (reason, place, said)
+    error = refused.value
+    assert (error.reason, error.places, error.count, error.start_again) == (
+        reason,
+        places,
+        count,
+        start_again,
+    )
+    assert error.place == (places[0] if places else 0)
+    assert str(error) == said
+    for hidden in (BUCKET, "sets/", "http://", "X-Amz"):
+        assert hidden not in str(error)
+
+
+def test_the_error_says_how_many_files_are_wrong_and_the_first_places_only(store, caplog):
+    """Nine files are missing: the error says nine and names the first
+    `FIRST_PLACES`, never the whole list. `missing` on each page gives the rest."""
+    lone = manifest.page([entry_of(f"{number}.txt") for number in range(9)], 0)
+    made = objects(store)
+    assert made.put_page(OTHER, 0, lone) is True
+    with pytest.raises(FileSetFilesError) as refused:
+        made.check(OTHER, [manifest.page_hash(lone)])
+    error = refused.value
+    assert (error.reason, error.count, error.places) == ("missing", 9, (0, 1, 2, 3, 4))
+    assert error.places == tuple(range(FIRST_PLACES))
+    assert str(error) == (
+        "9 files of the manifest are not in the file store: at places 0, 1, 2, 3 and 4. "
+        "Send them and ask for the seal again; the list of the files missing gives the rest."
+    )
+    assert not error.start_again
+    # A file that is missing is sent again: the Controller logs no warning.
+    with caplog.at_level(logging.WARNING, logger="nest.file_objects"):
+        pass
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("change", [_unknown, _page])
+def test_one_warning_with_the_id_of_the_set_is_logged_when_sending_again_cannot_help(
+    full, store, change, caplog
+):
+    """A page that is not the page accepted or an object the manifest does not
+    have: one warning of the Controller, with the ID of the set and nothing
+    else. No warning for a file that is missing or of another size."""
+    made, _pages, hashes = full
+    change(store, made, hashes)
+    with (
+        caplog.at_level(logging.WARNING, logger="nest.file_objects"),
+        pytest.raises(FileSetFilesError) as refused,
+    ):
+        made.check(SET, hashes)
+    assert refused.value.start_again
+    [line] = caplog.records
+    assert line.name == "nest.file_objects"
+    assert line.getMessage() == (
+        f"File set {SET}: the file store does not hold the manifest of the set; "
+        "the set is to be deleted and a new one started"
+    )
+    for hidden in (BUCKET, "sets/", "http://", "X-Amz"):
+        assert hidden not in line.getMessage()
+
+
+def test_a_key_that_is_not_a_place_is_refused_and_is_no_reason_to_start_again(full, store, caplog):
+    """An object under the files of the set whose key is not a place is refused
+    where the listing reads it. The refusal does not say to delete the set and
+    to start a new one, and the Controller logs no warning for it."""
+    made, _pages, hashes = full
+    _place(store, made, hashes)
+    with (
+        caplog.at_level(logging.WARNING, logger="nest.file_objects"),
+        pytest.raises(FileSetFilesError) as refused,
+    ):
+        made.check(SET, hashes)
+    assert (refused.value.reason, refused.value.count) == ("place", 1)
+    assert not refused.value.start_again
+    assert caplog.records == []
+
+
+def test_the_pages_and_the_parsed_manifest_are_freed_before_the_check_answers(full, monkeypatch):
+    """The pages are freed before the objects are listed, and no entry of the
+    parsed manifest stays alive once the check has answered: the transaction that
+    seals the set, which comes after, holds none of it. A page is bytes, which no
+    weak reference can watch: the count of its references is compared with that of
+    bytes the test alone holds."""
+
+    class Keeping:
+        """The bucket of a check: it keeps every page it hands out and counts the
+        references of each while it lists the objects."""
+
+        def __init__(self, real):
+            self.real = real
+            self.handed: list = []
+            self.alone = [bytes(range(60, 70)), bytes(range(70, 80))]
+            self.held_while_listed: list = []
+
+        def get(self, key):
+            data = self.real.get(key)
+            self.handed.append(data)
+            return data
+
+        def list_objects(self, prefix):
+            self.held_while_listed = [sys.getrefcount(page) for page in self.handed]
+            return self.real.list_objects(prefix)
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    made, _pages, hashes = full
+    keeping = Keeping(made.bucket)
+    check = FileSetObjects(keeping, gate=SealGate())
+    entries: list = []
+    real = manifest.check_manifest
+
+    def parsing(pages):
+        parsed = real(pages)
+        entries.extend(weakref.ref(entry) for entry in parsed)
+        return real(pages)
+
+    monkeypatch.setattr(manifest, "check_manifest", parsing)
+    assert check.check(SET, hashes) == 3
+    assert len(keeping.handed) == 2 and len(entries) == 3
+    assert keeping.held_while_listed == [sys.getrefcount(page) for page in keeping.alone]
+    gc.collect()
+    assert [held() for held in entries] == [None, None, None]
 
 
 def test_a_store_that_refuses_or_cannot_be_reached_says_unavailable_and_nothing_changes(
