@@ -4,12 +4,14 @@ serves them.
 The tests need a PostgreSQL server and run in CI. Each call goes to a real gRPC server
 of the test, which serves the real `ExecutionService` with session authentication, the
 real `FileSetService` on the database and the stand-in of the bucket on the loopback
-address; no real store, bucket or cluster is reached. Each test reads what the caller
-gets and what the row of the audit log says: the event, the outcome, the actor, the
-Project and the resource.
+address, behind the guard of the Controller; no real store, bucket or cluster is
+reached. Each test reads what the caller gets and what the row of the audit log
+says: the event, the outcome, where the call came from, the actor, the Project and
+the resource.
 """
 
 import json
+import logging
 import secrets
 import urllib.request
 from concurrent import futures
@@ -45,6 +47,7 @@ from nest.file_set_rpc import (
 )
 from nest.files import FileBucketClient
 from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.rpc_guard import RpcGuard, RpcPolicy
 
 
 class _Base(PostgresTestCase):
@@ -101,7 +104,9 @@ class _Base(PostgresTestCase):
             access=ExecutionAccess(self.db, AllowedProjects([str(self.lab)])),
             file_sets=FileSetRpc(FileSetService(self.db, objects=self.objects), self.limits),
         )
-        server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=4), interceptors=[RpcGuard(RpcPolicy())]
+        )
         execution_pb2_grpc.add_ExecutionServiceServicer_to_server(controller, server)
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
@@ -127,17 +132,21 @@ class _Base(PostgresTestCase):
         self.session_ids[user_id] = session.id
         return token
 
-    def call(self, name: str, request, *, token: str | None = None):
+    def call(self, name: str, request, *, token: str | None = None, request_id: str | None = None):
         """Calls `name` on the server as the User of `token`, or as the maker of the
-        file sets, and answers what the caller got."""
-        return getattr(self.stub, name)(
-            request, timeout=30, metadata=self.metadata(token or self.token_maker)
-        )
+        file sets, with `request_id` as the ID of its request when one is given, and
+        answers what the caller got."""
+        metadata = self.metadata(token or self.token_maker)
+        if request_id is not None:
+            metadata.append(("x-nest-request-id", request_id))
+        return getattr(self.stub, name)(request, timeout=30, metadata=metadata)
 
-    def refused(self, name: str, request, *, token: str | None = None) -> grpc.Call:
+    def refused(
+        self, name: str, request, *, token: str | None = None, request_id: str | None = None
+    ) -> grpc.Call:
         """The call refused: its status, its details and its trailing metadata."""
         with self.assertRaises(grpc.RpcError) as caught:
-            self.call(name, request, token=token)
+            self.call(name, request, token=token, request_id=request_id)
         return cast(grpc.Call, caught.exception)
 
     def metadata(self, token: str) -> list[tuple[str, str]]:
@@ -168,6 +177,23 @@ class _Base(PostgresTestCase):
         )
 
 
+class _SeesTheRow(logging.Handler):
+    """A listener on the logger of the audit. When a line is written it reads, from
+    a connection of its own, how many rows of the event can be read by then."""
+
+    def __init__(self, conn):
+        super().__init__()
+        self.conn = conn
+        self.rows_when_logged: list[int] = []
+
+    def emit(self, record):
+        if record.getMessage().startswith("Audit "):
+            [found] = self.conn.execute(
+                "SELECT count(*) FROM security_audit_events WHERE event = 'file_set.links.issued'"
+            ).fetchone()
+            self.rows_when_logged.append(found)
+
+
 class CallsTests(_Base):
     def test_create_answers_the_file_set_made_and_records_its_making(self):
         answer = self.create()
@@ -183,7 +209,8 @@ class CallsTests(_Base):
             (stored.created_by_user_id, answer.created_at),
             (self.maker, stored.created_at.isoformat()),
         )
-        # The act is recorded in its own transaction: the row says `database`.
+        # The row says where the call came from, with the ID of its request and the
+        # address of the client.
         [row, *more] = self.events("file_set.created")
         self.assertEqual(more, [])
         self.assertEqual(
@@ -191,7 +218,7 @@ class CallsTests(_Base):
             (
                 "file_set.created",
                 "succeeded",
-                "database",
+                "grpc",
                 self.maker,
                 self.session_ids[self.maker],
                 self.lab,
@@ -283,7 +310,7 @@ class CallsTests(_Base):
             (
                 "file_set.links.issued",
                 "succeeded",
-                "database",
+                "grpc",
                 self.maker,
                 self.session_ids[self.maker],
                 self.lab,
@@ -350,7 +377,7 @@ class CallsTests(_Base):
             (
                 "file_set.sealed",
                 "succeeded",
-                "database",
+                "grpc",
                 self.maker,
                 self.session_ids[self.maker],
                 self.lab,
@@ -396,3 +423,82 @@ class CallsTests(_Base):
         # A seal that was refused changes nothing and writes no row.
         self.assertEqual(self.events()[before:], [])
         self.assertEqual(self.store.get(ident).state, "uploading")
+
+    def test_an_allowed_act_and_a_refused_act_over_grpc_say_where_each_call_came_from(self):
+        """The row of an allowed act and the row of a refusal have the same fields over
+        gRPC: the interface, the address of the client and the ID of the request."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        allowed, refused = secrets.token_hex(16), secrets.token_hex(16)
+        self.call(
+            "GetFileSetUploadLinks",
+            execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident),
+            request_id=allowed,
+        )
+        self.refused(
+            "CreateFileSet",
+            execution_pb2.CreateFileSetRequest(kind="inputs"),
+            token=self.token(self.stranger),
+            request_id=refused,
+        )
+        for event, request_id in (("file_set.links.issued", allowed), ("file_set.create", refused)):
+            with self.subTest(event=event):
+                [row] = self.conn.execute(
+                    "SELECT interface, request_id, details->>'client_address' "
+                    "FROM security_audit_events WHERE event = %s",
+                    (event,),
+                ).fetchall()
+                self.assertEqual(tuple(row), ("grpc", request_id, "127.0.0.1"))
+
+    def test_a_row_that_cannot_be_written_rolls_the_act_back_and_leaves_no_line(self):
+        """An act whose row cannot be written is not made: nothing stays, and the
+        logger of the audit tells of nothing."""
+        self.conn.execute(
+            "ALTER TABLE security_audit_events ADD CONSTRAINT refuses_a_making "
+            "CHECK (event <> 'file_set.created')"
+        )
+        self.addCleanup(
+            self.conn.execute, "ALTER TABLE security_audit_events DROP CONSTRAINT refuses_a_making"
+        )
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            error = self.refused("CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"))
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+
+    def test_the_line_of_an_allowed_act_is_written_after_its_commit_and_holds_no_link(self):
+        """The line on `nest.audit` is written once the row can be read by another
+        connection, which is after the commit. It names counts, the client and the
+        request: no link, no key and no file name."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        request_id = secrets.token_hex(16)
+        listener = _SeesTheRow(self.conn)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            logging.getLogger("nest.audit").addHandler(listener)
+            self.call(
+                "GetFileSetUploadLinks",
+                execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident),
+                request_id=request_id,
+            )
+        [line] = logs.records
+        self.assertEqual(listener.rows_when_logged, [1])
+        text = line.getMessage()
+        record = json.loads(text.removeprefix("Audit "))
+        self.assertEqual(
+            (record["interface"], record["request_id"], record["details"]),
+            (
+                "grpc",
+                request_id,
+                {
+                    "client_address": "127.0.0.1",
+                    "direction": "upload",
+                    "page": 0,
+                    "links": 1,
+                    "bytes": len(body_of()),
+                },
+            ),
+        )
+        for hidden in (FILE, "http", "Amz", "secret", "Signature"):
+            self.assertNotIn(hidden, text)
