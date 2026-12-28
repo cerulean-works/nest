@@ -2369,9 +2369,9 @@ class SealTests(_Base):
         checked = service.objects
         assert checked is not None, "the service has the file store on"
         for asked, first_kept, again_kept, answered in (
-            ("the same mark", False, False, ["sealed", "sealed"]),
-            ("the same mark, kept", True, True, ["sealed", "sealed"]),
-            ("another mark", True, False, ["sealed", "FileSetStateError"]),
+            ("the same mark", False, False, (["sealed"], ["sealed"])),
+            ("the same mark, kept", True, True, (["sealed"], ["sealed"])),
+            ("another mark", True, False, (["sealed"], ["FileSetStateError"])),
         ):
             with self.subTest(asked=asked):
                 ident = self.open_with("a.txt")
@@ -2396,7 +2396,7 @@ class SealTests(_Base):
                     held.let_go(2)
                     again.join(timeout=120)
                     self.assertFalse(again.is_alive(), "the seal asked again did not end")
-                    self.assertEqual(sorted(outcomes + others), answered)
+                    self.assertEqual((outcomes, others), answered)
                     sealed = self.store.get(ident)
                     self.assertEqual((sealed.state, sealed.kept), ("ready", first_kept))
                     [row, *more] = [
