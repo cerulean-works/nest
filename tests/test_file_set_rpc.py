@@ -1,0 +1,354 @@
+"""The calls of the file sets on gRPC (#527, PR 4b-1a), with no server and no database.
+
+`ExecutionService` is called as the tests of its other calls do, with a stand-in of the
+context of gRPC, a stand-in of the access check and a stand-in of the service
+(`file_set_service_standin.py`). What a call answers on the wire, and what it gives the
+service, is read here; the rights and the acts themselves are tested against the database
+in `tests/test_file_set_access.py`, in CI only.
+"""
+
+import logging
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import cast
+from uuid import UUID
+
+import grpc
+import pytest
+from file_set_service_standin import FileSetServiceStandIn
+
+from nest.authz import FileSetService, FileSetView, Principal
+from nest.authz.execution import ExecutionAccess, ServicePrincipalCall, UnauthenticatedError
+from nest.authz.policy import Decision
+from nest.authz.service import AccessDeniedError
+from nest.authz.workload import (
+    HPC_AUTHORITY_REASON,
+    ServiceCaller,
+    ServiceDeniedError,
+)
+from nest.controller import ExecutionService
+from nest.db import (
+    DatabaseError,
+    FileLimits,
+    FileSetLimitError,
+    FileSetNotFoundError,
+)
+from nest.errors import ERROR_KIND_METADATA
+from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE_OFF, FileSetRpc
+from nest.proto import execution_pb2
+
+USER = UUID("00000000-0000-4000-8000-000000000001")
+PROJECT = UUID("00000000-0000-4000-8000-000000000002")
+SET = UUID("00000000-0000-4000-8000-000000000003")
+PROJECT_METADATA = (("x-nest-project-id", str(PROJECT)),)
+MARKER = "marker-of-a-test-527"
+PRINCIPAL = Principal(USER, "cli", frozenset({"jobs:run"}))
+LIMITS = FileLimits(project_bytes=10**9, retention_days=30)
+REFUSED = AccessDeniedError("file_set.create", Decision(False, "scope"))
+
+
+class _Aborted(Exception):
+    """What a context raises when a call aborts, as the context of gRPC does."""
+
+
+class _Context:
+    """The parts of a gRPC context that a call of a file set reads and writes."""
+
+    def __init__(self, metadata=PROJECT_METADATA):
+        self._metadata = tuple(metadata)
+        self.trailers = ()
+        self.status = None
+        self._details = None
+
+    def invocation_metadata(self):
+        return self._metadata
+
+    def set_trailing_metadata(self, trailers):
+        self.trailers = tuple(trailers)
+
+    def abort(self, code, details):
+        self.status, self._details = code, details
+        raise _Aborted
+
+    def code(self):
+        return self.status
+
+    def details(self):
+        return self._details
+
+
+class _Access:
+    """The parts of the access check that a call of a file set uses: who calls, and
+    the Project read from the metadata as the check reads it."""
+
+    project_of = staticmethod(ExecutionAccess.project_of)
+
+    def __init__(self, caller=PRINCIPAL):
+        self.caller = caller
+        self.asked = []
+
+    def authenticate(self, metadata, rpc):
+        self.asked.append(rpc)
+        if isinstance(self.caller, Exception):
+            raise self.caller
+        return self.caller
+
+    def refuse_service(self, caller, rpc, metadata):
+        raise ServiceDeniedError("run.read", "noninteractive_auth_unavailable")
+
+
+def call(name, request, *, metadata=PROJECT_METADATA, service=None, caller=PRINCIPAL):
+    """`ExecutionService.<name>(request)` on the stand-in of the service. Answers the
+    message, `None` when the call aborted, with the context and the stand-in."""
+    context = _Context(metadata)
+    stand_in = FileSetServiceStandIn() if service is None else service
+    servicer = ExecutionService(
+        access=cast(ExecutionAccess, _Access(caller)),
+        file_sets=FileSetRpc(cast(FileSetService, stand_in), LIMITS),
+    )
+    try:
+        answer = getattr(servicer, name)(request, context)
+    except _Aborted:
+        answer = None
+    return answer, context, stand_in
+
+
+def view(*, label="faces of the test"):
+    """A file set as the service answers it."""
+    return FileSetView(
+        SET, PROJECT, "inputs", "uploading", 0, 0, 0, 0, datetime(2026, 12, 1, tzinfo=UTC), label
+    )
+
+
+def test_create_hands_the_project_the_kind_the_label_and_the_limits_to_the_service():
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view(label=MARKER)
+    request = execution_pb2.CreateFileSetRequest(kind="inputs", label=MARKER)
+
+    answer, context, service = call("CreateFileSet", request, service=service)
+
+    assert context.status is None
+    assert service.calls == [
+        ("create", (PRINCIPAL, PROJECT, "inputs"), {"limits": LIMITS, "label": MARKER})
+    ]
+    assert answer == execution_pb2.FileSet(
+        file_set_id=str(SET),
+        project_id=str(PROJECT),
+        kind="inputs",
+        state="uploading",
+        created_at="2026-12-01T00:00:00+00:00",
+        label=MARKER,
+    )
+
+
+def test_a_file_set_is_answered_with_no_label_when_the_caller_may_not_read_it():
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view(label=None)
+
+    answer, context, _ = call(
+        "CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"), service=service
+    )
+
+    assert context.status is None
+    assert answer.HasField("label") is False
+
+
+@pytest.mark.parametrize(
+    "error, status, kind",
+    [
+        (FileSetNotFoundError("No Project with that ID that is not deleted"), "NOT_FOUND", None),
+        (REFUSED, "PERMISSION_DENIED", "scope"),
+        (FileSetLimitError("sets"), "FAILED_PRECONDITION", "sets"),
+    ],
+)
+def test_a_refusal_of_the_service_ends_the_call_with_its_status_and_reason(error, status, kind):
+    service = FileSetServiceStandIn()
+    service.raises["create"] = error
+    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    answer, context, _ = call("CreateFileSet", request, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == str(error)
+    assert context.trailers == (() if kind is None else ((ERROR_KIND_METADATA, kind),))
+
+
+@pytest.mark.parametrize("kind", ["artifacts", "", "INPUTS"])
+def test_only_a_file_set_of_inputs_is_made_and_nothing_is_asked_of_the_service(kind):
+    answer, context, service = call("CreateFileSet", execution_pb2.CreateFileSetRequest(kind=kind))
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert context.details() == (
+        "Only a file set of inputs is made through a caller: a file set of artifacts is made "
+        "by the Controller for a run"
+    )
+    assert service.calls == []
+
+
+@pytest.mark.parametrize("length, refused", [(200, False), (201, True)])
+def test_a_label_holds_at_most_200_characters(length, refused):
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view()
+    request = execution_pb2.CreateFileSetRequest(kind="inputs", label="x" * length)
+
+    answer, context, service = call("CreateFileSet", request, service=service)
+
+    if refused:
+        assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+        assert context.details() == "A label has at most 200 characters"
+        assert service.calls == []
+    else:
+        assert (answer is not None, context.status) == (True, None)
+        assert service.calls[0][2] == {"limits": LIMITS, "label": "x" * 200}
+
+
+@pytest.mark.parametrize(
+    "metadata, message",
+    [
+        ((), "Name the Project to run in with NEST_PROJECT_ID (x-nest-project-id metadata)"),
+        (
+            PROJECT_METADATA * 2,
+            "Name the Project to run in with NEST_PROJECT_ID (x-nest-project-id metadata)",
+        ),
+        ((("x-nest-project-id", "not-an-id"),), "NEST_PROJECT_ID is not a valid Project ID"),
+    ],
+)
+def test_the_project_is_named_once_in_the_metadata_before_the_service_is_asked(metadata, message):
+    answer, context, service = call(
+        "CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"), metadata=metadata
+    )
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert context.details() == message
+    assert service.calls == []
+
+
+def test_a_database_that_does_not_answer_ends_the_call_with_no_text_of_the_database():
+    service = FileSetServiceStandIn()
+    service.raises["create"] = DatabaseError("SELECT " + MARKER)
+    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    answer, context, _ = call("CreateFileSet", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.UNAVAILABLE,
+        DATABASE_MESSAGE,
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, "database_unavailable"),)
+
+
+def test_a_controller_with_the_file_store_off_makes_no_file_set():
+    service = FileSetServiceStandIn(objects=None)
+    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    answer, context, service = call("CreateFileSet", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.UNAVAILABLE,
+        "unavailable, try again",
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE_OFF),)
+    assert service.calls == []
+
+
+def test_get_answers_the_file_set_as_the_caller_may_see_it():
+    service = FileSetServiceStandIn()
+    service.answers["get"] = view(label=None)
+    request = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    answer, context, service = call("GetFileSet", request, metadata=(), service=service)
+
+    assert context.status is None
+    assert service.calls == [("get", (PRINCIPAL, str(SET)), {})]
+    assert (answer.file_set_id, answer.project_id) == (str(SET), str(PROJECT))
+    assert answer.HasField("label") is False
+
+
+@pytest.mark.parametrize(
+    "error, status, kind",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", None),
+        (REFUSED, "PERMISSION_DENIED", "scope"),
+    ],
+)
+def test_get_ends_on_a_refusal_of_the_service_with_its_status_and_reason(error, status, kind):
+    service = FileSetServiceStandIn()
+    service.raises["get"] = error
+    request = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    answer, context, _ = call("GetFileSet", request, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == str(error)
+    assert context.trailers == (() if kind is None else ((ERROR_KIND_METADATA, kind),))
+
+
+def test_an_id_that_is_not_a_uuid_ends_get_before_the_service_is_asked():
+    answer, context, service = call(
+        "GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=MARKER)
+    )
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        "file_set_id is not a valid UUID",
+    )
+    assert service.calls == []
+
+
+def test_a_call_with_no_session_ends_before_the_service_is_asked():
+    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    answer, context, service = call(
+        "CreateFileSet", request, caller=UnauthenticatedError("missing_token")
+    )
+
+    assert (answer, context.status) == (None, grpc.StatusCode.UNAUTHENTICATED)
+    assert context.details() == (
+        "This Controller needs a Nest session: run `nest login`, or set NEST_AUTH_URL so the "
+        "SDK can sign in"
+    )
+    assert service.calls == []
+
+
+def test_a_service_principal_is_refused_before_the_service_is_asked():
+    caller = ServicePrincipalCall(cast(ServiceCaller, SimpleNamespace(service_principal_id=USER)))
+    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+
+    answer, context, service = call("CreateFileSet", request, caller=caller)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.PERMISSION_DENIED)
+    assert context.trailers == ((ERROR_KIND_METADATA, HPC_AUTHORITY_REASON),)
+    assert service.calls == []
+
+
+class _Kept(logging.Handler):
+    """A handler that keeps every record it gets, on the logger of Nest itself."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view(label=MARKER)
+    request = execution_pb2.CreateFileSetRequest(kind="inputs", label=MARKER)
+    logger, kept = logging.getLogger("nest"), _Kept()
+    logger.addHandler(kept)
+    try:
+        with caplog.at_level(logging.INFO, logger="nest"):
+            answer, context, _ = call("CreateFileSet", request, service=service)
+    finally:
+        logger.removeHandler(kept)
+
+    assert (answer is not None, context.status) == (True, None)
+    assert kept.records, "the call writes lines of the log"
+    assert [record.getMessage() for record in kept.records if MARKER in record.getMessage()] == []
