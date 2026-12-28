@@ -682,6 +682,22 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   1 to 3 are read from the database for the whole pass and again right before
   each login-node command.
 
+  On a Platform with a package store, compute nodes have no network, so an
+  environment can only be built again if every wheel in its lock can still be
+  provided. There GC removes an environment, or a runtime in it, only if a
+  check under today's `uv` and rules found that it can, for every CPU
+  architecture it was used on. One that can't be built again is kept for good;
+  an operator can still remove it by hand. One that nobody has checked yet, or
+  whose partition the inventory doesn't know (any more), is kept too. The pass
+  then has up to 50 of those that a check could decide checked in the background,
+  one at a time, from the `pyproject.toml` and `uv.lock` in the environment's own
+  directory, if they still match its ID. No check starts later than 30 minutes
+  after the pass, and checks for runs come first. So an old
+  environment is usually removed by the pass a day after its check. An update of
+  `uv` in the Controller makes all earlier results void. If `uv` doesn't answer,
+  the pass removes nothing. The log line `Environment GC kept what may not be
+  built again` has the counts.
+
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)
   are removed too, but only when the environment's use mark is as old as for

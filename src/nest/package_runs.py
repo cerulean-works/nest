@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Collection, Hashable, Mapping
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Self
 
@@ -42,7 +43,7 @@ from .db.connection import DatabaseError
 from .db.executions import ExecutionRegistryError
 from .db.packages import PackageRegistry
 from .detached import DetachedRunner
-from .environment_checks import EnvironmentChecks
+from .environment_checks import EnvironmentChecks, Review
 from .errors import InfrastructureError, SlurmJobError
 from .package_audit import CleanupAudit, DownloadAudit, Requester
 from .package_download import PackageDownloader, Space, Turns
@@ -54,6 +55,7 @@ from .package_errors import (
     waiting_full_error,
 )
 from .rpc_guard import TokenBuckets
+from .scratch import Rebuildable
 from .shared_preparation import (
     DownloadSlots,
     Key,
@@ -66,7 +68,7 @@ from .shared_preparation import (
     WaitingFull,
 )
 from .store_cleanup import BuildJobs, StoreCleaner
-from .wheel_selection import Wheel, WheelSelector
+from .wheel_selection import SelectionError, Wheel, WheelSelector
 from .wheel_store import WheelStore, build_end
 
 __all__ = [
@@ -555,6 +557,71 @@ class PackageRuns:
             size (`int`): Bytes of the whole request.
         """
         return PackageRun(self, files, _principal(principal), size)
+
+    # Environment GC -------------------------------------------------------------------------
+
+    def rebuildable(self, environment_ids: Collection[str]) -> Rebuildable | None:
+        """
+        Which of these environments could be built again if they were removed. Any doubt
+        about one, also about where it was used, makes it unknown.
+
+        Returns:
+            [`scratch.Rebuildable`] | `None`: `None` if uv doesn't answer: then nothing is
+                known about any of them.
+        """
+        try:
+            policy = self.checks.policy()
+        except SelectionError:
+            return None
+        uses = self._registry.environment_uses(
+            self.admission.platform_id, environment_ids, policy=policy
+        )
+        found = Rebuildable()
+        for env, use in uses.items():
+            machines = {self._used_architecture(partition) for partition in use.partitions}
+            results = {m: use.results.get(m, "unknown") for m in machines if m is not None}
+            if "refused" in results.values():
+                found.refused.add(env)
+            elif None in machines:
+                continue  # No check could change that.
+            elif set(results.values()) == {"supported"}:
+                found.supported.add(env)
+            else:
+                found.unchecked.update(
+                    ((env, m), use.tried.get(m))
+                    for m, result in results.items()
+                    if result == "unknown" and m not in use.waits
+                )
+        return found
+
+    def review(self, unchecked: Mapping[tuple[str, str], datetime | None]) -> None:
+        """Has some of these [`scratch.Rebuildable.unchecked`] environments checked in the
+        background: first those that never were, then those whose last try is oldest."""
+        order = sorted(
+            unchecked,
+            key=lambda e: (
+                (when := unchecked[e]) is not None,
+                when.timestamp() if when else 0.0,
+                e,
+            ),
+        )
+        self.checks.review(
+            self.admission.platform_id,
+            [Review(*environment) for environment in order],
+            self.admission.backend.environment_files,
+        )
+
+    def _used_architecture(self, partition: str | None) -> str | None:
+        """The compute nodes' architecture in a partition that a run used, or `None` when
+        the inventory doesn't say it (any more)."""
+        if partition is None:
+            return None
+        if self.admission.profile.gpu_types is None:
+            return self._architecture(_LOGIN_NODE)
+        try:
+            return self.admission.cache_architecture(partition)
+        except ValueError:
+            return None
 
     def blocking_deadline(self) -> float:
         """When a blocking call that starts now stops waiting for its packages. The one

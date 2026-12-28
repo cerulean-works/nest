@@ -36,17 +36,25 @@ from test_wheel_store import DATA, SYSTEM, _hold, _wheel
 from nest import controller, wheel_store
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionFencedError
 from nest.auth.executions_api import ExecutionConsole
-from nest.backends.slurm import SlurmBackend, SlurmConfig
+from nest.backends.slurm import (
+    ENVIRONMENT_USE_MARK,
+    SlurmBackend,
+    SlurmConfig,
+    environment_id,
+)
 from nest.backends.transport import CommandResult
 from nest.config import AUTO_PARTITION, AdmissionLimits
-from nest.controller import ExecutionService, build_packages
+from nest.controller import ExecutionService, build_packages, build_scratch
 from nest.db.connection import DatabaseError
-from nest.db.packages import PackageRegistry
+from nest.db.packages import EnvironmentUse, PackageRegistry
+from nest.db.scratch import ScratchIndex
 from nest.detached import DetachedRunner
+from nest.environment_checks import Review
 from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
 from nest.package_errors import PackageError
 from nest.package_runs import PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.scratch import ScratchMaintainer
 from nest.shared_preparation import Key, Preparations, Times, WaitingFull
 from nest.wheel_selection import Refusal, SelectionError, UnsupportedPackagesError
 from nest.wheel_store import WheelStore
@@ -1680,6 +1688,172 @@ class BuildTests(_StoreBase):
         self.free()
 
 
+class EnvironmentGcTests(_StoreBase):
+    """Environment GC on a Platform with a package store."""
+
+    __test__ = True
+
+    def setUp(self):
+        super().setUp()
+        backend = self.admission.backend
+        backend.config = dataclasses.replace(backend.config, environment_marks=True)
+        self.gc = ScratchMaintainer(
+            ScratchIndex(self.db),
+            backend,
+            self.platform_id,
+            interval=60,
+            batch=50,
+            env_gc_days=30,
+            reviewer=self.runs,
+        )
+        self.assertEqual(self.value(self.blocking()), 42)
+        self.free()
+        self.env = environment_id(PYPROJECT, LOCK)
+        self.directory = self.hpc.base / "environments" / self.env
+        then = time.time() - 40 * 86400
+        os.utime(self.directory / ENVIRONMENT_USE_MARK, (then, then))
+        self.sql("UPDATE executions SET updated_at = now() - interval '40 days'")
+
+    def checked(self) -> list[tuple[str, str]]:
+        checks = self.runs.checks
+        self.until(lambda: not (checks._reviews or checks._reviewing or checks._waiting))
+        rows = self.sql("SELECT architecture, result FROM environment_selections ORDER BY id")
+        return [(row["architecture"], row["result"]) for row in rows]
+
+    def test_an_unknown_environment_is_checked_first_and_removed_by_a_later_pass(self):
+        self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertEqual(self.checked(), [("x86_64", "supported")])
+        self.assertEqual(self.background.calls, [(PYPROJECT, LOCK, "x86_64", "background")])
+        self.assertTrue(self.directory.is_dir())
+        self.assertEqual(self.gc.collect_environments(), 1)
+        self.assertFalse(self.directory.exists())
+        # The next run builds it again.
+        self.assertEqual(self.value(self.blocking()), 42)
+        self.assertEqual(len(self.builds()), 2)
+        self.free()
+
+    def test_an_environment_that_cannot_be_built_again_stays(self):
+        self.background.answer = UnsupportedPackagesError((Refusal("demo", "1.0", "no_wheel"),))
+        for _ in range(3):
+            self.assertEqual(self.gc.collect_environments(), 0)
+            self.assertEqual(self.checked(), [("x86_64", "refused")])
+        self.assertEqual(len(self.background.calls), 1)
+        self.assertTrue(self.directory.is_dir())
+
+    def test_an_answer_of_another_policy_is_none(self):
+        self.gc.collect_environments()
+        self.assertEqual(self.checked(), [("x86_64", "supported")])
+        with mock.patch.object(self.background, "policy", return_value="e" * 64):
+            self.assertEqual(self.gc.collect_environments(), 0)
+            self.assertEqual(len(self.checked()), 2)
+
+    def test_nothing_is_removed_while_uv_does_not_answer(self):
+        self.gc.collect_environments()
+        self.checked()
+        error = SelectionError("unavailable")
+        with mock.patch.object(self.background, "policy", side_effect=error):
+            self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertTrue(self.directory.is_dir())
+        self.assertEqual(self.gc.collect_environments(), 1)
+
+    def test_files_that_were_changed_say_nothing(self):
+        (self.directory / "uv.lock").write_bytes(b"version = 2\n")
+        self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertEqual(self.checked(), [("x86_64", "unknown")])
+        self.assertEqual(self.background.calls, [])
+
+    def test_a_partition_that_is_unknown_by_now_keeps_the_environment(self):
+        self.gc.collect_environments()
+        self.checked()
+        with mock.patch.object(self.runs, "_used_architecture", return_value=None):
+            self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertEqual(self.gc.collect_environments(), 1)
+
+
+@pytest.mark.parametrize(
+    ("uses", "expected"),
+    [
+        ({"gpu": "supported"}, "supported"),
+        ({"gpu": "supported", "arm": "supported"}, "supported"),
+        ({"gpu": "supported", "arm": "refused"}, "refused"),
+        ({"gpu": "unknown", "arm": "refused"}, "refused"),
+        ({"gpu": "supported", "arm": None}, [("arm", None)]),
+        ({"gpu": "supported", "arm": "unknown"}, [("arm", "then")]),
+        ({"gpu": "supported", "arm": "waits"}, []),
+        ({"gpu": None, "arm": None}, [("arm", None), ("gpu", None)]),
+        ({"gpu": "supported", "gone": "supported"}, []),
+        ({"gpu": None, "gone": None}, []),
+        ({"gone": None}, []),
+        ({"gpu": "refused", "gone": None}, "refused"),
+        ({"gpu": "supported", None: None}, []),
+        ({"gpu": "supported", "arm,gpu": None}, []),
+    ],
+)
+def test_which_environments_could_be_built_again(uses, expected):
+    """By every partition that one was used on."""
+    machines = {"gpu": "x86_64", "arm": "aarch64"}
+
+    def architecture(partition):
+        if "," in partition:
+            raise ValueError("two architectures")
+        return machines.get(partition)
+
+    results, tried, waits = {}, {}, set()
+    for partition, result in uses.items():
+        machine = machines.get(partition)
+        if machine is None or result is None:
+            continue
+        results[machine] = "unknown" if result == "waits" else result
+        if results[machine] == "unknown":
+            tried[machine] = "then"
+        if result == "waits":
+            waits.add(machine)
+    use = EnvironmentUse(frozenset(uses), results, tried, frozenset(waits))
+    runs = PackageRuns.__new__(PackageRuns)
+    asked: list = []
+    runs.admission = cast(
+        Any,
+        SimpleNamespace(
+            platform_id="platform",
+            profile=SimpleNamespace(gpu_types=object()),
+            cache_architecture=architecture,
+        ),
+    )
+    runs.checks = cast(Any, SimpleNamespace(policy=lambda: "d" * 64))
+    runs._registry = cast(
+        Any,
+        SimpleNamespace(
+            environment_uses=lambda *args, **rest: asked.append((args, rest)) or {"env": use}
+        ),
+    )
+    found = runs.rebuildable(["env", "never used here"])
+    assert found is not None
+    assert asked == [(("platform", ["env", "never used here"]), {"policy": "d" * 64})]
+    assert found.supported == ({"env"} if expected == "supported" else set())
+    assert found.refused == ({"env"} if expected == "refused" else set())
+    left = {} if isinstance(expected, str) else dict(expected)
+    assert found.unchecked == {("env", machines[p]): when for p, when in left.items()}
+
+
+def test_an_environment_that_was_never_checked_is_first_then_the_oldest_try():
+    runs = PackageRuns.__new__(PackageRuns)
+    seen: list = []
+    runs.admission = cast(
+        Any, SimpleNamespace(platform_id="p", backend=SimpleNamespace(environment_files=len))
+    )
+    runs.checks = cast(Any, SimpleNamespace(review=lambda *args: seen.append(args)))
+    day = datetime(2026, 1, 2, tzinfo=UTC)
+    unchecked = {
+        ("a", "x86_64"): day,
+        ("b", "x86_64"): None,
+        ("c", "x86_64"): day - timedelta(days=1),
+        ("a", "aarch64"): None,
+    }
+    runs.review(unchecked)
+    order = [("a", "aarch64"), ("b", "x86_64"), ("c", "x86_64"), ("a", "x86_64")]
+    assert seen == [("p", [Review(*environment) for environment in order], len)]
+
+
 class ArchitectureTests(_StoreBase):
     __test__ = True
 
@@ -1846,6 +2020,14 @@ def test_nothing_is_built_for_another_platform():
     assert [runs._may_start("a") for _ in range(6)] == [True] * 5 + [False]
 
 
+@pytest.mark.parametrize("packages", [None, mock.sentinel.packages])
+def test_environment_gc_asks_the_packages_of_its_platform(packages):
+    config = mock.Mock(input_delete_at_terminal=False, env_gc_days=30, disk_check=False)
+    config.scratch_interval = 60
+    maintainer = build_scratch(config, mock.Mock(), mock.Mock(), packages)
+    assert maintainer is not None and maintainer.reviewer is packages
+
+
 def test_main_starts_the_packages_and_closes_them_before_the_server(monkeypatch):
     """Calls that wait for packages then end within the server's grace period."""
     made = mock.Mock()
@@ -1854,6 +2036,8 @@ def test_main_starts_the_packages_and_closes_them_before_the_server(monkeypatch)
     made.server.wait_for_termination.side_effect = lambda: handlers[signal.SIGTERM](15, None)
     build = mock.Mock(return_value=made.packages)
     monkeypatch.setattr(controller, "build_packages", build)
+    monkeypatch.setattr(controller, "build_scratch", made.scratch)
+    made.scratch.return_value = None
     monkeypatch.setattr(controller, "build_server", lambda config, guard: made.server)
     monkeypatch.setattr(controller, "ExecutionService", made.service)
     monkeypatch.setattr(controller.signal, "signal", handlers.__setitem__)
@@ -1862,6 +2046,7 @@ def test_main_starts_the_packages_and_closes_them_before_the_server(monkeypatch)
         controller.main()
     build.assert_called_once()
     assert made.service.call_args.kwargs["packages"] is made.packages
+    assert made.scratch.call_args.args[3] is made.packages
     order = [str(c) for c in made.mock_calls if c[0] in _ORDER]
     assert order == [
         "call.packages.start()",

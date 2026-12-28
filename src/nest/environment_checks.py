@@ -11,27 +11,32 @@ result is what [`package_status.rebuild_notice`] shows.
 It never delays or fails a run. A run stays without a notice when it ends before its
 link is written, when too much waits already, or when the Controller stops. A later run
 of the environment shows it then.
+
+Environment GC only removes what could be built again, so it also asks about environments
+that no such run has offered ([`environment_checks.EnvironmentChecks.review`]). They have
+no run to link, and come after every environment of one.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable
+from collections import OrderedDict, deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from ._logging import get_logger
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
+from .shared_preparation import Key
 from .wheel_selection import SelectionError, UnsupportedPackagesError, WheelSelector
 
 if TYPE_CHECKING:
     from .db.packages import PackageRegistry
-    from .shared_preparation import Key
 
-__all__ = ["EnvironmentChecks"]
+__all__ = ["EnvironmentChecks", "Review"]
 
 logger = get_logger(__name__)
 
@@ -41,8 +46,23 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_RUNS = 1000
 """Runs whose link isn't written yet."""
 
+MAX_REVIEWS = 50
+"""Environments without a run that one pass of environment GC may have checked."""
+REVIEW_SECONDS = 1800.0
+"""For all of them together. None starts later. The one that runs then still ends."""
+REVIEW_BYTES = 9 * 1024 * 1024
+"""Kept free in `MAX_BYTES` while one of them is checked: the most its files can have."""
+
 DROPS_LOGGED = 60.0
 """Seconds between two log lines about dropped offers."""
+
+
+@dataclass(frozen=True)
+class Review:
+    """An environment to check for no run, and the compute nodes' architecture."""
+
+    environment_id: str
+    architecture: str
 
 
 @dataclass
@@ -57,6 +77,9 @@ class _Environment:
     @property
     def size(self) -> int:
         return sum(map(len, self.files))
+
+
+_Read = Callable[[str], tuple[bytes, bytes] | None]
 
 
 class EnvironmentChecks:
@@ -86,6 +109,9 @@ class EnvironmentChecks:
         self._clock = clock
         self._changed = threading.Condition()
         self._waiting: OrderedDict[Key, _Environment] = OrderedDict()
+        self._reviews: deque[tuple[UUID, Review, _Read]] = deque()
+        self._reviews_end = 0.0
+        self._reviewing = False
         self._closed = False
         self._dropped = 0
         self._logged: float | None = None
@@ -105,6 +131,7 @@ class EnvironmentChecks:
         with self._changed:
             self._closed = True
             self._waiting.clear()
+            self._reviews.clear()
             self._changed.notify_all()
 
     def join(self, timeout: float) -> bool:
@@ -148,13 +175,39 @@ class EnvironmentChecks:
         except Exception:
             logger.exception("An environment could not be offered for its check")
 
+    def policy(self) -> str:
+        """As [`wheel_selection.WheelSelector.policy`], for the results that count now."""
+        return self._selector.policy()
+
+    def review(self, platform_id: UUID, reviews: Sequence[Review], read: _Read) -> None:
+        """
+        Checks these environments one after the other, whenever no run's environment waits.
+        Only notes them. What is left of an earlier call is forgotten: its caller asks
+        again for what it still wants to know.
+
+        Args:
+            reviews (`Sequence[Review]`): The most important first. Those beyond
+                [`environment_checks.MAX_REVIEWS`] are left out.
+            read (`Callable`): Gives an environment's `pyproject.toml` and `uv.lock` by its
+                ID, or `None`. It must have compared them with the ID.
+        """
+        with self._changed:
+            if self._closed:
+                return
+            self._reviews = deque((platform_id, review, read) for review in reviews[:MAX_REVIEWS])
+            self._reviews_end = self._clock() + REVIEW_SECONDS
+            self._changed.notify_all()
+
     def _full(self, files: tuple[bytes, bytes], *, new: bool) -> bool:
         waiting = self._waiting.values()
         if sum(len(e.attempts) for e in waiting) >= MAX_RUNS:
             return True
         return new and (
             len(waiting) >= MAX_ENVIRONMENTS
-            or sum(e.size for e in waiting) + sum(map(len, files)) > MAX_BYTES
+            or sum(e.size for e in waiting)
+            + sum(map(len, files))
+            + (REVIEW_BYTES if self._reviewing else 0)
+            > MAX_BYTES
         )
 
     def _log_drops(self) -> None:
@@ -170,23 +223,27 @@ class EnvironmentChecks:
     # The thread -------------------------------------------------------------------------
 
     def _serve(self) -> None:
-        while (key := self._next()) is not None:
+        while (found := self._next()) is not None:
             try:
-                self._handle(key)
+                if isinstance(found, Key):
+                    self._handle(found)
+                else:
+                    self._review(*found)
             except (DatabaseError, InfrastructureError, SelectionError, ValueError) as error:
                 # What failed is dropped, not tried again: a later run asks again.
                 logger.warning(
                     "An environment's check failed environment_id=%s error=%s",
-                    key.environment_id,
+                    (found if isinstance(found, Key) else found[1]).environment_id,
                     type(error).__name__,
                 )
             except Exception:
                 logger.exception("An environment's check failed; the next one goes on")
             self._log_drops()
 
-    def _next(self) -> Key | None:
+    def _next(self) -> Key | tuple[UUID, Review, _Read] | None:
         """The environment to go on with, or `None` once closed. Every link comes before
-        any check, so a long check holds up the other runs' notices once at most."""
+        any check, so a long check holds up the other runs' notices once at most. Those
+        without a run come last."""
         with self._changed:
             while not self._closed:
                 for key, environment in self._waiting.items():
@@ -194,6 +251,14 @@ class EnvironmentChecks:
                         return key
                 for key in self._waiting:
                     return key
+                if self._reviews and self._clock() >= self._reviews_end:
+                    logger.info(
+                        "No time was left to check environments count=%s", len(self._reviews)
+                    )
+                    self._reviews.clear()
+                if self._reviews:
+                    self._reviewing = True
+                    return self._reviews.popleft()
                 self._changed.wait()
         return None
 
@@ -235,11 +300,41 @@ class EnvironmentChecks:
                 due = (found, architecture, policy)
         return due
 
+    def _review(self, platform_id: UUID, review: Review, read: _Read) -> None:
+        try:
+            policy = self._selector.policy()
+            found = self._registry.propose_selection(
+                platform_id,
+                review.environment_id,
+                architecture=review.architecture,
+                policy=policy,
+            )
+            # Claimed before its files are read: one that has none, or whose login node
+            # doesn't answer, must not be the first again next time.
+            if found is None or not self._registry.claim_selection(found):
+                return
+            files = read(review.environment_id)
+            if files is None:
+                logger.info(
+                    "An environment without its own files can't be checked environment_id=%s",
+                    review.environment_id,
+                )
+                return
+            self._decide(files, found, review.architecture, policy)
+        finally:
+            with self._changed:
+                self._reviewing = False
+
     def _check(
         self, files: tuple[bytes, bytes], selection_id: int, architecture: str, policy: str
     ) -> None:
-        if not self._registry.claim_selection(selection_id):
-            return  # Another Controller has it, or it is decided.
+        # Otherwise another Controller has it, or it is decided.
+        if self._registry.claim_selection(selection_id):
+            self._decide(files, selection_id, architecture, policy)
+
+    def _decide(
+        self, files: tuple[bytes, bytes], selection_id: int, architecture: str, policy: str
+    ) -> None:
         try:
             self._selector.select(
                 *files, architecture, user="background", wanted=lambda: not self._closed

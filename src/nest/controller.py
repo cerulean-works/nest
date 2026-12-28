@@ -4656,7 +4656,10 @@ SCRATCH_BATCH = 50
 
 
 def build_scratch(
-    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+    config: ControllerConfig,
+    database: Database | None,
+    admission: RegistryAdmission | None,
+    packages: PackageRuns | None = None,
 ) -> ScratchMaintainer | None:
     """
     Scratch maintenance of the served Platform (#431 Phase 2, PR C), or `None`
@@ -4689,6 +4692,7 @@ def build_scratch(
             else None
         ),
         audit=AuditLog(database),
+        reviewer=packages,
     )
 
 
@@ -4876,11 +4880,11 @@ def main():
     collector = build_collector(config, database, admission)
     observer = build_observer(config, admission)
     archiver = build_archive(config, database, admission)
-    scratch = build_scratch(config, database, admission)
     session_cleaner = build_session_cleaner(config, database)
 
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     packages = build_packages(config, admission, detached)
+    scratch = build_scratch(config, database, admission, packages)
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
             slurm_backend,
