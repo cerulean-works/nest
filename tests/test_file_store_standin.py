@@ -533,6 +533,68 @@ def error(status):
     )
 
 
+READS = (
+    "get_object_lock_configuration",
+    "get_bucket_versioning",
+    "get_bucket_encryption",
+    "list_object_versions",
+    "list_objects_v2",
+)
+IN_THE_REMOVAL = "the files the check wrote could not be removed ("
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        lambda: botocore.exceptions.HTTPClientError(error="text the store chose"),
+        lambda: botocore.exceptions.ConnectionClosedError(endpoint_url="http://127.0.0.1:1"),
+        lambda: botocore.exceptions.ReadTimeoutError(
+            endpoint_url="http://127.0.0.1:1", error="text the store chose"
+        ),
+        lambda: botocore.exceptions.ResponseStreamingError(error="text the store chose"),
+    ],
+    ids=["HTTPClientError", "ConnectionClosedError", "ReadTimeoutError", "ResponseStreamingError"],
+)
+def test_an_error_of_the_sdk_without_an_answer_is_not_reachable(store, made):
+    # Every subclass of the SDK's `HTTPClientError` carries no answer in
+    # `response`. Reading a status from it used to raise, out of the checks. The
+    # error is a connection error, so the outcome is `not reachable`, in the
+    # checks that read the bucket and in the removal, and the message names the
+    # type of the error only.
+    exc = made()
+    assert exc.response is None
+    product = client(store)
+    named = type(exc).__name__
+    expected = {
+        call: (
+            UNREACHABLE,
+            f"The file store could not be checked: {IN_THE_REMOVAL}{named})"
+            if call in READS[3:]
+            else f"The file store could not be checked: {named}",
+        )
+        for call in READS
+    }
+    for call in READS:
+        with mock.patch.object(product._client, call, side_effect=exc):
+            assert product.check_store() == expected[call], call
+    assert store.failures == []
+
+
+def test_an_answer_cut_short_is_not_reachable():
+    # A store that says 100 bytes and sends 10, then closes the connection. The
+    # SDK answers `ConnectionClosedError`: an error of its HTTP client.
+    sent = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789"
+    with raw_store(sent) as endpoint:
+        product = client(store=None, endpoint_url=endpoint)
+        outcome, message = product.check_store()
+    # The SDK raises `ConnectionClosedError` for it: an error of its HTTP client,
+    # with no answer.
+    assert (outcome, message) == (
+        UNREACHABLE,
+        "The file store could not be checked: ConnectionClosedError",
+    )
+
+
 NOT_REMOVED = "the files the check wrote could not be removed"
 LEFT = "the files the check wrote are still in the store after their removal"
 

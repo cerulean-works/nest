@@ -107,7 +107,14 @@ def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None
 
 
 def _status(exc: Exception) -> int | None:
-    status = getattr(exc, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
+    """The HTTP status of the answer an error of the SDK names, or `None` when it
+    names none: the error has no answer (`HTTPClientError` and its subclasses
+    carry `None`, as a read timeout or a closed connection does), its `response`
+    is not what the SDK gives an answer, or the status is not an integer."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return None
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     return status if type(status) is int else None
 
 
