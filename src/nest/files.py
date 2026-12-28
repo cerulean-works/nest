@@ -389,7 +389,11 @@ class FileBucketClient:
         try:
             return call()
         except (OSError, *self._errors) as exc:
-            raise StoreFailed(_describe(exc), _status(exc)) from None
+            failed = StoreFailed(_describe(exc), _status(exc))
+        # Raised outside the `except` block: an exception raised in it keeps the
+        # one handled there as its context, even with `from None`, and that one
+        # holds what the store answered. Outside, nothing of it is kept.
+        raise failed
 
     def put(self, key: str, body: bytes, *, sha256: str) -> bool:
         """Writes `body` to `key` as the Controller does, with `sha256` and "don't

@@ -314,6 +314,73 @@ def test_a_failure_while_a_link_is_signed_says_unavailable_and_tells_nothing(ful
     assert len(made.upload_links(SET, placed)) == len(made.download_links(SET, placed)) == 1
 
 
+def chain(error: BaseException) -> list[BaseException]:
+    """Every exception joined to `error`, as a cause or as the exception handled
+    when it was raised, and those joined to them: each one once."""
+    seen: list[BaseException] = []
+    todo: list[BaseException | None] = [error]
+    while todo:
+        one = todo.pop()
+        if one is None or any(one is other for other in seen):
+            continue
+        seen.append(one)
+        todo += [one.__cause__, one.__context__]
+    return seen
+
+
+def test_nothing_the_store_answered_stays_in_the_chain_of_an_error(full, store):
+    """When the store refuses or the SDK fails, the error the caller gets has no
+    exception of the SDK in its chain and no text the store or the SDK chose:
+    not as a cause, not as the exception that was handled when it was raised,
+    and not further back. Such a text may hold a key or a parameter."""
+    made, _pages, hashes = full
+    placed = [(0, entry_of("a.txt"))]
+    acts = {
+        "page written": lambda: made.put_page(SET, 9, page_of(9)),
+        "page read": lambda: made.page(SET, 0, hashes[0]),
+        "upload links": lambda: made.upload_links(SET, placed),
+        "download links": lambda: made.download_links(SET, placed),
+        "listing": lambda: made.listed(SET),
+        "check": lambda: made.check(SET, hashes),
+    }
+    # The signing of a link asks nothing of the store, so a refusal cannot
+    # reach it; the SDK fails there in the second part of the test.
+    asks_store = ("page written", "page read", "listing", "check")
+    seen = ("The request is refused", "AccessDenied", "SlowDown", BUCKET, f"sets/{SET}/")
+    for status in (403, 503):
+        store.refusal = status
+        for name in asks_store:
+            with pytest.raises(FileSetStoreUnavailableError) as refused:
+                acts[name]()
+            joined = chain(refused.value)
+            assert [type(one).__name__ for one in joined] == [
+                "FileSetStoreUnavailableError",
+                "StoreFailed",
+            ], name
+            for one in joined:
+                for text in seen:
+                    assert text not in str(one), (name, text)
+    store.refusal = None
+    canary = "a made-up secret of the store 0123456789abcdef"
+
+    def broken(*_args, **_kwargs):
+        answer = {"Error": {"Code": "AccessDenied", "Message": f"{canary} at sets/x/files/0"}}
+        raise botocore.exceptions.ClientError(answer, "GetObject")
+
+    for call, names in (
+        ("generate_presigned_url", ("upload links", "download links")),
+        ("get_object", ("page read", "check")),
+        ("put_object", ("page written",)),
+    ):
+        with mock.patch.object(made.bucket._client, call, broken):
+            for name in names:
+                with pytest.raises(FileSetStoreUnavailableError) as refused:
+                    acts[name]()
+                for one in chain(refused.value):
+                    assert canary not in str(one), name
+                    assert not isinstance(one, botocore.exceptions.BotoCoreError), name
+
+
 class _HeldBucket:
     """The bucket of a test, where the read of an object waits until the test
     lets it go."""
