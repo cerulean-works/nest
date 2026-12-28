@@ -503,3 +503,78 @@ def files(act: _Act, file_set_id: str, number: int) -> tuple[tuple[FileRecord, .
     answer = act.send("GetFileSetFiles", asked)
     after = answer.next_number if answer.HasField("next_number") else None
     return tuple(FileRecord._read(record) for record in answer.files), after
+
+
+def _flag(name: str, value: object) -> bool:
+    """`value` as a flag named `name`, or `ValueError`."""
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} is True or False.")  # noqa: TRY004
+    return value
+
+
+def create(act: _Act, *, label: str = "") -> FileSet:
+    """A new file set of inputs in the Project of the act, in the state
+    `uploading`, named `label`. Nothing is sent when a field is over its bound
+    (`ValueError`)."""
+    asked = execution_pb2.CreateFileSetRequest(kind="inputs", label=_label(label))
+    return FileSet._read(act.send("CreateFileSet", asked))
+
+
+def put_page(act: _Act, file_set_id: str, data: bytes) -> FileSet:
+    """The next page of the manifest of the file set, `data`; the file set is
+    answered as it stands after the page was accepted. Nothing is sent when a field
+    is over its bound (`ValueError`)."""
+    asked = execution_pb2.PutFileSetPageRequest(file_set_id=str(_id(file_set_id)), data=_page(data))
+    return FileSet._read(act.send("PutFileSetPage", asked))
+
+
+def _links(answer: Any) -> tuple[tuple[FileLink, ...], int | None]:
+    """The links of an answer of the protocol and the place to ask the rest from,
+    or `None` when the answer holds the last of them."""
+    after = answer.next_after if answer.HasField("next_after") else None
+    return tuple(FileLink._read(link) for link in answer.links), after
+
+
+def upload_links(
+    act: _Act, file_set_id: str, number: int, *, after: int = 0
+) -> tuple[tuple[FileLink, ...], int | None]:
+    """Links to upload the files of the page `number` from the place `after` on, and
+    the place to ask the rest of the page from, or `None` when these are the last.
+    Nothing is sent when a field is over its bound (`ValueError`)."""
+    asked = execution_pb2.GetFileSetUploadLinksRequest(
+        file_set_id=str(_id(file_set_id)), number=_number(number), after=_after(after)
+    )
+    return _links(act.send("GetFileSetUploadLinks", asked))
+
+
+def download_links(
+    act: _Act, file_set_id: str, number: int, *, after: int = 0
+) -> tuple[tuple[FileLink, ...], int | None]:
+    """Links to download the files of the page `number` of a set that is ready,
+    from the place `after` on, and the place to ask the rest from, or `None` when
+    these are the last. Nothing is sent when a field is over its bound
+    (`ValueError`)."""
+    asked = execution_pb2.GetFileSetDownloadLinksRequest(
+        file_set_id=str(_id(file_set_id)), number=_number(number), after=_after(after)
+    )
+    return _links(act.send("GetFileSetDownloadLinks", asked))
+
+
+def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
+    """Marks a file set that is ready kept, so that it does not expire, or not
+    kept; the file set is answered as it stands after. Nothing is sent when a
+    field is over its bound (`ValueError`)."""
+    asked = execution_pb2.SetFileSetKeptRequest(
+        file_set_id=str(_id(file_set_id)), kept=_flag("kept", kept)
+    )
+    return FileSet._read(act.send("SetFileSetKept", asked))
+
+
+def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSet:
+    """Asks for the deletion of the file set and answers it as it stands after.
+    With `remove_names`, the names of the set go with its deletion. Nothing is
+    sent when a field is over its bound (`ValueError`)."""
+    asked = execution_pb2.DeleteFileSetRequest(
+        file_set_id=str(_id(file_set_id)), remove_names=_flag("remove_names", remove_names)
+    )
+    return FileSet._read(act.send("DeleteFileSet", asked))

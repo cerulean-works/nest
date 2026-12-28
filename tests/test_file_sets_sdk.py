@@ -1,6 +1,7 @@
 """The errors of the SDK on file sets and the frame of its calls, as the SDK meets
 them on a stand-in Controller."""
 
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ from uuid import UUID
 import grpc
 import pytest
 from file_set_servicer import FileSetServicer
-from test_file_set_rpc import LIMITS, PRINCIPAL, SET, page, record, sets, view
+from test_file_set_rpc import LIMITS, PRINCIPAL, SET, URL, links, page, record, sets, view
 from test_project_limits_rpc import _serve
 
 from nest import client, db, file_objects, file_set_calls
@@ -35,7 +36,8 @@ from nest.errors import (
     RpcTimeoutError,
     UnsupportedFeatureError,
 )
-from nest.file_set_calls import PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
+from nest.file_objects import Link
+from nest.file_set_calls import LABEL_CHARACTERS, PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
 from nest.file_set_rpc import (
     COUNT_METADATA,
     DATABASE_MESSAGE,
@@ -44,6 +46,7 @@ from nest.file_set_rpc import (
     START_AGAIN_METADATA,
     STORE_OFF_MESSAGE,
 )
+from nest.manifest import PAGE_BYTES
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 NOT_FOUND = "No file set with that ID"
@@ -986,6 +989,228 @@ NOT_SENT = [
 
 @pytest.mark.parametrize(("call", "args", "kwargs", "said"), NOT_SENT)
 def test_a_field_of_a_call_that_reads_over_its_bound_sends_nothing(
+    refusing, call, args, kwargs, said
+):
+    with _Act() as act, pytest.raises(ValueError) as raised:
+        call(act, *args, **kwargs)
+
+    assert str(raised.value) == said
+    assert (refusing.requests, refusing.service.calls) == ([], [])
+
+
+A_PAGE = b'{"files": [{"path": "faces/of/the/test", "size": 1, "sha256": "' + b"0" * 64 + b'"}]}'
+
+
+@pytest.mark.parametrize("label", ["", "names of a test"])
+def test_create_sends_the_kind_the_label_and_the_project_and_answers_the_set(refusing, label):
+    refusing.service.answers["create"] = view(label=label)
+
+    with _Act() as act:
+        made = file_set_calls.create(act, label=label)
+
+    assert made == a_set(label=label)
+    assert refusing.requests == [
+        ("CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs", label=label))
+    ]
+    project = UUID(os.environ["NEST_PROJECT_ID"])
+    assert refusing.service.calls == [
+        ("create", (PRINCIPAL, project, "inputs"), {"limits": LIMITS, "label": label})
+    ]
+
+
+def test_put_page_sends_the_set_and_the_page_and_answers_the_set(refusing):
+    refusing.service.answers["put_page"] = view()
+
+    with _Act() as act:
+        found = file_set_calls.put_page(act, str(SET), A_PAGE)
+
+    assert found == a_set()
+    assert refusing.requests == [
+        ("PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=A_PAGE))
+    ]
+    assert refusing.service.calls == [("put_page", (PRINCIPAL, SET, A_PAGE), {"limits": LIMITS})]
+
+
+def a_link(place):
+    """The link the stand-in answers at `place`, as the SDK answers it."""
+    link = links(place + 1)[-1]
+    return file_set_calls.FileLink(
+        link.place, link.path, link.size, link.sha256, link.url, link.headers
+    )
+
+
+class Reader(logging.Handler):
+    """A handler of a test: it keeps what a logger gives it."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def test_no_link_reaches_the_log_while_a_call_answers_links(refusing):
+    refusing.service.answers["upload_links"] = links(2)
+    refusing.service.answers["download_links"] = links(1)
+    log = logging.getLogger("nest")
+    reader = Reader()
+    level = log.level
+    log.addHandler(reader)
+    log.setLevel(logging.DEBUG)
+    try:
+        with _Act() as act:
+            up, _ = file_set_calls.upload_links(act, str(SET), 0)
+            down, _ = file_set_calls.download_links(act, str(SET), 0)
+    finally:
+        log.removeHandler(reader)
+        log.setLevel(level)
+
+    assert (len(up), len(down)) == (2, 1)
+    assert reader.records, "the stand-in logs its calls, so the handler was reached"
+    held = "\n".join(
+        f"{record.name} {record.getMessage()} {record.args!r}" for record in reader.records
+    )
+    for link in (*up, *down):
+        for word in (link.url, link.path, link.headers["x-amz-tag"], "signature", "marker"):
+            assert word not in held
+    assert A_LINK not in repr(up)
+
+
+def test_upload_links_sends_the_set_the_page_and_the_place_and_answers_the_links(refusing):
+    refusing.service.answers["upload_links"] = links(3)
+
+    with _Act() as act:
+        found, after = file_set_calls.upload_links(act, str(SET), 2, after=1)
+
+    assert found == (a_link(1), a_link(2))
+    assert after is None
+    assert refusing.requests == [
+        (
+            "GetFileSetUploadLinks",
+            execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=2, after=1),
+        )
+    ]
+
+
+def test_download_links_sends_the_set_the_page_and_the_place_and_answers_the_links(
+    refusing,
+):
+    refusing.service.answers["download_links"] = links(1)
+
+    with _Act() as act:
+        found, after = file_set_calls.download_links(act, str(SET), 0)
+
+    assert (found, after) == ((a_link(0),), None)
+    assert refusing.requests == [
+        (
+            "GetFileSetDownloadLinks",
+            execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=str(SET), number=0, after=0),
+        )
+    ]
+
+
+def test_the_rest_of_the_links_is_asked_for_from_the_place_the_answer_names(refusing):
+    wide = [Link(place, "a", 1, "0" * 64, URL, {"x-big": "x" * (64 * 1024)}) for place in range(60)]
+    refusing.service.answers["upload_links"] = wide
+
+    with _Act() as act:
+        first, after = file_set_calls.upload_links(act, str(SET), 0)
+        assert after is not None
+        rest, end = file_set_calls.upload_links(act, str(SET), 0, after=after)
+
+    assert 0 < len(first) < 60 and after == len(first)
+    assert [link.place for link in rest] == list(range(len(first), 60))
+    assert end is None
+    last = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0, after=after)
+    assert refusing.requests[-1] == ("GetFileSetUploadLinks", last)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_set_kept_sends_the_set_and_the_mark_and_answers_the_set(refusing, kept):
+    refusing.service.answers["set_kept"] = view()
+
+    with _Act() as act:
+        found = file_set_calls.set_kept(act, str(SET), kept)
+
+    assert found == a_set()
+    assert refusing.requests == [
+        ("SetFileSetKept", execution_pb2.SetFileSetKeptRequest(file_set_id=str(SET), kept=kept))
+    ]
+    assert refusing.service.calls == [("set_kept", (PRINCIPAL, SET, kept), {"limits": LIMITS})]
+
+
+def test_delete_sends_the_set_and_answers_it_as_it_stands_after(refusing):
+    refusing.service.answers["request_deletion"] = view()
+
+    with _Act() as act:
+        found = file_set_calls.delete(act, str(SET))
+
+    assert found == a_set()
+    assert refusing.requests == [
+        ("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=str(SET)))
+    ]
+    assert refusing.service.calls == [
+        ("request_deletion", (PRINCIPAL, SET), {"remove_names": False})
+    ]
+
+
+def test_delete_with_the_names_sends_the_mark(refusing):
+    refusing.service.answers["remove_names"] = view()
+
+    with _Act() as act:
+        found = file_set_calls.delete(act, str(SET), remove_names=True)
+
+    assert found == a_set()
+    assert refusing.requests == [
+        (
+            "DeleteFileSet",
+            execution_pb2.DeleteFileSetRequest(file_set_id=str(SET), remove_names=True),
+        )
+    ]
+    assert refusing.service.calls == [("remove_names", (PRINCIPAL, SET), {})]
+
+
+CHANGES_NOT_SENT = [
+    (
+        file_set_calls.create,
+        (),
+        {"label": "x" * (LABEL_CHARACTERS + 1)},
+        "A label has at most 200 characters.",
+    ),
+    (file_set_calls.create, (), {"label": None}, "A label has at most 200 characters."),
+    (
+        file_set_calls.put_page,
+        (str(SET), b"x" * (PAGE_BYTES + 1)),
+        {},
+        "A page of the manifest is over 1048576 bytes.",
+    ),
+    (
+        file_set_calls.put_page,
+        (str(SET), "text"),
+        {},
+        "A page of the manifest is over 1048576 bytes.",
+    ),
+    (
+        file_set_calls.upload_links,
+        (str(SET), 1_000),
+        {},
+        "The number of a page is a whole number from 0 to 999.",
+    ),
+    (
+        file_set_calls.download_links,
+        (str(SET), 0),
+        {"after": -1},
+        "after is the place of a file in the file set, from 0.",
+    ),
+    (file_set_calls.set_kept, (str(SET), 1), {}, "kept is True or False."),
+    (file_set_calls.delete, ("no ID",), {}, "file_set_id is not a valid UUID"),
+    (file_set_calls.delete, (str(SET),), {"remove_names": "yes"}, "remove_names is True or False."),
+]
+
+
+@pytest.mark.parametrize(("call", "args", "kwargs", "said"), CHANGES_NOT_SENT)
+def test_a_field_of_a_call_that_changes_over_its_bound_sends_nothing(
     refusing, call, args, kwargs, said
 ):
     with _Act() as act, pytest.raises(ValueError) as raised:
