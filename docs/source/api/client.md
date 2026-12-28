@@ -50,6 +50,121 @@ explains the values.
 
 [[autodoc]] usage.ResourceUsage
 
+## File sets
+
+File transfer sends a folder as a **file set**; [File sets: the manifest,
+paths and hashes](../file-manifest) says what a file set holds. Three calls of
+the SDK read the file sets of your Project. Each needs a session of a User and
+names the Project in its call: `NEST_PROJECT_ID`, else the Project selected as
+[Choose the Project your calls run in](../project-selection) says. Each call
+opens a connection for itself and closes it.
+
+```python
+import nest
+
+days = nest.project_file_days()
+page = nest.file_sets()
+if page.next_after is not None:
+    page = nest.file_sets(after=page.next_after)
+found = nest.file_set(page.file_sets[0].file_set_id)
+```
+
+In a session of the command line, `nest.file_set()` and `nest.file_sets()` need
+`projects:read`; `nest.project_file_days()` takes `jobs:run` or `projects:read`.
+Every member of the Project may read.
+
+[[autodoc]] file_set_calls.file_set
+
+[[autodoc]] file_set_calls.file_sets
+
+[[autodoc]] file_set_calls.project_file_days
+
+`nest.file_sets()` answers a page of at most 100 file sets, newest first. A
+page that is full names its last file set in `next_after`, to ask for the page
+after it; the last page answers `None` there. `held_bytes` is what the file sets
+of the Project hold together, pages of manifests included; it comes with the
+first page alone and is `None` on the others.
+
+[[autodoc]] file_set_calls.FileSet
+
+[[autodoc]] file_set_calls.FileSetPage
+
+[[autodoc]] file_set_calls.ProjectFileDays
+
+`FileRecord` and `FileLink` describe one file of a file set by its place in
+the set. A `FileLink` also holds the link to the file in the file store and
+the headers signed with it. It has no `as_dict()`, and `repr()` leaves the link
+and the headers out: a link is a key to your files, so it is written nowhere.
+
+[[autodoc]] file_set_calls.FileRecord
+
+[[autodoc]] file_set_calls.FileLink
+
+## Errors, the rate of calls and the seal on file sets
+
+A call on a file set that the Controller refuses raises one of the classes
+under `FileSetError`; [File sets](errors#file-sets) says what each means. The
+text is the message of the Controller as it was sent. A field over its bound,
+such as an ID that is no UUID or a page number under 0, raises `ValueError`
+and sends nothing.
+
+### The rate of the calls
+
+A sender makes hundreds of calls on file sets, so the SDK makes at most 4 calls
+a second after its first 20, and stays under the limit of the Controller by
+default (300 calls a minute, in a burst of 30). An operator who lowers that
+limit meets the next point.
+
+The Controller refuses a call over that limit before anything was run, with
+`RESOURCE_EXHAUSTED`. The SDK then waits and sends the same call again; nothing
+can be done twice.
+
+- With the kind `rate_limited`, the SDK waits as it does before a poll is sent
+  again: 2 seconds, doubled each time, at most 60 seconds, and never less than
+  the `retry-after` the Controller sends. It sends the same call again at
+  most 8 times in a row. A `retry-after` over 300 seconds is not waited out: the
+  refusal is raised at once.
+- With no kind, the SDK waits 2, 4 and 8 seconds and sends the same call
+  again at most 3 times.
+
+Then the call raises `ControllerRefusalError`. A call that ended in any other
+way is not sent again by the SDK.
+
+### The seal
+
+A seal checks the files of the set in the file store against the manifest, and
+it can be asked again safely: the same seal, with the same hash, answers the
+sealed set. One call of a seal has a deadline of 300 seconds. After a lost
+answer, a deadline or a busy gate (the Controller checks one seal at a time),
+the SDK waits 2 seconds, then 4, 8 and 16, then 30 seconds each time, and asks
+for the same seal again, for at most 20 minutes in all. Each call is given what
+is left of those 20 minutes when that is less than 300 seconds.
+
+When the 20 minutes are over and the seal still got no answer, the call raises
+`FileSetStateError` with this text, where `{file_set_id}` is the ID of the set:
+
+> The seal of the file set {file_set_id} got no answer in 20 minutes, so the
+> set may still be sealed. Read it with `nest.file_set({file_set_id})`: its
+> state is `ready` when it is sealed. To go on from what was sent, run
+> `nest files upload DIR --resume {file_set_id}`.
+
+The reading of the pages of a manifest, `GetFileSetPages`, writes no row in
+the audit log when it is allowed, as its answer holds no name of a file.
+`GetProjectFileDays`, the call under `nest.project_file_days()`, takes
+`jobs:run` or `projects:read` in a session of the command line.
+
+### What is not there yet
+
+Before the next part of file transfer, no file goes through a link: the three
+calls above send no file, read none and list no file, so a folder cannot be
+sent from end to end. Today a file set is made only by a client that speaks
+the protocol of the Controller itself; [File sets](../projects#file-sets) on
+the page of Projects says who may do what with one.
+
+The lower calls that make a file set, send its pages, read its files and seal
+it are in `nest.file_set_calls`, for the code that sends a folder. That code
+and the command `nest files` come with the next parts.
+
 ## Source packaging
 
 Remote calls send the caller's local source project; see
