@@ -500,7 +500,9 @@ class EventTests(_Base):
         transaction: nothing is read after the transaction that checked the
         right has ended."""
         seen: list[psycopg.Connection] = []
-        read = self.store.pages
+        # The service has a store of its own, not the one the test made: the
+        # method is wrapped on the store the service calls.
+        read = self.service.store.pages
 
         def pages(ident, *, conn=None):
             assert conn is not None, "the pages are read with the connection of the role"
@@ -508,12 +510,12 @@ class EventTests(_Base):
             return read(ident, conn=conn)
 
         ident = self.prepared("seal", self.users["creator"])
-        with mock.patch.object(self.store, "pages", pages):
+        with mock.patch.object(self.service.store, "pages", pages):
             self.assertEqual(len(self.service.pages(self.caller("creator"), ident)), 1)
         [conn] = seen
         self.assertIsNotNone(conn)
         self.assertEqual(conn.info.transaction_status, pq.TransactionStatus.INTRANS)
-        with mock.patch.object(self.store, "pages", pages):
+        with mock.patch.object(self.service.store, "pages", pages):
             self.assertEqual(self.outcome("read", self.caller("viewer"), ident), "denied: role")
         self.assertEqual(seen, [conn])
 
@@ -704,7 +706,7 @@ class ExpiryTests(_Waiting):
     def support_admin(self) -> None:
         """A support Admin of the Project whose grant ends three seconds from now."""
         self.users["support"] = IdentityStore(self.db).create_user(display_name="support").id
-        self.conn.execute(self.GRANT, (self.lab, self.users["support"])).fetchall()
+        self.conn.execute(self.GRANT, (self.lab, self.users["support"]))
 
     def wait_for_the_end(self) -> None:
         """Waits until the grant has ended, by the clock of the database."""
@@ -762,7 +764,7 @@ class ExpiryTests(_Waiting):
         self.assertEqual(self.store.get(ident), before)
         if act == "page.put":
             self.assertEqual(self.store.pages(ident), [])
-        self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), rows)
+        self.assertEqual(self.conn.execute(sets).fetchall(), rows)
         [refused, *more] = self.events(f"file_set.{act}")
         self.assertEqual(
             (more, refused[1], refused[3], refused[8]),
