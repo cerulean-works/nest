@@ -349,7 +349,7 @@ class MoveTests(_Base):
         self.assertEqual(
             (both.files, both.bytes, both.pages, both.manifest_sha256), (1, 10, 1, digest(99))
         )
-        later = self.store.remove_names(self.set("later").id, delete=True)
+        later = self.store.remove_names(self.set(label="later").id, delete=True)
         self.assertEqual(
             (later.state, later.label, later.names_removed_at is None), ("deleting", "", False)
         )
