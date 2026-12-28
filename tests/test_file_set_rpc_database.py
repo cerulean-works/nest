@@ -35,7 +35,7 @@ from test_file_set_access import (
 )
 
 from nest import file_set_rpc, manifest
-from nest.authz import AllowedProjects, ExecutionAccess, FileSetService
+from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
 from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
 from nest.controller import ExecutionService
 from nest.db import (
@@ -914,3 +914,47 @@ class SevenCallsTests(_Base):
             ),
         )
         self.assertEqual(self.store.get(ident), unchanged)
+
+    def test_days_answers_the_days_of_the_deployment_until_the_project_sets_its_own(self):
+        """The days of a Project are changed by the act of the service `set_days`, in a
+        browser session: no call of the protocol changes them."""
+        self.assertIsNone(self.store.retention_days(self.lab))
+        before = len(self.events())
+        request = execution_pb2.GetProjectFileDaysRequest()
+        answer = self.call("GetProjectFileDays", request)
+        self.assertEqual((answer.retention_days, answer.own), (self.limits.retention_days, False))
+        self.service.set_days(Principal(self.maker, "browser"), self.lab, 7)
+        changed = len(self.events())
+        self.assertEqual(
+            self.events("project.file_settings.updated")[0][9], {"retention_days": 7, "was": None}
+        )
+        answer = self.call("GetProjectFileDays", request)
+        self.assertEqual((answer.retention_days, answer.own), (7, True))
+        # Reading the days writes no row: the one row since the first read is the change.
+        self.assertEqual(len(self.events()), changed)
+        self.assertEqual(len(self.events()) - before, 1)
+
+    def test_days_answers_no_project_for_one_who_is_not_a_member_and_records_the_refusal(self):
+        error = self.refused(
+            "GetProjectFileDays",
+            execution_pb2.GetProjectFileDaysRequest(),
+            token=self.token(self.stranger),
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "not_found"})
+        [row, *more] = self.events("project.read")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "project.read",
+                "denied",
+                "grpc",
+                self.stranger,
+                self.session_ids[self.stranger],
+                self.lab,
+                None,
+                None,
+                "not_a_member",
+            ),
+        )
