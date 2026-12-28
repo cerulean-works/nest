@@ -21,6 +21,7 @@ from file_store_standin import LOOPBACK, FileStore
 from file_transfer_service_standin import TransferServicer
 from test_project_limits_rpc import _serve
 
+import nest
 from nest import file_set_calls, file_transfer, files, manifest
 from nest.errors import (
     FileChangedError,
@@ -737,4 +738,15 @@ def test_a_set_that_is_ready_is_answered_sealed_when_its_folder_is_sent_again(
         "GetFileSetMissingFiles",
         "SealFileSet",
     ]
+    assert held_bodies(store) == [b"faces"]
+
+
+def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    sent = nest.send_files(where)
+
+    assert nest.send_files is file_set_calls.send_files
+    assert "send_files" in nest.__all__
+    assert (sent.file_set_id, sent.state) == (IDENT, "ready")
     assert held_bodies(store) == [b"faces"]

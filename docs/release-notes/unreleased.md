@@ -738,6 +738,22 @@
   minutes, and no call of it is sent or ends after them. Still no file goes
   through a link, so a folder cannot be sent from end to end before the next
   parts. See *File sets* on the pages of the SDK and of the errors. No migration.
+- **File transfer, part 4b-2b (#527).** The SDK now sends a folder from end to
+  end. `nest.send_files(directory, *, label="", file_set_id=None, jobs=4,
+  exclude=())` walks the folder, makes a file set, puts the pages of its
+  manifest, sends each file through its link and seals the set, and answers the
+  file set in the state `ready`. With `file_set_id` it takes up again a set
+  that was not sealed and sends only the pages the set did not accept and the
+  files it has not got; a folder that is no longer the one of the set raises
+  `FileChangedError` and sends nothing. Files are sent at most `jobs` at a
+  time (from 1 to 16). `exclude=` takes patterns on the paths of the files and
+  leaves the matching files out. One line on stderr says how many files and
+  bytes are sent, before the first call. A link the file store refused is asked
+  for again, three times in all. Three errors made on the machine of the user
+  are added: `InvalidManifestError`, `FileChangedError` and `FileTransferError`.
+  No command of the command line sends a folder before the next parts. No
+  migration. See *Send a folder* on the page of the SDK and *Errors made on
+  your machine* on the page of the errors.
 
 ## Run archive
 

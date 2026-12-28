@@ -953,7 +953,10 @@ class FileSetBusyError(FileSetError):
     Another seal is being checked in the Controller. Nothing was changed;
     ask again later.
 
-    The kind is `busy`.
+    The kind is `busy`. The error also ends a send of a folder
+    (`nest.send_files`) when the file store refused the link of a file three
+    times: its message then names the file and its place in the file set, and
+    no kind is given.
     """
 
 

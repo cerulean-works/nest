@@ -3,11 +3,19 @@ import logging
 logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 from .execution import Execution
-from .file_set_calls import file_set, file_sets, project_file_days
+from .file_set_calls import file_set, file_sets, project_file_days, send_files
 from .remote import remote
 from .usage import project_limits
 
-__all__ = ["Execution", "file_set", "file_sets", "project_file_days", "project_limits", "remote"]
+__all__ = [
+    "Execution",
+    "file_set",
+    "file_sets",
+    "project_file_days",
+    "project_limits",
+    "remote",
+    "send_files",
+]
 
 
 def __getattr__(name: str) -> str:

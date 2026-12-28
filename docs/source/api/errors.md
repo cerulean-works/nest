@@ -139,3 +139,19 @@ Controller does not answer.
 [[autodoc]] errors.FileSetUnavailableError
 
 [[autodoc]] errors.FileSetUnknownError
+
+### Errors made on your machine
+
+[`nest.send_files()`](client#send-a-folder) also raises errors made on your
+machine, before or while the files are sent. Each names the file or the folder
+by its path, and none holds a link to the file store.
+
+[[autodoc]] errors.InvalidManifestError
+
+[[autodoc]] errors.FileChangedError
+
+[[autodoc]] errors.FileTransferError
+
+`FileSetBusyError` ends a send in a second case: when the file store refused
+the link of a file three times. Its message then names the file and its place
+in the file set, and no kind is given (`reason` and `status` are `None`).

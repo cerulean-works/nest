@@ -108,6 +108,134 @@ and the headers out: a link is a key to your files, so it is written nowhere.
 
 [[autodoc]] file_set_calls.FileLink
 
+### Send a folder
+
+`nest.send_files(directory)` sends a folder of your machine as a file set of
+inputs of your Project and answers the `FileSet` in the state `ready`. A
+Member, an Owner or an Admin of the Project may send one, and a Viewer may
+not ([File sets](../projects#file-sets)). The call needs a session of a User
+and names the Project in its call as the three calls above do; it opens one
+connection for the whole send and closes it at its end.
+
+```python
+import nest
+
+sent = nest.send_files(
+    "data", label="faces of the test", jobs=4, exclude=(".git", "*/.git", ".env")
+)
+print(sent.file_set_id, sent.files)
+```
+
+[[autodoc]] file_set_calls.send_files
+
+The folder may be given as a link: it is followed and resolved once, before
+the walk of the folder. A link inside the folder is never followed; it ends
+the send with `InvalidManifestError` before any call is made:
+
+> The path .venv/bin/python is a symbolic link, which is not sent.
+
+The same holds for a file that is not a regular file, for a file or a folder
+that cannot be read, for a file over 64 MiB and for a file that changed while
+it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
+says what each class means.
+
+**What is left out.** Every regular file under the folder is sent, also a file
+whose name starts with a dot, such as `.env`. `exclude=` takes patterns on the
+whole path of a file, from the folder given, with `/` between its names; `*`
+also matches `/`. A file is left out when its path matches a pattern, or when
+the path of a folder of its path does. So `.git` leaves out `.git` at the top
+of the folder alone, and `*/.git` leaves out a `.git` in a folder below it:
+
+```python
+nest.send_files("data", exclude=(".git", "*/.git"))
+```
+
+To leave out every file and folder whose name starts with a dot, give both
+patterns:
+
+```python
+nest.send_files("data", exclude=(".*", "*/.*"))
+```
+
+A pattern that matches no file ends the send before any call, with
+`ValueError`:
+
+> The pattern "*.pyc" of exclude matches no file in the folder.
+
+When `exclude` takes every file of the folder, no call is made either:
+
+> exclude took every file of the folder data, so there is no file to send.
+
+**The line before the first call.** After the folder was walked and its
+pages made, and before the first call, the SDK writes one line to stderr:
+
+```text
+nest: sending 12 files (4.1 MiB).
+```
+
+When some files have a name, or are in a folder, that starts with a dot, the
+line says how many, and goes on:
+
+```text
+nest: sending 12 files (4.1 MiB). 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out.
+```
+
+**How the send goes.** The SDK makes a file set, puts the pages of the
+manifest in it one by one, asks each page which of its files the file store
+has not got and, for a page with a file missing, asks for a link for each
+one. It sends the files through their links, at most `jobs` at a time (from 1
+to 16, 4 by default), and seals the set. Its calls are paced as
+[The rate of the calls](#the-rate-of-the-calls) says. At every step before the
+seal the set stays in the state `uploading` and keeps what was accepted; the
+SDK never asks for its deletion by itself.
+
+**A file that changed.** Each file is read a second time as it is sent, and
+what is sent must be the file of its record: a file that changed after the
+walk ends the send with `FileChangedError`, and the seal is not asked:
+
+> The file data/faces.bin changed while the folder was sent. Send the folder
+> again.
+
+**A link the file store refused.** The file store may refuse the link of a
+file, as a link runs out. The SDK then asks for a new link for that file and
+sends it again, three links in all. When the third is refused too, the send
+ends with `FileSetBusyError` and the seal is not asked:
+
+> The link of the file data/faces.bin (place 4) was refused 3 times by the
+> file store; ask again later.
+
+When the store answers another status to a file, or cannot be reached, the
+send ends with `FileTransferError`:
+
+> The file data/faces.bin (place 4) could not be sent: the file store answered
+> HTTP 503.
+
+**A file set taken up again.** A send that ends before the seal, by an error
+or by a lost connection, leaves its file set in the state `uploading` with the
+pages it accepted and the files it received. To go on, give the ID of the set
+and send the folder again:
+
+```python
+sent = nest.send_files("data", file_set_id=file_set_id)
+```
+
+The folder is walked again, and the pages made are compared with those the
+Controller accepted. When they differ, nothing is sent and the send ends with
+`FileChangedError`:
+
+> The folder has changed since its first pages were sent: data/faces.bin stands
+> in page 1, which is not the page the file set accepted. Send the folder
+> again as a new file set.
+
+When they agree, only the pages the set did not accept and the files it has
+not got are sent, then the seal is asked. A set that is `ready` is answered as
+it stands when the folder is the one it was sealed from, with no change made.
+
+The errors of the arguments end a send before any call. A `label`, a
+`file_set_id`, a `jobs` or an `exclude` of a wrong type is `TypeError`; a
+field over its bound, a folder that holds no file and a pattern that matches
+no file are `ValueError`.
+
 ## Errors, the rate of calls and the seal on file sets
 
 A call on a file set that the Controller refuses raises one of the classes
@@ -192,15 +320,11 @@ the audit log when it is allowed, as its answer holds no name of a file.
 
 ### What is not there yet
 
-Before the next part of file transfer, no file goes through a link: the three
-calls above send no file, read none and list no file, so a folder cannot be
-sent from end to end. Today a file set is made only by a client that speaks
-the protocol of the Controller itself; [File sets](../projects#file-sets) on
-the page of Projects says who may do what with one.
-
-The lower calls that make a file set, send its pages, read its files and seal
-it are in `nest.file_set_calls`, for the code that sends a folder. That code
-and the command `nest files` come with the next parts.
+A folder is sent from end to end by `nest.send_files()`. No command of
+`nest` sends one, and a file of a set that is `ready` cannot be read
+back through the SDK: both come with later parts of file transfer.
+[File sets](../projects#file-sets) on the page of Projects says who may do
+what with one.
 
 ## Source packaging
 
