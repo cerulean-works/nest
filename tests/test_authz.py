@@ -33,8 +33,10 @@ from nest.authz import (
     ProjectService,
     Target,
     decide,
+    file_sets,
     may_create_project,
 )
+from nest.authz import service as authz_service
 from nest.config import ConfigError, load_controller_config, load_database_config
 from nest.db import (
     Database,
@@ -213,6 +215,17 @@ class PolicyMatrixTests(unittest.TestCase):
         self.assertEqual(
             decide(everything, "owner", Action.PROJECT_FILE_SETTINGS_UPDATE).reason,
             "browser_only",
+        )
+
+    def test_file_set_service_reads_the_role_as_the_authorizer_does(self):
+        """The statement of the role in the file set service is the Authorizer's with
+        one change: the clock of the database is read when the statement runs, not when
+        the transaction began. So a support grant that ends while the caller waits for a
+        lock no longer allows the act."""
+        self.assertEqual(authz_service._ROLE_QUERY.count("now()"), 1)
+        self.assertEqual(
+            file_sets._ROLE_QUERY,
+            authz_service._ROLE_QUERY.replace("now()", "clock_timestamp()"),
         )
 
     def test_denied_by_default(self):

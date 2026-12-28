@@ -6,11 +6,13 @@ then calls the store. The caller is the [`authz.Principal`] the Controller made 
 the session it checked. The User who made a file set is read from its row and is
 never taken from the caller.
 
-Each change locks the row of the Project, then reads the role of the caller and
-the row of the file set again, locked, and makes the change from what it read. A
-removal or a demotion of the caller, or another act on the same file set, so
-either waits for the act or comes first: the act is then refused, or is made as
-the file set is by then. The locks come in this order: the Project, its row of
+Each change locks the row of the Project, reads the row of the file set again,
+locked, and then the role of the caller, and makes the change from what it
+read. A removal or a demotion of the caller, or another act on the same file
+set, so either waits for the act or comes first: the act is then refused, or
+is made as the file set is by then. The role is read at the clock of the
+database as of that read, not as of the start of the transaction, so a
+support grant that ends while the caller waits for a lock is refused too. The locks come in this order: the Project, its row of
 file settings, the file set. A page is the one case where the service locks no
 row of a file set: the store locks the settings of the Project and then the row
 of the set itself, and answers the file set as it is then.
@@ -59,6 +61,18 @@ __all__ = ["FileSetService", "FileSetView"]
 _NO_SET = "No file set with that ID"
 _NO_PROJECT = "No Project with that ID that is not deleted"
 _LOCK_PROJECT = "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE"
+# The statement of `Authorizer.role_in`, with one change: the clock of the database is
+# read at this statement and not at the start of the transaction. A support grant that
+# ends while the caller waits for a lock is then refused. `tests/test_authz.py` holds
+# this statement to the Authorizer's. `_ROLE_NOW` is `db.projects.LIVE_MEMBERSHIP` with
+# the clock of this statement.
+_ROLE_NOW = "(m.support_expires_at IS NULL OR m.support_expires_at > clock_timestamp())"
+_ROLE_QUERY = (
+    "SELECT m.role FROM project_memberships m "
+    "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
+    "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
+    "WHERE m.project_id = %s AND m.user_id = %s AND " + _ROLE_NOW
+)
 
 
 @dataclass(frozen=True)
@@ -147,6 +161,17 @@ class FileSetService:
         """The file set as the policy sees it: who made it, read from its row."""
         return Target(file_set_created_by=found.created_by_user_id)
 
+    @staticmethod
+    def _role_in(cursor: psycopg.Cursor[Any], project_id: UUID, user_id: UUID) -> str | None:
+        """The role of the User in the Project, as `Authorizer.role_in` reads it,
+        at the clock of the database as of this statement.
+
+        `None` when the User is not a member now: never was, left, a support grant
+        that ended, a User who is not active or a Project that is deleted.
+        """
+        row = cursor.execute(_ROLE_QUERY, (project_id, user_id)).fetchone()
+        return row["role"] if row else None
+
     def _refuse(
         self,
         principal: Principal,
@@ -207,7 +232,6 @@ class FileSetService:
         ):
             seen = self.store.get(file_set_id, conn=conn)
             cursor.execute(_LOCK_PROJECT, (seen.project_id,))
-            role = Authorizer.role_in(cursor, seen.project_id, principal.user_id)
             # Another act on the file set may have committed while this one waited
             # for the Project: the row is read again, locked, for the decision, the
             # block and the events. A page is the exception: the store locks the
@@ -218,6 +242,9 @@ class FileSetService:
                 if action == Action.FILE_SET_PAGE_PUT
                 else self.store.get(file_set_id, conn=conn, lock=True)
             )
+            # The role is read after the last lock the act takes here: a support
+            # grant that ends while this call waits for that lock is then refused.
+            role = self._role_in(cursor, seen.project_id, principal.user_id)
             decision = decide(principal, role, action, self._target(found))
             if decision:
                 yield _Grant(cursor, found, role)
@@ -256,7 +283,7 @@ class FileSetService:
             transaction(self.database, conn, what) as cursor,
         ):
             found = self.store.get(ident, conn=conn)
-            yield found, Authorizer.role_in(cursor, found.project_id, principal.user_id)
+            yield found, self._role_in(cursor, found.project_id, principal.user_id)
 
     def pages(self, principal: Principal, file_set_id: UUID | str) -> list[Page]:
         """
@@ -298,7 +325,7 @@ class FileSetService:
             transaction(self.database, conn, "make a file set") as cursor,
         ):
             cursor.execute(_LOCK_PROJECT, (pid,))
-            role = Authorizer.role_in(cursor, pid, principal.user_id)
+            role = self._role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.FILE_SET_CREATE)
             if decision:
                 made = self.store.create(
@@ -518,7 +545,7 @@ class FileSetService:
             self.database.connection() as conn,
             transaction(self.database, conn, "read what a Project holds") as cursor,
         ):
-            role = Authorizer.role_in(cursor, pid, principal.user_id)
+            role = self._role_in(cursor, pid, principal.user_id)
             seen = decide(principal, role, Action.FILE_SET_SEE)
             held = self.store.held_bytes(pid)
         if not seen:

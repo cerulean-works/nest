@@ -9,6 +9,8 @@ import json
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from typing import Any
 
 from postgres_fixture import PostgresTestCase, connect
 
@@ -463,7 +465,10 @@ class TextTests(_Base):
                 self.assertNotIn(str(maker), text)
 
 
-class RaceTests(_Base):
+class _Waiting(_Base):
+    """Helpers of a test that holds a lock from a connection that is not committed,
+    while another thread asks through the service."""
+
     ASKING = (
         "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
         "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND pid <> %s"
@@ -475,28 +480,34 @@ class RaceTests(_Base):
         self.assertEqual(len(outcomes), 1, outcomes)
         return outcomes[0]
 
-    def wait_for_lock(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
-        """Waits until the thread is seen waiting for a lock, and commits `held`.
+    def see_waiting(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
+        """Waits until the thread is seen waiting for a lock.
 
         The waiting backend is the one the thread runs. No other statement waits
         for a lock in this database other than the connection of `held` and the
         one the test asks with.
         """
+        deadline = time.monotonic() + 30
+        seen = False
+        while time.monotonic() < deadline and not seen:
+            seen = bool(self.conn.execute(self.ASKING, (held.info.backend_pid,)).fetchone()[0])
+            if not seen and not changer.is_alive():
+                self.fail(f"the change ended without being seen waiting: {outcomes}")
+            time.sleep(0.05)
+        self.assertTrue(seen, "the change was not seen waiting for a lock in 30 seconds")
+
+    def wait_for_lock(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
+        """Waits until the thread is seen waiting for a lock, and commits `held`."""
         try:
-            deadline = time.monotonic() + 30
-            seen = False
-            while time.monotonic() < deadline and not seen:
-                seen = bool(self.conn.execute(self.ASKING, (held.info.backend_pid,)).fetchone()[0])
-                if not seen and not changer.is_alive():
-                    self.fail(f"the change ended without being seen waiting: {outcomes}")
-                time.sleep(0.05)
-            self.assertTrue(seen, "the change was not seen waiting for a lock in 30 seconds")
+            self.see_waiting(held, changer, outcomes)
             held.commit()
         finally:
             # A lock left open would keep the change waiting after a failed check.
             held.rollback()
             changer.join(timeout=120)
 
+
+class RaceTests(_Waiting):
     def test_the_role_read_after_the_lock_is_the_one_that_decides(self):
         """The test is certain: a removal or a demotion holds the lock of the Project
         and is not committed; the change of that member is then seen waiting for a
@@ -584,4 +595,101 @@ class RaceTests(_Base):
                 "",
                 False,
             ),
+        )
+
+
+class ExpiryTests(_Waiting):
+    """A support grant that ends while its member waits for a lock."""
+
+    # A grant is fixed once made (migration 0040), so it is made with the row.
+    GRANT = (
+        "INSERT INTO project_memberships "
+        "(project_id, user_id, role, support_expires_at, support_reason) "
+        "VALUES (%s, %s, 'admin', now() + interval '3 seconds', 'a grant that ends')"
+    )
+    ENDED = (
+        "SELECT clock_timestamp() > support_expires_at + interval '0.2 seconds' "
+        "FROM project_memberships WHERE project_id = %s AND user_id = %s"
+    )
+
+    def support_admin(self) -> None:
+        """A support Admin of the Project whose grant ends three seconds from now."""
+        self.users["support"] = IdentityStore(self.db).create_user(display_name="support").id
+        self.conn.execute(self.GRANT, (self.lab, self.users["support"])).fetchall()
+
+    def wait_for_the_end(self) -> None:
+        """Waits until the grant has ended, by the clock of the database."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            over = self.conn.execute(self.ENDED, (self.lab, self.users["support"])).fetchone()
+            if over[0]:
+                return
+            time.sleep(0.05)
+        self.fail("the support grant did not end in 30 seconds")
+
+    def refused_after_the_wait(self, hold: Callable[[Any, uuid.UUID], None]) -> None:
+        """`hold` keeps a lock from a connection that is not committed. A support
+        Admin whose grant ends meanwhile asks for the deletion of a file set that
+        another member made: they are refused as one who is not a member, and
+        nothing changes. The waiting backend is the thread's, as in `RaceTests`.
+        """
+        ident = self.prepared("delete", self.users["creator"])
+        before = self.store.get(ident)
+        outcomes: list[str] = []
+        actor = self.caller("support")
+        sets = "SELECT id, state, kept, label, bytes FROM file_sets ORDER BY id"
+        rows = self.conn.execute(sets).fetchall()
+
+        def ask(actor=actor, ident=ident, outcomes=outcomes) -> None:
+            try:
+                self.service.request_deletion(actor, ident)
+                outcomes.append("allowed")
+            except FileSetNotFoundError:
+                outcomes.append("not_found")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            hold(held, ident)
+            changer = threading.Thread(target=ask)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                self.wait_for_the_end()
+                held.commit()
+            finally:
+                # A lock left open would keep the act waiting after a failed check.
+                held.rollback()
+                changer.join(timeout=120)
+        self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
+        self.assertEqual(self.store.get(ident), before)
+        self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), rows)
+        [refused, *more] = self.events("file_set.delete")
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["support"], "not_a_member"),
+        )
+
+    def test_a_grant_that_ends_while_the_caller_waits_for_the_project(self):
+        """The act waits for the lock of the Project, which `held` keeps. With a
+        role read with the clock at the start of the transaction, the grant would
+        still be live then, and the act would be allowed."""
+        self.support_admin()
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall()
+        )
+
+    def test_a_grant_that_ends_while_the_caller_waits_for_the_row_of_the_file_set(self):
+        """The act takes the lock of the Project and then waits for the row of the
+        file set, which `held` keeps. The role must be read after that row: read
+        before it, with any clock, the grant would still be live."""
+        self.support_admin()
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM file_sets WHERE id = %s FOR UPDATE", (ident,)
+            ).fetchall()
         )
