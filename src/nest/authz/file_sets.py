@@ -438,7 +438,7 @@ class FileSetService:
                 principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
             )
             if allowed:
-                placed = self._placed_page(read.found, number)
+                placed = self._placed_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
         with self._allowed(
@@ -491,7 +491,7 @@ class FileSetService:
                     raise FileSetStateError(
                         f"A file set that is {read.found.state} {_NO_UPLOADING}"
                     )
-                placed = self._placed_page(read.found, number)
+                placed = self._placed_page(read.found, number, read.conn)
                 found = self._objects().listed(str(read.found.id))
                 absent = [
                     MissingFile(place, entry.path, entry.size, entry.sha256)
@@ -502,14 +502,17 @@ class FileSetService:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
         return absent
 
-    def _placed_page(self, found: FileSet, number: int) -> builtins.list[tuple[int, Entry]]:
+    def _placed_page(
+        self, found: FileSet, number: int, conn: psycopg.Connection
+    ) -> builtins.list[tuple[int, Entry]]:
         """The records of page `number` of the manifest of a file set, each with
         the place of its file in the file set, read from the bucket and checked
-        against the hash the Controller accepted.
+        against the hash the Controller accepted. The pages are read in the
+        transaction that read the role, on its connection.
 
         Raises [`db.FileSetStateError`]: No page with that number was accepted.
         """
-        pages = self.store.pages(found.id)
+        pages = self.store.pages(found.id, conn=conn)
         before = sum(page.files for page in pages if page.number < number)
         accepted = [page for page in pages if page.number == number]
         if not accepted:
