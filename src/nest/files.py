@@ -337,7 +337,10 @@ class FileBucketClient:
         signed is taken, the same file again through a second link is refused, and
         an upload whose signed header was left out is refused. The last is what a
         store that does not check signatures lets through. The objects the checks
-        write are removed afterwards, with all their versions."""
+        write are removed afterwards, with all their versions. When they cannot be
+        removed, the outcome is `refused` whatever the error was: the store keeps
+        files the check made. An outcome the uploads gave before is kept, as the
+        first failure names the store's problem."""
         good = bytes(1024)
         probes = [f"{PROBE_PREFIX}/{uuid4().hex}/probe" for _ in range(2)]
         result: tuple[str, str] = (UNREACHABLE, "the uploads through a link were not made")
@@ -350,10 +353,14 @@ class FileBucketClient:
         return result
 
     def _removed(self, probes: list[str]) -> tuple[str, str] | None:
+        """`None` when the probe files are gone with all their versions. Otherwise
+        `refused`, whatever the error was: a connection error too, as the store
+        then keeps files the check made. The message names the status or the type
+        of the error, and no link and no text the store sent."""
         try:
             self.remove(probes)
         except (OSError, KeyError, *self._errors) as exc:
-            return _why(exc), _describe(exc)
+            return REFUSED, f"the files the check wrote could not be removed ({_describe(exc)})"
         return None
 
     def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:

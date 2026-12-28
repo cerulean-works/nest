@@ -394,4 +394,18 @@ def test_a_link_is_never_logged_or_shown_in_an_error(store):
     for value in signatures:
         assert value not in "\n".join([*held, *messages])
         assert value not in str(caught.value)
+    # The secret access key the links are signed with is in none of them either.
+    assert SECRET not in "\n".join([*held, *messages, str(caught.value)])
+    assert store.failures == []
+
+
+def test_probe_files_that_cannot_be_removed_are_refused_whatever_the_error(store):
+    # The store's answers to the uploads are right, and reading the versioning for
+    # the removal fails: 503, an answer that alone would be "not reachable".
+    product = client(store)
+    store.versioning = "error"
+    assert product._check_links() == (
+        REFUSED,
+        "the files the check wrote could not be removed (HTTP 503)",
+    )
     assert store.failures == []
