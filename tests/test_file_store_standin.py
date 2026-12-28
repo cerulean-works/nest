@@ -865,8 +865,10 @@ def test_a_body_the_sdk_cannot_read_is_refused_by_its_type_alone(store):
 
 def test_a_body_that_is_not_xml_on_the_wire(store):
     # A 200 answer whose body is not XML, sent by the store for each read and for
-    # the listing in the removal. The SDK does not let its parser error out here: it
-    # answers 500 after its retries, so the outcome is the one of that status.
+    # the listing in the removal. The SDK does not let its parser error out here:
+    # it makes a 500 of the answer and retries it. The store sent no 500, so the
+    # outcome is not the one of that status: the answer is one the SDK cannot
+    # read, which is `refused`, and the message names the type of the error only.
     product = client(store)
     real_read = store.bucket_answer
     for read in ("object-lock", "versioning", "encryption"):
@@ -878,15 +880,34 @@ def test_a_body_that_is_not_xml_on_the_wire(store):
 
         with mock.patch.object(store, "bucket_answer", body_that_is_not_xml):
             assert product.check_store() == (
-                UNREACHABLE,
-                "The file store could not be checked: HTTP 500",
+                REFUSED,
+                "The file store is refused: ClientError",
             ), read
     with mock.patch.object(
         store, "versions_xml", lambda prefix, key_marker="", version_marker="": "not XML"
     ):
         assert product.check_store() == (
+            REFUSED,
+            "The file store is refused: the files the check wrote could not be removed (ClientError)",
+        )
+    assert store.failures == []
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_a_5xx_the_store_sent_stays_not_reachable(store, status):
+    # The status is read as it came: a 500 or a 503 the store sent is `not reachable`.
+    product = client(store)
+    real_read = store.bucket_answer
+
+    def sent(name, query):
+        if name == "object-lock":
+            return status, "<Error><Code>SlowDown</Code></Error>"
+        return real_read(name, query)
+
+    with mock.patch.object(store, "bucket_answer", sent):
+        assert product.check_store() == (
             UNREACHABLE,
-            "The file store could not be checked: the files the check wrote could not be removed (HTTP 500)",
+            f"The file store could not be checked: HTTP {status}",
         )
     assert store.failures == []
 

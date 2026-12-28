@@ -15,8 +15,9 @@ ordinary calls, so [`files.FileBucketClient.check_store`] sends wrong bytes thro
 a real link at every start, and tells three outcomes apart:
 
 - `passed`: every check held;
-- `refused`: the store gave a wrong answer. The start is refused, or, after the
-  start, file transfer stays unavailable;
+- `refused`: the store gave a wrong answer, among others an answer the SDK
+  cannot read. The start is refused, or, after the start, file transfer stays
+  unavailable;
 - `not reachable`: a connection error, a timeout, or an answer of 500 or above
   other than 501. The Controller starts, file transfer stays unavailable, and
   the checks are made again. A 501 answer is a wrong answer: the store says it
@@ -147,11 +148,34 @@ def _changed_signature(link: str) -> str:
     return head + mark + ("0" if tail[:1] != "0" else "1") + tail[1:]
 
 
+class _Answers(threading.local):
+    """Whether the SDK made up the status of the last answer of this thread: see
+    `_note_made_up`."""
+
+    yes: bool = False
+
+
+_MADE_UP = _Answers()
+
+
+def _note_made_up(response: tuple[Any, Any] | None, **_: Any) -> None:
+    """A hook on the event bus of the S3 client. For a 200 answer whose body it
+    cannot read, the SDK makes a 500 of it and retries it, as a body cut short can
+    also look like that. The answer the transport gave still has its own status,
+    and this notes when the two differ."""
+    http, _parsed = response if response is not None else (None, None)
+    came = getattr(getattr(http, "raw", None), "status", None)
+    _MADE_UP.yes = came is not None and came != getattr(http, "status_code", None)
+
+
 def _status(exc: Exception) -> int | None:
     """The HTTP status of the answer an error of the SDK names, or `None` when it
-    names none: the error has no answer (`HTTPClientError` and its subclasses
-    carry `None`, as a read timeout or a closed connection does), its `response`
-    is not what the SDK gives an answer, or the status is not an integer."""
+    names none: the status was made up by the SDK (`_note_made_up`), the error
+    has no answer (`HTTPClientError` and its subclasses carry `None`, as a read
+    timeout or a closed connection does), its `response` is not what the SDK
+    gives an answer, or the status is not an integer."""
+    if _MADE_UP.yes:
+        return None
     response = getattr(exc, "response", None)
     if not isinstance(response, dict):
         return None
@@ -259,6 +283,9 @@ class FileBucketClient:
             )
         self._client = client
         _quiet_sdk()
+        events = getattr(getattr(client, "meta", None), "events", None)
+        if events is not None:
+            events.register("needs-retry.s3.*", _note_made_up)
         self.bucket = bucket
         self.link_seconds = link_seconds
         self.versioning = "off"
