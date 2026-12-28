@@ -707,6 +707,21 @@
   has the file store off. Ask the operator to turn it on." A file store that is
   set but cannot be reached or that refuses keeps the kind `file_store`, with
   "unavailable, try again". No migration.
+- **File transfer, part 4b-2a (#527).** The SDK now reads the file sets of a
+  Project: `nest.file_set(file_set_id)` answers one file set,
+  `nest.file_sets()` answers them newest first, 100 at a time, and
+  `nest.project_file_days()` answers how many days a file set that is not kept
+  stays. Each needs a session of a User and names the Project of the call. A
+  call on a file set that the Controller refuses raises one of eight classes
+  under `nest.errors.FileSetError`, with the message of the Controller as it
+  was sent; a link to a file is written to no log. The SDK makes at most 4
+  calls a second on file sets after its first 20. It sends the same call again
+  after the Controller refused it for its rate: at most 8 times with the kind
+  `rate_limited`, at most 3 times with no kind. A seal has a deadline of 300
+  seconds and is asked again for at most 20 minutes. Still no file goes
+  through a link, so a folder cannot be sent from end to end before the next
+  parts. See *File sets* on the pages of the SDK and of the errors. No
+  migration.
 
 ## Run archive
 
