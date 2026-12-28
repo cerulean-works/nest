@@ -150,6 +150,16 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.SealFileSetRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.FileSet.FromString,
                 _registered_method=True)
+        self.ListFileSets = channel.unary_unary(
+                '/nest.ExecutionService/ListFileSets',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListFileSetsRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetList.FromString,
+                _registered_method=True)
+        self.GetFileSetPages = channel.unary_unary(
+                '/nest.ExecutionService/GetFileSetPages',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetPages.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -347,6 +357,27 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListFileSets(self, request, context):
+        """Lists the file sets of the x-nest-project-id Project, newest first, at most
+        100 at a time, with what the file sets of the Project hold together in bytes
+        on the first page. `after` is the file_set_id of the last file set of the
+        page before. One who is not a member gets NOT_FOUND. A service principal is
+        refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetFileSetPages(self, request, context):
+        """Returns the hash of each page of the manifest the Controller accepted, by
+        number of page, for the maker of the file set, an Owner or an Admin of the
+        Project. One who is not a member gets NOT_FOUND. A service principal is
+        refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -464,6 +495,16 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.SealFileSet,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.SealFileSetRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.FileSet.SerializeToString,
+            ),
+            'ListFileSets': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListFileSets,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListFileSetsRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSetList.SerializeToString,
+            ),
+            'GetFileSetPages': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetFileSetPages,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSetPages.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1088,6 +1129,60 @@ class ExecutionService:
             '/nest.ExecutionService/SealFileSet',
             nest_dot_proto_dot_execution__pb2.SealFileSetRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListFileSets(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListFileSets',
+            nest_dot_proto_dot_execution__pb2.ListFileSetsRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSetList.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetFileSetPages(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetFileSetPages',
+            nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSetPages.FromString,
             options,
             channel_credentials,
             insecure,

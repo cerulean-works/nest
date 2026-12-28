@@ -883,3 +883,31 @@ class SealFileSetRequest(_message.Message):
     manifest_sha256: str
     kept: bool
     def __init__(self, file_set_id: _Optional[str] = ..., manifest_sha256: _Optional[str] = ..., kept: _Optional[bool] = ...) -> None: ...
+
+class FileSetList(_message.Message):
+    __slots__ = ("file_sets", "next_after", "held_bytes")
+    FILE_SETS_FIELD_NUMBER: _ClassVar[int]
+    NEXT_AFTER_FIELD_NUMBER: _ClassVar[int]
+    HELD_BYTES_FIELD_NUMBER: _ClassVar[int]
+    file_sets: _containers.RepeatedCompositeFieldContainer[FileSet]
+    next_after: str
+    held_bytes: int
+    def __init__(self, file_sets: _Optional[_Iterable[_Union[FileSet, _Mapping]]] = ..., next_after: _Optional[str] = ..., held_bytes: _Optional[int] = ...) -> None: ...
+
+class ListFileSetsRequest(_message.Message):
+    __slots__ = ("after",)
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    after: str
+    def __init__(self, after: _Optional[str] = ...) -> None: ...
+
+class FileSetPages(_message.Message):
+    __slots__ = ("page_sha256",)
+    PAGE_SHA256_FIELD_NUMBER: _ClassVar[int]
+    page_sha256: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, page_sha256: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class GetFileSetPagesRequest(_message.Message):
+    __slots__ = ("file_set_id",)
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
