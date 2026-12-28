@@ -120,6 +120,16 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.FromString,
                 _registered_method=True)
+        self.CreateFileSet = channel.unary_unary(
+                '/nest.ExecutionService/CreateFileSet',
+                request_serializer=nest_dot_proto_dot_execution__pb2.CreateFileSetRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+                _registered_method=True)
+        self.GetFileSet = channel.unary_unary(
+                '/nest.ExecutionService/GetFileSet',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -275,6 +285,24 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CreateFileSet(self, request, context):
+        """Makes a file set of inputs in the x-nest-project-id Project (#527). Only a
+        User makes one: a service principal is refused. Answers the set it made.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetFileSet(self, request, context):
+        """Returns a file set of the x-nest-project-id Project as its caller may see it:
+        its ID, kind, state, totals and time of creation; its label for the maker of
+        the set, an Owner or an Admin of the Project. One who is not a member gets
+        NOT_FOUND. A service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -362,6 +390,16 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.GetProjectLimits,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.SerializeToString,
+            ),
+            'CreateFileSet': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateFileSet,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.CreateFileSetRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSet.SerializeToString,
+            ),
+            'GetFileSet': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetFileSet,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSet.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -824,6 +862,60 @@ class ExecutionService:
             '/nest.ExecutionService/GetProjectLimits',
             nest_dot_proto_dot_execution__pb2.GetProjectLimitsRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.GetProjectLimitsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateFileSet(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/CreateFileSet',
+            nest_dot_proto_dot_execution__pb2.CreateFileSetRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetFileSet(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetFileSet',
+            nest_dot_proto_dot_execution__pb2.GetFileSetRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSet.FromString,
             options,
             channel_credentials,
             insecure,

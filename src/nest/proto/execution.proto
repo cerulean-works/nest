@@ -84,6 +84,16 @@ service ExecutionService {
     // run.read grant. Needs the Execution Registry. A Controller that predates
     // it answers UNIMPLEMENTED.
     rpc GetProjectLimits(GetProjectLimitsRequest) returns (GetProjectLimitsResponse);
+
+    // Makes a file set of inputs in the x-nest-project-id Project (#527). Only a
+    // User makes one: a service principal is refused. Answers the set it made.
+    rpc CreateFileSet(CreateFileSetRequest) returns (FileSet);
+
+    // Returns a file set of the x-nest-project-id Project as its caller may see it:
+    // its ID, kind, state, totals and time of creation; its label for the maker of
+    // the set, an Owner or an Admin of the Project. One who is not a member gets
+    // NOT_FOUND. A service principal is refused.
+    rpc GetFileSet(GetFileSetRequest) returns (FileSet);
 }
 
 message CapabilitiesRequest {}
@@ -933,4 +943,34 @@ message GetProjectLimitsResponse {
     // The Project's live use on every Platform, and on this one.
     ResourceUsage usage = 4;
     ResourceUsage platform_usage = 5;
+}
+
+// A file set of a Project (#527): files a User sends together, or artifacts a run
+// makes. No file name is in it.
+message FileSet {
+    string file_set_id = 1;
+    string project_id = 2;
+    // "inputs" or "artifacts".
+    string kind = 3;
+    // uploading, collecting, ready, pending, failed, deleting or deleted.
+    string state = 4;
+    int64 files = 5;
+    int64 bytes = 6;
+    int32 pages = 7;
+    int64 manifest_bytes = 8;
+    // The time of the database's clock, as text in the form of ISO 8601.
+    string created_at = 9;
+    // Absent for a caller who may not read the names of the file set.
+    optional string label = 10;
+}
+
+message CreateFileSetRequest {
+    // "inputs": a file set of artifacts is made by the Controller for a run.
+    string kind = 1;
+    // At most 200 characters; empty for none.
+    string label = 2;
+}
+
+message GetFileSetRequest {
+    string file_set_id = 1;
 }
