@@ -619,7 +619,12 @@
   listing of the sets of a Project and a question about missing files are not recorded. A
   file store that cannot be reached or that refuses gives "unavailable, try again" and
   nothing changes. The download of files, the check at a seal and the calls of the
-  protocol, the SDK and the CLI come with the next parts. No migration.
+  protocol, the SDK and the CLI come with the next parts. Migration
+  `0058_file_set_activity` replaces the function of the trigger that counts a page: a
+  page accepted now writes its time of last activity in the same way as a link of an
+  upload does, so that a page accepted after a wait for a lock is not refused by the
+  trigger. No table and no column change. See *0058: The time of activity of a page
+  accepted* in the database docs.
 
 ## Run archive
 
