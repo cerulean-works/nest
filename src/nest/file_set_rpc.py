@@ -548,3 +548,27 @@ class FileSetRpc:
         )
         logger.info("File days read project_id=%s", project_id)
         return answer
+
+    def delete(
+        self, principal: Principal, request: execution_pb2.DeleteFileSetRequest, context
+    ) -> execution_pb2.FileSet:
+        """`DeleteFileSet`: asks for the deletion of a file set and answers it as it
+        stands after. With `remove_names`, the names go with the deletion: the names
+        are removed first. When the store refuses because the file set is neither
+        `deleting` nor `deleted`, the deletion is asked with the names. No other
+        error is caught."""
+        ident = _set_id(context, request.file_set_id)
+        try:
+            if not request.remove_names:
+                found = self.service.request_deletion(principal, ident)
+            else:
+                try:
+                    found = self.service.remove_names(principal, ident)
+                except FileSetStateError:
+                    found = self.service.request_deletion(principal, ident, remove_names=True)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        logger.info(
+            "File set deletion asked file_set_id=%s remove_names=%s", ident, request.remove_names
+        )
+        return _answer(found)

@@ -356,13 +356,14 @@ CALLS = [
     ("GetFileSetDownloadLinks", "download_links", lambda: _download_request()),
     ("SetFileSetKept", "set_kept", lambda: _kept_request(True)),
     ("GetProjectFileDays", "days", lambda: execution_pb2.GetProjectFileDaysRequest()),
+    ("DeleteFileSet", "request_deletion", lambda: _delete_request()),
     (
         "SealFileSet",
         "seal",
         lambda: execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64),
     ),
 ]
-"""The twelve calls of a sender: the name of the call, the act of the service it runs and a
+"""The thirteen calls of a sender: the name of the call, the act of the service it runs and a
 request of it that reaches the service."""
 
 
@@ -416,6 +417,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
         "download_links": links(2),
         "set_kept": view(label=MARKER),
         "days": 7,
+        "request_deletion": view(label=MARKER),
     }
     # The page refused is the case to watch: the text of the service names the file.
     failures = {
@@ -1387,6 +1389,130 @@ def test_days_ends_on_an_error_of_the_service_with_its_status_and_kind(error, st
     assert context.status == getattr(grpc.StatusCode, status)
     assert context.details() == (str(error) if text is None else text)
     assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+def _delete_request(remove_names=False):
+    return execution_pb2.DeleteFileSetRequest(file_set_id=str(SET), remove_names=remove_names)
+
+
+def test_delete_hands_the_set_to_the_service_and_answers_the_set():
+    service = FileSetServiceStandIn()
+    service.answers["request_deletion"] = view(label=MARKER)
+
+    answer, context, service = call("DeleteFileSet", _delete_request(), service=service)
+
+    assert context.status is None
+    assert service.calls == [("request_deletion", (PRINCIPAL, SET), {"remove_names": False})]
+    assert (answer.file_set_id, answer.label) == (str(SET), MARKER)
+
+
+def test_delete_with_the_names_asks_the_names_first_then_the_deletion_with_them():
+    """On a set that is neither `deleting` nor `deleted`, the store refuses to remove
+    the names alone: the deletion is then asked with the names."""
+    service = FileSetServiceStandIn()
+    service.raises["remove_names"] = FileSetStateError("this one is ready")
+    service.answers["request_deletion"] = view()
+
+    answer, context, service = call("DeleteFileSet", _delete_request(True), service=service)
+
+    assert (context.status, answer.file_set_id) == (None, str(SET))
+    assert service.calls == [
+        ("remove_names", (PRINCIPAL, SET), {}),
+        ("request_deletion", (PRINCIPAL, SET), {"remove_names": True}),
+    ]
+
+
+def test_delete_with_the_names_on_a_set_that_is_deleting_or_deleted_asks_the_names_only():
+    """The names go in the first act there: the deletion is not asked again."""
+    service = FileSetServiceStandIn()
+    service.answers["remove_names"] = view(label=None)
+    service.raises["request_deletion"] = AssertionError("the deletion is not asked again")
+
+    answer, context, service = call("DeleteFileSet", _delete_request(True), service=service)
+
+    assert context.status is None
+    assert service.calls == [("remove_names", (PRINCIPAL, SET), {})]
+    assert (answer.file_set_id, answer.HasField("label")) == (str(SET), False)
+
+
+NOT_THE_STATE = [
+    (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+    (REFUSED, "PERMISSION_DENIED", "scope", None),
+    (
+        DatabaseError("SELECT " + MARKER),
+        "UNAVAILABLE",
+        "database_unavailable",
+        DATABASE_MESSAGE,
+    ),
+]
+
+
+@pytest.mark.parametrize("error, status, kind, text", NOT_THE_STATE)
+def test_no_deletion_is_asked_after_another_error_of_the_names(error, status, kind, text):
+    """Only the state error of the store, which says that the set is neither `deleting`
+    nor `deleted`, is followed by the deletion. Any other error ends the call."""
+    service = FileSetServiceStandIn()
+    service.raises["remove_names"] = error
+    service.answers["request_deletion"] = view()
+
+    answer, context, service = call("DeleteFileSet", _delete_request(True), service=service)
+
+    assert answer is None
+    assert (context.status, context.trailers) == (
+        getattr(grpc.StatusCode, status),
+        ((ERROR_KIND_METADATA, kind),),
+    )
+    assert context.details() == (str(error) if text is None else text)
+    assert service.calls == [("remove_names", (PRINCIPAL, SET), {})]
+
+
+def test_an_id_that_is_not_a_uuid_ends_delete_before_the_service_is_asked():
+    answer, context, service = call(
+        "DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=MARKER, remove_names=True)
+    )
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        "file_set_id is not a valid UUID",
+    )
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStateError("A file set that is deleted is not deleted again"),
+            "FAILED_PRECONDITION",
+            "state",
+            None,
+        ),
+        (
+            DatabaseError("SELECT " + MARKER),
+            "UNAVAILABLE",
+            "database_unavailable",
+            DATABASE_MESSAGE,
+        ),
+    ],
+)
+def test_delete_ends_on_an_error_of_the_service_with_its_status_and_kind(error, status, kind, text):
+    """Without the flag, and also when the deletion is asked after the names: the
+    call ends on the error of the deletion."""
+    service = FileSetServiceStandIn()
+    service.raises["remove_names"] = FileSetStateError("this one is ready")
+    service.raises["request_deletion"] = error
+
+    for flag in (False, True):
+        answer, context, service = call("DeleteFileSet", _delete_request(flag), service=service)
+
+        assert answer is None
+        assert context.status == getattr(grpc.StatusCode, status)
+        assert context.details() == (str(error) if text is None else text)
+        assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+        assert service.calls[-1][0] == "request_deletion"
 
 
 # SealFileSet --------------------------------------------------------------------------------

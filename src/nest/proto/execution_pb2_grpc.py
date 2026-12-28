@@ -180,6 +180,11 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.ProjectFileDays.FromString,
                 _registered_method=True)
+        self.DeleteFileSet = channel.unary_unary(
+                '/nest.ExecutionService/DeleteFileSet',
+                request_serializer=nest_dot_proto_dot_execution__pb2.DeleteFileSetRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -443,6 +448,19 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def DeleteFileSet(self, request, context):
+        """Asks for the deletion of a file set and answers it as it stands after.
+        Only the User who made the file set, an Owner or an Admin of the
+        Project may. With remove_names, the names go with the deletion: on a
+        set that is deleting or deleted already the names are removed and the
+        set is answered; the deletion is not asked again. A set that is
+        deleted is not deleted again (FAILED_PRECONDITION). One who is not a
+        member gets NOT_FOUND. A service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -590,6 +608,11 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.GetProjectFileDays,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.ProjectFileDays.SerializeToString,
+            ),
+            'DeleteFileSet': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteFileSet,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.DeleteFileSetRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSet.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1376,6 +1399,33 @@ class ExecutionService:
             '/nest.ExecutionService/GetProjectFileDays',
             nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.ProjectFileDays.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteFileSet(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/DeleteFileSet',
+            nest_dot_proto_dot_execution__pb2.DeleteFileSetRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSet.FromString,
             options,
             channel_credentials,
             insecure,

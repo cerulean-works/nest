@@ -942,6 +942,14 @@ class ProjectFileDays(_message.Message):
     own: bool
     def __init__(self, retention_days: _Optional[int] = ..., own: _Optional[bool] = ...) -> None: ...
 
+class DeleteFileSetRequest(_message.Message):
+    __slots__ = ("file_set_id", "remove_names")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    REMOVE_NAMES_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    remove_names: bool
+    def __init__(self, file_set_id: _Optional[str] = ..., remove_names: _Optional[bool] = ...) -> None: ...
+
 class GetFileSetFilesRequest(_message.Message):
     __slots__ = ("file_set_id", "number")
     FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]

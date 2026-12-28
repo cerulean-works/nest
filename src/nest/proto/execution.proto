@@ -140,6 +140,15 @@ service ExecutionService {
     // deployment (`own` is false then). Every member reads them. One who is
     // not a member gets NOT_FOUND. A service principal is refused.
     rpc GetProjectFileDays(GetProjectFileDaysRequest) returns (ProjectFileDays);
+
+    // Asks for the deletion of a file set and answers it as it stands after.
+    // Only the User who made the file set, an Owner or an Admin of the
+    // Project may. With remove_names, the names go with the deletion: on a
+    // set that is deleting or deleted already the names are removed and the
+    // set is answered; the deletion is not asked again. A set that is
+    // deleted is not deleted again (FAILED_PRECONDITION). One who is not a
+    // member gets NOT_FOUND. A service principal is refused.
+    rpc DeleteFileSet(DeleteFileSetRequest) returns (FileSet);
 }
 
 message CapabilitiesRequest {}
@@ -1121,6 +1130,12 @@ message ProjectFileDays {
     int32 retention_days = 1;
     // True when the Project set its own days.
     bool own = 2;
+}
+
+message DeleteFileSetRequest {
+    string file_set_id = 1;
+    // The names of the file set go with its deletion.
+    bool remove_names = 2;
 }
 
 message GetFileSetFilesRequest {

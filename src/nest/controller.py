@@ -3220,6 +3220,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.file_sets.days(principal, request, context)
 
     @_logged_rpc
+    def DeleteFileSet(self, request, context):
+        """Asks for the deletion of a file set, with its names when the request says so,
+        and answers the file set, through [`file_set_rpc.FileSetRpc.delete`] (#527). A
+        service principal is refused."""
+        principal = self._authenticate_user(context, "DeleteFileSet")
+        assert self.file_sets is not None and principal is not None
+        return self.file_sets.delete(principal, request, context)
+
+    @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
         Reports the limits admission enforces for the `x-nest-project-id` Project

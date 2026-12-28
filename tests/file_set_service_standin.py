@@ -64,6 +64,14 @@ class FileSetServiceStandIn:
     def days(self, principal: Any, project_id: Any) -> Any:
         return self._asked("days", principal, project_id)
 
+    def remove_names(self, principal: Any, file_set_id: Any) -> Any:
+        return self._asked("remove_names", principal, file_set_id)
+
+    def request_deletion(
+        self, principal: Any, file_set_id: Any, *, remove_names: bool = False
+    ) -> Any:
+        return self._asked("request_deletion", principal, file_set_id, remove_names=remove_names)
+
     def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
         return self._asked("put_page", principal, file_set_id, data, limits=limits)
 
