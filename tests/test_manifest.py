@@ -1,0 +1,548 @@
+"""The manifest of a file set (#527, part 2): the fixed examples, the cut of a file,
+the rules of paths, the form of a page, hashing and the keys. The files are made in a
+temporary directory; no store, no stand-in, no network."""
+
+import hashlib
+import os
+from typing import cast
+
+import pytest
+
+from nest import archive, manifest
+
+MIB = 1024 * 1024
+PART = 64 * MIB
+ZERO = "0" * 64
+
+# The fixed examples. Their bytes and hashes were computed once (2026-12-28) by a
+# scratch script that imported hashlib and json only, not nest.manifest:
+# - the bytes of each file were hashed with hashlib.sha256;
+# - the file of two parts is 64 MiB of zero bytes and one more zero byte: its
+#   first part is the hash of 64 MiB of zeros, its second the hash of one zero byte;
+# - each record was written with json.dumps(ensure_ascii=False, sort_keys=True,
+#   separators=(",", ":")), keys in the order of their names, and each page is its
+#   records between {"files":[ and ],"page":<number>,"version":1} ;
+# - a page hash is hashlib.sha256 of the page's bytes; the manifest hash is
+#   hashlib.sha256 over the 32 raw bytes of the three page hashes, one after another.
+NOTES_SHA = "7e8113385cec2a4eed88374a6a916f888bb8fcccb1761ba9cf843da2caa3838a"
+STUDY_SHA = "18a1ce4ea1a89e3a4aef729b4ec6bd8f9bed61ba63674448f78257e3ce08585b"
+ZEROS_SHA = "3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332385e5af7c01c421351"
+ONE_ZERO_SHA = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+WEIGHTS_SHA = "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+PAGE_NOTES = (
+    b'{"files":[{"path":"data/notes.txt","sha256":"7e8113385cec2a4eed88374a6a916f888bb8fcccb17'
+    b'61ba9cf843da2caa3838a","size":14}],"page":0,"version":1}'
+)
+PAGE_WEIGHTS = (
+    b'{"files":[{"part_size":67108864,"parts":["3b6a07d0d404fab4e23b6d34bc6696a6a312dd92821332'
+    b'385e5af7c01c421351","6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"],'
+    b'"path":"data/weights.bin","sha256":"91990977345985aaf03af1358f4f989d7eaf985b58529efb72f6'
+    b'13c588f6599a","size":67108865}],"page":1,"version":1}'
+)
+PAGE_STUDY = (
+    b'{"files":[{"path":"\xc3\xa9tude/cas.txt","sha256":"18a1ce4ea1a89e3a4aef729b4ec6bd8f9bed6'
+    b'1ba63674448f78257e3ce08585b","size":14}],"page":2,"version":1}'
+)
+PAGE_ALL = (
+    b'{"files":[{"path":"data/notes.txt","sha256":"7e8113385cec2a4eed88374a6a916f888bb8fcccb17'
+    b'61ba9cf843da2caa3838a","size":14},{"part_size":67108864,"parts":["3b6a07d0d404fab4e23b6d'
+    b'34bc6696a6a312dd92821332385e5af7c01c421351","6e340b9cffb37a989ca544e6bb780a2c78901d3fb33'
+    b'738768511a30617afa01d"],"path":"data/weights.bin","sha256":"91990977345985aaf03af1358f4f'
+    b'989d7eaf985b58529efb72f613c588f6599a","size":67108865},{"path":"\xc3\xa9tude/cas.txt","s'
+    b'ha256":"18a1ce4ea1a89e3a4aef729b4ec6bd8f9bed61ba63674448f78257e3ce08585b","size":14}],"p'
+    b'age":0,"version":1}'
+)
+
+PAGE_HASHES = (
+    "086d30a37f26ebfebfcfbb2fb42602411f198fdaccd9256bd1f64c470daa0fd8",
+    "2eb672fe9962ea667d2e37c57c534f6cc746b217926cf25eb2283fbc08bce905",
+    "a66679d2d37bb20f7b6d8198cf71aeb15aa0878516059f67359a21e2f991c40a",
+)
+MANIFEST_SHA = "7b48b1b640dd33851d5af129cf242fac09d2232773fc62cc7c0855d156e15a67"
+ALL_SHA = "7b4d257e3db0200775ddf19384f28f9861771bcd8194d062e825f25cb1510891"
+
+
+def example_entries():
+    return [
+        manifest.Entry("data/notes.txt", 14, NOTES_SHA),
+        manifest.Entry("data/weights.bin", PART + 1, WEIGHTS_SHA, PART, (ZEROS_SHA, ONE_ZERO_SHA)),
+        manifest.Entry("étude/cas.txt", 14, STUDY_SHA),
+    ]
+
+
+def entry(path, size=10, whole=ZERO):
+    return manifest.Entry(path, size, whole)
+
+
+def test_the_fixed_examples_keep_their_bytes():
+    notes, weights, study = example_entries()
+    assert manifest.page([notes], 0) == PAGE_NOTES
+    assert manifest.page([weights], 1) == PAGE_WEIGHTS
+    assert manifest.page([study], 2) == PAGE_STUDY
+    # The three records fit on one page, so pages() gives one page holding all three.
+    assert list(manifest.pages(example_entries())) == [PAGE_ALL]
+    assert manifest.page_hash(PAGE_ALL) == ALL_SHA
+
+
+def test_the_fixed_examples_read_back_to_the_same_entries():
+    assert manifest.check_page(PAGE_NOTES) == [example_entries()[0]]
+    assert manifest.check_page(PAGE_WEIGHTS) == [example_entries()[1]]
+    assert manifest.check_page(PAGE_STUDY) == [example_entries()[2]]
+    assert manifest.check_manifest([PAGE_NOTES, PAGE_WEIGHTS, PAGE_STUDY]) == example_entries()
+    assert manifest.check_page(PAGE_ALL) == example_entries()
+
+
+def test_the_fixed_examples_keep_their_hashes():
+    hashes = [manifest.page_hash(data) for data in (PAGE_NOTES, PAGE_WEIGHTS, PAGE_STUDY)]
+    assert hashes == list(PAGE_HASHES)
+    assert manifest.manifest_hash(hashes) == MANIFEST_SHA
+    # The same hash over the raw 32 bytes, not over the hex text.
+    raw = b"".join(bytes.fromhex(text) for text in PAGE_HASHES)
+    assert hashlib.sha256(raw).hexdigest() == MANIFEST_SHA
+
+
+def test_the_manifest_hash_is_not_a_hash_of_the_hex_text():
+    joined = "".join(PAGE_HASHES).encode()
+    assert hashlib.sha256(joined).hexdigest() != MANIFEST_SHA
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        manifest.manifest_hash(["0" * 63])
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        manifest.manifest_hash([ZEROS_SHA.upper()])
+
+
+@pytest.mark.parametrize(
+    ("size", "parts", "part_size"),
+    [
+        (0, 1, 0),
+        (1, 1, 1),
+        (PART, 1, PART),
+        (PART + 1, 2, PART),
+        (10 * 1024**3, 160, PART),
+        (625 * 1024**3, 10_000, PART),
+        (625 * 1024**3 + 1, 9_847, 65 * MIB),
+        (2**40, 9_987, 105 * MIB),
+        (manifest.MAX_FILE_BYTES, 10_000, 5 * 1024**3),
+    ],
+)
+def test_the_cut_follows_the_size_of_the_file(size, parts, part_size):
+    assert manifest.cut(size) == (parts, part_size)
+    assert (parts - 1) * part_size <= size <= parts * part_size
+    assert part_size <= manifest.MAX_PART_BYTES
+
+
+def test_the_cut_refuses_what_no_store_takes():
+    for size in (manifest.MAX_FILE_BYTES + 1, manifest.MAX_FILE_BYTES * 2, -1, -PART):
+        with pytest.raises(ValueError, match="negative" if size < 0 else "No file over"):
+            manifest.cut(size)
+    assert manifest.MAX_FILE_BYTES == 10_000 * 5 * 1024**3
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/etc/passwd",
+        "data\\weights.bin",
+        "data//weights.bin",
+        "./run.sh",
+        "data/./weights.bin",
+        "..",
+        "data/../weights.bin",
+        "data/..",
+        "data/weights\x1f.bin",
+        "data/weights\x7f.bin",
+        "data/weights\x80.bin",
+        "data/weights\x9f.bin",
+        "x" * 256,
+        "data/" + "x" * 256,
+        "x" * 1025,
+        "é" * 513,
+        "data/\ud800.bin",
+    ],
+)
+def test_a_path_that_is_refused(path):
+    with pytest.raises(ValueError):
+        manifest.check_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "run.sh",
+        ".hidden/config.yaml",
+        "A.txt",
+        "a.txt",
+        "名前/ファイル.txt",
+        "données/étude.txt",
+        "data/weights\xa0bin",
+        "x" * 255,
+        "data/" + "x" * 254,
+        "/".join(["x" * 204] * 5),
+        "/".join(["é" * 102] * 5),
+    ],
+)
+def test_a_path_that_is_allowed(path):
+    assert manifest.check_path(path) == path
+
+
+def test_two_names_that_differ_by_case_only_are_both_allowed():
+    pages = list(manifest.pages([entry("A.txt"), entry("a.txt")]))
+    assert [found.path for found in manifest.check_manifest(pages)] == ["A.txt", "a.txt"]
+
+
+def test_pages_refuse_what_the_rules_between_paths_refuse():
+    for paths, words in [
+        (["a", "a"], "twice"),
+        (["b", "a"], "comes before"),
+        (["a", "a-b", "a/b"], "file and also a folder"),
+        (["cafe\u0301", "caf\u00e9"], "same after normalization"),
+    ]:
+        with pytest.raises(manifest.ManifestRefused, match=words):
+            list(manifest.pages(entry(path) for path in paths))
+
+
+def test_the_checks_between_paths_hold_across_pages():
+    # a, a-b and a/b: a is a file and also a folder; a-b sorts between the two.
+    first = manifest.page([entry("a"), entry("a-b")], 0)
+    second = manifest.page([entry("a/b")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="file and also a folder"):
+        manifest.check_manifest([first, second])
+    same = manifest.page([entry("a")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="twice"):
+        manifest.check_manifest([manifest.page([entry("a")], 0), same])
+    spelled = manifest.page([entry("cafe\u0301")], 0)
+    plain = manifest.page([entry("caf\u00e9")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="same after normalization"):
+        manifest.check_manifest([spelled, plain])
+    back = manifest.page([entry("a")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="comes before"):
+        manifest.check_manifest([manifest.page([entry("b")], 0), back])
+
+
+def test_a_page_that_does_not_come_at_its_number_is_refused():
+    late = manifest.page([entry("b")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="comes where page 0 is due"):
+        manifest.check_manifest([late])
+    twice = manifest.page([entry("a")], 0)
+    with pytest.raises(manifest.InvalidManifest, match="comes where page 1 is due"):
+        manifest.check_manifest([twice, twice])
+    with pytest.raises(manifest.InvalidManifest, match="number outside 0 to 999"):
+        manifest.check_page(manifest.page([], 1000))
+    with pytest.raises(manifest.InvalidManifest, match="number outside 0 to 999"):
+        manifest.check_page(manifest.page([], -1))
+
+
+def test_a_file_set_of_more_than_100_000_files_is_refused():
+    def entries():
+        for number in range(100_001):
+            yield entry(f"f/{number:06d}")
+
+    with pytest.raises(manifest.ManifestRefused, match="more than 100000 files"):
+        list(manifest.pages(entries()))
+    # 101 pages of 1,000 records each, each made by page(), the form the sender writes.
+    many = [
+        manifest.page([entry(f"f/{number:06d}-{place:04d}") for place in range(1000)], number)
+        for number in range(101)
+    ]
+    assert len(many) == 101
+    with pytest.raises(manifest.InvalidManifest, match="more than 100000 files"):
+        manifest.check_manifest(many)
+    with pytest.raises(manifest.InvalidManifest, match="more than 1000 pages"):
+        manifest.check_manifest([manifest.page([], number) for number in range(1001)])
+
+
+def test_pages_that_are_over_128_mib_together_are_refused():
+    # No real file set of that size is made. Every record holds the 10,000 parts of
+    # a file at the largest size, about 671,000 bytes, so pages() puts one record on
+    # each page; 201 such pages come to about 135 MB. The sender refuses at the
+    # page that takes the total over 128 MiB; the Controller refuses the same pages.
+    parts = (ZERO,) * 10_000
+
+    def biggest(number):
+        return manifest.Entry(f"w/{number:04d}", manifest.MAX_FILE_BYTES, ZERO, 5 * 1024**3, parts)
+
+    made = [manifest.page([biggest(number)], number) for number in range(201)]
+    assert len(made[0]) < manifest.PAGE_BYTES
+    assert sum(len(data) for data in made) > manifest.SET_MANIFEST_BYTES
+    with pytest.raises(manifest.ManifestRefused, match="over 134217728 bytes"):
+        list(manifest.pages(biggest(number) for number in range(201)))
+    with pytest.raises(manifest.InvalidManifest, match="over 134217728 bytes together"):
+        manifest.check_manifest(made)
+    # Without the pages that take the total over 128 MiB, the same pages are read.
+    total, under = 0, []
+    for data in made:
+        if total + len(data) > manifest.SET_MANIFEST_BYTES:
+            break
+        total += len(data)
+        under.append(data)
+    assert len(under) == 200
+    assert len(manifest.check_manifest(under)) == 200
+
+
+GOOD = manifest.page([entry("a")], 0)
+RECORD = b'{"path":"a","sha256":"' + ZERO.encode() + b'","size":10}'
+
+
+def test_a_page_is_read_back():
+    assert manifest.check_page(GOOD) == [entry("a")]
+    assert manifest.check_manifest([GOOD]) == [entry("a")]
+
+
+@pytest.mark.parametrize(
+    ("data", "word"),
+    [
+        (b'{"files":[' + RECORD + b'],"page": 0,"version":1}', "exact form"),
+        (b'{"files":[' + RECORD + b'],"page":0, "version":1}', "exact form"),
+        (b'{"files":[],"page":0,"files":[' + RECORD + b'],"page":0,"version":1}', "twice"),
+        (b'{"extra":1,"files":[' + RECORD + b'],"page":0,"version":1}', "missing or not allowed"),
+        (b'{"files":[' + RECORD + b'],"page":0}', "missing or not allowed"),
+        (b'{"page":0,"files":[' + RECORD + b'],"version":1}', "exact form"),
+        (GOOD.replace(b'"size":10', b'"size":1.0'), "plain whole number"),
+        (GOOD.replace(b'"size":10', b'"size":1e3'), "plain whole number"),
+        (GOOD.replace(b'"size":10', b'"size":-1'), "number of bytes"),
+        (GOOD.replace(b'"size":10', b'"size":true'), "number of bytes"),
+        (GOOD.replace(b'"path":"a"', b'"path":"\\u0061"'), "exact form"),
+        (GOOD[:-1] + b"2}", "version 1"),
+        (GOOD.replace(b'"version":1}', b'"version":"1"}'), "version 1"),
+        (b'{"files":[1],"page":0,"version":1}', "not an object"),
+        (b"{]", "Expecting"),
+        (b"\xff" + GOOD, "utf-8"),
+        (GOOD + b"\n", "exact form"),
+        (b" " * (manifest.PAGE_BYTES + 1), "over 1048576 bytes"),
+        (manifest.page([entry("a")] * 1001, 0), "more than 1000 records"),
+        (manifest.page([entry("a"), entry("a")], 0), "twice"),
+        (manifest.page([entry("b"), entry("a")], 0), "comes before"),
+    ],
+    ids=[
+        "a space outside strings",
+        "a space before a key",
+        "a key given twice",
+        "an unknown key",
+        "a missing key",
+        "a key out of order",
+        "1.0",
+        "1e3",
+        "-1",
+        "true for a size",
+        "a letter written as an escape",
+        "another version",
+        "the version as text",
+        "a record that is not an object",
+        "not JSON",
+        "not UTF-8",
+        "a line break at the end",
+        "a page over 1 MiB",
+        "more than 1,000 records",
+        "the same path twice on a page",
+        "paths out of order on a page",
+    ],
+)
+def test_a_page_that_is_not_in_the_exact_form_is_refused(data, word):
+    with pytest.raises(manifest.InvalidManifest, match=word):
+        manifest.check_page(data)
+    with pytest.raises(manifest.InvalidManifest, match=word):
+        manifest.check_manifest([data])
+
+
+@pytest.mark.parametrize(
+    ("size", "word"),
+    [
+        (manifest.PART_BYTES + 1, "no list of parts"),
+        (manifest.PART_BYTES * 3 + 5, "no list of parts"),
+    ],
+)
+def test_a_file_over_one_part_with_no_list_of_parts_is_refused(size, word):
+    with pytest.raises(manifest.InvalidManifest, match=word):
+        manifest.check_page(manifest.page([entry("a", size)], 0))
+
+
+def test_a_record_whose_parts_do_not_follow_its_size_is_refused():
+    size = manifest.PART_BYTES + 1
+    part, parts = manifest.PART_BYTES, (ZERO, ZERO)
+    cases = [
+        (manifest.Entry("a", size, ZERO, part + manifest.MiB, parts), "part size"),
+        (manifest.Entry("a", size, ZERO, part, (ZERO,)), "number of parts"),
+        (manifest.Entry("a", size, ZERO, part, parts + (ZERO,)), "number of parts"),
+        (manifest.Entry("a", size, ZERO, part, (ZERO, ZERO[:-1])), "64 lowercase"),
+    ]
+    for record, word in cases:
+        with pytest.raises(manifest.InvalidManifest, match=word):
+            manifest.check_page(manifest.page([record], 0))
+
+
+def test_a_hash_that_is_not_64_lowercase_hex_letters_is_refused():
+    letters = ZEROS_SHA
+    for whole in (letters[:-1], letters + "0", letters.upper(), letters.replace("a", "g", 1)):
+        with pytest.raises(manifest.InvalidManifest, match="64 lowercase"):
+            manifest.check_page(manifest.page([entry("a", 10, whole)], 0))
+
+
+def test_a_page_ends_at_1000_records_or_1_mib_and_a_record_is_never_split():
+    small = [entry(f"f/{number:06d}", 10, ZERO) for number in range(1001)]
+    made = list(manifest.pages(small))
+    assert [len(manifest.check_page(data)) for data in made] == [1000, 1]
+
+    # A record of 10,000 parts is about 673,000 bytes: two such records do not fit
+    # on one page, small records fit beside one of them, and no record is split.
+    def large(name):
+        return manifest.Entry(name, manifest.MAX_FILE_BYTES, ZERO, 5 * 1024**3, (ZERO,) * 10_000)
+
+    mixed = [
+        entry("a.bin"),
+        entry("b.txt"),
+        entry("c.bin"),
+        entry("d.txt"),
+        large("weights-a.bin"),
+        large("weights-b.bin"),
+    ]
+    made = list(manifest.pages(mixed))
+    assert [len(manifest.check_page(data)) for data in made] == [5, 1]
+    assert max(len(data) for data in made) < manifest.PAGE_BYTES
+    assert manifest.check_manifest(made) == sorted(mixed, key=lambda record: record.path.encode())
+
+
+def zeros(count):
+    # The SHA-256 of `count` zero bytes, read in blocks of 1 MiB.
+    whole = hashlib.sha256()
+    block = bytes(MIB)
+    for _ in range(count // MIB):
+        whole.update(block)
+    whole.update(bytes(count % MIB))
+    return whole.hexdigest()
+
+
+def sparse(path, size):
+    # A sparse file of `size` zero bytes: the file system writes no block for them.
+    with open(path, "wb") as handle:
+        handle.truncate(size)
+    return path
+
+
+def test_hash_file_reads_a_small_file(tmp_path):
+    data = b"Meet at noon.\n"
+    path = tmp_path / "notes.txt"
+    path.write_bytes(data)
+    found = manifest.hash_file(path, "data/notes.txt")
+    assert found == manifest.Entry("data/notes.txt", 14, hashlib.sha256(data).hexdigest())
+    assert found.part_size is None and found.parts == ()
+
+
+def test_hash_file_reads_an_empty_file(tmp_path):
+    path = tmp_path / "empty"
+    path.write_bytes(b"")
+    found = manifest.hash_file(path, "empty")
+    assert found == manifest.Entry("empty", 0, hashlib.sha256(b"").hexdigest())
+
+
+def test_hash_file_cuts_at_64_mib(tmp_path):
+    found = manifest.hash_file(sparse(tmp_path / "one.part", PART), "one.part")
+    assert found == manifest.Entry("one.part", PART, zeros(PART))
+    found = manifest.hash_file(sparse(tmp_path / "two.parts", PART + 1), "two.parts")
+    assert found == manifest.Entry(
+        "two.parts", PART + 1, zeros(PART + 1), PART, (zeros(PART), zeros(1))
+    )
+    found = manifest.hash_file(sparse(tmp_path / "three.parts", 2 * PART + 7), "three.parts")
+    assert (found.part_size, found.parts) == (PART, (zeros(PART), zeros(PART), zeros(7)))
+
+
+def test_hash_file_refuses_a_file_over_the_largest_size(tmp_path, monkeypatch):
+    # No file of that size is made: it is over what a file system here takes. The
+    # sender looks at the file's size before it reads a byte; that look is
+    # replaced by one that reports one byte over the largest size.
+    path = tmp_path / "too-big.bin"
+    path.write_bytes(b"not that large")
+    real = os.fstat
+
+    def fstat(fd):
+        info = real(fd)
+        return os.stat_result(info[:6] + (manifest.MAX_FILE_BYTES + 1,) + info[7:])
+
+    monkeypatch.setattr(manifest.os, "fstat", fstat)
+    with pytest.raises(manifest.ManifestRefused, match="No file over"):
+        manifest.hash_file(path, "too-big.bin")
+    assert path.stat().st_size == 14
+
+
+def test_hash_file_refuses_a_link(tmp_path):
+    (tmp_path / "inside.txt").write_bytes(b"inside")
+    link = tmp_path / "link.txt"
+    link.symlink_to(tmp_path / "inside.txt")
+    with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
+        manifest.hash_file(link, "link.txt")
+    broken = tmp_path / "broken.txt"
+    broken.symlink_to(tmp_path / "gone.txt")
+    with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
+        manifest.hash_file(broken, "broken.txt")
+    assert manifest.hash_file(tmp_path / "inside.txt", "inside.txt").size == 6
+
+
+def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
+    with pytest.raises(manifest.ManifestRefused, match="not a regular file"):
+        manifest.hash_file(tmp_path, "folder")
+    path = tmp_path / "notes.txt"
+    path.write_bytes(b"notes")
+    with pytest.raises(manifest.ManifestRefused, match="empty name"):
+        manifest.hash_file(path, "data//notes.txt")
+    with pytest.raises(FileNotFoundError):
+        manifest.hash_file(tmp_path / "gone.txt", "gone.txt")
+
+
+def test_hash_file_refuses_a_file_that_grows_after_its_size_was_read(tmp_path, monkeypatch):
+    # The size read first says the file is empty; a byte is then read all the same.
+    path = tmp_path / "growing.txt"
+    path.write_bytes(b"a byte")
+    real = os.fstat
+
+    def fstat(fd):
+        info = real(fd)
+        return os.stat_result(info[:6] + (0,) + info[7:])
+
+    monkeypatch.setattr(manifest.os, "fstat", fstat)
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
+        manifest.hash_file(path, "growing.txt")
+
+
+def test_hash_file_refuses_a_file_that_changes_while_it_is_read(tmp_path, monkeypatch):
+    path = tmp_path / "changing.txt"
+    path.write_bytes(b"first")
+    real = os.fstat
+    calls = []
+
+    def fstat(fd):
+        info = real(fd)
+        calls.append(fd)
+        if len(calls) == 2:
+            # The second look at the file, after the last byte was read, sees another time.
+            return os.stat_result(info[:8] + (info[8] + 1,) + info[9:])
+        return info
+
+    monkeypatch.setattr(manifest.os, "fstat", fstat)
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
+        manifest.hash_file(path, "changing.txt")
+    assert len(calls) == 2
+
+
+def test_the_keys_of_a_file_set_pass_the_key_check():
+    set_id = "00000000-0000-4000-8000-000000000000"
+    assert manifest.object_key(set_id, 0) == f"sets/{set_id}/files/0"
+    assert manifest.object_key(set_id, 99_999) == f"sets/{set_id}/files/99999"
+    assert manifest.page_key(set_id, 0) == f"sets/{set_id}/pages/0"
+    assert manifest.page_key(set_id, 999) == f"sets/{set_id}/pages/999"
+    for key in (
+        manifest.object_key(set_id, 0),
+        manifest.object_key(set_id, 99_999),
+        manifest.page_key(set_id, 999),
+    ):
+        assert archive.check_key(key) == key
+
+
+def test_a_key_with_another_id_or_a_negative_place_is_refused():
+    for set_id in (".hidden", "a/b", "", "with space"):
+        with pytest.raises(ValueError):
+            manifest.object_key(set_id, 0)
+    # A number that is not a whole number reaches the check untyped.
+    for number in (-1, True, cast(int, 1.0)):
+        with pytest.raises(ValueError, match="whole number from 0"):
+            manifest.page_key("abc", number)
+        with pytest.raises(ValueError, match="whole number from 0"):
+            manifest.object_key("abc", number)
