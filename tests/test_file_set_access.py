@@ -966,9 +966,13 @@ class ListTests(_Base):
             with self.subTest(caller=name):
                 listed = self.service.list(self.caller(name), self.lab)
                 self.assertEqual([view.id for view in listed], [late, own], "newest first")
-                readers = {"creator", "owner", "admin", "late_viewer"}
+                managers = {"owner", "admin"}
+                makers = {own: "creator", late: "late_viewer"}
                 for view in listed:
-                    self.assertEqual(view.label, LABEL if name in readers else None)
+                    # The label comes with `file_set.read`: an Owner, an Admin or
+                    # the maker of that one set.
+                    reader = name in managers or name == makers[view.id]
+                    self.assertEqual(view.label, LABEL if reader else None)
                     row = self.store.get(view.id)
                     for field in ViewTests.PUBLIC:
                         self.assertEqual(getattr(view, field), getattr(row, field))
@@ -1112,6 +1116,8 @@ class UploadTests(_Base):
                         str(who.user_id),
                     ):
                         self.assertNotIn(hidden, text)
+            # The bucket answers again: a listing is asked below.
+            self.bucket.refusal = None
             self.assertEqual(self.listed(fresh.id), [])
             self.assertEqual((self.store.get(fresh.id), self.store.get(with_page)), before)
         self.assertEqual(self.audit_rows(), rows)
@@ -1178,7 +1184,7 @@ class UploadTests(_Base):
             lambda: self.service.upload_links(who, ready, 0),
             lambda: self.service.missing(who, ready, 0),
         ):
-            with self.assertRaisesRegex(FileSetStateError, "uploading"):
+            with self.assertRaisesRegex(FileSetStateError, "ready is given no upload link"):
                 act()
         self.assertEqual(self.store.get(ready), before)
         self.assertEqual(self.objects.listed(str(ready)), {})
