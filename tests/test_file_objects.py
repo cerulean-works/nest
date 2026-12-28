@@ -269,8 +269,8 @@ START_AGAIN = " Sending again does not help: delete the file set and start a new
             "place",
             (),
             1,
-            "The file store holds 1 object of the file set that is not at a place.",
-            False,
+            "The file store holds 1 object of the file set that is not at a place." + START_AGAIN,
+            True,
         ),
         (
             _page,
@@ -303,7 +303,7 @@ def test_a_seal_is_refused_when_the_files_are_not_those_of_the_pages(
         assert hidden not in str(error)
 
 
-def test_the_error_says_how_many_files_are_wrong_and_the_first_places_only(store, caplog):
+def test_the_error_says_how_many_files_are_wrong_and_the_first_places_only(store):
     """Nine files are missing: the error says nine and names the first
     `FIRST_PLACES`, never the whole list. `missing` on each page gives the rest."""
     lone = manifest.page([entry_of(f"{number}.txt") for number in range(9)], 0)
@@ -319,20 +319,16 @@ def test_the_error_says_how_many_files_are_wrong_and_the_first_places_only(store
         "Send them and ask for the seal again; the list of the files missing gives the rest."
     )
     assert not error.start_again
-    # A file that is missing is sent again: the Controller logs no warning.
-    with caplog.at_level(logging.WARNING, logger="nest.file_objects"):
-        pass
-    assert caplog.records == []
 
 
-@pytest.mark.parametrize("change", [_size, _unknown, _page])
+@pytest.mark.parametrize("change", [_size, _unknown, _page, _place])
 def test_one_warning_with_the_id_of_the_set_is_logged_when_sending_again_cannot_help(
     full, store, change, caplog
 ):
     """A page that is not the page accepted, a file of another size than its
-    record or an object the manifest does not have: one warning of the
-    Controller, with the ID of the set and nothing else. No warning for a file
-    that is missing."""
+    record, an object the manifest does not have or an object that is not at a
+    place: one warning of the Controller, with the ID of the set and nothing
+    else. No warning for a file that is missing."""
     made, _pages, hashes = full
     change(store, made, hashes)
     with (
@@ -351,19 +347,24 @@ def test_one_warning_with_the_id_of_the_set_is_logged_when_sending_again_cannot_
         assert hidden not in line.getMessage()
 
 
-def test_a_key_that_is_not_a_place_is_refused_and_is_no_reason_to_start_again(full, store, caplog):
+def test_the_listing_refuses_a_key_that_is_not_a_place_and_does_not_say_to_start_again(
+    full, store, caplog
+):
     """An object under the files of the set whose key is not a place is refused
-    where the listing reads it. The refusal does not say to delete the set and
-    to start a new one, and the Controller logs no warning for it."""
+    where the listing reads it. Asked alone, as for the files that are missing,
+    the refusal does not say to delete the set and to start a new one, and the
+    Controller logs no warning for it. The check of a seal answers the same
+    fault with `start_again` true."""
     made, _pages, hashes = full
     _place(store, made, hashes)
     with (
         caplog.at_level(logging.WARNING, logger="nest.file_objects"),
         pytest.raises(FileSetFilesError) as refused,
     ):
-        made.check(SET, hashes)
-    assert (refused.value.reason, refused.value.count) == ("place", 1)
-    assert not refused.value.start_again
+        made.listed(SET)
+    error = refused.value
+    assert (error.reason, error.count, error.start_again) == ("place", 1, False)
+    assert str(error) == "The file store holds 1 object of the file set that is not at a place."
     assert caplog.records == []
 
 

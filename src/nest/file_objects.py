@@ -73,9 +73,11 @@ class FileSetFilesError(ValueError):
     The error says how many files it concerns (`count`) and the first of them by
     their place (`places`, at most [`FIRST_PLACES`]; `place` is the first, and for
     `page` the number of the page). It never holds the whole list, a key or a
-    bucket name. `start_again` is true when sending again cannot help, which is
-    for every reason but `missing` and `place`: the set is to be deleted and a
-    new one started."""
+    bucket name. `start_again` is true when sending again cannot help: the set
+    is to be deleted and a new one started. At the check of a seal ([`check`])
+    it is true for every reason but `missing`. The listing alone ([`listed`])
+    refuses an object that is not at a place without it: no seal is asked
+    there, so nothing is to be started again."""
 
     def __init__(
         self,
@@ -327,7 +329,8 @@ class FileSetObjects:
         keys from the first place of the range, and the reading stops at the
         first key after the range. A key of another form than a place of six
         digits is refused where it is read: no object may be there that the
-        manifest cannot name.
+        manifest cannot name. The error says to start again only at the check
+        of a seal ([`check`]).
         """
         prefix = f"sets/{set_id}/files/"
         start = prefix + f"{first - 1:0{manifest.PLACE_DIGITS}d}" if first else None
@@ -360,9 +363,10 @@ class FileSetObjects:
             `FileSetFilesError`: A page or the files are not those of the pages.
                 It says how many files are wrong and the first of them. For a page
                 that is not the page accepted, for a file of another size than its
-                record and for an object the manifest does not list, it says to
-                delete the set and to start a new one; a file of another size is
-                named before the files that are missing.
+                record, for an object the manifest does not list and for an object
+                that is not at a place, it says to delete the set and to start a
+                new one, and the Controller logs a warning; a file of another
+                size is named before the files that are missing.
             `FileSetStoreUnavailableError`: The store did not answer.
             `manifest.InvalidManifest`: As `manifest.check_manifest`.
         """
@@ -372,7 +376,18 @@ class FileSetObjects:
             # The list of the pages is let go of before the objects are listed:
             # one check holds at most one parsed manifest while it runs.
             del pages
-            found = self.listed(set_id)
+            try:
+                found = self.listed(set_id)
+            except FileSetFilesError as error:
+                # An object that is not at a place: at a seal, sending again
+                # cannot help, as for the other findings below. The listing
+                # alone answers the error as it is.
+                raise self._start_again(
+                    FileSetFilesError(
+                        error.reason, error.places, count=error.count, start_again=True
+                    ),
+                    set_id,
+                ) from None
             # A file of another size is named before the files that are missing: the
             # set cannot be sealed, so nobody is told to send a file to it.
             sized = [
