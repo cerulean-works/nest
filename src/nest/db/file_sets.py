@@ -25,6 +25,8 @@ there.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -51,6 +53,7 @@ __all__ = [
     "FileLimits",
     "FileSet",
     "FileSetError",
+    "FileSetHashError",
     "FileSetLimitError",
     "FileSetNotFoundError",
     "FileSetStateError",
@@ -122,6 +125,18 @@ _HEX64 = frozenset("0123456789abcdef")
 
 class FileSetError(ValueError):
     """A file set cannot be made, changed or read as asked."""
+
+
+class FileSetHashError(FileSetError):
+    """
+    The hash of the manifest that the sender expects is not the hash of the pages
+    the Controller accepted. The file set is not sealed and stays open.
+
+    The caller tells the sender. The set still takes its pages, so the pages that
+    are missing can be sent and the seal asked for again; when the pages accepted
+    are not those the sender hashed, the caller asks for the deletion of the set,
+    and the sender makes a new one.
+    """
 
 
 class FileSetNotFoundError(FileSetError):
@@ -230,6 +245,21 @@ def _digest(value: str, name: str) -> str:
     if len(value) != 64 or not set(value) <= _HEX64:
         raise ValueError(f"{name} must be 64 lowercase hex letters")
     return value
+
+
+def _manifest_hash(page_hashes: Iterable[str]) -> str:
+    """
+    The hash of a manifest: over the raw 32 bytes of each page hash, in order.
+
+    A copy of the lines of `nest.manifest.manifest_hash`, which this module
+    cannot import (a cycle, as for the numbers above); a test holds the two to
+    each other. The hashes come from `file_set_pages`, where a check holds each
+    to 64 lowercase hex letters.
+    """
+    whole = hashlib.sha256()
+    for text in page_hashes:
+        whole.update(bytes.fromhex(text))
+    return whole.hexdigest()
 
 
 class FileSetStore:
@@ -542,7 +572,23 @@ class FileSetStore:
         the hash of its manifest, and it expires `retention_days` days from now
         unless it is kept.
 
-        Raises [`db.FileSetStateError`]: The file set is not uploading or collecting.
+        `manifest_sha256` is the hash the sender expects. Under the lock of the
+        row of the file set the store makes the hash of the manifest itself, from
+        the hashes of the pages the Controller accepted, in their order, as
+        `nest.manifest.manifest_hash` makes it. No page is accepted while the lock
+        is held, so that hash covers exactly the pages that are sealed. The two
+        hashes must be the same: a sealed set cannot be corrected afterwards.
+
+        Args:
+            file_set_id: The file set.
+            manifest_sha256 (`str`): The hash of the manifest as the sender gives
+                it: 64 lowercase hex letters.
+
+        Raises:
+            [`db.FileSetStateError`]: The file set is not uploading or
+                collecting, or it has no page: a manifest has at least one page.
+            [`db.FileSetHashError`]: The hash the sender expects is not the hash
+                of the accepted pages. The file set stays open.
         """
         ident = as_uuid(file_set_id, "file_set_id")
         digest = _digest(manifest_sha256, "manifest_sha256")
@@ -555,6 +601,19 @@ class FileSetStore:
                 raise FileSetStateError(
                     f"A file set that is {row['state']} is not sealed: "
                     "it is not uploading or collecting"
+                )
+            pages = cursor.execute(
+                "SELECT sha256 FROM file_set_pages WHERE file_set_id = %s ORDER BY number",
+                (ident,),
+            ).fetchall()
+            if not pages:
+                raise FileSetStateError(
+                    "A file set with no page is not sealed: a manifest has at least one page"
+                )
+            if _manifest_hash(page["sha256"] for page in pages) != digest:
+                raise FileSetHashError(
+                    f"The hash the sender expects is not the hash of the {len(pages)} pages "
+                    "the Controller accepted; the file set is not sealed and stays open"
                 )
             cursor.execute(
                 "UPDATE file_sets SET state = 'ready', sealed_at = now(), manifest_sha256 = %s, "

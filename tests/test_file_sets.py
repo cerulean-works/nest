@@ -23,6 +23,7 @@ from nest.db import (
     FILE_SET_STATES,
     Database,
     FileLimits,
+    FileSetHashError,
     FileSetLimitError,
     FileSetNotFoundError,
     FileSetStateError,
@@ -31,11 +32,17 @@ from nest.db import (
     ProjectStore,
     upgrade,
 )
+from nest.db.file_sets import _manifest_hash
 
 
 def digest(number: int) -> str:
-    """A hash of a page or of a manifest: 64 lowercase hex letters."""
+    """A hash of a page: 64 lowercase hex letters."""
     return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+def whole(*numbers: int) -> str:
+    """The hash of a manifest whose pages are those of `digest`, as the SDK gives it."""
+    return manifest.manifest_hash(digest(number) for number in numbers)
 
 
 class LimitTests(unittest.TestCase):
@@ -77,6 +84,13 @@ class LimitTests(unittest.TestCase):
                 manifest.PAGE_BYTES,
             ),
         )
+
+    def test_the_hash_of_a_manifest_is_that_of_the_manifest_module(self):
+        """The store keeps a copy of the lines of `nest.manifest.manifest_hash` (importing
+        it there is a cycle); a copy that gives another hash fails here."""
+        pages = [digest(number) for number in range(3)]
+        self.assertEqual(_manifest_hash(pages), manifest.manifest_hash(pages))
+        self.assertEqual(_manifest_hash(pages[:1]), whole(0))
 
 
 class _Base(PostgresTestCase):
@@ -304,7 +318,7 @@ class MoveTests(_Base):
     def sealed(self, label: str = ""):
         made = self.set(label=label)
         self.page(made.id)
-        return self.store.seal(made.id, digest(99), retention_days=30)
+        return self.store.seal(made.id, whole(0), retention_days=30)
 
     def test_what_the_store_refuses_in_a_state(self):
         uploading = self.set()
@@ -315,7 +329,7 @@ class MoveTests(_Base):
             ("start a collection of inputs", lambda: self.store.start_collection(uploading.id)),
             (
                 "seal a set that is ready",
-                lambda: self.store.seal(ready.id, digest(1), retention_days=30),
+                lambda: self.store.seal(ready.id, whole(0), retention_days=30),
             ),
             (
                 "keep a set that uploads",
@@ -328,7 +342,7 @@ class MoveTests(_Base):
             ("take a page of a deleting set", lambda: self.page(deleting.id)),
             (
                 "seal a deleting set",
-                lambda: self.store.seal(deleting.id, digest(1), retention_days=30),
+                lambda: self.store.seal(deleting.id, whole(0), retention_days=30),
             ),
         ):
             with self.subTest(act=name), self.assertRaises(FileSetStateError):
@@ -336,12 +350,14 @@ class MoveTests(_Base):
 
     def test_a_sealed_set_expires_unless_it_is_kept(self):
         ready = self.sealed()
-        self.assertEqual((ready.state, ready.manifest_sha256), ("ready", digest(99)))
+        self.assertEqual((ready.state, ready.manifest_sha256), ("ready", whole(0)))
         assert ready.sealed_at is not None
         self.assertEqual(ready.expires_at, ready.sealed_at + timedelta(days=30))
         kept = self.store.set_kept(ready.id, True, retention_days=30)
         self.assertEqual((kept.kept, kept.expires_at), (True, None))
-        kept = self.store.seal(self.set().id, digest(1), retention_days=7, kept=True)
+        made = self.set()
+        self.page(made.id)
+        kept = self.store.seal(made.id, whole(0), retention_days=7, kept=True)
         self.assertEqual((kept.state, kept.expires_at), ("ready", None))
         unkept = self.store.set_kept(kept.id, False, retention_days=10)
         assert kept.sealed_at is not None
@@ -350,7 +366,46 @@ class MoveTests(_Base):
         )
         for days in (0, 91):
             with self.subTest(days=days), self.assertRaises(ValueError):
-                self.store.seal(self.set().id, digest(2), retention_days=days)
+                self.store.seal(self.set().id, whole(0), retention_days=days)
+
+    def test_a_seal_takes_only_the_hash_of_every_page_accepted(self):
+        """Under its lock the store makes the hash of the pages it accepted, and the
+        hash the sender expects must be the same. A set stays open otherwise."""
+        self.assertEqual(self.sealed().manifest_sha256, whole(0))
+        made = self.set()
+        self.page(made.id, 0)
+        # Another page is accepted after this hash was worked out.
+        before_last_page = whole(0)
+        self.page(made.id, 1)
+        for name, expected in (
+            ("a hash worked out before the last page", before_last_page),
+            ("a hash of other pages", whole(7)),
+            ("a hash of the same pages in another order", whole(1, 0)),
+        ):
+            with self.subTest(expected=name), self.assertRaises(FileSetHashError):
+                self.store.seal(made.id, expected, retention_days=30)
+        open_set = self.store.get(made.id)
+        self.assertEqual(
+            (open_set.state, open_set.manifest_sha256, open_set.sealed_at),
+            ("uploading", None, None),
+            "the set is not sealed and stays open",
+        )
+        sealed = self.store.seal(made.id, whole(0, 1), retention_days=30)
+        self.assertEqual((sealed.state, sealed.manifest_sha256), ("ready", whole(0, 1)))
+        self.assertEqual(
+            sealed.manifest_sha256,
+            manifest.manifest_hash(page.sha256 for page in self.store.pages(made.id)),
+        )
+
+    def test_a_set_with_no_page_is_not_sealed(self):
+        made = self.set()
+        with self.assertRaises(FileSetStateError) as caught:
+            self.store.seal(made.id, whole(0), retention_days=30)
+        self.assertIn("no page", str(caught.exception).lower())
+        empty = self.store.get(made.id)
+        self.assertEqual((empty.state, empty.manifest_sha256), ("uploading", None))
+        self.page(made.id)
+        self.assertEqual(self.store.seal(made.id, whole(0), retention_days=30).state, "ready")
 
     def test_the_bytes_are_given_back_when_the_set_is_deleted(self):
         made = self.set()
@@ -371,7 +426,7 @@ class MoveTests(_Base):
         self.assertEqual((both.state, both.label), ("deleting", ""))
         self.assertIsNotNone(both.names_removed_at)
         self.assertEqual(
-            (both.files, both.bytes, both.pages, both.manifest_sha256), (1, 10, 1, digest(99))
+            (both.files, both.bytes, both.pages, both.manifest_sha256), (1, 10, 1, whole(0))
         )
         later = self.store.remove_names(self.set(label="later").id, delete=True)
         self.assertEqual(
@@ -399,7 +454,7 @@ class ProjectTests(_Base):
         """The file sets stay as they are and count as expired; a later sweep deletes them."""
         ready = self.set()
         self.page(ready.id)
-        self.store.seal(ready.id, digest(99), retention_days=30)
+        self.store.seal(ready.id, whole(0), retention_days=30)
         self.store.set_retention_days(self.lab, 7)
         self.store.request_deletion(self.set().id)
         projects = ProjectStore(self.db)
