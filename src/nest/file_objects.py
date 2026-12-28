@@ -250,7 +250,9 @@ class FileSetObjects:
         hash of the page that was accepted, and [`manifest.check_manifest`] runs
         over the pages. Then the objects of the set are listed: every file of the
         manifest must be in the store with the size of its record, and no other
-        object may be there.
+        object may be there. The gate is held until the check has ended: while
+        the objects are listed and compared, the records of the manifest are
+        still in memory, so a second check must not keep its own then.
 
         Raises:
             `FileSetBusyError`: Another check runs in this Controller.
@@ -261,14 +263,16 @@ class FileSetObjects:
         with self.gate.held():
             pages = [self.page(set_id, number, sha) for number, sha in enumerate(page_hashes)]
             entries = manifest.check_manifest(pages)
-        del pages
-        found = self.listed(set_id)
-        for place, entry in enumerate(entries):
-            if place not in found:
-                raise FileSetFilesError("missing", place)
-            if found[place] != entry.size:
-                raise FileSetFilesError("size", place)
-        for place in sorted(found):
-            if place >= len(entries):
-                raise FileSetFilesError("unknown", place)
-        return len(entries)
+            # The list of the pages is let go of before the objects are listed:
+            # one check holds at most one parsed manifest while it runs.
+            del pages
+            found = self.listed(set_id)
+            for place, entry in enumerate(entries):
+                if place not in found:
+                    raise FileSetFilesError("missing", place)
+                if found[place] != entry.size:
+                    raise FileSetFilesError("size", place)
+            for place in sorted(found):
+                if place >= len(entries):
+                    raise FileSetFilesError("unknown", place)
+            return len(entries)

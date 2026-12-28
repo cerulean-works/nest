@@ -283,6 +283,49 @@ def test_two_checks_do_not_run_side_by_side_and_the_gate_is_given_back(full, sto
     assert other.check(SET, hashes) == 3
 
 
+class _HeldListing:
+    """The bucket of a test, where the listing of the objects waits until the
+    test lets it go."""
+
+    def __init__(self, real: FileBucketClient):
+        self.real = real
+        self.listing = threading.Event()
+        self.go = threading.Event()
+
+    def list_objects(self, prefix: str):
+        self.listing.set()
+        assert self.go.wait(30)
+        return self.real.list_objects(prefix)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+def test_the_gate_is_held_while_the_objects_are_listed(full, store):
+    """The listing of the objects is part of the check: a second check that
+    comes while the first lists finds the gate taken."""
+    made, _pages, hashes = full
+    gate = SealGate()
+    held = _HeldListing(made.bucket)
+    slow = FileSetObjects(held, gate=gate)
+    answers: list[object] = []
+    first = threading.Thread(target=lambda: answers.append(slow.check(SET, hashes)))
+    first.start()
+    try:
+        assert held.listing.wait(30)
+        assert gate.taken
+        other = FileSetObjects(made.bucket, gate=gate)
+        with pytest.raises(FileSetBusyError, match="Another file set is being checked"):
+            other.check(SET, hashes)
+        assert gate.taken
+    finally:
+        held.go.set()
+        first.join(30)
+    assert answers == [3]
+    assert not gate.taken
+    assert other.check(SET, hashes) == 3
+
+
 def test_the_gate_is_given_back_when_the_check_fails(full, store):
     made, _pages, hashes = full
     gate = SealGate()
