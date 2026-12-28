@@ -268,13 +268,22 @@
 
 ## Console
 
-- **The header's actions wrap below the title on a phone (#460).** On a phone (a
-  viewport below 640 px), when the actions in a page's header (a range picker,
+- **The header's actions wrap below the title on a narrow screen (#460).** In
+  a viewport below 1024 px, when the actions in a page's header (a range picker,
   an export button) do not fit beside the title, they take a row of their own
   under the title, right-aligned, and wrap there. Before, they stayed on the row
   of the title: the title was cut short, and on a phone 360 px wide they ran
   past the edge of the screen. A header whose actions fit beside its title is
-  as before, at any width.
+  as before, at any width. From 1024 px up the header is as before. Before
+  #538 this held below 640 px only, and at 768 px the actions of a usage page
+  ran past the edge of the screen and its title was cut short.
+- **The custom dates of a usage page stay inside the screen on a phone
+  (#538).** With *Custom* picked, the two date fields and the choice of the
+  range are 561 px together, more than the header of a phone holds. Before, the
+  *From* field was cut off at the left edge of the screen. Now the range picker
+  wraps: the two date fields come first and the choice (*This month*, *Last 30
+  days*, *Custom*) sits below them on its own row, 4 px lower, right-aligned.
+  This holds on `/usage`, on a Project's usage page and on `/admin/usage`.
 - **The Usage page shows an error when Nest's answer cannot be read (#460).**
   The Console checks the shape of the answer of the usage page before it draws
   any figure from it. An answer of the wrong shape, or one that does not come

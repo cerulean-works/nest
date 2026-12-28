@@ -55,11 +55,12 @@
 
 <style>
 	/* The library's header keeps its actions on the row of the title and never lets them shrink
-	   (ui 0.1.3), so on a phone they can run past the edge of the screen. Only a header whose
-	   actions do not fit beside its title changes: on a phone (a viewport below 640 px) the row
-	   may wrap, and the actions take a row of their own below the title, right-aligned. The row
-	   keeps its 44 px as a minimum, with its items centred, so a header with nothing to wrap is
-	   as at any other width; there, nothing below applies and the header is the library's. */
+	   (ui 0.1.3), so below 1024 px they can run past the edge of the screen or cut the title
+	   down. Only a header whose actions do not fit beside its title changes: below 1024 px the
+	   row may wrap, and the actions take a row of their own below the title, right-aligned. The
+	   row keeps its 44 px as a minimum, with its items centred, so a header with nothing to wrap
+	   is as at any other width; from 1024 px up nothing below applies and the header is the
+	   library's. */
 
 	/* The box of the actions, laid out as the library lays out its own box beside the title. */
 	:global([data-nest-actions]) {
@@ -68,7 +69,7 @@
 		gap: 4px;
 	}
 
-	@media (max-width: 639px) {
+	@media (max-width: 1023px) {
 		:global(
 			[data-slot='page']
 				> [data-slot='page-header']

@@ -770,15 +770,15 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         # #460, after the Commander's ruling on #536. The shared header keeps its
         # actions on the row of the title, so on a phone 360 px wide either the
         # title was cut short, down to nothing, or the actions ran past the
-        # edge of the screen. Now, on a phone (a viewport below 640 px), the
-        # row of a header wraps only when its actions do not fit beside the
-        # title: then the actions take a row of their own under the title,
-        # right-aligned, and wrap there too when they are wider than the
-        # screen. The Usage page has the range picker; a Project's usage page
-        # has it beside the Export CSV link. A header with nothing to wrap is
-        # as at any other width: one row of 44 px, where a badge stays beside
-        # its title. The actions stay on the row of the title when they fit
-        # beside it, at 560 px here. From 640 px up nothing changes: the header
+        # edge of the screen. Now, below 1024 px, the row of a header wraps
+        # only when its actions do not fit beside the title: then the actions
+        # take a row of their own under the title, right-aligned, and wrap
+        # there too when they are wider than the screen. The Usage page has the
+        # range picker; a Project's usage page has it beside the Export CSV
+        # link. A header with nothing to wrap is as at any other width: one
+        # row of 44 px, where a badge stays beside its title. The actions stay
+        # on the row of the title when they fit beside it, at 560 and 768 px
+        # here on the Usage page. From 1024 px up nothing changes: the header
         # is the library's, with the actions at the right end of its one row.
         self.scenario()
         measure = """(() => {
@@ -833,12 +833,17 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                     if width == 360:
                         # The actions do not fit beside the title on the phone:
                         # they are on a row of their own below it, the title is
-                        # whole (it is cut short at wider widths, where the
-                        # actions stay beside it), and the row is at least
-                        # 44 px high.
+                        # whole (at 1280 px it is cut short, where the actions
+                        # stay beside it), and the row is at least 44 px high.
                         self.assertGreaterEqual(box["top"], m["title"]["bottom"] - 1)
                         self.assertLessEqual(m["cut"], 1)
                         self.assertGreaterEqual(m["row"]["height"], 44)
+                    elif width == 768 and name == "project-usage":
+                        # The actions of a Project's usage page do not fit beside
+                        # its crumbs at 768 px: they are below the title, which
+                        # is whole.
+                        self.assertGreaterEqual(box["top"], m["title"]["bottom"] - 1)
+                        self.assertLessEqual(m["cut"], 1)
                     else:
                         on_the_row_of_the_title(m, box)
 
@@ -874,6 +879,78 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             path=os.path.join(_evidence(), "header-actions-members-360.png"),
             clip={"x": 0, "y": 0, "width": 360, "height": 240},
         )
+        self.assertEqual(self.problems, [])
+
+    def test_custom_dates_are_inside_the_screen_on_a_phone_and_no_usage_page_scrolls(self):
+        # With `Custom` picked, the range picker holds two date fields beside its choice
+        # of range, 561 px together. Before, on a phone 360 px wide the picker's row
+        # was wider than the header's line and the From field started left of the
+        # screen. Now the picker wraps: the two dates on one line, the choice below.
+        # Below 1024 px the header wraps too when its actions do not fit beside the
+        # title: at 768 px with `Custom` picked, the actions used to reach past the
+        # edge of the screen and the title was cut to nothing.
+        self.scenario()
+        measure = """(() => {
+            const header = document.querySelector('[data-slot=page-header]');
+            const row = header.firstElementChild;
+            const rect = (e) => e.getBoundingClientRect();
+            const inside = (r) => r.left >= -0.5 && r.right <= innerWidth + 0.5;
+            const picker = row.querySelector('[data-nest-range-picker]');
+            const fields = picker ? [...picker.querySelectorAll('input[type=date]')] : [];
+            const title = header.querySelector('h1');
+            const wide = (e) => e.scrollWidth - e.clientWidth;
+            const outside = [...row.querySelectorAll('*')].filter((e) => !inside(rect(e)) && rect(e).width > 0).length;
+            return { title: rect(title), cut: title.scrollWidth - title.clientWidth, row: rect(row),
+                fields: fields.map(rect), whole: fields.filter((e) => inside(rect(e)) && rect(e).width >= 100).length,
+                choice: picker ? rect(picker.lastElementChild) : null,
+                outside, overflow: Math.max(...[document.documentElement, document.getElementById('main')].map(wide)) }; })()"""
+        for user, route, heading, name in (
+            (self.member, "/usage", "GPU usage", "usage"),
+            (self.owner, f"/projects/{self.project}/usage", "GPU usage", "project-usage"),
+            (self.root, "/admin/usage", "Usage", "admin-usage"),
+        ):
+            page = self.open_as(user)
+            self.go(route, heading, page)
+            page.get_by_role("table").first.wait_for()
+            for width in (360, 390, 768, 1024):
+                page.set_viewport_size({"width": width, "height": 800})
+                for choice in ("default", "custom"):
+                    with self.subTest(route=route, width=width, choice=choice):
+                        # Each width is looked at with the default choice and with
+                        # `Custom`, in that order.
+                        picked = "Custom" if choice == "custom" else "Last 30 days"
+                        page.get_by_role("radio", name=picked, exact=True).click()
+                        page.wait_for_timeout(150)
+                        if choice == "custom":
+                            page.get_by_label("From", exact=True).wait_for()
+                        m = page.evaluate(measure)
+                        page.screenshot(
+                            path=os.path.join(_evidence(), f"range-{name}-{width}-{choice}.png"),
+                            clip={"x": 0, "y": 0, "width": width, "height": 260},
+                        )
+                        # Nothing of the header reaches past the edge of the screen, and
+                        # no page scrolls sideways.
+                        self.assertEqual(m["outside"], 0)
+                        self.assertLessEqual(m["overflow"], 0)
+                        if choice == "custom":
+                            self.assertEqual(len(m["fields"]), 2)
+                            # The title stays readable where the header may wrap. At
+                            # 1024 px the header is the library's, as before.
+                            if width < 1024 or name != "project-usage":
+                                self.assertLessEqual(m["cut"], 1, (name, width))
+                        if width == 360 and choice == "custom":
+                            # Both date fields are whole and inside the screen, on one
+                            # line; the choice of range is on the line below them.
+                            self.assertEqual(m["whole"], 2)
+                            self.assertAlmostEqual(
+                                m["fields"][0]["top"], m["fields"][1]["top"], delta=1
+                            )
+                            self.assertGreaterEqual(m["fields"][0]["left"], 0)
+                            self.assertAlmostEqual(m["fields"][1]["right"], 340, delta=1)
+                            self.assertGreaterEqual(m["choice"]["top"], m["fields"][0]["bottom"])
+                        if width == 1024:
+                            # From 1024 px up the header is as before: one row of 44 px.
+                            self.assertEqual(m["row"]["height"], 44)
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):
