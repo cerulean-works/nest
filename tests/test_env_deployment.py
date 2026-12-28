@@ -551,6 +551,18 @@ class ChildEnvironmentTests(unittest.TestCase):
         self.assertTrue(set(SECRET_SETTINGS) <= set(CHILD_EXCLUDED_SETTINGS))
         self.assertIn("NEST_CONFIG_TOML", CHILD_EXCLUDED_SETTINGS)
 
+    def test_the_file_store_s_secret_access_key_stays_out_of_child_processes(self):
+        self.assertIn("NEST_FILES_S3_SECRET_ACCESS_KEY", SECRET_SETTINGS)
+        self.assertIn("NEST_FILES_S3_SECRET_ACCESS_KEY", CHILD_EXCLUDED_SETTINGS)
+        env = child_environ(
+            {
+                "NEST_FILES_S3_SECRET_ACCESS_KEY": SECRET_MARKER,
+                "NEST_FILES_S3_ACCESS_KEY_ID": "an-id",
+                "PATH": "/usr/bin",
+            }
+        )
+        self.assertEqual(env, {"NEST_FILES_S3_ACCESS_KEY_ID": "an-id", "PATH": "/usr/bin"})
+
     def test_ssh_processes_get_the_reduced_environment(self):
         backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="physics", ssh_mode="A"))
         with mock.patch.dict(os.environ, self.ENV), mock.patch("subprocess.run") as run:

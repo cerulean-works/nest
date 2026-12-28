@@ -255,6 +255,26 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `secret_access_key_file` | `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE` | string |
 | `secret_access_key` | `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY` | Secret: environment only; use `archive.s3.secret_access_key_file` |
 
+### `[files]`
+
+| Key | Variable | Type |
+| --- | --- | --- |
+| `backend` | `NEST_FILES_BACKEND` | string |
+| `link_seconds` | `NEST_FILES_LINK_SECONDS` | integer |
+
+### `[files.s3]`
+
+| Key | Variable | Type |
+| --- | --- | --- |
+| `bucket` | `NEST_FILES_S3_BUCKET` | string |
+| `region` | `NEST_FILES_S3_REGION` | string |
+| `endpoint` | `NEST_FILES_S3_ENDPOINT` | string |
+| `path_style` | `NEST_FILES_S3_PATH_STYLE` | boolean |
+| `access_key_id` | `NEST_FILES_S3_ACCESS_KEY_ID` | string |
+| `secret_access_key_file` | `NEST_FILES_S3_SECRET_ACCESS_KEY_FILE` | string |
+| `encryption_at_rest` | `NEST_FILES_S3_ENCRYPTION_AT_REST` | boolean |
+| `secret_access_key` | `NEST_FILES_S3_SECRET_ACCESS_KEY` | Secret: environment only; use `files.s3.secret_access_key_file` |
+
 ### `[tls]`
 
 | Key | Variable | Type |

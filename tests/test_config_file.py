@@ -14,6 +14,7 @@ from unittest import mock
 
 from nest import config, config_file, controller, controller_cli, healthcheck
 from nest.config import (
+    CHILD_EXCLUDED_SETTINGS,
     CLIENT_AUTH_SETTINGS,
     RESERVED_SETTINGS,
     SECRET_SETTINGS,
@@ -109,6 +110,14 @@ class SchemaTests(FileTestCase):
         for entry in config_file.SETTINGS:
             if entry.file_key is not None:
                 self.assertFalse(config_file.BY_KEY[entry.file_key].secret, entry.key)
+
+    def test_every_secret_of_the_file_stays_out_of_child_processes(self):
+        # The property that matters is that none of them reaches a child process
+        # (ruling on #546), whichever of the two lists holds it.
+        secret = {s.env for s in config_file.SETTINGS if s.secret}
+        self.assertLessEqual(secret, set(CHILD_EXCLUDED_SETTINGS))
+        self.assertIn("NEST_FILES_S3_SECRET_ACCESS_KEY", secret)
+        self.assertIn("NEST_FILES_S3_SECRET_ACCESS_KEY", SECRET_SETTINGS)
 
     @unittest.skipUnless(CHECKOUT, "needs the repository checkout")
     def test_the_example_file_is_valid(self):

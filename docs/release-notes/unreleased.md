@@ -542,6 +542,18 @@
   provision the rules again. Deploy the `scripts/` (the worker bundle) and the
   Controller of the same commit. See *A node that can't run builds* in the deploy docs.
 
+## File transfer
+
+- **File transfer, part 1 (#527).** Nothing changes yet: file transfer is off by default
+  (`NEST_FILES_BACKEND=none`). The settings of the S3 file store are read and checked:
+  `NEST_FILES_LINK_SECONDS` (60 to 900 seconds, 900 by default), the `[files]` and `[files.s3]`
+  sections of the config file, and the `NEST_FILES_S3_*` settings, which need a bucket
+  and credentials of their own, not the run archive's: the bucket name must differ from
+  the archive's, whatever the endpoint. With `NEST_FILES_BACKEND=s3` the Controller
+  refuses to start until file transfer is complete, and no setting turns the refusal off.
+  `s3` also needs `NEST_FILES_S3_ENCRYPTION_AT_REST=true`, the operator's statement that the
+  storage service encrypts stored data at rest, which no API call can show.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:

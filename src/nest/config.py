@@ -657,6 +657,7 @@ SECRET_SETTINGS = (
     "NEST_GOOGLE_CLIENT_SECRET",
     "NEST_TAILSCALE_AUTHKEY",
     "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "NEST_FILES_S3_SECRET_ACCESS_KEY",
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
@@ -2305,6 +2306,15 @@ _S3_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 _S3_REGION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
 
+DEFAULT_FILES_LINK_SECONDS = 900
+"""Seconds a file transfer link works (`NEST_FILES_LINK_SECONDS`): the design of #527
+promises at most 15 minutes."""
+MIN_FILES_LINK_SECONDS = 60
+MAX_FILES_LINK_SECONDS = 900
+_FILES_BACKENDS = ("none", "s3")
+"""The values `NEST_FILES_BACKEND` takes."""
+
+
 @dataclass(frozen=True)
 class ArchiveS3Config:
     """
@@ -2431,6 +2441,10 @@ class ControllerConfig:
         archive_local_dir (`str | None`): `NEST_ARCHIVE_LOCAL_DIR`, the local
             backend's directory.
         archive_s3 ([`config.ArchiveS3Config`] | `None`): The S3 backend's settings.
+        files_backend (`str`): `NEST_FILES_BACKEND`: `none` (the default) or `s3`, which
+            is refused until file transfer is complete (#527).
+        files_link_seconds (`int`): `NEST_FILES_LINK_SECONDS`, how long a file transfer
+            link works.
         archive_interval (`float`), archive_batch (`int`): `NEST_ARCHIVE_INTERVAL`
             and `NEST_ARCHIVE_BATCH` (see [`archive.RunArchiver`]).
         archive_sweep (`bool`): `NEST_ARCHIVE_SWEEP`: delete verified cluster
@@ -2500,9 +2514,11 @@ class ControllerConfig:
     observe_interval: int | None = None
     submission_reconcile: bool = True
     admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
+    files_backend: str = "none"
     archive_backend: str = "none"
     archive_local_dir: str | None = None
     archive_s3: ArchiveS3Config | None = None
+    files_link_seconds: int = DEFAULT_FILES_LINK_SECONDS
     archive_interval: float = DEFAULT_ARCHIVE_INTERVAL
     archive_batch: int = DEFAULT_ARCHIVE_BATCH
     archive_sweep: bool = False
@@ -2592,6 +2608,8 @@ class ControllerConfig:
             "observe_interval": self.observe_interval,
             "submission_reconcile": self.submission_reconcile,
             "admission_abandon_after": self.admission_abandon_after,
+            "files_backend": self.files_backend,
+            "files_link_seconds": self.files_link_seconds,
             "archive_backend": self.archive_backend,
             "archive_local_dir": self.archive_local_dir,
             "archive_s3": self.archive_s3.as_dict() if self.archive_s3 else None,
@@ -4700,6 +4718,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             result_timeout=float(timeouts["result_timeout"] or 0),
         )
     archive = _archive(reader, execution_registry, database)
+    files = _files(reader, archive)
     scratch = _scratch(reader, execution_registry, database)
     session_cleanup_interval = _session_cleanup(reader, database)
     observe_interval = _observe_interval(reader, execution_registry, database)
@@ -4742,6 +4761,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         submission_reconcile=submission_reconcile,
         admission_abandon_after=admission_abandon_after,
         **archive,
+        **files,
         **scratch,
         **timeouts,
         session_cleanup_interval=session_cleanup_interval,
@@ -4968,45 +4988,41 @@ def _session_cleanup(reader: _Reader, database: DatabaseConfig | None) -> float 
     return interval
 
 
-_ARCHIVE_S3_SETTINGS = (
-    "NEST_ARCHIVE_S3_BUCKET",
-    "NEST_ARCHIVE_S3_REGION",
-    "NEST_ARCHIVE_S3_ENDPOINT",
-    "NEST_ARCHIVE_S3_PATH_STYLE",
-    "NEST_ARCHIVE_S3_PREFIX",
-    "NEST_ARCHIVE_S3_ACCESS_KEY_ID",
-    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
-    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE",
-)
-"""The S3 run archive backend's settings."""
-
-
-def _archive_s3(reader: _Reader, check_key: Callable[[str], str]) -> ArchiveS3Config | None:
+def _s3(
+    reader: _Reader,
+    owner: str,
+    names: Mapping[str, str],
+    check_key: Callable[[str], str] | None = None,
+) -> dict[str, Any] | None:
     """
-    Reads `NEST_ARCHIVE_S3_*`. Bucket, region and both credentials are required;
-    the secret key comes from the environment or a file, and no message shows
-    it. The `s3` extra must be installed.
+    Reads one S3 backend's settings from the environment variables `names` names
+    for `bucket`, `region`, `endpoint`, `path_style`, `access_key_id`,
+    `secret_access_key` and `secret_access_key_file`, and for `prefix` when
+    `names` has it. Bucket, region and both credentials are required; the secret
+    key comes from the environment or a file, and no message shows it. The `s3`
+    extra must be installed. Problems name the setting and `owner`, which says
+    which backend needs them. Returns `None` when any problem was found.
     """
     import importlib.util
 
     before = len(reader.problems)
-    bucket = reader.get("NEST_ARCHIVE_S3_BUCKET")
-    region = reader.get("NEST_ARCHIVE_S3_REGION")
-    endpoint = reader.get("NEST_ARCHIVE_S3_ENDPOINT")
-    path_style = reader.boolean("NEST_ARCHIVE_S3_PATH_STYLE")
-    prefix = reader.get("NEST_ARCHIVE_S3_PREFIX")
-    access_key_id = reader.get("NEST_ARCHIVE_S3_ACCESS_KEY_ID")
+    bucket = reader.get(names["bucket"])
+    region = reader.get(names["region"])
+    endpoint = reader.get(names["endpoint"])
+    path_style = reader.boolean(names["path_style"])
+    prefix = reader.get(names["prefix"]) if "prefix" in names else None
+    access_key_id = reader.get(names["access_key_id"])
     secret_raw, secret_file, has_secret = reader.secret_source(
-        "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY", "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE"
+        names["secret_access_key"], names["secret_access_key_file"]
     )
     if bucket is None:
-        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_BUCKET")
+        reader.fail(f"{owner} needs {names['bucket']}")
     elif not _S3_BUCKET.fullmatch(bucket) or ".." in bucket:
-        reader.fail(f"NEST_ARCHIVE_S3_BUCKET is not a valid bucket name, got {bucket!r}")
+        reader.fail(f"{names['bucket']} is not a valid bucket name, got {bucket!r}")
     if region is None:
-        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_REGION")
+        reader.fail(f"{owner} needs {names['region']}")
     elif not _S3_REGION.fullmatch(region):
-        reader.fail(f"NEST_ARCHIVE_S3_REGION is not a valid region, got {region!r}")
+        reader.fail(f"{names['region']} is not a valid region, got {region!r}")
     if endpoint is not None:
         parsed = urlsplit(endpoint)
         loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
@@ -5021,40 +5037,127 @@ def _archive_s3(reader: _Reader, check_key: Callable[[str], str]) -> ArchiveS3Co
             or parsed.fragment
         ):
             reader.fail(
-                "NEST_ARCHIVE_S3_ENDPOINT must be an https:// URL with no path, user or query "
+                f"{names['endpoint']} must be an https:// URL with no path, user or query "
                 "(http:// only to a loopback address)"
             )
-    if prefix is not None:
+    if prefix is not None and check_key is not None:
         try:
             check_key(prefix)
         except ValueError:
             reader.fail(
-                "NEST_ARCHIVE_S3_PREFIX must be a relative path of letters, digits, '_', '-' "
+                f"{names['prefix']} must be a relative path of letters, digits, '_', '-' "
                 "and '.' (no component starting with '.')"
             )
     if access_key_id is None or not has_secret:
         reader.fail(
-            "NEST_ARCHIVE_BACKEND=s3 needs NEST_ARCHIVE_S3_ACCESS_KEY_ID and "
-            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE (recommended) or "
-            "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY"
+            f"{owner} needs {names['access_key_id']} and "
+            f"{names['secret_access_key_file']} (recommended) or {names['secret_access_key']}"
         )
     if importlib.util.find_spec("boto3") is None:
-        reader.fail("NEST_ARCHIVE_BACKEND=s3 needs the s3 extra: install cerulean-nest[s3]")
+        reader.fail(f"{owner} needs the s3 extra: install cerulean-nest[s3]")
     if len(reader.problems) > before:
         return None
     if secret_file is not None:
-        secret_raw = reader._file_text("NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE", secret_file)
+        secret_raw = reader._file_text(names["secret_access_key_file"], secret_file)
     if secret_raw is None or bucket is None or region is None or access_key_id is None:
         return None
-    return ArchiveS3Config(
-        bucket=bucket,
-        region=region,
-        access_key_id=access_key_id,
-        secret_access_key=Secret(secret_raw.strip()),
-        endpoint_url=endpoint.rstrip("/") if endpoint else None,
-        path_style=path_style,
-        prefix=prefix,
+    return {
+        "bucket": bucket,
+        "region": region,
+        "access_key_id": access_key_id,
+        "secret_access_key": Secret(secret_raw.strip()),
+        "endpoint_url": endpoint.rstrip("/") if endpoint else None,
+        "path_style": path_style,
+        "prefix": prefix,
+    }
+
+
+_ARCHIVE_S3_NAMES = {
+    "bucket": "NEST_ARCHIVE_S3_BUCKET",
+    "region": "NEST_ARCHIVE_S3_REGION",
+    "endpoint": "NEST_ARCHIVE_S3_ENDPOINT",
+    "path_style": "NEST_ARCHIVE_S3_PATH_STYLE",
+    "prefix": "NEST_ARCHIVE_S3_PREFIX",
+    "access_key_id": "NEST_ARCHIVE_S3_ACCESS_KEY_ID",
+    "secret_access_key": "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "secret_access_key_file": "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE",
+}
+"""The S3 run archive backend's settings."""
+
+
+def _archive_s3(reader: _Reader, check_key: Callable[[str], str]) -> ArchiveS3Config | None:
+    """Reads `NEST_ARCHIVE_S3_*` (see [`config._s3`])."""
+    settings = _s3(reader, "NEST_ARCHIVE_BACKEND=s3", _ARCHIVE_S3_NAMES, check_key)
+    if settings is None:
+        return None
+    return ArchiveS3Config(**settings)
+
+
+_ARCHIVE_S3_SETTINGS = tuple(_ARCHIVE_S3_NAMES.values())
+"""The S3 run archive backend's settings."""
+
+_FILES_S3_NAMES = {
+    "bucket": "NEST_FILES_S3_BUCKET",
+    "region": "NEST_FILES_S3_REGION",
+    "endpoint": "NEST_FILES_S3_ENDPOINT",
+    "path_style": "NEST_FILES_S3_PATH_STYLE",
+    "access_key_id": "NEST_FILES_S3_ACCESS_KEY_ID",
+    "secret_access_key": "NEST_FILES_S3_SECRET_ACCESS_KEY",
+    "secret_access_key_file": "NEST_FILES_S3_SECRET_ACCESS_KEY_FILE",
+}
+"""The file store's S3 settings besides `NEST_FILES_S3_ENCRYPTION_AT_REST`."""
+
+_FILES_S3_SETTINGS = (*_FILES_S3_NAMES.values(), "NEST_FILES_S3_ENCRYPTION_AT_REST")
+
+
+def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
+    """
+    Reads the file transfer's settings (#527): `NEST_FILES_BACKEND` (`none`, the
+    default, or `s3`), `NEST_FILES_LINK_SECONDS` and the S3 store's
+    `NEST_FILES_S3_*`. The store must not be the run archive's: another bucket
+    name, whatever the endpoint, and another access key ID.
+
+    With `s3` the Controller refuses to start until the feature is complete,
+    and there is no setting that turns the refusal off: merged code turns nothing
+    on. Every setting is still checked first, so that an operator sees all the
+    problems at once.
+    """
+    backend = reader.choice("NEST_FILES_BACKEND", _FILES_BACKENDS, "none")
+    seconds = reader.integer(
+        "NEST_FILES_LINK_SECONDS", DEFAULT_FILES_LINK_SECONDS, MIN_FILES_LINK_SECONDS
     )
+    if seconds > MAX_FILES_LINK_SECONDS:
+        reader.fail(
+            f"NEST_FILES_LINK_SECONDS must be at most {MAX_FILES_LINK_SECONDS}, got {seconds}"
+        )
+    if backend != "s3":
+        for name in _FILES_S3_SETTINGS:
+            if reader.get(name) is not None:
+                reader.fail(f"{name} needs NEST_FILES_BACKEND=s3")
+        return {"files_backend": backend, "files_link_seconds": seconds}
+    if not reader.boolean("NEST_FILES_S3_ENCRYPTION_AT_REST"):
+        reader.fail(
+            "NEST_FILES_BACKEND=s3 needs NEST_FILES_S3_ENCRYPTION_AT_REST=true: the "
+            "operator's statement that the storage service encrypts stored data at rest, "
+            "which no API call can show"
+        )
+    settings = _s3(reader, "NEST_FILES_BACKEND=s3", _FILES_S3_NAMES)
+    other = archive["archive_s3"]
+    if settings is not None and other is not None:
+        # The bucket names are compared alone, whatever the endpoints are: two
+        # names that are the same can be one store written another way.
+        if settings["bucket"] == other.bucket:
+            reader.fail(
+                "NEST_FILES_S3_BUCKET must differ from NEST_ARCHIVE_S3_BUCKET: the file store "
+                "needs a bucket name of its own, whatever the endpoint"
+            )
+        if settings["access_key_id"] == other.access_key_id:
+            reader.fail(
+                "NEST_FILES_S3_ACCESS_KEY_ID is the run archive's: user files need "
+                "credentials of their own"
+            )
+    reader.fail("NEST_FILES_BACKEND=s3 is refused until file transfer is complete (PR 9 of #527)")
+    return {"files_backend": backend, "files_link_seconds": seconds}
 
 
 def _merge_platforms_env(reader: _Reader) -> None:
