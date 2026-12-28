@@ -548,6 +548,7 @@ class SevenCallsTests(_Base):
     def test_list_answers_the_sets_newest_first_with_the_label_for_one_who_may_read_it(self):
         older = self.sealed((FILE,))
         newer = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        token = self.token(self.member)
         before = len(self.events())
         answer = self.call("ListFileSets", execution_pb2.ListFileSetsRequest())
         self.assertEqual([found.file_set_id for found in answer.file_sets], [newer, older])
@@ -577,9 +578,7 @@ class SevenCallsTests(_Base):
         self.assertEqual(len(self.events()), before)
         # A viewer who is not the maker lists the same sets, without their labels.
         self.projects.set_role(self.lab, self.member, "viewer")
-        seen = self.call(
-            "ListFileSets", execution_pb2.ListFileSetsRequest(), token=self.token(self.member)
-        )
+        seen = self.call("ListFileSets", execution_pb2.ListFileSetsRequest(), token=token)
         self.assertEqual([found.file_set_id for found in seen.file_sets], [newer, older])
         self.assertFalse(any(found.HasField("label") for found in seen.file_sets))
         self.assertEqual(len(self.events()), before)
@@ -647,6 +646,7 @@ class SevenCallsTests(_Base):
         in the answer is its number, and no total is sent. The pages of a manifest show
         no name, so the call writes no row."""
         ident = self.sealed((FILE,), ("a.txt", "b.txt"), ("c.txt",))
+        token = self.token(self.member)
         before = len(self.events())
         request = execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
         answer = self.call("GetFileSetPages", request)
@@ -655,7 +655,7 @@ class SevenCallsTests(_Base):
         self.assertEqual(len(self.events()), before)
         # A member who is not the maker may not read the names: the refusal is recorded.
         self.projects.set_role(self.lab, self.member, "viewer")
-        error = self.refused("GetFileSetPages", request, token=self.token(self.member))
+        error = self.refused("GetFileSetPages", request, token=token)
         self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
         self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
         [row, *more] = self.events()[before:]
@@ -840,6 +840,7 @@ class SevenCallsTests(_Base):
 
     def test_kept_is_changed_by_the_maker_and_by_an_owner_who_is_not_the_maker(self):
         ident = self.sealed((FILE,))
+        token = self.token(self.member)
         before = len(self.events())
         request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
         kept = self.call("SetFileSetKept", request)
@@ -855,7 +856,7 @@ class SevenCallsTests(_Base):
         loose = self.call(
             "SetFileSetKept",
             execution_pb2.SetFileSetKeptRequest(file_set_id=ident),
-            token=self.token(self.member),
+            token=token,
         )
         self.assertEqual((loose.state, loose.label), ("ready", LABEL))
         stored = self.store.get(ident)
@@ -889,11 +890,12 @@ class SevenCallsTests(_Base):
         ident = self.sealed((FILE,))
         self.projects.set_role(self.lab, self.member, "viewer")
         unchanged = self.store.get(ident)
+        token = self.token(self.member)
         before = len(self.events())
         error = self.refused(
             "SetFileSetKept",
             execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True),
-            token=self.token(self.member),
+            token=token,
         )
         self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
         self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
@@ -1201,10 +1203,11 @@ class SevenCallsTests(_Base):
         ident = self.sealed((FILE,))
         self.projects.set_role(self.lab, self.member, "viewer")
         unchanged = self.store.get(ident)
+        token = self.token(self.member)
         before = len(self.events())
         for names in (False, True):
             request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=names)
-            error = self.refused("DeleteFileSet", request, token=self.token(self.member))
+            error = self.refused("DeleteFileSet", request, token=token)
             self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
             self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
         # One row by refusal, each under the right that was refused.
