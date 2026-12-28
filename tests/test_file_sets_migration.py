@@ -251,6 +251,12 @@ class SchemaTests(_Base):
         return row[0]
 
     def test_a_move_that_is_not_allowed_is_refused(self):
+        """A move that the trigger does not allow is refused; the state stays.
+
+        A move out of `deleted` is refused by `file_sets_final`, the first rule
+        the trigger meets: a deleted file set never changes, only its names can
+        still be removed. The other moves here are refused by `file_sets_move`.
+        """
         allowed = MOVES | {(state, "deleting") for state in STATES if state != "deleted"}
         for source in STATES:
             for target in STATES:
@@ -258,11 +264,17 @@ class SchemaTests(_Base):
                     continue
                 with self.subTest(move=f"{source} to {target}"):
                     ident = self.in_state(source)
-                    self.assert_refused(
-                        "file_sets_move",
-                        "UPDATE file_sets SET state = %s WHERE id = %s",
-                        (target, ident),
+                    refused = self.refused(
+                        "UPDATE file_sets SET state = %s WHERE id = %s", (target, ident)
                     )
+                    # The rule that refuses is not the point; that the database
+                    # refuses is. Out of `deleted` it is the final rule.
+                    names = (
+                        ("file_sets_final", "file_sets_move")
+                        if source == "deleted"
+                        else ("file_sets_move",)
+                    )
+                    self.assertIn(refused, names, f"the move {source} to {target} was not refused")
                     self.assertEqual(self.state(ident), source)
 
     def test_each_allowed_move_passes(self):
