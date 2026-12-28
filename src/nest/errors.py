@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -911,6 +911,54 @@ class FileSetHashError(FileSetError):
 
     The kind is `manifest_hash`. The sender asks for the deletion of the set
     and makes a new one.
+    """
+
+
+class FileSetFilesError(FileSetError):
+    """
+    The files in the file store are not those of the pages of the file set. The
+    kind names the fault: `missing`, `size`, `page`, `place` or `unknown`.
+
+    Attributes:
+        count (`int`): How many files or objects it concerns.
+        places (`tuple[int, ...]`): The first of them by their place, at most
+            five. An empty tuple when the Controller named none.
+        start_again (`bool`): Whether sending again cannot help: the file set
+            is to be deleted and a new one started.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        reason: str | None = None,
+        status: str | None = None,
+        *,
+        count: int = 0,
+        places: Iterable[int] = (),
+        start_again: bool = False,
+    ):
+        super().__init__(message, reason, status)
+        self.count = count
+        self.places = tuple(places)
+        self.start_again = start_again
+
+
+class FileSetBusyError(FileSetError):
+    """
+    Another seal is being checked in the Controller. Nothing was changed;
+    ask again later.
+
+    The kind is `busy`.
+    """
+
+
+class FileSetUnavailableError(FileSetError):
+    """
+    The file store of the Controller cannot be used now. Nothing was changed.
+
+    The kind says why. `file_store`: the store cannot be reached or refuses;
+    ask again later. `file_store_off`: the store is off for this Controller;
+    the message says to ask the operator to turn it on.
     """
 
 
