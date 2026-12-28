@@ -658,9 +658,10 @@ def test_hash_file_stops_reading_when_the_file_grows_during_the_read(tmp_path, m
     assert path.read_bytes() == b"abcde"
 
 
-def test_a_page_of_deep_paths_is_read_without_holding_every_folder():
+def test_a_page_of_deep_paths_is_read_and_the_rule_of_a_file_and_its_folder_holds():
     # The page of the first review: 100 paths of 500 folders each. The Controller
-    # reads it with the limits of the format and keeps the entries only.
+    # reads it within the limits of the format. This test checks what is read,
+    # not the memory; the next one holds a bound on the memory.
     data = manifest.page(
         [entry(f"{number:04d}/" + "a/" * 500 + "file") for number in range(100)], 1
     )
