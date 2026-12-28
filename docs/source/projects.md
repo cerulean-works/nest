@@ -210,18 +210,22 @@ role in the Project changes afterwards.
   page it accepted, and each file must be in the file store with the size of its
   record. A file that is missing is sent again, and the seal is asked again.
   If a file is in the file store with another size than its record, a page in
-  the file store is not the page the Controller accepted, the file store
-  holds a file the manifest does not list, or it holds an object of the set
-  under a key that is not a place of six digits, sending again does not
-  help: the error says to delete the file set and to start a new one, and
-  the Controller logs a warning with the ID of the set. A file of another
-  size is named before the files that are missing. One check runs in a
+  the file store is not the page the Controller accepted or is no longer
+  there, the file store holds an object the manifest does not list, it holds
+  an object of the set under a key that is not a place of six digits, or the
+  pages break a rule that holds over all of them together, sending again
+  does not help: the error says to delete the file set and to start a new
+  one, and the Controller logs a warning with the ID of the set. Each of
+  those is named before the files that are missing. One check runs in a
   Controller at a time, on the thread
   that serves the call: a second caller gets "try again later" at once, and a
   seal of a large set can hold one thread of the server for a while. A seal
   asked again with the same hash and the same mark of keeping, on a file set
   that is `ready`, answers the sealed set without a second check. Another hash,
-  or another mark of keeping, is refused.
+  or another mark of keeping, is refused. The same answer is given to a seal
+  that was asked again while a first seal of the set was being checked: when
+  the first seal has ended, the one asked again finds the set `ready` and is
+  answered as sealed, with no change and no event.
 - **Who is not a member** gets the answer of a file set that does not exist, for
   a former Member as for a User who never was one.
 - **Sessions.** A CLI session needs `jobs:run` to make, change or read the list

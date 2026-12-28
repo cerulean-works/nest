@@ -209,6 +209,25 @@ class _Grant:
         return self.cursor.connection
 
 
+def _same_seal(found: FileSet, manifest_sha256: str, kept: bool) -> bool:
+    """One rule for the two places where a seal meets its file set: before the
+    check of the files (`_seal_checked`) and again under the locks after it
+    ([`FileSetService.seal`]).
+
+    Answers whether the file set is `ready` with the hash and the mark of
+    keeping that are asked for: the seal asked is the one it has. A file set
+    that is not `ready` answers `False`.
+
+    Raises [`db.FileSetStateError`]: The file set is `ready` with another hash or
+        another mark of keeping.
+    """
+    if found.state != "ready":
+        return False
+    if found.manifest_sha256 == manifest_sha256 and found.kept == kept:
+        return True
+    raise FileSetStateError(_SEALED_ALREADY)
+
+
 class FileSetService:
     """The file sets of the Projects, each act allowed to its caller and recorded.
 
@@ -469,7 +488,9 @@ class FileSetService:
 
         Asking for download links is no activity on the file set. The page is
         read from the bucket after the transaction that read the right, the
-        state and the rows of the pages, outside any transaction. The event
+        state and the rows of the pages, outside any transaction. The links are
+        signed after that read, under the locks, once the right and the state
+        are decided again, as the links of an upload are. The event
         `file_set.links.issued` is written once the read and the signings ended
         well, with the direction `download`, the number of the page and counts; no
         link or path is recorded.
@@ -491,12 +512,14 @@ class FileSetService:
         # Outside the transaction: the page is read from the bucket, then the
         # links are signed.
         placed = self._placed_page(read.found, number, accepted)
-        links = self._objects().download_links(str(read.found.id), placed)
         with self._allowed(
             principal, ident, Action.FILE_SET_READ, "record download links"
         ) as grant:
             if grant.found.state != "ready":
                 raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_READY}")
+            # Under the locks, after the right and the state are decided again,
+            # the links are signed, as `upload_links` signs its links.
+            links = self._objects().download_links(str(grant.found.id), placed)
             self._record(
                 grant.cursor,
                 principal,
@@ -946,16 +969,20 @@ class FileSetService:
         and no second event. The Commander ruled on PR 4a-2 of #527: "If the set
         is `ready` already and its creator asks for the same seal with the same
         hash, the answer is the sealed set, with no second event and no second
-        check. Another hash, or another value for `kept`, is refused."
+        check. Another hash, or another value for `kept`, is refused." The same
+        rule is asked again under the locks: a seal that read the set `uploading`
+        and finds it `ready` after its check, because another seal of the same
+        set ended meanwhile, is answered as sealed, with no change and no
+        event; one with another hash or another mark of keeping is refused.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: The file set is of
             artifacts, is in a state that takes no seal, has no page, or the
             hash is not the hash of the accepted pages; before the bucket is
             read, or as `FileSetStore.seal`, after the locks. No row is written.
-        Raises [`file_objects.FileSetFilesError`], [`manifest.InvalidManifest`]:
-            The files in the bucket are not those of the pages. The set stays
-            open.
+        Raises [`file_objects.FileSetFilesError`]: The files in the bucket are
+            not those of the pages, or the pages break a rule that holds over
+            all of them (the reason `manifest`). The set stays open.
         Raises [`file_objects.FileSetBusyError`], [`file_objects.FileSetStoreUnavailableError`]:
             Another check runs in this Controller, or the bucket could not be
             read, or this Controller has the file store off.
@@ -984,6 +1011,7 @@ class FileSetService:
             return sealed
         # Outside any transaction and with no row locked: the check reads the bucket.
         self._objects().check(str(ident), hashes or [])
+        sealed = None
         with self._allowed(principal, ident, Action.FILE_SET_SEAL, "seal a file set") as grant:
             # The refusal is recorded once the transaction has ended, so the record
             # of it is kept although nothing else is.
@@ -992,7 +1020,11 @@ class FileSetService:
                 if kept
                 else ALLOW
             )
-            if under:
+            if under and _same_seal(grant.found, manifest_sha256, kept):
+                # Another seal of this set ended while this one was checked: the set
+                # is sealed as asked, and this seal changes nothing and writes no row.
+                sealed = FileSetView.of(grant.found, names=True)
+            elif under:
                 days = self._days(grant, limits)
                 found = self.store.seal(
                     grant.found.id,
@@ -1011,6 +1043,8 @@ class FileSetService:
                 )
         if not under:
             self._refuse(principal, Action.FILE_SET_KEEP, under, grant.found.project_id)
+        if sealed is not None:
+            return sealed
         self.audit.seal()
         return FileSetView.of(found, names=True)
 
@@ -1030,10 +1064,8 @@ class FileSetService:
         found = read.found
         if found.kind == "artifacts":
             raise FileSetStateError(_RUN_OWN_SET)
-        if found.state == "ready":
-            if found.manifest_sha256 == manifest_sha256 and found.kept == kept:
-                return None
-            raise FileSetStateError(_SEALED_ALREADY)
+        if _same_seal(found, manifest_sha256, kept):
+            return None
         if found.state not in _OPEN_STATES:
             raise FileSetStateError(
                 f"A file set that is {found.state} is not sealed: it is not uploading or collecting"

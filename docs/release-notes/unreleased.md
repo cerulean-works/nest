@@ -635,16 +635,18 @@
   to the page the Controller accepted, and every file must be there with the size of
   its record. A check that fails changes nothing, and its error says how many files
   are wrong and the first of them by their place. If a page in the file store is not
-  the page the Controller accepted, or the file store holds an object the manifest
-  does not list, or a file is there with another size than its record, or an
-  object of the set is under a key that is not a place of six digits, the error
-  says to delete the file set and to start a new one, and the Controller logs a
-  warning with the ID of the set. A file of another size is named before the
-  files that are missing. One check runs in a
+  the page the Controller accepted or is no longer there, or the file store holds
+  an object the manifest does not list, or a file is there with another size than
+  its record, or an object of the set is under a key that is not a place of six
+  digits, or the pages break a rule that holds over all of them together, the
+  error says to delete the file set and to start a new one, and the Controller
+  logs a warning with the ID of the set. Each of those is named before the files
+  that are missing. One check runs in a
   Controller at a time, on the thread that serves the call: a second caller gets
   "try again later" at once, and a seal of a large set can hold one thread of the
   server for a while. A seal asked again with the same hash and the same mark of
-  keeping answers the sealed set. Two audit events are written: `file_set.listed`
+  keeping answers the sealed set, also when the first seal of the set was still
+  being checked. Two audit events are written: `file_set.listed`
   for each page of the file list that is read, and `file_set.links.issued` with the
   direction `download` for download links. No migration.
 - **The days of a Project (#527).** Nothing changes for users yet: no call reaches

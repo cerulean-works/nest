@@ -1764,6 +1764,97 @@ class FileListTests(_Base):
                 [row] = self.events(event)
                 self.assertEqual((row[1], row[9]["page"]), ("succeeded", 0))
 
+    def test_the_last_decision_refuses_the_file_list_and_the_links_after_the_page_is_read(
+        self,
+    ):
+        """With the read of the page held, the deletion is asked for, an Admin
+        becomes a member, or the creator leaves the Project: the last transaction
+        decides the state and the right again, and the caller gets the error,
+        no file list and no link. No row of the act is written."""
+        acts = (
+            (
+                "the file list",
+                "file_set.listed",
+                lambda who, ident: self.service.manifest_page(who, ident, 0),
+            ),
+            (
+                "the download links",
+                "file_set.links.issued",
+                lambda who, ident: self.service.download_links(who, ident, 0),
+            ),
+        )
+        changes = (
+            ("the deletion is asked for", FileSetStateError),
+            ("an Admin becomes a member", AccessDeniedError),
+            ("the creator leaves the Project", FileSetNotFoundError),
+        )
+        for act, event, call in acts:
+            for changed, error in changes:
+                with self.subTest(act=act, changed=changed):
+                    ready = self.sealed(page_of(0, "a.txt", "b.txt"))
+                    who = self.caller("admin" if changed == changes[1][0] else "creator")
+                    held = _HeldAnswers(self.objects.bucket, "get")
+                    outcomes: list[str] = []
+
+                    def ask(who=who, call=call, outcomes=outcomes, ready=ready) -> None:
+                        try:
+                            call(who, ready)
+                            outcomes.append("answered")
+                        except Exception as refused:  # noqa: BLE001 - the fault of the thread is the result
+                            outcomes.append(type(refused).__name__)
+
+                    with mock.patch.object(self.objects, "bucket", held):
+                        changer = threading.Thread(target=ask)
+                        changer.start()
+                        try:
+                            self.assertTrue(held.asking.wait(30), "the store was not asked")
+                            if changed == changes[0][0]:
+                                self.store.request_deletion(ready)
+                            elif changed == changes[1][0]:
+                                self.projects.set_role(self.lab, self.users["admin"], "member")
+                            else:
+                                self.projects.remove_member(self.lab, self.users["creator"])
+                        finally:
+                            # An answer held back would keep the act waiting after a refusal.
+                            held.go.set()
+                            changer.join(timeout=120)
+                    self.assertEqual(outcomes, [error.__name__])
+                    self.assertEqual(self.events(event), [])
+                    state = "deleting" if changed == changes[0][0] else "ready"
+                    self.assertEqual(self.store.get(ready).state, state)
+                    # The roles are given back for the cases that follow.
+                    self.projects.set_role(self.lab, self.users["admin"], "admin")
+                    if changed == changes[-1][0]:
+                        self.projects.add_member(self.lab, self.users["creator"], "member")
+
+
+class _HeldAfterCheck:
+    """The objects of a service, where a call that checked the files waits, after
+    the check, until the test lets the seal go on to its last transaction."""
+
+    def __init__(self, real: FileSetObjects):
+        self.real = real
+        self.done = threading.Condition()
+        self.checks = 0
+        self.go = threading.Event()
+
+    def check(self, *args: Any) -> int:
+        found = self.real.check(*args)
+        with self.done:
+            self.checks += 1
+            self.done.notify_all()
+        assert self.go.wait(60)
+        return found
+
+    def waiting(self, count: int) -> bool:
+        """Whether `count` checks ended and now wait, as the test asks; it waits
+        for the last of them."""
+        with self.done:
+            return self.done.wait_for(lambda: self.checks >= count, timeout=30)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
 
 class _HeldBucket:
     """The bucket of a service, where the read of a page waits until the test
@@ -1816,14 +1907,21 @@ class SealTests(_Base):
         return FileSetService(self.db, objects=FileSetObjects(held, gate=SealGate())), held
 
     def ask_to_seal(
-        self, service: FileSetService, who: Principal, ident: uuid.UUID, expected: str
+        self,
+        service: FileSetService,
+        who: Principal,
+        ident: uuid.UUID,
+        expected: str,
+        *,
+        kept: bool = False,
     ) -> tuple[threading.Thread, list[str]]:
-        """Asks `service` for the seal of `ident` on a thread of its own."""
+        """Asks `service` for the seal of `ident` on a thread of its own, kept
+        when `kept` is true."""
         outcomes: list[str] = []
 
         def seal() -> None:
             try:
-                service.seal(who, ident, expected, limits=self.limits)
+                service.seal(who, ident, expected, limits=self.limits, kept=kept)
                 outcomes.append("sealed")
             except FileSetNotFoundError:
                 outcomes.append("not_found")
@@ -2200,6 +2298,120 @@ class SealTests(_Base):
         self.assertEqual(len(entries), 2)
         self.assertEqual(alive, [[None, None]])
         self.assertFalse(self.gate_taken(self.service))
+
+    def test_a_maker_who_is_a_viewer_asking_to_keep_is_refused_before_the_bucket_is_read(self):
+        """(a) The right to keep is decided in the first read, before the bucket
+        is asked for anything: a maker who is a viewer now asks to seal their set
+        kept, and is refused with `role`. The bucket fails on any call."""
+        own = self.prepared("seal", self.users["late_viewer"])
+        who = self.caller("late_viewer")
+        before = self.store.get(own)
+        rows = self.audit_rows()
+        asked = _AskedBucket()
+        with (
+            mock.patch.object(self.objects, "bucket", asked),
+            self.assertRaises(AccessDeniedError) as caught,
+        ):
+            self.service.seal(who, own, SEALED, limits=self.limits, kept=True)
+        self.assertEqual((caught.exception.reason, asked.asked), ("role", []))
+        [refused, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["late_viewer"]
+        ]
+        self.assertEqual((more, refused[1], refused[8]), ([], "denied", "role"))
+        self.assertEqual(self.events("file_set.sealed"), [])
+        self.assertEqual(self.store.get(own), before)
+        self.assertEqual(self.audit_rows() - rows, 1)
+
+    def test_a_maker_who_becomes_a_viewer_while_the_check_runs_is_refused_under_the_locks(self):
+        """(b) The right to keep is decided again under the locks, after the
+        check: the maker asks to seal their set kept, and is made a viewer while
+        the check is held. The seal is refused there: the set is not sealed and
+        is not kept."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, self.expected("a.txt"), kept=True)
+        self.assertTrue(held.reading.wait(30))
+        self.projects.set_role(self.lab, self.users["creator"], "viewer")
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["AccessDeniedError"])
+        found = self.store.get(ident)
+        self.assertEqual((found.state, found.kept, found.sealed_at), ("uploading", False, None))
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [refused, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["creator"]
+        ]
+        self.assertEqual((more, refused[1], refused[8]), ([], "denied", "role"))
+        self.assertFalse(self.gate_taken(service))
+
+    def test_a_seal_asked_again_while_the_first_ends_answers_the_sealed_set(self):
+        """The first seal lets go of the gate before its last transaction. A seal
+        asked again meanwhile reads the set `uploading`, passes the check and
+        waits for the locks. Under the locks the set is `ready` with the same
+        hash and the same mark of keeping: the seal asked again is answered as
+        the sealed set, with no change and no event, so there is one
+        `file_set.sealed` row. With another mark of keeping it is refused."""
+        who = self.caller("creator")
+        service, _page = self.held_service()
+        checked = service.objects
+        assert checked is not None, "the service has the file store on"
+        held = _HeldAfterCheck(checked)
+        with mock.patch.object(service, "objects", held):
+            for asked, first_kept, again_kept, answered in (
+                ("the same mark", False, False, ["sealed", "sealed"]),
+                ("the same mark, kept", True, True, ["sealed", "sealed"]),
+                ("another mark", True, False, ["sealed", "FileSetStateError"]),
+            ):
+                with self.subTest(asked=asked):
+                    ident = self.open_with("a.txt")
+                    self.put_file(ident, 0, "a.txt")
+                    expected = self.expected("a.txt")
+                    held.go.clear()
+                    first, outcomes = self.ask_to_seal(
+                        service, who, ident, expected, kept=first_kept
+                    )
+                    self.assertTrue(held.waiting(1), "the first seal was not checked")
+                    self.assertTrue(first.is_alive())
+                    again, others = self.ask_to_seal(service, who, ident, expected, kept=again_kept)
+                    self.assertTrue(held.waiting(2), "the seal asked again was not checked")
+                    self.assertTrue(again.is_alive())
+                    # Both seals go on: the one under the locks first seals the set.
+                    held.go.set()
+                    for seal in (first, again):
+                        seal.join(timeout=120)
+                        self.assertFalse(seal.is_alive(), "the seal did not end")
+                    self.assertEqual(sorted(outcomes + others), answered)
+                    sealed = self.store.get(ident)
+                    self.assertEqual((sealed.state, sealed.kept), ("ready", first_kept))
+                    [row, *more] = [
+                        row for row in self.events("file_set.sealed") if row[7] == str(ident)
+                    ]
+                    self.assertEqual((more, row[9]["kept"]), ([], first_kept))
+                    self.assertFalse(self.gate_taken(service))
+
+    def test_a_page_accepted_while_the_check_runs_refuses_the_seal_under_the_locks(self):
+        """The check holds no lock, so the maker can send another page meanwhile.
+        Under the locks the store makes the hash of all the pages accepted, which
+        is no longer the hash the sender expects: the seal is refused, the set
+        stays `uploading`, and no event is written."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt", "b.txt")
+        for place, path in enumerate(("a.txt", "b.txt")):
+            self.put_file(ident, place, path)
+        expected = self.expected("a.txt", "b.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, expected)
+        self.assertTrue(held.reading.wait(30))
+        accepted = self.service.put_page(who, ident, page_of(1, "c.txt"), limits=self.limits)
+        self.assertEqual(accepted.state, "uploading")
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["FileSetHashError"])
+        found = self.store.get(ident)
+        self.assertEqual(
+            (found.state, found.sealed_at, found.manifest_sha256), ("uploading", None, None)
+        )
+        self.assertEqual(self.events("file_set.sealed"), [])
 
 
 class UploadTests(_Base):

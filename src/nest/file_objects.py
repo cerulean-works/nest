@@ -27,6 +27,7 @@ The errors say what went wrong and never a bucket name, a key, a path or a link.
 from __future__ import annotations
 
 import threading
+import traceback
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -63,17 +64,22 @@ _START_AGAIN = " Sending again does not help: delete the file set and start a ne
 
 class FileSetFilesError(ValueError):
     """The objects of a set in the store are not those of its pages. `reason` says
-    which: `page` (a page read is not the page that was accepted), `missing` (a
-    file is not in the store), `size` (a file has another size than its record),
-    `unknown` (an object is at a place the manifest does not list) or `place`
-    (an object is not at a place at all). With files missing and a file of
-    another size, the error is for the size: a link of upload cannot replace the
-    file, so the set cannot be sealed.
+    which: `page` (a page read is not the page that was accepted, or the store
+    has no object for a page that was accepted), `missing` (a file is not in the
+    store), `size` (a file has another size than its record), `unknown` (an
+    object is at a place the manifest does not list), `place` (an object is not
+    at a place at all) or `manifest` (the pages break a rule that holds over all
+    of them; `rule` says which kind). With files missing and a file of another
+    size, or an object the manifest does not list, or one that is not at a
+    place, the error is for that other fault: the set cannot be sealed, so
+    nobody is told to send a file to it.
 
     The error says how many files it concerns (`count`) and the first of them by
     their place (`places`, at most [`FIRST_PLACES`]; `place` is the first, and for
-    `page` the number of the page). It never holds the whole list, a key or a
-    bucket name. `start_again` is true when sending again cannot help: the set
+    `page` the number of the page). For `place` the count is 1 and the text says
+    "at least one": the listing stops at the first such key. For `manifest` no
+    file is named and no path is either. It never holds the whole list, a key or
+    a bucket name. `start_again` is true when sending again cannot help: the set
     is to be deleted and a new one started. At the check of a seal ([`check`])
     it is true for every reason but `missing`. The listing alone ([`listed`])
     refuses an object that is not at a place without it: no seal is asked
@@ -86,6 +92,7 @@ class FileSetFilesError(ValueError):
         *,
         count: int | None = None,
         start_again: bool = False,
+        rule: str | None = None,
     ):
         ordered = sorted(places)
         self.reason = reason
@@ -93,7 +100,10 @@ class FileSetFilesError(ValueError):
         self.place = self.places[0] if self.places else 0
         self.count = len(ordered) if count is None else count
         self.start_again = start_again
-        super().__init__(_says(reason, ordered, self.count) + (_START_AGAIN if start_again else ""))
+        self.rule = rule
+        super().__init__(
+            _says(reason, ordered, self.count, rule) + (_START_AGAIN if start_again else "")
+        )
 
 
 class FileSetTooLargeError(ValueError):
@@ -129,16 +139,38 @@ def _at(places: list[int]) -> str:
     return f"at places {', '.join(map(str, first[:-1]))} and {first[-1]}"
 
 
-def _says(reason: str, places: list[int], count: int) -> str:
+_MANIFEST_RULES = {
+    "pages": "it has more pages than a file set takes",
+    "bytes": "its pages are together larger than a file set takes",
+    "page_number": "a page stands where another page is due",
+    "path_order": "the paths are not in order over its pages, or one is in it twice",
+    "files": "it has more files than a file set takes",
+    "no_page": "it has no page",
+    "empty_page": "a page with no record stands with other pages",
+    "normalization": (
+        "two paths are the same after Unicode normalization, or one path is "
+        "both a file and a folder"
+    ),
+    "form": "a page is not in the form the Controller accepts",
+}
+"""The kinds of rule a manifest can break over its pages, as the error names them
+to a caller: one for each rule of [`manifest.check_manifest`], and one for a
+page alone. None names a path."""
+
+
+def _says(reason: str, places: list[int], count: int, rule: str | None = None) -> str:
     """What a [`FileSetFilesError`] says: the fault, how many files or objects it
     concerns and the first of them by their place."""
     one = count == 1
     if reason == "page":
         return f"Page {places[0]} in the file store is not the page that was accepted."
     if reason == "place":
+        # The listing stops at the first key of another form: there may be more.
+        return "The file store holds at least one object of the file set that is not at a place."
+    if reason == "manifest":
         return (
-            f"The file store holds {_counted('object', count)} of the file set that "
-            f"{'is' if one else 'are'} not at a place."
+            "The manifest of the file set breaks a rule over its pages: "
+            f"{_MANIFEST_RULES[rule or 'form']}."
         )
     said = {
         "missing": (
@@ -263,10 +295,20 @@ class FileSetObjects:
 
     def page(self, set_id: str, number: int, sha256: str) -> bytes:
         """The bytes of page `number` as the store holds them. They must hash to
-        `sha256`, the hash of the page that was accepted."""
+        `sha256`, the hash of the page that was accepted.
+
+        Raises [`FileSetFilesError`] with the reason `page`, which says to start
+        again, when the page is not the one that was accepted or when the store
+        says it has no object for the key. Only that answer of the store counts:
+        a bucket that does not exist answers with the same status, and is
+        "not available" ([`FileSetStoreUnavailableError`]) as any other refusal."""
         try:
             data = self.bucket.get(manifest.page_key(set_id, number, sha256))
         except StoreFailed as exc:
+            if exc.key_is_missing:
+                raise self._start_again(
+                    FileSetFilesError("page", [number], start_again=True), set_id
+                ) from None
             raise self._unavailable(exc) from None
         if manifest.page_hash(data) != sha256:
             raise self._start_again(FileSetFilesError("page", [number], start_again=True), set_id)
@@ -329,8 +371,9 @@ class FileSetObjects:
         keys from the first place of the range, and the reading stops at the
         first key after the range. A key of another form than a place of six
         digits is refused where it is read: no object may be there that the
-        manifest cannot name. The error says to start again only at the check
-        of a seal ([`check`]).
+        manifest cannot name. The listing stops at that first key, so the error
+        counts one object and says "at least one". The error says to start
+        again only at the check of a seal ([`check`]).
         """
         prefix = f"sets/{set_id}/files/"
         start = prefix + f"{first - 1:0{manifest.PLACE_DIGITS}d}" if first else None
@@ -354,55 +397,101 @@ class FileSetObjects:
         hash of the page that was accepted, [`manifest.check_manifest`] runs over
         the pages, and the objects of the set are listed: every file of the
         manifest must be in the store with the size of its record, and no other
-        object may be there. The gate is held until the check has ended: while
-        the objects are listed and compared, the records of the manifest are
-        still in memory, so a second check must not keep its own then.
+        object may be there. The gate is held until the check has ended, and the
+        large values of a check that failed are let go of before: its own by
+        `check` itself, and those in the frames of the traceback of its error,
+        and of every error joined to it. So a second check that runs while
+        the error of the first is still held has the memory to itself.
 
         Raises:
             `FileSetBusyError`: Another check runs in this Controller.
             `FileSetFilesError`: A page or the files are not those of the pages.
                 It says how many files are wrong and the first of them. For a page
-                that is not the page accepted, for a file of another size than its
-                record, for an object the manifest does not list and for an object
-                that is not at a place, it says to delete the set and to start a
-                new one, and the Controller logs a warning; a file of another
-                size is named before the files that are missing.
+                that is not the page accepted or that is not in the store, for a
+                file of another size than its record, for an object the manifest
+                does not list, for an object that is not at a place and for a
+                manifest that breaks a rule over its pages, it says to delete
+                the set and to start a new one, and the Controller logs a warning.
+                Every one of those is named before the files that are missing.
             `FileSetStoreUnavailableError`: The store did not answer.
-            `manifest.InvalidManifest`: As `manifest.check_manifest`.
         """
+        # This frame is still running when the check fails, so `_cleared` cannot
+        # empty it: its own large values are dropped here, before the gate is let go.
+        pages: list[bytes] = []
+        entries: list[manifest.Entry] = []
+        found: dict[int, int] = {}
         with self.gate.held():
-            pages = [self.page(set_id, number, sha) for number, sha in enumerate(page_hashes)]
-            entries = manifest.check_manifest(pages)
-            # The list of the pages is let go of before the objects are listed:
-            # one check holds at most one parsed manifest while it runs.
-            del pages
             try:
-                found = self.listed(set_id)
-            except FileSetFilesError as error:
-                # An object that is not at a place: at a seal, sending again
-                # cannot help, as for the other findings below. The listing
-                # alone answers the error as it is.
-                raise self._start_again(
-                    FileSetFilesError(
-                        error.reason, error.places, count=error.count, start_again=True
-                    ),
-                    set_id,
-                ) from None
-            # A file of another size is named before the files that are missing: the
-            # set cannot be sealed, so nobody is told to send a file to it.
-            sized = [
-                place
-                for place, entry in enumerate(entries)
-                if place in found and found[place] != entry.size
-            ]
-            if sized:
-                raise self._start_again(FileSetFilesError("size", sized, start_again=True), set_id)
-            missing = [place for place in range(len(entries)) if place not in found]
-            if missing:
-                raise FileSetFilesError("missing", missing)
-            unknown = [place for place in sorted(found) if place >= len(entries)]
-            if unknown:
-                raise self._start_again(
-                    FileSetFilesError("unknown", unknown, start_again=True), set_id
-                )
-            return len(entries)
+                pages = [self.page(set_id, number, sha) for number, sha in enumerate(page_hashes)]
+                try:
+                    entries = manifest.check_manifest(pages)
+                except manifest.InvalidManifest as broken:
+                    # The pages were each accepted alone; a rule that holds over all
+                    # of them is broken, and the pages accepted never change.
+                    raise self._start_again(
+                        FileSetFilesError("manifest", start_again=True, rule=broken.rule or "form"),
+                        set_id,
+                    ) from None
+                # The list of the pages is let go of before the objects are listed:
+                # one check holds at most one parsed manifest while it runs.
+                pages = []
+                try:
+                    found = self.listed(set_id)
+                except FileSetFilesError as error:
+                    # An object that is not at a place: at a seal, sending again
+                    # cannot help, as for the other findings below. The listing
+                    # alone answers the error as it is.
+                    raise self._start_again(
+                        FileSetFilesError(
+                            error.reason, error.places, count=error.count, start_again=True
+                        ),
+                        set_id,
+                    ) from None
+                return self._compared(set_id, entries, found)
+            except BaseException as error:
+                _cleared(error)
+                raise
+            finally:
+                pages, entries, found = [], [], {}
+
+    def _compared(self, set_id: str, entries: list[manifest.Entry], found: dict[int, int]) -> int:
+        """The objects of the set in the store against the entries of the manifest;
+        answers how many files the set has.
+
+        Every reason that says to start again is named before the files that are
+        missing: the set cannot be sealed then, so nobody is told to send a file
+        to it. `place` was answered by the listing before.
+
+        Raises [`FileSetFilesError`]: As `check`.
+        """
+        sized = [
+            place
+            for place, entry in enumerate(entries)
+            if place in found and found[place] != entry.size
+        ]
+        if sized:
+            raise self._start_again(FileSetFilesError("size", sized, start_again=True), set_id)
+        unknown = [place for place in sorted(found) if place >= len(entries)]
+        if unknown:
+            raise self._start_again(FileSetFilesError("unknown", unknown, start_again=True), set_id)
+        missing = [place for place in range(len(entries)) if place not in found]
+        if missing:
+            raise FileSetFilesError("missing", missing)
+        return len(entries)
+
+
+def _cleared(error: BaseException) -> None:
+    """Clears the local variables of every frame in the traceback of `error` and
+    of every error joined to it, as its cause or as the exception that was being
+    handled when it was raised (`from None` hides that one and keeps it). A frame
+    that still runs cannot be cleared and keeps its names."""
+    seen: list[BaseException] = []
+    todo: list[BaseException | None] = [error]
+    while todo:
+        one = todo.pop()
+        if one is None or any(one is other for other in seen):
+            continue
+        seen.append(one)
+        if one.__traceback__ is not None:
+            traceback.clear_frames(one.__traceback__)
+        todo += [one.__cause__, one.__context__]

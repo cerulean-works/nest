@@ -51,7 +51,16 @@ class ManifestRefused(ValueError):
 
 
 class InvalidManifest(ValueError):
-    """The Controller refuses a page: malformed, not of the exact form, over a limit."""
+    """The Controller refuses a page: malformed, not of the exact form, over a limit.
+
+    `rule` names the rule broken over the pages of a whole manifest
+    ([`check_manifest`]) when it is one of them, and is `None` for the rules of
+    one page. The text may name a path; the rule never does.
+    """
+
+    def __init__(self, text: str, rule: str | None = None):
+        super().__init__(text)
+        self.rule = rule
 
 
 @dataclass(frozen=True)
@@ -454,38 +463,41 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     total = seen = emptied = 0
     for seen, data in enumerate(pages, 1):
         if seen > SET_PAGES:
-            raise InvalidManifest(f"The manifest has more than {SET_PAGES} pages.")
+            raise InvalidManifest(f"The manifest has more than {SET_PAGES} pages.", "pages")
         if type(data) is not bytes:
-            raise InvalidManifest(_NOT_BYTES)
+            raise InvalidManifest(_NOT_BYTES, "form")
         if total + len(data) > SET_MANIFEST_BYTES:
             raise InvalidManifest(
-                f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together."
+                f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together.",
+                "bytes",
             )
         found, number = _read_page(data)
         if number != seen - 1:
             raise InvalidManifest(
-                f"Page {number} of the manifest comes where page {seen - 1} is due."
+                f"Page {number} of the manifest comes where page {seen - 1} is due.",
+                "page_number",
             )
         try:
             for entry in found:
                 order.add(entry.path)
         except ValueError as refused:
-            raise InvalidManifest(str(refused)) from None
+            raise InvalidManifest(str(refused), "path_order") from None
         emptied += not found
         entries.extend(found)
         total += len(data)
         if len(entries) > SET_FILES:
-            raise InvalidManifest(f"The file set has more than {SET_FILES} files.")
+            raise InvalidManifest(f"The file set has more than {SET_FILES} files.", "files")
     if not seen:
-        raise InvalidManifest("A manifest of a file set has no page.")
+        raise InvalidManifest("A manifest of a file set has no page.", "no_page")
     if emptied and seen > 1:
         raise InvalidManifest(
-            "A page of the manifest with no record is allowed only as the only page."
+            "A page of the manifest with no record is allowed only as the only page.",
+            "empty_page",
         )
     try:
         _after_normalization(entry.path for entry in entries)
     except ValueError as refused:
-        raise InvalidManifest(str(refused)) from None
+        raise InvalidManifest(str(refused), "normalization") from None
     return entries
 
 

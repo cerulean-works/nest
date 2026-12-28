@@ -219,13 +219,20 @@ check that fails changes nothing: the set stays open, and the error says what
 is wrong, how many files it concerns and the first of them by their place in
 the set. A file that is missing is sent again, and the seal is asked again.
 A file that is in the file store with another size than its record, a page
-in the file store that is not the page the Controller accepted, an object
-the manifest does not list, or an object of the set under a key that is not
-a place of six digits, cannot be corrected by sending again: the error
-says to delete the file set and to start a new one, and the Controller logs a
-warning with the ID of the set. A file of another size is named before the
-files that are missing, so that nobody sends a file to a set that cannot be
-sealed. One check runs in a Controller at a time.
+in the file store that is not the page the Controller accepted or that is no
+longer there, an object the manifest does not list, an object of the set
+under a key that is not a place of six digits, or a rule of the manifest that
+is broken only when its pages are read together, cannot be corrected by
+sending again: the error says to delete the file set and to start a new one,
+and the Controller logs a warning with the ID of the set. The rules that hold
+over the pages together are the order of the paths from one page to the next,
+a path in two pages, two paths that are the same after Unicode normalization, a
+path that is both a file and a folder, a page that stands where another is
+due, a page with no record among other pages, and the limits on the number of
+files, of pages and of bytes. Each of these faults is named before the files
+that are missing, so that nobody sends a file to a set that cannot be sealed.
+A page sent to the Controller is checked alone, as before. One check runs in a
+Controller at a time.
 
 With the time of the seal the Controller stores the hash; after that neither
 the pages nor the totals change. A seal asked again with the same hash and
