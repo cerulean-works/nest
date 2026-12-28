@@ -219,6 +219,26 @@ def test_a_removal_reads_every_page_and_deletes_in_batches(store, state):
     assert store.versions == []
 
 
+def test_a_removal_of_more_than_a_thousand_versions_makes_two_batches(store):
+    # A thousand versions is the most one call of the API takes.
+    store.versioning = "Enabled"
+    for number in range(files.DELETE_BATCH + 2):
+        store.put("dir/file", str(number).encode())
+    product = client(store)
+    sizes = []
+    real = product._client.delete_objects
+
+    def noting(**call):
+        sizes.append(len(call["Delete"]["Objects"]))
+        return real(**call)
+
+    with mock.patch.object(product._client, "delete_objects", noting):
+        product.remove(["dir/file"])
+    assert sizes == [1000, 2]
+    assert store.versions == []
+    assert store.failures == []
+
+
 def test_a_version_the_store_did_not_remove_in_a_batch_is_refused(store):
     # The store answers with an error for the versions of the probes it was asked
     # to remove: the outcome is `refused`, and the message names the type only.
