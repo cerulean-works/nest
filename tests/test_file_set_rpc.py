@@ -1043,8 +1043,8 @@ def record(place):
 
 
 def test_files_hands_the_set_and_the_page_to_the_service_and_names_the_page_after():
-    """The records come from manifest_page; the number of the page after comes from
-    one more read of the pages."""
+    """The number of the page after comes from the read of the pages, which comes
+    first; the records come from manifest_page."""
     service = FileSetServiceStandIn()
     service.answers["manifest_page"] = [record(3), record(4)]
     service.answers["pages"] = [page(), page(), page()]
@@ -1053,8 +1053,8 @@ def test_files_hands_the_set_and_the_page_to_the_service_and_names_the_page_afte
 
     assert context.status is None
     assert service.calls == [
-        ("manifest_page", (PRINCIPAL, SET, 1), {}),
         ("pages", (PRINCIPAL, SET), {}),
+        ("manifest_page", (PRINCIPAL, SET, 1), {}),
     ]
     assert [(found.place, found.path, found.sha256) for found in answer.files] == [
         (3, "faces/of/the/test", f"{3:064x}"),
@@ -1155,6 +1155,22 @@ def test_files_ends_on_an_error_of_the_service_with_its_status_and_kind(
     assert context.status == getattr(grpc.StatusCode, status)
     assert context.details() == (str(error) if text is None else text)
     assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+    assert [name for name, _, _ in service.calls] == (
+        ["pages"] if act == "pages" else ["pages", "manifest_page"]
+    )
+
+
+def test_no_event_of_a_read_stands_when_the_read_of_the_pages_fails():
+    """`manifest_page` records the event `file_set.listed`. It is not asked when the
+    pages could not be read: the stand-in keeps what it was asked."""
+    service = FileSetServiceStandIn()
+    service.answers["manifest_page"] = [record(0)]
+    service.raises["pages"] = DatabaseError("SELECT " + MARKER)
+
+    answer, context, service = call("GetFileSetFiles", _files_request(), service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.UNAVAILABLE)
+    assert service.calls == [("pages", (PRINCIPAL, SET), {})]
 
 
 # SealFileSet --------------------------------------------------------------------------------

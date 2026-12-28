@@ -387,8 +387,8 @@ class ExecutionServiceServicer:
         """Returns the records of page `number` of the manifest of a file set that is
         ready, each with its place in the file set, for the maker of the file set,
         an Owner or an Admin of the Project. `next_number` is the number of the
-        page after, and is absent when this page is the last; it costs one more
-        read of the pages, which records nothing. One who is not a member gets
+        page after, and is absent when this page is the last; the pages are read
+        first, which records nothing. One who is not a member gets
         NOT_FOUND. A service principal is refused.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
