@@ -67,6 +67,7 @@ from ..db.connection import Database
 from ..db.file_sets import (
     FileLimits,
     FileSet,
+    FileSetHashError,
     FileSetNotFoundError,
     FileSetStateError,
     FileSetStore,
@@ -146,6 +147,12 @@ class FileSetView:
 
 _NO_UPLOADING = "is given no upload link and lists no missing file"
 _NO_READY = "gives no file list and no download link"
+# The states in which `FileSetStore.seal` seals a file set.
+_OPEN_STATES = ("uploading", "collecting")
+_SEALED_ALREADY = (
+    "A file set that is ready is sealed already: the hash or the mark of keeping asked "
+    "is not the one it has; delete the set and start a new one"
+)
 _NO_STORE = "no file store is set for this Controller"
 
 
@@ -826,27 +833,72 @@ class FileSetService:
         is not sealed by a caller: its pages and its seal are the Controller's own
         act for a run.
 
-        The seal looks at the rows of the pages of the file set and not at the
-        bucket. The check of the files in the bucket against the manifest comes
-        with PR 4a-2; until that PR has merged, nothing here reads the bucket.
+        The seal comes in this order. First, in a short read with no lock: the
+        right, then the checks that need no bucket, which are the kind of the
+        set, its state and the hash the caller gives against the hashes of the
+        pages accepted. Then, outside any transaction, the check of the files
+        against the manifest, on the thread that serves this call and under the
+        gate of the Controller ([`file_objects.SEAL_GATE`]): so one seal is
+        checked at a time in a Controller, and a second caller gets
+        [`file_objects.FileSetBusyError`] at once. The pages and the parsed
+        manifest are freed before the last transaction begins, which decides the
+        right again under the locks and seals the set as before. A check that
+        fails changes nothing and writes no row: the set stays as it was, and
+        the caller is told which files are wrong. A seal of a large set can hold
+        one thread of the server for a while.
+
+        A seal asked again on a file set that is `ready`, with the same hash
+        and the same mark of keeping, answers the sealed set: no second check
+        and no second event. The Commander ruled on PR 4a-2 of #527: "If the set
+        is `ready` already and its creator asks for the same seal with the same
+        hash, the answer is the sealed set, with no second event and no second
+        check. Another hash, or another value for `kept`, is refused."
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: The file set is of
-            artifacts, or as `FileSetStore.seal`.
+            artifacts, is in a state that takes no seal, has no page, or the
+            hash is not the hash of the accepted pages; before the bucket is
+            read, or as `FileSetStore.seal`, after the locks. No row is written.
+        Raises [`file_objects.FileSetFilesError`], [`manifest.InvalidManifest`]:
+            The files in the bucket are not those of the pages. The set stays
+            open.
+        Raises [`file_objects.FileSetBusyError`], [`file_objects.FileSetStoreUnavailableError`]:
+            Another check runs in this Controller, or the bucket could not be
+            read, or this Controller has the file store off.
         """
-        with self._allowed(
-            principal, as_uuid(file_set_id, "file_set_id"), Action.FILE_SET_SEAL, "seal a file set"
-        ) as grant:
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        second = Decision(False, "not_a_member")
+        sealed: FileSetView | None = None
+        hashes: builtins.list[str] | None = None
+        with self._reading(principal, ident, "look at a file set before its seal") as read:
+            allowed = decide(principal, read.role, Action.FILE_SET_SEAL, self._target(read.found))
+            if allowed and kept:
+                second = decide(
+                    principal, read.role, Action.FILE_SET_KEEP, self._target(read.found)
+                )
+            elif allowed:
+                second = ALLOW
+            if allowed and second:
+                hashes = self._seal_checked(read, manifest_sha256, kept)
+                sealed = FileSetView.of(read.found, names=True) if hashes is None else None
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_SEAL, allowed, read.found.project_id)
+        if not second:
+            self._refuse(principal, Action.FILE_SET_KEEP, second, read.found.project_id)
+        if sealed is not None:
+            return sealed
+        # Outside any transaction and with no row locked: the check reads the bucket.
+        self._objects().check(str(ident), hashes or [])
+        with self._allowed(principal, ident, Action.FILE_SET_SEAL, "seal a file set") as grant:
             # The refusal is recorded once the transaction has ended, so the record
             # of it is kept although nothing else is.
-            second = (
+            under = (
                 decide(principal, grant.role, Action.FILE_SET_KEEP, self._target(grant.found))
                 if kept
                 else ALLOW
             )
-            if second:
-                if grant.found.kind == "artifacts":
-                    raise FileSetStateError(_RUN_OWN_SET)
+            if under:
                 days = self._days(grant, limits)
                 found = self.store.seal(
                     grant.found.id,
@@ -863,10 +915,48 @@ class FileSetService:
                     {"kept": found.kept, "retention_days": days, **_totals(found)},
                     resource_id=str(found.id),
                 )
-        if not second:
-            self._refuse(principal, Action.FILE_SET_KEEP, second, grant.found.project_id)
+        if not under:
+            self._refuse(principal, Action.FILE_SET_KEEP, under, grant.found.project_id)
         self.audit.seal()
         return FileSetView.of(found, names=True)
+
+    def _seal_checked(
+        self, read: _Grant, manifest_sha256: str, kept: bool
+    ) -> builtins.list[str] | None:
+        """Checks a seal the caller may ask for against the file set and its pages as
+        they were read, without the bucket. Answers the hashes of the pages
+        accepted, which the check of the files reads; `None` when the seal is
+        the one the file set has already.
+
+        Raises [`db.FileSetStateError`]: The file set is of artifacts, takes no
+            seal in its state, or is sealed already with another hash or another
+            mark of keeping.
+        Raises [`db.FileSetHashError`]: As `FileSetStore.seal`.
+        """
+        found = read.found
+        if found.kind == "artifacts":
+            raise FileSetStateError(_RUN_OWN_SET)
+        if found.state == "ready":
+            if found.manifest_sha256 == manifest_sha256 and found.kept == kept:
+                return None
+            raise FileSetStateError(_SEALED_ALREADY)
+        if found.state not in _OPEN_STATES:
+            raise FileSetStateError(
+                f"A file set that is {found.state} is not sealed: it is not uploading or collecting"
+            )
+        pages = self.store.pages(found.id, conn=read.conn)
+        if not pages:
+            raise FileSetStateError(
+                "A file set with no page is not sealed: a manifest has at least one page"
+            )
+        from ..manifest import manifest_hash
+
+        if manifest_hash(page.sha256 for page in pages) != manifest_sha256:
+            raise FileSetHashError(
+                f"The hash the sender expects is not the hash of the {len(pages)} pages "
+                "the Controller accepted; the file set is not sealed and stays open"
+            )
+        return [page.sha256 for page in pages]
 
     def _days(self, grant: _Grant, limits: FileLimits) -> int:
         """How many days a file set of this Project stays: the days of the Project,
