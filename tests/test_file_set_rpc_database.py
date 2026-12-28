@@ -690,3 +690,64 @@ class SevenCallsTests(_Base):
             list(answer.page_sha256), [digest(number) for number in range(manifest.SET_PAGES)]
         )
         self.assertLess(answer.ByteSize(), DEFAULT_GRPC_MAX_MESSAGE_BYTES)
+
+    def test_files_answers_the_records_of_each_page_and_records_one_row_by_call(self):
+        ident = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        self.assertEqual(self.events("file_set.listed"), [])
+        first = self.call(
+            "GetFileSetFiles", execution_pb2.GetFileSetFilesRequest(file_set_id=ident)
+        )
+        self.assertEqual(
+            [(found.place, found.path, found.size, found.sha256) for found in first.files],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        self.assertEqual(first.next_number, 1)
+        # The last page is answered with no number of a page after it.
+        last = self.call(
+            "GetFileSetFiles",
+            execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=first.next_number),
+        )
+        entry = entry_of("c.txt")
+        self.assertEqual(
+            [(found.place, found.path, found.size, found.sha256) for found in last.files],
+            [(2, entry.path, entry.size, entry.sha256)],
+        )
+        self.assertFalse(last.HasField("next_number"))
+        # One row by call, with the page and a count: no path is written.
+        [first_row, last_row, *more] = self.events("file_set.listed")
+        self.assertEqual(more, [])
+        for row, page, files in ((first_row, 0, 2), (last_row, 1, 1)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.listed",
+                    "succeeded",
+                    "grpc",
+                    self.maker,
+                    self.session_ids[self.maker],
+                    self.lab,
+                    "file_set",
+                    ident,
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"page": page, "files": files, "client_address": "127.0.0.1"})
+        self.assertEqual(len(self.events()), before + 2)
+        for path in ("a.txt", "b.txt", "c.txt", LABEL):
+            self.assertNotIn(path, json.dumps([first_row[9], last_row[9]]))
+
+    def test_files_answers_no_more_than_page_files(self):
+        """The answer is made small here, so that it holds two records: the constant
+        apart, an answer holds `PAGE_FILES` records, as many as a page of the manifest."""
+        ident = self.sealed(("a.txt", "b.txt", "c.txt"))
+        self.assertEqual(file_set_rpc.PAGE_FILES, 1_000)
+        with mock.patch.object(file_set_rpc, "PAGE_FILES", 2):
+            answer = self.call(
+                "GetFileSetFiles", execution_pb2.GetFileSetFilesRequest(file_set_id=ident)
+            )
+        self.assertEqual([found.path for found in answer.files], ["a.txt", "b.txt"])
+        self.assertFalse(answer.HasField("next_number"))
