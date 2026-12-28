@@ -78,7 +78,22 @@ BUSY_PAUSE = 15.0
 between."""
 
 NOTHING_SECONDS = 120.0
-"""How long the answer of a pass that freed nothing counts for later runs too."""
+"""How long "nothing" counts for later runs too, unless a run ends meanwhile."""
+
+
+@dataclass(frozen=True)
+class _Nothing:
+    """
+    A pass couldn't make enough room for a run. It may have made some for others.
+
+    Attributes:
+        began (`float`), ended (`float`): When the pass did, by the cleaner's clock.
+        possible (`int`): The bytes of the unused files that it left.
+    """
+
+    began: float
+    ended: float
+    possible: int
 
 
 @dataclass(frozen=True)
@@ -318,7 +333,7 @@ class StoreCleaner(Steps):
 
     A pass first settles what an earlier one left. For room it then deletes the partial
     files that no run needs and, as long as that isn't enough, the wheels, those unused
-    for longest first. Wheels go only when that helps a run that waits.
+    for longest first. Both go only when that helps a run that waits.
 
     Args:
         store ([`wheel_store.WheelStore`]): The store.
@@ -356,9 +371,9 @@ class StoreCleaner(Steps):
         self._freed = 0
         self._helped: list[_Request] = []
         """Those that the pass has made room for."""
-        self._nothing: tuple[float, int] | None = None
-        """When a pass last freed nothing, and how much it could have."""
+        self._nothing: _Nothing | None = None
         # Only the thread that runs the pass has these.
+        self._began = 0.0
         self._stuck = 0
         self._outcomes: set[str] = set()
 
@@ -395,11 +410,9 @@ class StoreCleaner(Steps):
             [`package_download.DownloadStopped`]: When nobody waits for the download any
                 more. The pass goes on.
         """
+        if self._still_nothing(short):
+            return "nothing"
         with self._changed:
-            if self._nothing is not None:
-                when, possible = self._nothing
-                if short > possible and self.clock() - when < NOTHING_SECONDS:
-                    return "nothing"
             request = _Request(run, needed, self._freed + short, self._freed)
             self._requests.append(request)
             self._changed.notify_all()
@@ -418,6 +431,26 @@ class StoreCleaner(Steps):
                 if request in self._requests:
                     self._requests.remove(request)
 
+    def _still_nothing(self, short: int) -> bool:
+        """
+        Whether the last pass that couldn't make enough room answers this run too.
+
+        A run that has ended since may have left a partial file. Only the database says
+        when: a run that fails gives its room back first, and the file is unused only once
+        the attempt is final. Another Controller's run counts as well.
+        """
+        with self._changed:
+            last = self._nothing
+        if last is None or short <= last.possible:
+            return False
+        now = self.clock()
+        if now - last.ended >= NOTHING_SECONDS:
+            return False
+        try:
+            return not self.registry.ended_since(self.platform_id, now - last.began)
+        except DatabaseError:
+            return False  # The pass finds out whether the database is away.
+
     # The thread -------------------------------------------------------------------
 
     def _serve(self) -> None:
@@ -428,11 +461,12 @@ class StoreCleaner(Steps):
                     self._changed.wait(min(due - self.clock(), 60.0))
                 if self._closed:
                     return
-                asked = bool(self._requests)
-            # A run that waits comes first.
-            if not asked:
+                # Runs that keep asking must not put the daily pass off. Those that wait get
+                # their answer from the pass after it.
+                daily = self.clock() >= due
+            if daily:
                 due = self.clock() + EVERY
-            self.clean(room=asked)
+            self.clean(room=not daily)
 
     def clean(self, *, room: bool) -> None:
         """
@@ -441,13 +475,13 @@ class StoreCleaner(Steps):
         Args:
             room (`bool`): For the downloads that wait, instead of the daily one.
         """
+        self._began = self.clock()
         self._stuck = 0
         self._outcomes = set()
         possible: int | None = 0
         try:
             self._settle_all()
             if room:
-                self._collect_all(self._unused("partial"), "space")
                 possible = self._make_room()
             else:
                 self._sweep()
@@ -497,7 +531,7 @@ class StoreCleaner(Steps):
                     request.answer = "failed"
                 elif request.goal - self._freed > possible:
                     request.answer = "nothing"
-                    self._nothing = (self.clock(), possible)
+                    self._nothing = _Nothing(self._began, self.clock(), possible)
                 else:
                     continue  # It came when this pass was over: the next one is for it.
                 waiting.remove(request)
@@ -574,13 +608,15 @@ class StoreCleaner(Steps):
             self._collect(files[start : start + ASIDE_FILES], reason)
 
     def _make_room(self) -> int:
-        """Deletes wheels until there is room for as many of the runs that wait as can get
-        it. Returns how many bytes of unused wheels are left."""
-        files = self._unused("wheels")
+        """Deletes unused files until there is room for as many of the runs that wait as can
+        get it: the partial ones first. Returns how many bytes of unused files are left."""
+        files = self._unused("partial") + self._unused("wheels")
         left = sum(file.disk for file in files)
         while (missing := self._missing(left)) > 0:
             group: list[StoreFile] = []
             while files and len(group) < ASIDE_FILES and missing > 0:
+                if group and files[0].kind != group[0].kind:
+                    break
                 group.append(files.pop(0))
                 missing -= group[-1].disk
             left -= sum(file.disk for file in group)
@@ -591,7 +627,7 @@ class StoreCleaner(Steps):
         """
         What to free for the runs that wait now, when `left` bytes can be. If that isn't
         enough for all, for as many as possible, those that need least first. The others
-        don't count: deleting wheels for them would help nobody.
+        don't count: deleting files for them would help nobody.
 
         A wheel that two of them need counts twice, which costs at most some old wheels.
         """

@@ -336,6 +336,24 @@ class CleanerTests(_CleanupBase):
         self.assertTrue(needed.exists())
         self.assertEqual(self.records(), [])
 
+    def test_a_run_that_fails_leaves_its_file_for_the_next_one(self):
+        """The file is unused once its attempt is final, which is after the run gave its
+        room back. In between, the last answer still counts."""
+        first = self.joined()
+        self.list_for(first, list_sha256="2" * 64, wheels=[WHEEL.sha256])
+        path = self.put("partial", data=bytes(100_000))
+        self.limit(0)
+        self.cleaner.start()
+        self.assertEqual(self.fetch(), "store_full")
+        self.space.end(first)
+        self.packages.finish_downloads([first], reason="no_progress")
+        passes = self.store.steps.count("survey")
+        self.assertEqual(self.fetch(), "store_full")
+        self.assertEqual(self.store.steps.count("survey"), passes)
+        self.cancel(first)
+        self.assertIsNone(self.fetch())
+        self.assertFalse(path.exists())
+
     def test_a_daily_pass_ends_what_a_controller_left(self):
         """It ended between setting aside and settling."""
         self.known()

@@ -231,7 +231,7 @@ class Space:
                 file.needed
                 for key, file in self._files.items()
                 if key not in parts and file.runs != {run}
-            ) + self._promised_to_others(run)
+            ) + sum(self._promised.values())
             # A wheel of unknown size needs room for at least one byte.
             more = need + unsized
             short = max(used - self.limit, -state.free) + others + more if more else 0
@@ -316,9 +316,6 @@ class Space:
         file = self._files.setdefault(_key(wheel), _File(0, _still_needed(wheel, 0), set()))
         file.runs.add(run)
         return file
-
-    def _promised_to_others(self, run: object) -> int:
-        return sum(needed for other, needed in self._promised.items() if other != run)
 
     def _forget(self, run: object) -> None:
         self._promised.pop(run, None)
@@ -423,7 +420,7 @@ class _Run:
         self.gained = gained
         self.marks: dict[str, int] = {}
         self.passes = 0
-        self.rounds: dict[str, int] = {}
+        self.asked: dict[str, int] = {}
         self.done: dict[str, int] = {}
         self.fetched: dict[str, tuple[Wheel, int]] = {}
 
@@ -471,17 +468,19 @@ class _Run:
 
     def _keep_room(self, wheel: Wheel) -> None:
         """For a wheel of unknown size, after each slice. Nobody could know before how much
-        it needs, so it asks for a fixed amount, at most as often as the largest wheel that
-        is allowed can need it."""
+        it needs, so it asks for a fixed amount, or for what is missing when there isn't
+        that much. All that it asked for may not pass the size of the largest wheel."""
         while short := self.owner.space.exceeded(self):
             logger.warning("Wheel store went over its limit with a wheel of unknown size")
-            rounds = self.rounds.get(wheel.sha256, 0) + 1
-            if (rounds - 1) * ROOM_STEP >= self.store.max_wheel_bytes:
+            asked = self.asked.get(wheel.sha256, 0)
+            if asked > self.store.max_wheel_bytes:
                 raise DownloadFailed("store_full")
-            self.rounds[wheel.sha256] = rounds
             # Less than a step may be all it needs, and all there is.
-            if short >= ROOM_STEP or not self._ask_for_room(ROOM_STEP, ROOM_STEP):
+            if short < ROOM_STEP and self._ask_for_room(ROOM_STEP, ROOM_STEP):
+                self.asked[wheel.sha256] = asked + ROOM_STEP
+            else:
                 self._make_room(short, short)
+                self.asked[wheel.sha256] = asked + short
 
     def _make_room(self, short: int, needed: int) -> None:
         if not self._ask_for_room(short, needed):

@@ -645,6 +645,21 @@ class StoreUseTests(_PackagesBase):
             with self.assertRaises(DatabaseError):
                 ask(self.alpha.id, [name])
 
+    def test_whether_a_run_has_ended_since(self):
+        def ended(seconds: float = 60, platform=None) -> bool:
+            return self.packages.ended_since(platform or self.alpha.id, seconds)
+
+        self.cancel(self.attempt())  # Without packages, it leaves no file.
+        attempt = self.listed()
+        self.assertFalse(ended())
+        self.assertTrue(self.packages.finish_downloads([attempt], reason="no_progress"))
+        self.assertFalse(ended())  # Its files are protected as long as it is open.
+        self.cancel(attempt)
+        self.assertFalse(self.packages.wheel_use(self.alpha.id, [self.A])[self.A].protected)
+        self.assertEqual((ended(), ended(platform=self.beta.id)), (True, False))
+        self.age(attempt)
+        self.assertEqual((ended(), ended(3700)), (False, True))
+
     def test_each_reading_sees_what_was_committed_before_it(self):
         attempt = self.attempt()
         self.packages.join_download(attempt, ENV)

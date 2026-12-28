@@ -408,6 +408,23 @@ class PackageRegistry:
             "(VALUES (l.list_sha256))", "l.list_sha256 = ANY(%(asked)s)", platform_id, lists
         )
 
+    def ended_since(self, platform_id: UUID | str, seconds: float) -> bool:
+        """Whether a run that downloaded packages for a Platform has ended in the last
+        `seconds`. What only that run needed is unused since then."""
+        with transaction(self.database, None, "read whether a run has ended") as cursor:
+            row = cursor.execute(
+                "SELECT 1 FROM execution_attempts a "
+                "JOIN attempt_package_downloads d ON d.attempt_id = a.id "
+                "WHERE d.platform_id = %s AND a.status = ANY(%s) "
+                "AND a.updated_at >= now() - %s LIMIT 1",
+                (
+                    as_uuid(platform_id, "platform_id"),
+                    list(FINAL_ATTEMPT_STATUSES),
+                    timedelta(seconds=seconds),
+                ),
+            ).fetchone()
+        return row is not None
+
     def _use(
         self,
         items: LiteralString,
