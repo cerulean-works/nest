@@ -688,15 +688,18 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   check under today's `uv` and rules found that it can, for every CPU
   architecture it was used on. One that can't be built again is kept for good;
   an operator can still remove it by hand. One that nobody has checked yet, or
-  whose partition the inventory doesn't know (any more), is kept too. The pass
-  then has up to 50 of those that a check could decide checked in the background,
-  one at a time, from the `pyproject.toml` and `uv.lock` in the environment's own
-  directory, if they still match its ID. No check starts later than 30 minutes
-  after the pass, and checks for runs come first. So an old
-  environment is usually removed by the pass a day after its check. An update of
-  `uv` in the Controller makes all earlier results void. If `uv` doesn't answer,
-  the pass removes nothing. The log line `Environment GC kept what may not be
-  built again` has the counts.
+  whose partition the inventory doesn't know (any more), is kept too. This also
+  goes for the build partition: if `ENV_BUILD_PARTITION` is set to a partition
+  that the inventory doesn't describe, no environment is ever checked and GC
+  removes none, nor any runtime. Describe it in the inventory then. The pass
+  then has up to 50 of those that a check could decide checked in the
+  background, one at a time, from the `pyproject.toml` and `uv.lock` in the
+  environment's own directory, if they still match its ID. No check starts
+  later than 30 minutes after the pass, and checks for runs come first. So an
+  old environment is usually removed by the pass a day after its check. An
+  update of `uv` in the Controller makes all earlier results void. If `uv`
+  doesn't answer, the pass removes nothing. The log line `Environment GC kept
+  what may not be built again` has the counts.
 
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)

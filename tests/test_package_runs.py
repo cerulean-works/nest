@@ -55,7 +55,14 @@ from nest.package_errors import PackageError
 from nest.package_runs import EnvironmentGoneError, PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.scratch import ScratchMaintainer
-from nest.shared_preparation import Key, Preparations, Times, WaitingFull
+from nest.shared_preparation import (
+    Key,
+    Member,
+    MemberDropped,
+    Preparations,
+    Times,
+    WaitingFull,
+)
 from nest.wheel_selection import Refusal, SelectionError, UnsupportedPackagesError
 from nest.wheel_store import WheelStore
 
@@ -1623,6 +1630,46 @@ class BuildTests(_StoreBase):
         self.assertEqual([t["fresh"] for t in tries], [False, True])
         self.assertEqual(self.sbatch_calls(), [])
         self.free()
+
+    def test_a_detached_run_that_fails_while_it_joins_again_leaves_nothing(self):
+        """Whether it ran at once or after its wait, and whatever fails after the join."""
+        join, admitted, enqueue = Preparations.join, Member.admitted, PackageRuns.enqueue
+        self.runs.preparations._times = dataclasses.replace(self.times, update=0.1)
+        for answers, waits in (((True,), False), ((None, True), True)):
+            for step in ("admitted", "enqueue"):
+                again, failed = [], []
+
+                def joins(shared, *args, again=again, **rest):
+                    member = join(shared, *args, **rest)
+                    if rest["fresh"]:
+                        again.append(member)
+                    return member
+
+                def admits(member, *args, again=again, failed=failed, step=step):
+                    if again and step == "admitted":
+                        failed.append(member)
+                        raise MemberDropped
+                    admitted(member, *args)
+
+                def enqueues(runs, run, *args, again=again, failed=failed):
+                    if again:
+                        failed.append(run)
+                        raise RuntimeError("no memory")
+                    enqueue(runs, run, *args)
+
+                with (
+                    self.subTest(waits=waits, step=step),
+                    self.seen_ready(*answers),
+                    mock.patch.object(Preparations, "join", autospec=True, side_effect=joins),
+                    mock.patch.object(Member, "admitted", autospec=True, side_effect=admits),
+                    mock.patch.object(PackageRuns, "enqueue", autospec=True, side_effect=enqueues),
+                ):
+                    self.ended(self.detached(), "FAILED")
+                    self.assertEqual(len(again), 1)
+                    self.assertEqual(len(failed), 2 if step == "admitted" else 1)
+                    self.waiting(0)
+                    self.free()
+        self.assertEqual(self.sbatch_calls(), [])
 
     def test_a_detached_run_that_waited_for_a_late_answer_waits_again(self):
         """Its environment was seen before its admission, but the answer came after it."""

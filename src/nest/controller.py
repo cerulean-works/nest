@@ -2924,8 +2924,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 runs.enqueue(packages, prepare, lambda exc: prepare(BuildSlot(None), exc))
 
             def again() -> None:
-                packages.admitted(admission, principal)
-                enqueue()
+                try:
+                    packages.admitted(admission, principal)
+                    enqueue()
+                except BaseException:
+                    # It may have joined already, and nobody else leaves for it then.
+                    packages.leave()
+                    raise
 
             if packages.ready:
                 self._start_detached(context, admission, lambda: prepare(BuildSlot(None)))
