@@ -5614,14 +5614,15 @@ class SlurmBackend:
             f"for id in {' '.join(idle)}; do "
             '{ test -d "$id/runtimes" && ! test -L "$id" && ! test -L "$id/runtimes"; } '
             "|| continue; "
-            # Only in an environment no Controller staged a run for within the
-            # period, as for removing it whole.
-            f'm="$id/{mark}"; aged "$m" || continue; '
-            "n=0; "
+            f'm="$id/{mark}"; n=0; '
             'for r in "$id"/runtimes/*; do rid=${r##*/}; '
             'case "$rid" in *[!0-9a-f]*) continue ;; esac; [ ${#rid} -eq 64 ] || continue; '
             'case " $keep " in *" $rid "*) continue ;; esac; '
             '{ test -d "$r" && ! test -L "$r"; } || continue; '
+            # Only in an environment no Controller staged a run for within the
+            # period, as for removing it whole. Looked at before each move: a run
+            # may have come since the last one.
+            'aged "$m" || break; '
             # Counted as soon as it is moved, before its line is written: the
             # count does not depend on the line. At the limit the loop is left:
             # the rest stay for a later pass. The number is the constant the
@@ -5630,8 +5631,8 @@ class SlurmBackend:
             # failure for the caller. The one directory moved before it has
             # no line; it stays in the trash and a later pass deletes it.
             'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" || continue; '
-            # As for an environment. Its other runtimes are in use then, too.
-            'if ! aged "$m" && back "$t/$id/$rid" "$r"; then break; fi; '
+            # As for an environment. The next look at the mark ends the loop.
+            'if ! aged "$m" && back "$t/$id/$rid" "$r"; then continue; fi; '
             'n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; '
             f'[ "$n" -lt {GC_RUNTIME_LINES_PER_ENVIRONMENT} ] || break; '
             "done; done; fi; "

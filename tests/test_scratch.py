@@ -937,6 +937,8 @@ class EnvironmentGcRaceTests(_Shell):
             with self.subTest(stop):
                 result = self.collect({"before.1": self.use, stop: rebuild}, whole=False)
                 self.assertEqual(result.runtimes, [(self.env.name, first.name)])
+                # One move and one try to put it back: the second one is never moved.
+                self.assertEqual((self.tools / "count").read_text(), "2\n")
                 self.emptied()
                 self.assertEqual(list(first.iterdir()), [])
                 self.assertTrue((second / "ours").exists())
