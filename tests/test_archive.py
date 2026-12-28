@@ -393,26 +393,11 @@ class CaptureTests(unittest.TestCase):
             archiver()._capture(_Cluster(b"data", identity=None).read, 4 * EXCERPT_BYTES)
 
     def test_the_identity_holds_nanoseconds_so_a_same_second_rewrite_shows(self):
-        import shutil
         import subprocess
 
-        def make_ns_dir() -> str:
-            for base in (None, "/dev/shm"):
-                if base is not None and not os.path.isdir(base):
-                    continue
-                candidate = tempfile.mkdtemp(dir=base)
-                self.addCleanup(shutil.rmtree, candidate, ignore_errors=True)
-                probe = os.path.join(candidate, "probe")
-                with open(probe, "wb") as f:
-                    f.write(b"x")
-                sec = os.stat(probe).st_mtime_ns // 1_000_000_000
-                os.utime(probe, ns=(sec * 1_000_000_000, sec * 1_000_000_000 + 123_456_789))
-                if os.stat(probe).st_mtime_ns % 1_000_000_000 != 0:
-                    os.unlink(probe)
-                    return candidate
-            raise unittest.SkipTest("no filesystem with sub-second mtime granularity available")
+        from fine_timestamps import fine_directory
 
-        root = make_ns_dir()
+        root = str(self.enterContext(fine_directory()))
         path = os.path.join(root, "worker-1.out")
         with open(path, "wb") as f:
             f.write(b"first line\n")

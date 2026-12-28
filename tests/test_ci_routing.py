@@ -272,7 +272,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
-        self.assertIn('--numprocesses "$(nproc)"', test["run"])
+        self.assertIn('--numprocesses "$(( cpus < 8 ? cpus : 8 ))"', test["run"])
 
     def test_routed_jobs_bind_no_fixed_host_port_or_container_name(self) -> None:
         for name, job_ids in ROUTED.items():
@@ -1100,7 +1100,11 @@ class HostGateTest(unittest.TestCase):
             ("cannot tell", HOLDS, TRUSTED_RUNS, "", "2", "cannot tell", 0),
         ):  # fmt: skip
             with self.subTest(name):
-                status, log, out, _ = self.run_job(container, runs, jobs, find)
+                # Only the late ACCEPT, 4 s after the release, needs the short bound.
+                bound = 2 if name == "ACCEPT after the bound" else 5
+                status, log, out, _ = self.run_job(
+                    container, runs, jobs, find, accept_seconds=bound
+                )
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("docker kill", log)
                 self.assertIn(reason, out)

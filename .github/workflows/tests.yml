@@ -206,7 +206,10 @@ jobs:
           NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
+        run: |
+          # Evergreen's 8-vCPU machine shows 9 CPUs: one is for the machine itself.
+          cpus=$(nproc)
+          uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(( cpus < 8 ? cpus : 8 ))" --dist worksteal --durations 20
       # The pool runs as root, which kills a container that survives a failed docker
       # kill or rm through its cgroup and keeps the runner; the step above runs as the
       # runner's user, who can't, so its real-Docker test takes the ALERT path. This

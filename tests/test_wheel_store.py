@@ -29,6 +29,7 @@ from unittest import mock
 from uuid import UUID, uuid4
 
 import pytest
+from fine_timestamps import fine_directory
 
 from nest import wheel_store
 from nest.backends.slurm import SlurmBackend, SlurmConfig
@@ -279,6 +280,13 @@ MARKER_AGE = wheel_store.MARKER_AGE
 def old_store(monkeypatch):
     """The cleanup may begin at once. Only tests of that rule wait for the real time."""
     monkeypatch.setattr(wheel_store, "MARKER_AGE", timedelta(0))
+
+
+@pytest.fixture
+def tmp_path(tmp_path):
+    """The store sees from the times of its directories that names changed."""
+    with fine_directory(tmp_path, executable=True) as directory:
+        yield directory
 
 
 @pytest.fixture

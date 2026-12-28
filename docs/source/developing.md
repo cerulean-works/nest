@@ -102,7 +102,7 @@ set (852 tests) with coverage:
 | 12      | 84 s      |
 
 More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
-worker per vCPU (`--numprocesses "$(nproc)"`) and buys its speed with shards instead:
+worker per vCPU, at most 8, and buys its speed with shards instead:
 it splits the suite into four disjoint shards that run on separate runners, 4-vCPU
 GitHub-hosted ones or [self-hosted ones](ci-self-hosted-runner). `NEST_TEST_SHARD` selects one
 shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,

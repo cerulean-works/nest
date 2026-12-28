@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import os
 import shutil
 import signal
 import threading
@@ -1311,12 +1312,24 @@ class BuildTests(_StoreBase):
         return build["job_id"], second["job_id"], other
 
     def waits_for_the_lock(self) -> bool:
-        """Whether the kernel lists a process that is blocked on the runtime's lock."""
-        inode = str((self.runtime / ".build.lock").stat().st_ino)
-        locks = [line.split() for line in Path("/proc/locks").read_text().splitlines()]
-        return any(
-            line[1:3] == ["->", "FLOCK"] and line[6].rsplit(":", 1)[-1] == inode for line in locks
-        )
+        """
+        Whether a job's `flock` sleeps on the runtime's lock.
+
+        `/proc/locks` can't tell in a container: there it leaves out a lock whose taker
+        has exited, as `flock -x 9` does at once, and everyone who waits for it.
+        """
+        lock = (self.runtime / ".build.lock").stat()
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                command = (process / "cmdline").read_text().split("\0")
+                if str(self.hpc.bin / "flock") not in command:
+                    continue
+                state = (process / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state == "S" and os.path.samestat((process / "fd" / "9").stat(), lock):
+                    return True
+            except OSError:  # It ended meanwhile.
+                continue
+        return False
 
     def output(self, job_id: int) -> str:
         return (self.hpc.state / f"job-{job_id}.out").read_text()
