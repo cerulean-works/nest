@@ -274,9 +274,14 @@
   under the title, right-aligned, and wrap there. Before, they stayed on the row
   of the title: the title was cut short, and on a phone 360 px wide they ran
   past the edge of the screen. A header whose actions fit beside its title is
-  as before, at any width. From 1024 px up the header is as before. Before
-  #538 this held below 640 px only, and at 768 px the actions of a usage page
-  ran past the edge of the screen and its title was cut short.
+  as before, at any width. From 1024 px up the header is as before, except
+  for the range picker (next entry). Before #538 this held below 640 px only,
+  and at 768 px the actions of a usage page ran past the edge of the screen and
+  its title was cut short. Other pages change at 768 px only where their
+  actions do not fit beside the title. On the execution page that is so for
+  most executions, since the width of the execution's ID in the title decides
+  whether the *Refresh* button fits: where it does not, it moves below the
+  title.
 - **The custom dates of a usage page stay inside the screen on a phone
   (#538).** With *Custom* picked, the two date fields and the choice of the
   range are 561 px together, more than the header of a phone holds. Before, the
@@ -284,6 +289,12 @@
   wraps: the two date fields come first and the choice (*This month*, *Last 30
   days*, *Custom*) sits below them on its own row, 4 px lower, right-aligned.
   This holds on `/usage`, on a Project's usage page and on `/admin/usage`.
+  From 1024 px up the picker is on the row of the title where it fits beside
+  it, and the header is one row of 44 px. Where it does not fit, which at
+  1024 px is the case on a Project's usage page, with its *Export CSV* link
+  beside it, only the picker wraps there too: the two date fields stay on the
+  row of the title, the choice sits below them, and the header is one line
+  taller. Before, the title of that page was cut short at such a width.
 - **The Usage page shows an error when Nest's answer cannot be read (#460).**
   The Console checks the shape of the answer of the usage page before it draws
   any figure from it. An answer of the wrong shape, or one that does not come

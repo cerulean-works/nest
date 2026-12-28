@@ -778,8 +778,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         # link. A header with nothing to wrap is as at any other width: one
         # row of 44 px, where a badge stays beside its title. The actions stay
         # on the row of the title when they fit beside it, at 560 and 768 px
-        # here on the Usage page. From 1024 px up nothing changes: the header
-        # is the library's, with the actions at the right end of its one row.
+        # here on the Usage page. From 1024 px up the header is the library's, with
+        # the actions at the right end of its one row, except the range picker
+        # where it does not fit beside the title (#538).
         self.scenario()
         measure = """(() => {
             const header = document.querySelector('[data-slot=page-header]');
@@ -879,6 +880,56 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             path=os.path.join(_evidence(), "header-actions-members-360.png"),
             clip={"x": 0, "y": 0, "width": 360, "height": 240},
         )
+
+        # The rule holds for every page with actions, not only for the usage pages.
+        # On the execution page at 768 px the Refresh button fits beside the crumbs
+        # and their state mark only for an execution whose ID is drawn with narrow
+        # figures: the title is 134 to 157 px wide over random IDs, and it fits up to
+        # about 150 px. Where it does not fit, the actions take a second row and the
+        # crumbs are whole; before, the actions stayed on the row of the title and the
+        # crumbs were cut short.
+        execution = self.submit_as(self.member)
+        page = self.open_as(self.owner)
+        page.set_viewport_size({"width": 768, "height": 800})
+        self.detail(execution, page)
+        page.wait_for_timeout(100)
+        m = page.evaluate(measure)
+        self.assertLessEqual(m["overflow"], 0)
+        self.assertEqual(m["found"], m["count"])
+        self.assertLessEqual(m["actions"]["right"], 768)
+        # The state mark stays beside the title.
+        self.assertGreaterEqual(m["badge"]["left"], m["title"]["right"])
+        self.assertAlmostEqual(centre(m, m["badge"]), centre(m, m["title"]), delta=1)
+        if m["actions"]["top"] >= m["title"]["bottom"] - 1:
+            # The actions do not fit: they are on the line below the title, which is
+            # whole.
+            self.assertGreater(m["header"]["height"], 44)
+            self.assertLessEqual(m["cut"], 1)
+            self.assertAlmostEqual(m["actions"]["right"], m["header"]["right"] - 20, delta=1)
+        else:
+            # The actions fit: the header is as on any page whose actions fit.
+            on_the_row_of_the_title(m, m["actions"])
+        page.screenshot(
+            path=os.path.join(_evidence(), "header-actions-execution-768.png"),
+            clip={"x": 0, "y": 0, "width": 768, "height": 240},
+        )
+
+        # On a Platform's page the Refresh button fits beside the title at 768
+        # px: the header keeps its one row of 44 px, as before.
+        page = self.open_as(self.root)
+        page.set_viewport_size({"width": 768, "height": 800})
+        self.go("/admin/platforms/nano", "nano", page)
+        page.evaluate("document.fonts.ready.then(() => undefined)")
+        page.wait_for_timeout(100)
+        m = page.evaluate(measure)
+        self.assertLessEqual(m["overflow"], 0)
+        self.assertEqual(m["found"], m["count"])
+        self.assertLessEqual(m["cut"], 1)
+        on_the_row_of_the_title(m, m["actions"])
+        page.screenshot(
+            path=os.path.join(_evidence(), "header-actions-platform-768.png"),
+            clip={"x": 0, "y": 0, "width": 768, "height": 240},
+        )
         self.assertEqual(self.problems, [])
 
     def test_custom_dates_are_inside_the_screen_on_a_phone_and_no_usage_page_scrolls(self):
@@ -888,7 +939,10 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         # screen. Now the picker wraps: the two dates on one line, the choice below.
         # Below 1024 px the header wraps too when its actions do not fit beside the
         # title: at 768 px with `Custom` picked, the actions used to reach past the
-        # edge of the screen and the title was cut to nothing.
+        # edge of the screen and the title was cut to nothing. From 1024 px up the
+        # header keeps the row of the title, and only the picker wraps where it does
+        # not fit beside the title (#538): at 1024 px on a Project's usage page, which
+        # has the Export CSV link too, the title used to be cut short.
         self.scenario()
         measure = """(() => {
             const header = document.querySelector('[data-slot=page-header]');
@@ -934,10 +988,8 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                         self.assertLessEqual(m["overflow"], 0)
                         if choice == "custom":
                             self.assertEqual(len(m["fields"]), 2)
-                            # The title stays readable where the header may wrap. At
-                            # 1024 px the header is the library's, as before.
-                            if width < 1024 or name != "project-usage":
-                                self.assertLessEqual(m["cut"], 1, (name, width))
+                            # The title stays whole on every page, at every width.
+                            self.assertLessEqual(m["cut"], 1, (name, width))
                         if width == 360 and choice == "custom":
                             # Both date fields are whole and inside the screen, on one
                             # line; the choice of range is on the line below them.
@@ -949,8 +1001,30 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             self.assertAlmostEqual(m["fields"][1]["right"], 340, delta=1)
                             self.assertGreaterEqual(m["choice"]["top"], m["fields"][0]["bottom"])
                         if width == 1024:
-                            # From 1024 px up the header is as before: one row of 44 px.
-                            self.assertEqual(m["row"]["height"], 44)
+                            if choice == "default":
+                                # From 1024 px up a header without custom dates is one
+                                # row of 44 px.
+                                self.assertEqual(m["row"]["height"], 44)
+                                continue
+                            # From 1024 px up the picker is on the row of the title
+                            # where it fits: the header is one row of 44 px. Where it
+                            # does not fit, only the picker wraps: the dates stay on
+                            # the line of the title, the choice is below them, and the
+                            # row is taller by the choice's line. On a Project's usage
+                            # page the picker does not fit beside the crumbs at 1024 px.
+                            wrapped = m["choice"]["top"] >= m["fields"][0]["bottom"] - 1
+                            self.assertEqual(wrapped, name == "project-usage", name)
+                            if wrapped:
+                                self.assertGreater(m["row"]["height"], 44)
+                                line = lambda r: (r["top"] + r["bottom"]) / 2
+                                self.assertAlmostEqual(
+                                    line(m["fields"][0]), line(m["title"]), delta=2
+                                )
+                            else:
+                                self.assertEqual(m["row"]["height"], 44)
+                                self.assertAlmostEqual(
+                                    m["choice"]["top"], m["fields"][0]["top"], delta=1
+                                )
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):
