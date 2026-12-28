@@ -356,7 +356,7 @@ class CallsTests(_Base):
     def test_seal_file_set_answers_the_sealed_set_and_records_the_seal(self):
         ident = self.create().file_set_id
         self.send_page(ident)
-        self.bucket.put(f"sets/{ident}/files/0", body_of())
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
         before = len(self.events())
         request = execution_pb2.SealFileSetRequest(
             file_set_id=ident, manifest_sha256=SEALED, kept=True
