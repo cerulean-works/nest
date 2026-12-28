@@ -504,7 +504,8 @@ def test_the_keys_of_a_file_set_pass_the_key_check():
 
 def test_the_key_of_a_page_holds_the_hash_of_64_lowercase_hex_letters_only():
     set_id = "00000000-0000-4000-8000-000000000000"
-    for sha256 in ("A" * 64, "0" * 63, "0" * 65, "g" * 64, "", None):
+    # A value that is not text reaches the check untyped.
+    for sha256 in ("A" * 64, "0" * 63, "0" * 65, "g" * 64, "", cast(str, None)):
         with pytest.raises(ValueError, match="64 lowercase hex letters"):
             manifest.page_key(set_id, 0, sha256)
 
