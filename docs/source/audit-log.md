@@ -53,6 +53,21 @@ platform role history in `platform_audit_events` (see
 | `slurm_account.resolve` | Controller | No account may be charged for a request (outcome `denied`, with a machine-readable reason). See [Map Slurm accounts to Projects](slurm-accounts). |
 | `platform.list`, `platform.resolve`, `platform.endpoint.select` | Controller | A refused Platform discovery, an unauthorized Platform, an unavailable Project default, or an unapproved login node (outcome `denied`). See [Register HPC Platforms and login nodes](platforms). |
 
+| `file_set.created`, `file_set.sealed`, `file_set.keep_changed`, `file_set.delete_requested`, `file_set.names_removed` | Controller | An allowed act on a file set of a Project (see [File sets](projects#file-sets)), made through [`authz.FileSetService`]. Each row is written in the transaction of the act and names the Project, and the file set as its resource (`file_set`, with the ID of the set): `created` has the kind; `sealed` has `kept`, `retention_days`, the kind and the four totals; `keep_changed` has `kept`; `delete_requested` has `from_state`, `remove_names` and the totals; `names_removed` has the state and the totals. No row holds the label of the set or the name of a file. |
+| `file_set.create`, `file_set.read`, `file_set.page.put`, `file_set.seal`, `file_set.keep`, `file_set.delete`, `file_set.names.remove` | Controller | A refused act on a file set (outcome `denied`), with the reason: `role` or `scope` (a CLI session without `jobs:run`). The refusal of one who is not a member of the Project has reason `not_a_member`. |
+| `file_set.see` | Controller | A refused read of a file set's ID, kind, state, totals or time of creation (outcome `denied`), with the reason `not_a_member` or `scope` (a CLI session without `projects:read`). |
+| `project.file_settings.updated` | Not written yet | Nothing writes it: no call sets the days of a Project today. The next small part of #527 writes it and removes this mark. |
+| `file_set.listed` | Not written yet | Nothing writes it: no call lists the file sets of a Project today. Part 4 of #527 writes it and removes this mark. |
+| `file_set.links.issued` | Not written yet | Nothing writes it: no call gives a link to a file of a file set today. Parts 4 and 6 of #527 write it and remove this mark. |
+| `file_set.used` | Not written yet | Nothing writes it: no run uses a file set today. Part 6 of #527 writes it and removes this mark. |
+| `file_set.artifacts_retried` | Not written yet | Nothing writes it: no collection of artifacts starts again today. Part 7 of #527 writes it and removes this mark. |
+| `file_set.deleted` | Not written yet | Nothing writes it: no sweep deletes a file set today. Part 9 of #527 writes it and removes this mark. |
+
+The days of a Project (`project_file_settings.retention_days`) are not recorded
+when they are changed with plain SQL: only a change made through the service of
+the Controller records `project.file_settings.updated`. Until that service
+exists, no change of these days is recorded here.
+
 Calls with no accepted Nest session (`auth.failed`) are logged only, never written
 to the database, so an unauthenticated caller cannot fill it.
 

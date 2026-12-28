@@ -17,10 +17,15 @@ same time cannot both pass at the limit: the second reads the bytes of the
 first. The same lock is taken when a file set is made, for the limit of the
 sets that are uploading.
 
-Nothing calls these functions before part 3b is merged. The rights of the
-caller are not checked here: the Controller gives the IDs of the User and the
-Project it has checked, and the acts of a User are written to the audit log
-there.
+The rights of the caller are not checked here: `nest.authz.FileSetService`
+checks them and writes the audit events. It gives the store the IDs of the User
+and the Project it has checked.
+
+`start_collection` and `accept_page` are also the Controller's own act for a run
+of the Project: the login node sends the pages of the artifacts of that run. The
+checks the Commander asked for on that path (the login node the run was admitted
+on, the set the Controller made for that run, and an audit event that names the run
+and the recorded submitter) come with PR 7.
 """
 
 from __future__ import annotations
@@ -324,12 +329,22 @@ class FileSetStore:
         assert row is not None
         return int(row["held"])
 
-    def get(self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None) -> FileSet:
+    def get(
+        self,
+        file_set_id: UUID | str,
+        *,
+        conn: psycopg.Connection | None = None,
+        lock: bool = False,
+    ) -> FileSet:
         """
-        The file set with that ID.
+        The file set with that ID, as it is when the statement runs.
 
         Args:
             file_set_id: Its ID.
+            lock (`bool`, *optional*): Locks its row for the transaction, and so waits
+                for a transaction that holds it: the file set is then read as that
+                transaction made it. Take the lock of the Project, and that of its
+                file settings, before this one.
             conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises:
@@ -337,16 +352,22 @@ class FileSetStore:
         """
         ident = as_uuid(file_set_id, "file_set_id")
         with transaction(self.database, conn, "read a file set") as cursor:
-            return _file_set(self._read(cursor, ident))
+            return _file_set(self._read(cursor, ident, lock=lock))
 
-    def pages(self, file_set_id: UUID | str) -> list[Page]:
+    def pages(
+        self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> list[Page]:
         """
         The pages of the manifest the Controller accepted, by number.
+
+        Args:
+            file_set_id: The file set.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises [`db.FileSetNotFoundError`]: There is no file set with that ID.
         """
         ident = as_uuid(file_set_id, "file_set_id")
-        with transaction(self.database, None, "read the pages of a manifest") as cursor:
+        with transaction(self.database, conn, "read the pages of a manifest") as cursor:
             self._read(cursor, ident)
             rows = cursor.execute(
                 "SELECT number, sha256, files, bytes, size, accepted_at FROM file_set_pages "
@@ -753,11 +774,18 @@ class FileSetStore:
             )
         return _file_set(row)
 
-    def retention_days(self, project_id: UUID | str) -> int | None:
+    def retention_days(
+        self, project_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> int | None:
         """How many days the file sets of the Project stay, or `None` when the
-        Project uses the default of the deployment."""
+        Project uses the default of the deployment.
+
+        Args:
+            project_id: The Project.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
+        """
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "read the file settings of a Project") as cursor:
+        with transaction(self.database, conn, "read the file settings of a Project") as cursor:
             row = cursor.execute(
                 "SELECT retention_days FROM project_file_settings WHERE project_id = %s",
                 (pid,),

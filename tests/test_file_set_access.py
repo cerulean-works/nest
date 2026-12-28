@@ -1,0 +1,857 @@
+"""The rights on file sets of #527, part 3b (`nest.authz.file_sets`), on PostgreSQL.
+
+The tests need a PostgreSQL server and run in CI. They use made-up Users, Projects and
+file sets; no store, bucket or cluster is reached."""
+
+import dataclasses
+import hashlib
+import json
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any
+from unittest import mock
+
+import psycopg
+from postgres_fixture import PostgresTestCase, connect
+from psycopg import pq
+
+from nest import manifest
+from nest.authz import AccessDeniedError, FileSetService, FileSetView, Principal
+from nest.config import load_database_config
+from nest.db import (
+    Database,
+    FileLimits,
+    FileSetError,
+    FileSetNotFoundError,
+    FileSetStateError,
+    FileSetStore,
+    IdentityStore,
+    Page,
+    ProjectStore,
+    upgrade,
+)
+
+CALLERS = ("creator", "owner", "admin", "member", "viewer", "late_viewer", "former", "stranger")
+"""Who acts: the member who made the file set, the Owner, an Admin, a member who is
+not the maker, a viewer, one who made a set as a member and is a viewer now, a member
+who left, and a User who never was a member."""
+MEMBERS = CALLERS[:6]
+ALLOWED = {
+    # act: who may do it; the late viewer acts on the set they made themselves
+    "create": {"creator", "owner", "admin", "member"},
+    "see": set(MEMBERS),
+    "read": {"creator", "owner", "admin", "late_viewer"},
+    "page.put": {"creator", "late_viewer"},
+    "seal": {"creator", "late_viewer"},
+    "keep": {"creator", "owner", "admin"},
+    "delete": {"creator", "owner", "admin", "late_viewer"},
+    "names.remove": {"creator", "owner", "admin", "late_viewer"},
+}
+EVENTS = {
+    "create": "file_set.created",
+    "seal": "file_set.sealed",
+    "keep": "file_set.keep_changed",
+    "delete": "file_set.delete_requested",
+}
+LABEL = "run 4"
+
+
+def digest(number: int) -> str:
+    """A hash of a page: 64 lowercase hex letters."""
+    return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+def whole(*numbers: int) -> str:
+    """The hash of a manifest whose pages are those of `digest`, as the SDK gives it."""
+    return manifest.manifest_hash(digest(number) for number in numbers)
+
+
+class _Base(PostgresTestCase):
+    def setUp(self):
+        super().setUp()
+        self.url = self.database()
+        with connect(self.url) as conn:
+            upgrade(conn)
+        self.db = Database(
+            load_database_config(
+                {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "8"}
+            )
+        )
+        self.db.open()
+        self.addCleanup(self.db.close)
+        self.conn = connect(self.url)
+        self.addCleanup(self.conn.close)
+        identities = IdentityStore(self.db)
+        self.users = {name: identities.create_user(display_name=name).id for name in CALLERS}
+        self.projects = ProjectStore(self.db)
+        self.owner = self.users["owner"]
+        self.lab = self.projects.create_project("lab", created_by_user_id=self.owner).id
+        self.projects.add_member(self.lab, self.users["admin"], "admin")
+        for name in ("creator", "member", "viewer", "late_viewer", "former"):
+            self.projects.add_member(self.lab, self.users[name], "member")
+        self.projects.set_role(self.lab, self.users["viewer"], "viewer")
+        # Made a file set as a member, then became a viewer.
+        self.projects.set_role(self.lab, self.users["late_viewer"], "viewer")
+        self.projects.remove_member(self.lab, self.users["former"])
+        self.store = FileSetStore(self.db)
+        self.service = FileSetService(self.db)
+        self.limits = FileLimits(1_000_000, 30)
+        self.sessions: dict[tuple[str, str], uuid.UUID] = {}
+
+    def caller(self, name: str, kind: str = "browser") -> Principal:
+        """The caller `name` in a session of `kind`; a CLI session has both scopes."""
+        self.sessions[name, kind] = uuid.uuid4()
+        scopes = frozenset({"jobs:run", "projects:read"}) if kind == "cli" else frozenset()
+        return Principal(self.users[name], kind, scopes, self.sessions[name, kind])
+
+    def maker(self, name: str) -> uuid.UUID:
+        """The User who made the file set the caller acts on: the late viewer their own."""
+        return self.users[name] if name == "late_viewer" else self.users["creator"]
+
+    def prepared(self, act: str, maker: uuid.UUID) -> uuid.UUID:
+        """A file set with a label, made by `maker`, in the state the act needs."""
+        ident = self.store.create(self.lab, maker, "inputs", limits=self.limits, label=LABEL).id
+        if act in ("seal", "keep"):  # a page sent by the act itself is `page.put`
+            self.store.accept_page(
+                ident, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
+            )
+        if act == "keep":
+            self.store.seal(ident, whole(0), retention_days=30)
+        if act == "names.remove":
+            self.store.request_deletion(ident)
+        return ident
+
+    def empty_open_sets(self) -> int:
+        """Asks for the deletion of the sets of the Project that are in `uploading`,
+        and answers how many there were."""
+        opened = self.conn.execute(
+            "SELECT id FROM file_sets WHERE project_id = %s AND state = 'uploading'",
+            (self.lab,),
+        ).fetchall()
+        for [ident] in opened:
+            self.store.request_deletion(ident)
+        return len(opened)
+
+    def act(self, act: str, who: Principal, ident: uuid.UUID) -> FileSetView | list[Page]:
+        """Does `act` as `who` on the file set `ident` and answers what the service did."""
+        service, limits = self.service, self.limits
+        if act == "create":
+            return service.create(who, self.lab, "inputs", limits=limits)
+        elif act == "see":
+            return service.get(who, ident)
+        elif act == "read":
+            return service.pages(who, ident)
+        elif act == "page.put":
+            return service.put_page(
+                who, ident, 0, digest(0), files=1, bytes=10, size=16, limits=limits
+            )
+        elif act == "seal":
+            return service.seal(who, ident, whole(0), limits=limits)
+        elif act == "keep":
+            return service.set_kept(who, ident, True, limits=limits)
+        elif act == "delete":
+            return service.request_deletion(who, ident)
+        else:
+            return service.remove_names(who, ident)
+
+    def outcome(self, act: str, who: Principal, ident: uuid.UUID) -> str:
+        """What the caller got: `allowed`, `not_found`, or `denied` with its reason."""
+        try:
+            self.act(act, who, ident)
+            return "allowed"
+        except FileSetNotFoundError:
+            return "not_found"
+        except AccessDeniedError as error:
+            return f"denied: {error.reason}"
+
+    def events(self, event: str) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT event, outcome, interface, actor_user_id, session_id, project_id, "
+            "resource_type, resource_id, reason, details FROM security_audit_events "
+            "WHERE event = %s ORDER BY id",
+            (event,),
+        ).fetchall()
+
+
+class RightsTests(_Base):
+    def test_every_act_for_every_caller_in_both_kinds_of_session(self):
+        """One table: each act against each caller, through a browser and a CLI session."""
+        most = 0
+        for kind in ("browser", "cli"):
+            for act, allowed in ALLOWED.items():
+                for name in CALLERS:
+                    with self.subTest(act=act, caller=name, session=kind):
+                        who = self.caller(name, kind)
+                        ident = self.prepared(act, self.maker(name))
+                        expected = "allowed" if name in allowed else self.refused(name)
+                        self.assertEqual(self.outcome(act, who, ident), expected)
+                        # The database allows 100 sets in `uploading` at a time in a
+                        # Project. The sets of the cells are asked for their deletion
+                        # after each cell, so the table does not come near that limit.
+                        most = max(most, self.empty_open_sets())
+        self.assertLess(most, 100, "sets in `uploading` in one Project at any point of the table")
+
+    @staticmethod
+    def refused(name: str) -> str:
+        """What a caller without the right gets: nothing of the file set who is no
+        member, and the reason who is one."""
+        return "not_found" if name in ("former", "stranger") else "denied: role"
+
+    def test_one_who_made_a_set_and_is_now_a_viewer_has_the_right_of_it_alone(self):
+        """Their right follows the set they made, and no other."""
+        other = self.prepared("page.put", self.users["creator"])
+        for act in ("page.put", "seal", "read", "delete"):
+            with self.subTest(act=act):
+                self.assertEqual(
+                    self.outcome(act, self.caller("late_viewer"), other), "denied: role"
+                )
+        own = self.prepared("keep", self.users["late_viewer"])
+        self.assertEqual(self.outcome("keep", self.caller("late_viewer"), own), "denied: role")
+        # Their own data, as long as they are a member: the names of their own set
+        # go with a deletion they ask for, and alone after it.
+        with_names = self.prepared("names.remove", self.users["late_viewer"])
+        self.assertEqual(
+            self.service.request_deletion(
+                self.caller("late_viewer"), with_names, remove_names=True
+            ).state,
+            "deleting",
+        )
+        self.assertEqual(self.events("file_set.names_removed")[0][1], "succeeded")
+
+    def test_one_who_made_a_set_and_left_the_project_gets_nothing_of_it(self):
+        """A former member may not remove the names of the set they made."""
+        made_before_leaving = self.store.create(
+            self.lab, self.users["former"], "inputs", limits=self.limits, label=LABEL
+        ).id
+        self.store.request_deletion(made_before_leaving)
+        self.assertEqual(
+            self.outcome("names.remove", self.caller("former"), made_before_leaving),
+            "not_found",
+        )
+        self.assertIsNone(self.store.get(made_before_leaving).names_removed_at)
+
+    def test_sealing_a_set_kept_needs_the_right_to_mark_it_kept(self):
+        """A seal that keeps the set is refused to one who may not mark it kept, and
+        the refusal is recorded although the transaction of the seal has ended."""
+        own = self.prepared("seal", self.users["late_viewer"])
+        before = self.store.get(own)
+        late = self.caller("late_viewer")
+        with self.assertRaises(AccessDeniedError) as caught:
+            self.service.seal(late, own, whole(0), limits=self.limits, kept=True)
+        self.assertEqual(caught.exception.reason, "role")
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [row, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["late_viewer"]
+        ]
+        self.assertEqual(more, [])
+        self.assertEqual((row[1], row[8]), ("denied", "role"))
+        after = self.store.get(own)
+        self.assertEqual(
+            (after.state, after.kept, after.sealed_at, after.names_removed_at, after.label),
+            (before.state, False, None, None, LABEL),
+        )
+        # Only the maker seals: a member who is not a viewer seals their own set,
+        # and keeps it. An Owner is refused for a set of another maker in the table.
+        own_of_member = self.prepared("seal", self.users["creator"])
+        maker = self.caller("creator")
+        self.assertEqual(
+            self.service.seal(maker, own_of_member, whole(0), limits=self.limits, kept=True).state,
+            "ready",
+        )
+        self.assertTrue(self.store.get(own_of_member).kept)
+        [sealed, *more] = self.events("file_set.sealed")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            (sealed[3], sealed[7], sealed[9]["kept"]),
+            (self.users["creator"], str(own_of_member), True),
+        )
+
+    def test_a_cli_session_needs_the_scope_of_the_act(self):
+        """`jobs:run` for the acts and the file list, `projects:read` to see a file set."""
+        ident = self.prepared("seal", self.users["creator"])
+        reads = Principal(self.users["creator"], "cli", frozenset({"projects:read"}))
+        jobs = Principal(self.users["creator"], "cli", frozenset({"jobs:run"}))
+        self.assertEqual(self.outcome("see", reads, ident), "allowed")
+        self.assertEqual(self.outcome("seal", reads, ident), "denied: scope")
+        self.assertEqual(self.outcome("seal", jobs, ident), "allowed")
+        self.assertEqual(self.outcome("see", jobs, ident), "denied: scope")
+        self.assertEqual(self.outcome("create", jobs, self.lab), "allowed")
+
+    def test_a_set_of_artifacts_takes_no_page_and_no_seal_from_a_caller(self):
+        """A file set of artifacts is made by the store, as the Controller makes it
+        for a run, with a User as its maker. That User, a member with no run, sends
+        it no page and seals it not, whether the set is `pending` or `collecting`.
+        With a service that checks only who made the set, the page would be
+        accepted for a set that is `collecting`, and the set sealed.
+        """
+        who = self.caller("member")
+        made = self.store.create(
+            self.lab, self.users["member"], "artifacts", limits=self.limits, label=LABEL
+        )
+        self.assertEqual((made.kind, made.state), ("artifacts", "pending"))
+        for state in ("pending", "collecting"):
+            if state == "collecting":
+                self.store.start_collection(made.id)
+            before = self.store.get(made.id)
+            self.assertEqual(before.state, state)
+            with self.subTest(state=state):
+                with self.assertRaises(FileSetStateError) as page:
+                    self.service.put_page(
+                        who, made.id, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
+                    )
+                with self.assertRaises(FileSetStateError) as seal:
+                    self.service.seal(who, made.id, whole(0), limits=self.limits)
+                for refused in (page.exception, seal.exception):
+                    self.assertIn("artifacts", str(refused))
+                self.assertEqual(self.store.get(made.id), before)
+        self.assertEqual(self.events("file_set.sealed"), [])
+        # One who is not a member gets the answer of a file set that does not exist.
+        self.assertEqual(self.outcome("page.put", self.caller("stranger"), made.id), "not_found")
+        # The maker sees the set they made and may ask for its deletion.
+        self.assertEqual(self.service.get(who, made.id).label, LABEL)
+        self.assertEqual(self.service.request_deletion(who, made.id).state, "deleting")
+
+    def test_a_set_of_artifacts_is_not_made_through_a_caller(self):
+        """Only a file set of inputs is made through the service. The right is
+        checked first: one who is not a member gets `not_found` and a viewer gets
+        `role` before the kind is looked at."""
+        sets = "SELECT id FROM file_sets WHERE project_id = %s"
+        rows = self.conn.execute(sets, (self.lab,)).fetchall()
+        for name in ("owner", "admin", "member", "creator"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                with self.assertRaisesRegex(ValueError, "artifacts is made by the Controller"):
+                    self.service.create(who, self.lab, "artifacts", limits=self.limits)
+                self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), rows)
+                self.assertEqual(
+                    [row for row in self.events("file_set.created") if row[3] == who.user_id], []
+                )
+        # The rows of the refusal are counted from here: three refusals are asked below.
+        first = len(self.events("file_set.create"))
+        viewer = self.caller("viewer")
+        self.assertEqual(self.outcome("create", viewer, self.lab), "denied: role")
+        for name, got in (("former", "not_found"), ("stranger", "not_found")):
+            self.assertEqual(self.outcome("create", self.caller(name), self.lab), got)
+        self.assertEqual(
+            [row[8] for row in self.events("file_set.create")[first:]],
+            ["role", "not_a_member", "not_a_member"],
+        )
+        # A file set of inputs is made as before.
+        made = self.service.create(self.caller("member"), self.lab, "inputs", limits=self.limits)
+        self.assertEqual(made.kind, "inputs")
+
+
+class ViewTests(_Base):
+    PUBLIC = (
+        "id",
+        "project_id",
+        "kind",
+        "state",
+        "files",
+        "bytes",
+        "pages",
+        "manifest_bytes",
+        "created_at",
+    )
+
+    def test_only_the_maker_the_owner_and_the_admins_see_the_label(self):
+        """Every member gets the same nine fields; the label comes with the right to
+        read the names."""
+        ident = self.prepared("seal", self.users["creator"])
+        row = self.store.get(ident)
+        for name in MEMBERS:
+            with self.subTest(caller=name):
+                seen = self.service.get(self.caller(name), ident)
+                self.assertEqual(
+                    seen.label, LABEL if name in {"creator", "owner", "admin"} else None
+                )
+                for field in self.PUBLIC:
+                    self.assertEqual(getattr(seen, field), getattr(row, field))
+        own = self.prepared("seal", self.users["late_viewer"])
+        self.assertEqual(self.service.get(self.caller("late_viewer"), own).label, LABEL)
+
+    def test_a_view_holds_no_hash_and_no_maker(self):
+        """The maker is known to the Policy only; no view tells who made the set."""
+        made = self.service.create(self.caller("owner"), self.lab, "inputs", limits=self.limits)
+        self.assertEqual(
+            sorted(field.name for field in dataclasses.fields(made)),
+            sorted([*self.PUBLIC, "label"]),
+        )
+
+
+class EventTests(_Base):
+    TOTALS = ("kind", "files", "bytes", "pages", "manifest_bytes")
+
+    def test_each_act_is_recorded_once_with_its_actor_and_session(self):
+        """One row for each act, in the transaction of it, without the label."""
+        who = self.caller("creator")
+        for act, event in EVENTS.items():
+            with self.subTest(act=act):
+                made = self.prepared(act, self.users["creator"])
+                view = self.act(act, who, made)
+                ident = view.id if isinstance(view, FileSetView) else made
+                [row, *more] = self.events(event)
+                self.assertEqual(more, [])
+                self.assertEqual(
+                    row[:9],
+                    (
+                        event,
+                        "succeeded",
+                        "database",
+                        self.users["creator"],
+                        who.session_id,
+                        self.lab,
+                        "file_set",
+                        str(ident),
+                        None,
+                    ),
+                )
+                details = row[9]
+                self.assertNotIn(LABEL, json.dumps(details))
+                if act in ("seal", "delete"):
+                    self.assertEqual(
+                        {key: details[key] for key in self.TOTALS},
+                        {key: getattr(view, key) for key in self.TOTALS},
+                    )
+                self.assertEqual(
+                    details
+                    if act == "create"
+                    else {key: value for key, value in details.items() if key not in self.TOTALS},
+                    {
+                        "create": {"kind": "inputs"},
+                        "seal": {"kept": False, "retention_days": 30},
+                        "keep": {"kept": True},
+                        "delete": {"from_state": "uploading", "remove_names": False},
+                    }[act],
+                )
+        # `create` made a second set: the store made the first, and writes no event.
+        self.assertEqual(len(self.events("file_set.created")), 1)
+
+    def test_the_names_go_with_the_deletion_in_two_rows_of_one_act(self):
+        """To ask for a deletion with the names writes both events, in one transaction."""
+        ident = self.prepared("see", self.users["creator"])
+        asked = self.caller("owner")
+        view = self.service.request_deletion(asked, ident, remove_names=True)
+        [first, *more] = self.events("file_set.delete_requested")
+        self.assertEqual(more, [])
+        [gone, *more] = self.events("file_set.names_removed")
+        self.assertEqual(more, [])
+        for row in (first, gone):
+            self.assertEqual(
+                row[:9],
+                (
+                    row[0],
+                    "succeeded",
+                    "database",
+                    self.users["owner"],
+                    asked.session_id,
+                    self.lab,
+                    "file_set",
+                    str(view.id),
+                    None,
+                ),
+            )
+            self.assertNotIn(LABEL, json.dumps(row[9]))
+        self.assertEqual(
+            (first[9]["remove_names"], first[9]["from_state"], gone[9]["state"]),
+            (True, "uploading", "deleting"),
+        )
+
+    def test_a_refused_act_changes_nothing_and_writes_one_row_of_refusal(self):
+        """Who is refused changes nothing: the row says the act, `denied` and the reason."""
+        ident = self.prepared("seal", self.users["creator"])
+
+        def state() -> tuple:
+            found = self.store.get(ident)
+            return found.state, found.label, found.names_removed_at
+
+        before = state()
+        for name, got, reason in (
+            ("viewer", "denied: role", "role"),
+            ("former", "not_found", "not_a_member"),
+        ):
+            with self.subTest(caller=name):
+                actor = self.caller(name)
+                self.assertEqual(self.outcome("seal", actor, ident), got)
+                [row, *more] = [
+                    row for row in self.events("file_set.seal") if row[3] == self.users[name]
+                ]
+                self.assertEqual(more, [])
+                self.assertEqual(
+                    (row[0], row[1], row[3], row[4], row[5], row[6], row[7], row[8]),
+                    (
+                        "file_set.seal",
+                        "denied",
+                        self.users[name],
+                        actor.session_id,
+                        self.lab,
+                        None,
+                        None,
+                        reason,
+                    ),
+                )
+        self.assertEqual(state(), before)
+        self.assertEqual(self.events("file_set.sealed"), [])
+
+    def test_the_pages_are_read_in_the_transaction_that_read_the_role(self):
+        """The role and the pages are read through one connection, inside its
+        transaction: nothing is read after the transaction that checked the
+        right has ended."""
+        seen: list[psycopg.Connection] = []
+        status: list[pq.TransactionStatus] = []
+        # The service has a store of its own, not the one the test made: the
+        # method is wrapped on the store the service calls.
+        read = self.service.store.pages
+
+        def pages(ident, *, conn=None):
+            assert conn is not None, "the pages are read with the connection of the role"
+            seen.append(conn)
+            # The status is taken at the read: after the call of the service has
+            # returned, its transaction has ended and the status says IDLE.
+            status.append(conn.info.transaction_status)
+            return read(ident, conn=conn)
+
+        ident = self.prepared("seal", self.users["creator"])
+        with mock.patch.object(self.service.store, "pages", pages):
+            self.assertEqual(len(self.service.pages(self.caller("creator"), ident)), 1)
+        [conn] = seen
+        self.assertIsNotNone(conn)
+        self.assertEqual(status, [pq.TransactionStatus.INTRANS])
+        with mock.patch.object(self.service.store, "pages", pages):
+            self.assertEqual(self.outcome("read", self.caller("viewer"), ident), "denied: role")
+        self.assertEqual((seen, status), ([conn], [pq.TransactionStatus.INTRANS]))
+
+
+class TextTests(_Base):
+    def test_no_error_names_the_label_or_the_maker(self):
+        """Who has not the right to read the names gets no error that tells them."""
+        maker = self.users["creator"]
+        errors: list[str] = []
+
+        def answer(act: str, who: Principal, ident: uuid.UUID) -> None:
+            try:
+                self.act(act, who, ident)
+            except (FileSetError, AccessDeniedError) as error:
+                errors.append(str(error))
+
+        for name in CALLERS:
+            who = self.caller(name)
+            for act in ALLOWED:
+                answer(act, who, self.prepared(act, maker))
+        # The maker asks with the right to, in a state or with a hash that refuses.
+        who = self.caller("creator")
+        open_set = self.prepared("seal", maker)
+        answer("page.put", who, self.prepared("keep", maker))
+        answer("seal", who, self.prepared("see", maker))
+        answer("keep", who, open_set)
+        answer("names.remove", who, open_set)
+        try:
+            self.service.seal(who, open_set, whole(1), limits=self.limits)
+        except FileSetError as error:
+            errors.append(str(error))
+        asked = self.prepared("delete", maker)
+        answer("delete", who, asked)
+        self.assertGreaterEqual(len(errors), 30)
+        for text in errors:
+            with self.subTest(text=text):
+                self.assertNotIn(LABEL, text)
+                self.assertNotIn(str(maker), text)
+
+
+class _Waiting(_Base):
+    """Helpers of a test that holds a lock from a connection that is not committed,
+    while another thread asks through the service."""
+
+    ASKING = (
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND pid <> %s"
+    )
+
+    def outcome_in(self, changer: threading.Thread, outcomes: list[str]) -> str:
+        """What the thread got; its fault is the result when it had one."""
+        self.assertFalse(changer.is_alive(), "the change did not end")
+        self.assertEqual(len(outcomes), 1, outcomes)
+        return outcomes[0]
+
+    def see_waiting(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
+        """Waits until the thread is seen waiting for a lock.
+
+        The waiting backend is the one the thread runs. No other statement waits
+        for a lock in this database other than the connection of `held` and the
+        one the test asks with.
+        """
+        deadline = time.monotonic() + 30
+        seen = False
+        while time.monotonic() < deadline and not seen:
+            seen = bool(self.conn.execute(self.ASKING, (held.info.backend_pid,)).fetchone()[0])
+            if not seen and not changer.is_alive():
+                self.fail(f"the change ended without being seen waiting: {outcomes}")
+            time.sleep(0.05)
+        self.assertTrue(seen, "the change was not seen waiting for a lock in 30 seconds")
+
+    def wait_for_lock(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
+        """Waits until the thread is seen waiting for a lock, and commits `held`."""
+        try:
+            self.see_waiting(held, changer, outcomes)
+            held.commit()
+        finally:
+            # A lock left open would keep the change waiting after a failed check.
+            held.rollback()
+            changer.join(timeout=120)
+
+
+class RaceTests(_Waiting):
+    def test_the_role_read_after_the_lock_is_the_one_that_decides(self):
+        """The test is certain: a removal or a demotion holds the lock of the Project
+        and is not committed; the change of that member is then seen waiting for a
+        lock, and is refused after the other change commits.
+        """
+        kept = self.prepared("keep", self.users["creator"])
+        for name, act, ident, change, got in (
+            ("member", "create", self.lab, "remove_member", "not_found"),
+            ("creator", "keep", kept, "set_role", "denied: role"),
+        ):
+            with self.subTest(caller=name), connect(self.url) as held:
+                held.autocommit = False
+                if change == "remove_member":
+                    self.projects.remove_member(self.lab, self.users[name], conn=held)
+                else:
+                    self.projects.set_role(self.lab, self.users[name], "viewer", conn=held)
+                actor = self.caller(name)
+                outcomes: list[str] = []
+
+                def change_file_set(act=act, actor=actor, ident=ident, outcomes=outcomes) -> None:
+                    try:
+                        self.act(act, actor, ident)
+                        outcomes.append("allowed")
+                    except FileSetNotFoundError:
+                        outcomes.append("not_found")
+                    except AccessDeniedError as error:
+                        outcomes.append(f"denied: {error.reason}")
+                    except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                        outcomes.append(f"error: {type(error).__name__}: {error}")
+
+                sets = "SELECT id, state, kept, label, bytes FROM file_sets WHERE project_id = %s ORDER BY id"
+                before = self.conn.execute(sets, (self.lab,)).fetchall()
+                changer = threading.Thread(target=change_file_set)
+                changer.start()
+                self.wait_for_lock(held, changer, outcomes)
+                self.assertEqual(self.outcome_in(changer, outcomes), got)
+                self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), before)
+
+    def test_an_act_is_recorded_from_the_file_set_as_it_is_after_the_lock(self):
+        """The test is certain: a first deletion is asked, with the names, and is not
+        committed. It holds the row of the file set. The deletion asked by another
+        caller through the service reads the file set, takes the lock of the Project,
+        and is then seen waiting for a lock on the row of the file set. After the
+        first commits, its event names the state of the set by then, and the
+        removal of the names is not recorded a second time.
+
+        With the code that reads the row only before the lock of the Project, the
+        event would say `uploading` and a second row of `file_set.names_removed`
+        would be written.
+        """
+        ident = self.prepared("names.remove", self.users["creator"])
+        outcomes: list[str] = []
+
+        def ask_again(outcomes: list[str] = outcomes) -> None:
+            try:
+                self.service.request_deletion(self.caller("admin"), ident, remove_names=True)
+                outcomes.append("allowed")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            first = self.store.request_deletion(ident, remove_names=True, conn=held)
+            self.assertEqual((first.state, first.names_removed_at is None), ("deleting", False))
+            changer = threading.Thread(target=ask_again)
+            changer.start()
+            self.wait_for_lock(held, changer, outcomes)
+        self.assertEqual(self.outcome_in(changer, outcomes), "allowed")
+        [asked, *more] = self.events("file_set.delete_requested")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            (asked[1], asked[9]["from_state"], asked[9]["remove_names"]),
+            (
+                "succeeded",
+                "deleting",
+                True,
+            ),
+        )
+        self.assertEqual(self.events("file_set.names_removed"), [])
+        after = self.store.get(ident)
+        self.assertEqual(
+            (after.state, after.label, after.names_removed_at is None),
+            (
+                "deleting",
+                "",
+                False,
+            ),
+        )
+
+
+class ExpiryTests(_Waiting):
+    """A support grant that ends while its member waits for a lock."""
+
+    # A grant is fixed once made (migration 0040), so it is made with the row.
+    GRANT = (
+        "INSERT INTO project_memberships "
+        "(project_id, user_id, role, support_expires_at, support_reason) "
+        "VALUES (%s, %s, 'admin', now() + interval '3 seconds', 'a grant that ends')"
+    )
+    ENDED = (
+        "SELECT clock_timestamp() > support_expires_at + interval '0.2 seconds' "
+        "FROM project_memberships WHERE project_id = %s AND user_id = %s"
+    )
+
+    def support_admin(self) -> None:
+        """A support Admin of the Project whose grant ends three seconds from now."""
+        self.users["support"] = IdentityStore(self.db).create_user(display_name="support").id
+        self.conn.execute(self.GRANT, (self.lab, self.users["support"]))
+
+    def wait_for_the_end(self) -> None:
+        """Waits until the grant has ended, by the clock of the database."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            over = self.conn.execute(self.ENDED, (self.lab, self.users["support"])).fetchone()
+            if over[0]:
+                return
+            time.sleep(0.05)
+        self.fail("the support grant did not end in 30 seconds")
+
+    def refused_after_the_wait(
+        self,
+        hold: Callable[[Any, uuid.UUID], None],
+        *,
+        act: str = "delete",
+        maker: uuid.UUID | None = None,
+    ) -> None:
+        """`hold` keeps a lock from a connection that is not committed. A support
+        Admin whose grant ends meanwhile asks through the service for the act
+        `act` on a file set made by `maker` (another member by default): they are
+        answered as one who is not a member, and nothing changes. The waiting
+        backend is the thread's, as in `RaceTests`.
+        """
+        ident = self.prepared(act, maker or self.users["creator"])
+        before = self.store.get(ident)
+        outcomes: list[str] = []
+        actor = self.caller("support")
+        sets = "SELECT id, state, kept, label, bytes FROM file_sets ORDER BY id"
+        rows = self.conn.execute(sets).fetchall()
+
+        def ask(actor=actor, ident=ident, outcomes=outcomes) -> None:
+            try:
+                self.act(act, actor, ident)
+                outcomes.append("allowed")
+            except FileSetNotFoundError:
+                outcomes.append("not_found")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            hold(held, ident)
+            changer = threading.Thread(target=ask)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                self.wait_for_the_end()
+                held.commit()
+            finally:
+                # A lock left open would keep the act waiting after a failed check.
+                held.rollback()
+                changer.join(timeout=120)
+        self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
+        self.assertEqual(self.store.get(ident), before)
+        if act == "page.put":
+            self.assertEqual(self.store.pages(ident), [])
+        self.assertEqual(self.conn.execute(sets).fetchall(), rows)
+        [refused, *more] = self.events(f"file_set.{act}")
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["support"], "not_a_member"),
+        )
+
+    def test_a_grant_that_ends_while_the_caller_waits_for_the_project(self):
+        """The act waits for the lock of the Project, which `held` keeps. With a
+        role read with the clock at the start of the transaction, the grant would
+        still be live then, and the act would be allowed."""
+        self.support_admin()
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall()
+        )
+
+    def test_a_grant_that_ends_while_the_caller_waits_for_the_row_of_the_file_set(self):
+        """The act takes the lock of the Project and then waits for the row of the
+        file set, which `held` keeps. The role must be read after that row: read
+        before it, with any clock, the grant would still be live."""
+        self.support_admin()
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM file_sets WHERE id = %s FOR UPDATE", (ident,)
+            ).fetchall()
+        )
+
+    def test_a_grant_that_ends_while_a_page_waits_for_the_project(self):
+        """A page takes the lock of the Project, which `held` keeps, and the role
+        is read after that lock: that is enough for a page, as the ruling says.
+        The grant of the maker ends while the page waits; the page is then
+        answered as for one who is not a member and is not accepted."""
+        self.support_admin()
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall(),
+            act="page.put",
+            maker=self.users["support"],
+        )
+
+    def test_a_grant_that_ends_while_a_set_is_made(self):
+        """Making a file set takes the lock of the Project only. `held` keeps it
+        while the grant of the support Admin ends; no set is made and the
+        refusal is recorded as for one who is not a member."""
+        self.support_admin()
+        outcomes: list[str] = []
+        actor = self.caller("support")
+        sets = "SELECT id, state, kept, label, bytes FROM file_sets ORDER BY id"
+        rows = self.conn.execute(sets).fetchall()
+
+        def make(actor=actor, outcomes=outcomes) -> None:
+            try:
+                self.service.create(actor, self.lab, "inputs", limits=self.limits)
+                outcomes.append("allowed")
+            except FileSetNotFoundError:
+                outcomes.append("not_found")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall()
+            changer = threading.Thread(target=make)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                self.wait_for_the_end()
+                held.commit()
+            finally:
+                # A lock left open would keep the act waiting after a failed check.
+                held.rollback()
+                changer.join(timeout=120)
+        self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
+        self.assertEqual(self.conn.execute(sets).fetchall(), rows)
+        [refused, *more] = self.events("file_set.create")
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["support"], "not_a_member"),
+        )

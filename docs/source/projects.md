@@ -146,6 +146,56 @@ or the startup-only list in `NEST_PROVIDER_ALLOWED_PROJECTS`
 ([`authz.AllowedProjects`]); see
 [Authenticated execution](security#authenticated-execution).
 
+## File sets
+
+A file set is a batch of files that a member sends to the file store for a Project:
+the inputs of runs, or the artifacts of one run (see
+[File sets: the manifest, paths and hashes](file-manifest)). [`authz.FileSetService`]
+checks each act on a file set and records it in the security audit log (see
+[Review the security audit log](audit-log)). Its rules follow the role, with one
+addition: some acts are for the User who made the file set, however their own
+role in the Project changes afterwards.
+
+| Act on a file set | Maker of the set | Owner, Admin | Member | Viewer | Maker who is a Viewer now |
+| --- | --- | --- | --- | --- | --- |
+| Make a file set | yes, as a Member | yes | yes | no | no |
+| See its ID, kind, state, totals and time of creation | yes | yes | yes | yes | yes |
+| See its label | yes | yes | no | no | yes |
+| Read the list of files | yes | yes | no | no | yes |
+| Send a page of its manifest | yes | no | no | no | yes |
+| Seal it | yes | no | no | no | yes |
+| Mark it kept, or not kept any more | yes | yes | no | no | no |
+| Ask for its deletion | yes | yes | no | no | yes |
+| Remove its names, with its deletion or after it | yes | yes | no | no | yes |
+| Download a file from it | not built yet (part 4 of #527) | | | | |
+| Use it in a run | not built yet (part 6 of #527) | | | | |
+
+- **The maker.** The User who made a file set keeps the rights of the maker on
+  that set when their role changes: made a Viewer since, they may still finish
+  and seal an upload they started, read and download the set, ask for its
+  deletion and remove its names, with the deletion or after it. They may not
+  make a new file set, mark one kept, use one in a run or change how long it is
+  kept. A maker who left the Project may do none of it. An Owner or an Admin has the rights of the maker
+  on a set they made, and of their role on every other set.
+- **The label and the list of files.** A Viewer and a Member who did not make the
+  set learn that it exists and what it holds in total (how many files, bytes and
+  pages), and neither its label nor the names of its files. No error tells them
+  the label or who made the set.
+- **A file set of artifacts.** Only a file set of inputs is made through a
+  caller. The Controller makes a file set of artifacts for a run, with its pages
+  and its seal (part 7 of #527); they are its own act. No member makes such a
+  set, sends a page of it or seals it, not even the member recorded as its
+  maker; the service refuses all three. Seeing such a set, reading it, keeping it
+  and asking for its deletion work as for a set of inputs.
+- **Who is not a member** gets the answer of a file set that does not exist, for
+  a former Member as for a User who never was one.
+- **Sessions.** A CLI session needs `jobs:run` to make, change or read the list
+  of files of a file set, and `projects:read` to see one. A browser session needs
+  nothing more.
+- **Days of a Project.** Only Owners and Admins, in a browser session, set or
+  clear how many days the file sets of their Project stay (`project.file_settings.update`).
+  No call of the SDK or command of the CLI does it yet.
+
 ## Sessions and scopes
 
 Changes to a Project or its members need a browser session. A CLI session (see

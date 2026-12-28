@@ -598,6 +598,17 @@
   file set that is not kept stays. Deleting a Project works as before; its file sets count
   as expired, and the sweep of PR 9 deletes them.
 
+- **File transfer, part 3b (#527).** Nothing changes for users yet: no command and no
+  call of the SDK reaches a file set before the next parts. The Controller now has a
+  service, `nest.authz.FileSetService`, that decides who may make a file set, see it,
+  read its list of files, send a page of its manifest, seal it, mark it kept, ask for its
+  deletion and remove its names, and that records each allowed act in the security audit
+  log: `file_set.created`, `file_set.sealed`, `file_set.keep_changed`,
+  `file_set.delete_requested` and `file_set.names_removed`. The User who made a file set
+  keeps the rights of its maker when their role changes; see *File sets* on the page of
+  Projects. A User who is not a member of the Project gets the answer of a file set that
+  does not exist. No migration: the rules of migration `0057_file_sets` are as before.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:

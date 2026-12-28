@@ -556,6 +556,31 @@ its rows in `file_set_pages` say: only the trigger that accepts a page grows
 them, and an `UPDATE` that writes other totals is refused. The names of a set
 are removed once, and its label stays empty from then on.
 
+**Who may change a file set.** [`authz.FileSetService`] checks the right of the
+caller on each act and records it in the security audit log (see
+[Review the security audit log](audit-log)); the rules are in
+[File sets](projects#file-sets). The store checks no right: it takes the IDs of
+the User and of the Project as the service has checked them, and a caller that
+writes with the store alone is trusted as an operator is. Each act of the
+service runs in one transaction that takes its locks in this order: the row of
+the Project, then the row of the Project's file settings and the row of the
+file set, each where the change needs it. The service reads the row of the file
+set after it holds the Project, and the role of the caller after that, so a
+Member removed while their change waits for that lock is refused and nothing
+changes, and an act that waits there records the file set as it is by then. The
+role is read against `db.projects.LIVE_MEMBERSHIP_AT_READ`: the clock of the
+database as of that read, and not the start of the transaction. The condition
+is written beside `LIVE_MEMBERSHIP`, which every other reader of a role keeps,
+so that the two cannot drift apart. A support grant that ends while the caller
+waits for a lock is refused too. A page is the one change whose row the store
+locks and reads itself, after the row of the file settings; for a page the lock
+of the Project is enough, and the role is read after that lock. A caller who
+is not a member of the Project gets the answer of a file set that does not exist.
+The service records the event of each allowed act in the same transaction, so
+the event is written if and only if the act is. The store itself writes no
+event: a change made with the store alone, or with plain SQL, is not in the
+security audit log. No table changes in part 3b and there is no migration.
+
 **Limit of a Project.** The files and the pages of the manifest of every set
 that is not `deleted` count towards `NEST_FILES_PROJECT_BYTES`, and a Project
 has at most 100 sets in `uploading` at a time. Both are checked under a lock on
@@ -572,7 +597,9 @@ other, and the reason goes with the request for its deletion.
 from 1 to 90; without a row, or with NULL, the Project uses
 `NEST_FILES_RETENTION_DAYS`.
 
-**Older Controllers.** Nothing writes these tables before part 3b is merged.
+**Older Controllers.** Nothing wrote these tables before part 3b. From
+part 3b on, [`authz.FileSetService`] is the one path that makes and changes a
+file set, and no RPC and no command of the CLI calls it yet.
 Every foreign key of the migration refuses the removal of the row it points
 to. A Project and a User are never removed: they are only marked deleted, as
 before. **Deleting a Project works as before.** Its file sets stay as they are
