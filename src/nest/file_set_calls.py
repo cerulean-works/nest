@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
 
@@ -1245,17 +1246,37 @@ def _sent(
 ) -> tuple[FileLink, ...]:
     """Sends the files of `links` from `root`, at most `jobs` at a time, and
     answers the links the store refused whose file has a link left to try. The
-    third refusal of a file, and any other error, end the sends of the round:
-    the other files being sent end first, and it is raised then."""
+    third refusal of a file, and any other error, end the round: the files of
+    the round that have not started are then dropped, the files being sent end
+    first, and the error is raised then. Nothing of a dropped file reaches the
+    store."""
     from . import file_transfer
 
     refused = []
     failure: Exception | None = None
+    stopped = Event()
+    last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
+
+    def send(link: FileLink) -> None:
+        """Sends one file, unless the round failed before it started."""
+        if stopped.is_set():
+            return
+        try:
+            file_transfer.send_file(link, root / link.path)
+        except FileSetBusyError:
+            # A link refused once more ends the send: no other file is to start.
+            if link.place in last:
+                stopped.set()
+            raise
+        except BaseException:
+            stopped.set()
+            raise
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        sent = {
-            pool.submit(file_transfer.send_file, link, root / link.path): link for link in links
-        }
+        sent = {pool.submit(send, link): link for link in links}
         for future in as_completed(sent):
+            if future.cancelled():
+                continue
             link = sent[future]
             try:
                 future.result()
@@ -1267,6 +1288,10 @@ def _sent(
                     refused.append(link)
             except (OSError, ValueError) as error:
                 failure = failure or error
+            if failure is not None:
+                stopped.set()
+                for other in sent:
+                    other.cancel()
     if failure is not None:
         raise failure
     return tuple(refused)

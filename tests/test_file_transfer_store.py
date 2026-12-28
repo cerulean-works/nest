@@ -11,7 +11,7 @@ import urllib.request
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Timer
 from typing import IO, Self, cast
 from urllib.parse import urlsplit
 
@@ -568,6 +568,32 @@ def test_a_link_refused_three_times_ends_the_send_and_the_seal_is_not_asked(
     assert held_bodies(store) == []
 
 
+def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_failed(
+    store, served, tmp_path, monkeypatch
+):
+    """The first file of the round ends it with an error. The files after it
+    have not started: they are not sent, nothing of them is in the store, and
+    the seal is not asked."""
+    where = folder(tmp_path, *((f"f{number}", b"f") for number in range(4)))
+    real = file_transfer.send_file
+    tried = []
+
+    def first_changed(link, path, **kwargs):
+        tried.append(path.name)
+        if path.name == "f0":
+            raise FileChangedError("The file f0 changed while the folder was sent.")
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", first_changed)
+
+    with pytest.raises(FileChangedError, match="f0 changed"):
+        file_set_calls.send_files(where, jobs=1)
+
+    assert tried == ["f0"]
+    assert held_bodies(store) == []
+    assert names_of(served)[-1] == "GetFileSetUploadLinks"
+
+
 def test_a_file_changed_after_its_links_were_asked_ends_the_send_before_the_seal(
     store, served, tmp_path, monkeypatch
 ):
@@ -586,6 +612,43 @@ def test_a_file_changed_after_its_links_were_asked_ends_the_send_before_the_seal
 
     assert "SealFileSet" not in names_of(served)
     assert held_bodies(store) == []
+
+
+def test_the_file_being_sent_when_the_round_failed_ends_first_and_a_send_taken_up_again_sends_the_rest(
+    store, served, tmp_path, monkeypatch
+):
+    """Two files are sent at a time. The first ends the round with an error
+    while the second is being sent: that one ends before the error is raised,
+    the two others have not started and are dropped. A send that takes the set
+    up again sends them and seals the set."""
+    where = folder(tmp_path, *((f"f{number}", b"f") for number in range(4)))
+    real = file_transfer.send_file
+    started, let_go = Event(), Event()
+
+    def one_fails_and_one_waits(link, path, **kwargs):
+        if path.name == "f0":
+            # The second file is being sent when the first fails.
+            assert started.wait(30)
+            raise FileChangedError("The file f0 changed while the folder was sent.")
+        if path.name == "f1":
+            started.set()
+            assert let_go.wait(30)
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", one_fails_and_one_waits)
+    Timer(0.3, let_go.set).start()
+
+    with pytest.raises(FileChangedError, match="f0 changed"):
+        file_set_calls.send_files(where, jobs=2)
+
+    assert held_bodies(store) == [b"f"]
+    assert "SealFileSet" not in names_of(served)
+
+    monkeypatch.setattr(file_transfer, "send_file", real)
+    sent = file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert (sent.state, sent.files) == ("ready", 4)
+    assert held_bodies(store) == [b"f"] * 4
 
 
 def test_a_page_whose_call_was_lost_is_sent_again_when_it_was_not_accepted(served, tmp_path):

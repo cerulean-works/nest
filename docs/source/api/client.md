@@ -196,6 +196,11 @@ walk ends the send with `FileChangedError`, and the seal is not asked:
 > The file data/faces.bin changed while the folder was sent. Send the folder
 > again.
 
+When a file ends the send with an error, the files that are being sent end
+first; the files of that round that have not started are not sent, so nothing
+half sent is left in the file store. A send that takes the file set up again
+sends them then.
+
 **A link the file store refused.** The file store may refuse the link of a
 file, as a link runs out. The SDK then asks for a new link for that file and
 sends it again, three links in all. When the third is refused too, the send
