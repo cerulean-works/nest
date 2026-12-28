@@ -553,8 +553,10 @@ class FileSetService:
         One link to send a file for each record of page `number` of the manifest, a
         page the Controller accepted. Only the User who made the file set asks for
         them, and only while the file set is `uploading`: a link given for a set
-        that is not would outlive its seal. Each link is signed for the key, the
-        size and the SHA-256 of its file and lets the file not be replaced.
+        that is not would outlive its seal. A set that is not `uploading` is
+        refused before the bucket is read for anything, and again under the
+        locks before a link is signed. Each link is signed for the key, the size
+        and the SHA-256 of its file and lets the file not be replaced.
 
         Asking marks activity on the file set, so that a set is not deleted as
         idle while its files are still being sent. The time of that activity is the
@@ -576,6 +578,12 @@ class FileSetService:
                 principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
             )
             if allowed:
+                # The state is refused here, before the bucket is asked for
+                # anything; it is decided again under the locks below.
+                if read.found.state != "uploading":
+                    raise FileSetStateError(
+                        f"A file set that is {read.found.state} {_NO_UPLOADING}"
+                    )
                 # What the rows of the pages say is read in the transaction; the
                 # page itself is read from the bucket after it, outside it.
                 accepted = self._accepted_page(read.found, number, read.conn)

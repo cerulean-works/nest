@@ -2322,6 +2322,44 @@ class UploadTests(_Base):
         self.assertEqual(self.store.get(empty), before_empty)
         self.assertEqual(self.audit_rows(), rows)
 
+    def test_a_set_that_is_not_uploading_is_refused_before_the_store_is_asked(self):
+        """A set that is `ready` and one that is `failed`: both acts refuse it
+        in their first transaction, and the bucket is asked for nothing. The
+        stand-in of the bucket fails the test on any call. The row of the set
+        and the rows of the audit log do not change."""
+        who = self.caller("creator")
+        ready = self.prepared("listed", self.users["creator"])
+        # A set of artifacts fails on its second page: the limit leaves room
+        # for the first only.
+        limits = FileLimits(self.store.held_bytes(self.lab) + 950, 30)
+        failed = self.store.create(self.lab, self.users["creator"], "artifacts", limits=limits).id
+        self.store.start_collection(failed)
+        self.store.accept_page(failed, 0, digest(0), files=1, bytes=900, size=50, limits=limits)
+        refused = self.store.accept_page(
+            failed, 1, digest(1), files=1, bytes=80, size=1, limits=limits
+        )
+        self.assertEqual((refused.state, refused.failure), ("failed", "limit"))
+        rows = self.audit_rows()
+        acts = (
+            ("the links of an upload", lambda ident: self.service.upload_links(who, ident, 0)),
+            ("the files missing", lambda ident: self.service.missing(who, ident, 0)),
+        )
+        silent = _AskedBucket()
+        with mock.patch.object(self.objects, "bucket", silent):
+            for state, ident in (("ready", ready), ("failed", failed)):
+                before = self.store.get(ident)
+                for act, call in acts:
+                    with (
+                        self.subTest(state=state, act=act),
+                        self.assertRaisesRegex(
+                            FileSetStateError, f"A file set that is {state} is given no upload link"
+                        ),
+                    ):
+                        call(ident)
+                self.assertEqual(self.store.get(ident), before)
+        self.assertEqual(silent.asked, [])
+        self.assertEqual(self.audit_rows(), rows)
+
     def test_a_page_sent_again_after_its_bytes_were_written_is_accepted(self):
         """The bytes of a page reached the store, and its row was not accepted:
         the caller sends the page again. Nothing is written to the store twice,
@@ -2413,3 +2451,18 @@ class _HeldAnswers:
 
     def __getattr__(self, name: str):
         return getattr(self.real, name)
+
+
+class _AskedBucket:
+    """The bucket of a test for an act that must not ask the store. Any call
+    fails the test, and its name is kept in `asked`."""
+
+    def __init__(self):
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def asked(*args: Any, **options: Any) -> None:
+            self.asked.append(name)
+            raise AssertionError(f"the store was asked: {name}")
+
+        return asked
