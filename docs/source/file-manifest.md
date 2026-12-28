@@ -219,8 +219,9 @@ check that fails changes nothing: the set stays open, and the error says what
 is wrong, how many files it concerns and the first of them by their place in
 the set. A file that is missing is sent again, and the seal is asked again.
 A file that is in the file store with another size than its record, a page
-in the file store that is not the page the Controller accepted, or an object
-the manifest does not list, cannot be corrected by sending again: the error
+in the file store that is not the page the Controller accepted, an object
+the manifest does not list, or an object of the set under a key that is not
+a place of six digits, cannot be corrected by sending again: the error
 says to delete the file set and to start a new one, and the Controller logs a
 warning with the ID of the set. A file of another size is named before the
 files that are missing, so that nobody sends a file to a set that cannot be

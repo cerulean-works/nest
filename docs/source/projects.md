@@ -210,9 +210,11 @@ role in the Project changes afterwards.
   page it accepted, and each file must be in the file store with the size of its
   record. A file that is missing is sent again, and the seal is asked again.
   If a file is in the file store with another size than its record, a page in
-  the file store is not the page the Controller accepted, or the file store
-  holds a file the manifest does not list, sending again does not help: the
-  error says to delete the file set and to start a new one. A file of another
+  the file store is not the page the Controller accepted, the file store
+  holds a file the manifest does not list, or it holds an object of the set
+  under a key that is not a place of six digits, sending again does not
+  help: the error says to delete the file set and to start a new one, and
+  the Controller logs a warning with the ID of the set. A file of another
   size is named before the files that are missing. One check runs in a
   Controller at a time, on the thread
   that serves the call: a second caller gets "try again later" at once, and a
