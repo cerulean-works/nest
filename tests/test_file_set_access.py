@@ -1426,14 +1426,15 @@ class _HeldAnswers:
     def get(self, key: str) -> bytes:
         return cast(bytes, self._held("get", key))
 
-    def list_objects(self, prefix: str) -> list[tuple[str, int]]:
-        return cast(list[tuple[str, int]], self._held("list_objects", prefix))
+    def list_objects(self, prefix: str, **bounds: str | None) -> list[tuple[str, int]]:
+        """The listing takes its two bounds as the client does and gives them on."""
+        return cast(list[tuple[str, int]], self._held("list_objects", prefix, **bounds))
 
-    def _held(self, call: str, argument: str) -> object:
+    def _held(self, call: str, argument: str, **bounds: str | None) -> object:
         if call == self.held_back:
             self.asking.set()
             assert self.go.wait(30)
-        return getattr(self.real, call)(argument)
+        return getattr(self.real, call)(argument, **bounds)
 
     def __getattr__(self, name: str):
         return getattr(self.real, name)
