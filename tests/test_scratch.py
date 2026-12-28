@@ -1181,6 +1181,22 @@ class EnvironmentGcRaceTests(_Shell):
                 self.assertTrue((first / "ours").exists())
                 self.assertEqual((self.tools / "count").read_text(), "1\n")
 
+    def test_what_is_deleted_stays_on_its_file_system(self):
+        """This looks at the options only; `MountTests` has a real mount."""
+        self.tool("rm", f'echo "$@" >> {self.tools}/deleted', f'exec {shutil.which("rm")} "$@"')
+        self.collect()
+        self.emptied()
+        left = self.trash / "left"
+        left.mkdir()
+        old(left, days=2)
+        self.collect()
+        self.emptied()
+        lines = (self.tools / "deleted").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(line.startswith("-rf --one-file-system -- .gc-trash/"), line)
+        self.assertIn(" .gc-trash/left", lines[1])
+
     def test_only_a_whole_line_says_that_something_is_stranded(self):
         a, b = "a" * 64, "b" * 64
         for text, stranded in (
@@ -1194,6 +1210,89 @@ class EnvironmentGcRaceTests(_Shell):
                 error.partial_output = f"nest-gc removed {b}\n{text}".encode()
                 part = self.gc_backend.arrived(error)
                 self.assertEqual((part.removed, part.stranded), ([b], stranded))
+
+
+class MountTests(_Shell):
+    """
+    A real file system mounted in an environment that is removed.
+
+    It is mounted in a user and mount namespace of the test's own shell: nothing outside
+    sees it, and it is gone when that shell ends.
+    """
+
+    # $1: GC's command, $2: the runtime, $3: the trash, $4: where the outcome goes.
+    SCRIPT = """
+        set -e
+        mount -t tmpfs tmpfs "$2"
+        mkdir "$2/shared"; echo canary > "$2/shared/file"
+        mounted=$(stat -c %d "$2")
+        for pass in 1 2; do
+            sh -c "$1" > "$4/answer.$pass"
+            i=0; until [ -e "$4/deleted" ]; do
+                [ $i -lt 1000 ]; i=$((i + 1)); sleep 0.01
+            done
+            command rm "$4/deleted"
+            find "$3" -mindepth 1 ! -type d > "$4/files.$pass"
+            find "$3" -path '*/shared/file' -exec cat {} + > "$4/canary.$pass"
+            find "$3" -mindepth 1 -maxdepth 1 -exec touch -d '2 days ago' {} +
+        done
+        [ "$(stat -c %d "$3"/*/*/runtimes/*)" = "$mounted" ]
+    """
+
+    def test_what_is_mounted_in_a_removed_environment_is_not_deleted(self):
+        tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, True)
+        (tools / "probe").mkdir()
+        inside = ["unshare", "-Urm"]
+        try:
+            probe = subprocess.run(
+                [*inside, "mount", "-t", "tmpfs", "tmpfs", str(tools / "probe")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except FileNotFoundError:
+            self.skipTest("no real mount: this machine has no unshare")
+        if probe.returncode:
+            self.skipTest(f"no real mount in a namespace here: {probe.stderr.strip()[:200]}")
+        # Says when the deletion in the background has ended.
+        (tools / "nohup").write_text(f'#!/bin/sh\n"$@"\n: > {tools}/deleted\n')
+        (tools / "nohup").chmod(0o755)
+        backend = self.make_backend()
+        envs = self.workdir / "environments"
+        first, second = (envs / (c * 64) for c in "ab")
+        for env in (first, second):
+            (env / "runtimes" / ("e" * 64)).mkdir(parents=True)
+            (env / "ours").touch()
+            (env / ENVIRONMENT_USE_MARK).touch()
+            old(env / ENVIRONMENT_USE_MARK)
+        names = [first.name, second.name]
+        with mock.patch.object(backend, "_ssh_bounded", return_value=b"nest-gc done\n") as run:
+            backend.collect_environments(expired=names, idle=names, days=30)
+        trash = envs / ".gc-trash"
+        done = subprocess.run(
+            [
+                *(*inside, "sh", "-c", self.SCRIPT, "sh", run.call_args.args[0]),
+                *map(str, (first / "runtimes" / ("e" * 64), trash, tools)),
+            ],
+            env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answers = [(tools / f"answer.{n}").read_text().splitlines() for n in (1, 2)]
+        for name in names:
+            self.assertIn(f"nest-gc removed {name}", answers[0])
+            self.assertIn(f"nest-gc absent {name}", answers[1])
+        self.assertEqual([answer[-1] for answer in answers], ["nest-gc done"] * 2)
+        for n in (1, 2):
+            # Only the mount's file is left, here and after the leftover's own turn.
+            [file] = (tools / f"files.{n}").read_text().splitlines()
+            self.assertTrue(file.endswith("/shared/file"), file)
+            self.assertEqual((tools / f"canary.{n}").read_text(), "canary\n")
 
 
 class BoundedAnswerTests(unittest.TestCase):

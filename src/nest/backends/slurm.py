@@ -5553,6 +5553,7 @@ class SlurmBackend:
           a directory that a run has made. Nothing is moved when the trash is on another
           file system. After each move the directory must still have its inode number.
           If it hasn't, that is a failed put-back, too.
+        - What is mounted inside a directory moves along with it, and is not deleted.
 
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
@@ -5669,9 +5670,10 @@ class SlurmBackend:
             "exec 9>&-; "
             # Deleting can take long on a parallel file system: it runs on after
             # this command answers, and a leftover from an interrupted one is
-            # deleted by a later pass.
+            # deleted by a later pass. Something mounted at any depth has moved along: its
+            # content isn't ours to delete, so an empty mount point and its parents stay.
             f"old=$(find {trash} -mindepth 1 -maxdepth 1 -type d -mmin +1440 -print); "
-            'nohup rm -rf -- "$t" $old </dev/null >/dev/null 2>&1 & '
+            'nohup rm -rf --one-file-system -- "$t" $old </dev/null >/dev/null 2>&1 & '
             "echo 'nest-gc done'"
         )
         # One line of at most 200 bytes per environment, and room for the

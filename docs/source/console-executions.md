@@ -703,7 +703,11 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   than `environments/`, the pass moves nothing and fails. An environment that is a
   mount point, or whose `runtimes` is on another file system, is kept, and the others
   go on. If a directory's inode number has changed after a move, `mv` has made a
-  copy, and the command ends as after a failed put-back. A removed
+  copy, and the command ends as after a failed put-back. What is mounted deeper
+  inside an environment, such as a single runtime, moves along, but GC doesn't delete
+  anything on another file system: the empty mount point and its parents stay in
+  `.gc-trash/` until an operator unmounts it. A bind mount of the same file system
+  can't be told apart, and its content is deleted. A removed
   environment costs a rebuild the next time a run asks for it. Removals are audited as `environment.collected` (counts
   only), once for each login-node command as soon as its answer arrives. One
   command removes at most 16 stale runtimes of an environment and leaves the

@@ -714,8 +714,8 @@
   can't be put back, the command fails, deletes nothing and records it as stranded
   (a count in `environment.collected`, and `nest_env_gc_total{outcome="stranded"}`).
   GC only renames, never copies: it moves nothing when `.gc-trash` is on another file
-  system, keeps an environment whose `runtimes` is, and stops when a move turns out to
-  be a copy.
+  system, keeps an environment whose `runtimes` is, stops when a move turns out to
+  be a copy, and never deletes what is on another file system.
 
 ## Platforms
 
