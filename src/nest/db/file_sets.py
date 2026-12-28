@@ -684,11 +684,13 @@ class FileSetStore:
             # The row is locked since the top of this method, so the time read here
             # is that of the row the statement changes right after.
             read = cursor.execute(
-                "SELECT GREATEST(last_activity_at, clock_timestamp()) FROM file_sets WHERE id = %s",
+                "SELECT GREATEST(last_activity_at, clock_timestamp()) AS marked "
+                "FROM file_sets WHERE id = %s",
                 (ident,),
             ).fetchone()
             assert read is not None
-            at = read[0]
+            # The cursors of the store give rows that are dictionaries.
+            at = read["marked"]
             pieces.append(_ACTIVITY)
             args += [at, at]
         cursor.execute(
