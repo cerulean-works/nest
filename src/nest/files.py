@@ -45,7 +45,7 @@ from uuid import uuid4
 
 from .archive import check_key
 
-__all__ = ["PASSED", "REFUSED", "UNREACHABLE", "FileBucketClient"]
+__all__ = ["PASSED", "REFUSED", "UNREACHABLE", "FileBucketClient", "StoreFailed"]
 
 PASSED = "passed"
 REFUSED = "refused"
@@ -85,6 +85,23 @@ that two Controllers starting at the same time never touch each other's objects.
 class NotAllRemoved(Exception):
     """A store answered that it did not remove every version it was asked to. Its
     text is empty: what the store said about each version is not shown."""
+
+
+class StoreFailed(Exception):
+    """A call the Controller makes to the store itself did not answer what was
+    asked: the store could not be reached, refused the call or answered a wrong
+    way. Its text says what the error is, an HTTP status or the name of the type
+    of the SDK's error, never a bucket name, a key or a link. `status` is the
+    HTTP status of the answer when there was one.
+
+    Attributes:
+        status (`int | None`): The HTTP status of the store's answer, or `None`
+            when the store answered none.
+    """
+
+    def __init__(self, described: str, status: int | None = None):
+        super().__init__(described)
+        self.status = status
 
 
 class NotAnAnswer(Exception):
@@ -314,6 +331,7 @@ class FileBucketClient:
 
         Raises:
             `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: When the link could not be made.
         """
         full = check_key(key)
         # One link is made at a time: see `_LINKS`.
@@ -325,17 +343,20 @@ class FileBucketClient:
 
             self._client.meta.events.register_first("before-sign.s3.PutObject", hold)
             try:
-                self._client.generate_presigned_url(
-                    "put_object",
-                    Params={
-                        "Bucket": self.bucket,
-                        "Key": full,
-                        "ContentLength": size,
-                        "ChecksumAlgorithm": "SHA256",
-                        "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
-                        "IfNoneMatch": "*",
-                    },
-                    ExpiresIn=self.link_seconds,
+                # An error of the signing is `StoreFailed`, as for any other call.
+                self._asked(
+                    lambda: self._client.generate_presigned_url(
+                        "put_object",
+                        Params={
+                            "Bucket": self.bucket,
+                            "Key": full,
+                            "ContentLength": size,
+                            "ChecksumAlgorithm": "SHA256",
+                            "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
+                            "IfNoneMatch": "*",
+                        },
+                        ExpiresIn=self.link_seconds,
+                    )
                 )
             finally:
                 self._client.meta.events.unregister("before-sign.s3.PutObject", hold)
@@ -348,12 +369,121 @@ class FileBucketClient:
             return request.url, headers
 
     def download_link(self, key: str) -> str:
-        """A link that downloads `key`, for `link_seconds`. Log it never."""
-        return self._client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": self.bucket, "Key": check_key(key)},
-            ExpiresIn=self.link_seconds,
+        """A link that downloads `key`, for `link_seconds`. Log it never.
+
+        Raises:
+            `StoreFailed`: When the link could not be made.
+        """
+        return self._asked(
+            lambda: self._client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": check_key(key)},
+                ExpiresIn=self.link_seconds,
+            )
         )
+
+    def _asked(self, call: Callable[[], Any]) -> Any:
+        """What one call of the SDK answers. An error of the SDK, or a connection
+        error, is `StoreFailed` that says what it is and nothing the store chose
+        to send: neither its text nor a key is shown."""
+        try:
+            return call()
+        except (OSError, *self._errors) as exc:
+            failed = StoreFailed(_describe(exc), _status(exc))
+        # Raised outside the `except` block: an exception raised in it keeps the
+        # one handled there as its context, even with `from None`, and that one
+        # holds what the store answered. Outside, nothing of it is kept.
+        raise failed
+
+    def put(self, key: str, body: bytes, *, sha256: str) -> bool:
+        """Writes `body` to `key` as the Controller does, with `sha256` and "don't
+        overwrite": an object at the key already is never replaced.
+
+        Returns:
+            `bool`: Whether the body was written; `False` when an object is at
+            the key already.
+
+        Raises:
+            `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: For any other wrong answer, or a store that could not be
+                reached.
+        """
+        full = check_key(key)
+        try:
+            self._asked(
+                lambda: self._client.put_object(
+                    Bucket=self.bucket,
+                    Key=full,
+                    Body=body,
+                    ContentLength=len(body),
+                    ChecksumAlgorithm="SHA256",
+                    ChecksumSHA256=base64.b64encode(bytes.fromhex(sha256)).decode(),
+                    IfNoneMatch="*",
+                )
+            )
+        except StoreFailed as exc:
+            # The store has an object at the key: "don't overwrite" was refused.
+            if exc.status == 412:
+                return False
+            raise
+        return True
+
+    def get(self, key: str) -> bytes:
+        """Reads the object at `key`.
+
+        Raises:
+            `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: When there is no object at the key, the answer was wrong,
+                or the store could not be reached.
+        """
+        full = check_key(key)
+        answer = self._asked(lambda: self._client.get_object(Bucket=self.bucket, Key=full))
+        return self._asked(lambda: answer["Body"].read())
+
+    def list_objects(
+        self, prefix: str, *, start_after: str | None = None, stop_at: str | None = None
+    ) -> list[tuple[str, int]]:
+        """Every key that starts with `prefix`, in order, with its size, over every
+        page of the store's listing. An object written or removed while the pages
+        are read may be listed or left out.
+
+        Args:
+            prefix (`str`): The keys all start with it.
+            start_after (`str`, *optional*): The keys come after this one, which
+                is not listed. It must start with `prefix`.
+            stop_at (`str`, *optional*): No key that is this one or comes after it
+                is listed. It must start with `prefix`.
+
+        Raises:
+            `ValueError`: If `prefix` is not a key the bucket may hold, or one
+                followed by a slash, or if `start_after` or `stop_at` does not
+                start with `prefix`.
+            `StoreFailed`: When an answer was wrong or the store could not be reached.
+        """
+        # A prefix is a key, or a key and a slash: the start of the keys of a folder.
+        check_key(prefix.removesuffix("/"))
+        for bound in (start_after, stop_at):
+            if bound is not None and not bound.startswith(prefix):
+                raise ValueError("A bound of the listing starts with the prefix.")
+        # The client of the store refuses a parameter that is None, so the bound
+        # is sent only when there is one.
+        asked: dict[str, str] = {"Bucket": self.bucket, "Prefix": prefix}
+        if start_after is not None:
+            asked["StartAfter"] = start_after
+        pages = self._client.get_paginator("list_objects_v2").paginate(**asked)
+
+        def read() -> list[tuple[str, int]]:
+            # The store's listing has a start and no end: the reading stops at
+            # the first key outside the range, so no page after it is asked for.
+            found: list[tuple[str, int]] = []
+            for page in pages:
+                for entry in page.get("Contents", ()):
+                    if stop_at is not None and entry["Key"] >= stop_at:
+                        return found
+                    found.append((entry["Key"], entry["Size"]))
+            return found
+
+        return self._asked(read)
 
     def remove(self, keys: list[str]) -> None:
         """Removes each key with all its versions and delete markers, and makes

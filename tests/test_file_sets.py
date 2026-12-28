@@ -9,6 +9,7 @@ import time
 import unittest
 import uuid
 from datetime import timedelta
+from unittest import mock
 
 from postgres_fixture import PostgresTestCase, connect
 from psycopg.rows import dict_row
@@ -31,6 +32,7 @@ from nest.db import (
     FileSetStore,
     IdentityStore,
     ProjectStore,
+    file_sets,
     upgrade,
 )
 from nest.db.file_sets import _manifest_hash
@@ -232,6 +234,38 @@ class StoreTests(_Base):
         self.assertEqual(caught.exception.reason, "limit")
         self.assertEqual(self.store.get(made.id).pages, 3, "no page was added over the limit")
         self.assertEqual(self.store.held_bytes(self.lab), 1_000)
+
+    def test_a_page_is_checked_before_it_is_accepted_and_nothing_is_written(self):
+        """The service checks a page here before its bytes go to the bucket."""
+        made = self.set()
+        before = self.row(made.id)
+        for number, files, bytes, size, error in (
+            (0, 1, 10, 16, None),
+            (1, 1, 10, 16, FileSetStateError),
+            (0, 0, 0, 0, ValueError),
+            (0, 1_001, 0, 16, FileSetStateError),
+            (0, 1, 1_000_000, 16, FileSetLimitError),
+        ):
+            with self.subTest(number=number, files=files, bytes=bytes):
+                if error is None:
+                    self.store.check_page(
+                        made.id, number, files=files, bytes=bytes, size=size, limits=self.limits
+                    )
+                else:
+                    with self.assertRaises(error):
+                        self.store.check_page(
+                            made.id, number, files=files, bytes=bytes, size=size, limits=self.limits
+                        )
+        self.assertEqual(self.row(made.id), before)
+        self.assertEqual(self.store.pages(made.id), [])
+        sealed = self.set()
+        self.page(sealed.id)
+        kept = self.store.seal(sealed.id, whole(0), retention_days=30)
+        with self.assertRaises(FileSetStateError):
+            self.store.check_page(kept.id, 1, files=1, bytes=10, size=16, limits=self.limits)
+        self.assertEqual(self.store.get(kept.id), kept)
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.check_page(uuid.uuid4(), 0, files=1, bytes=10, size=16, limits=self.limits)
 
     def test_a_collection_that_does_not_fit_fails_with_the_reason_limit(self):
         limits = FileLimits(1_000, 30)
@@ -532,3 +566,132 @@ class ProjectTests(_Base):
         self.assertEqual(self.store.retention_days(self.lab), 7)
         with self.assertRaises(FileSetNotFoundError):
             self.set()
+
+
+class ListTests(_Base):
+    """The list of the sets of a Project and the mark of activity, of PR 4a."""
+
+    def ready(self, label: str = ""):
+        made = self.set(label=label)
+        self.page(made.id)
+        return self.store.seal(made.id, whole(0), retention_days=30)
+
+    def test_the_sets_of_a_project_come_newest_first_in_pages(self):
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        first = [self.ready(label=f"kept {number}") for number in range(3)]
+        uploading = self.set(label="current")
+        self.set(project=other)
+        with mock.patch.object(file_sets, "LIST_ROWS", 2):
+            page = self.store.list(self.lab)
+            self.assertEqual(
+                [(row.id, row.label) for row in page],
+                [(uploading.id, "current"), (first[2].id, "kept 2")],
+            )
+            second = self.store.list(self.lab, after=page[-1].id)
+            self.assertEqual([row.id for row in second], [first[1].id, first[0].id])
+            self.assertEqual(self.store.list(self.lab, after=second[-1].id), [])
+            # A cursor given as text answers the next page under the limit too.
+            self.assertEqual(
+                [row.id for row in self.store.list(self.lab, after=str(uploading.id))],
+                [first[2].id, first[1].id],
+            )
+        self.assertEqual(len(self.store.list(self.lab)), 4)
+
+    def test_the_pages_hold_each_set_once_in_order_and_the_last_is_empty(self):
+        """Several pages hold each set once, the newest first, and the page after
+        the last is empty. The size of a page is made small for this test, so
+        that few sets are made; it is checked apart."""
+        self.assertEqual(file_sets.LIST_ROWS, 100)
+        made = [self.ready() for _ in range(3)]
+        made += [self.set() for _ in range(3)]
+        with mock.patch.object(file_sets, "LIST_ROWS", 4):
+            page = self.store.list(self.lab)
+            self.assertEqual(len(page), 4)
+            self.assertEqual(page[0].id, made[-1].id)
+            rest = self.store.list(self.lab, after=page[-1].id)
+            self.assertEqual(len(rest), 2)
+            self.assertEqual(rest[-1].id, made[0].id)
+            self.assertEqual(self.store.list(self.lab, after=rest[-1].id), [])
+
+    def test_a_set_that_is_deleted_is_not_listed(self):
+        gone = self.ready("gone")
+        kept = self.set(label="kept")
+        self.store.request_deletion(gone.id)
+        self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id, gone.id])
+        self.store.mark_deleted(gone.id)
+        self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id])
+
+    def test_a_page_is_asked_after_a_set_of_this_project_only(self):
+        """A file set of another Project and no file set at all get the same answer:
+        the list does not tell whether an ID is a file set elsewhere."""
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        foreign = self.set(project=other)
+        self.set()
+        said = []
+        for after in (foreign.id, uuid.uuid4()):
+            with self.subTest(after=after):
+                with self.assertRaises(FileSetNotFoundError) as caught:
+                    self.store.list(self.lab, after=after)
+                said.append(str(caught.exception))
+                self.assertEqual(len(self.store.list(self.lab)), 1)
+        self.assertEqual(said, ["No file set with that ID"] * 2)
+        self.assertEqual([row.id for row in self.store.list(other, after=foreign.id)], [])
+
+    def test_sets_made_at_the_same_time_come_by_id_and_page_once(self):
+        """Seven sets with one `created_at`, as a transaction that makes many
+        writes them: the pages hold each once, and the ID tells them apart.
+
+        The sets are made through one connection: its first statement begins
+        one transaction, so `now()` is the same for the seven rows, and the
+        transaction is committed when they are made. The trigger that keeps
+        the time of creation of a set is on, as for any other change."""
+        with connect(self.url) as conn:
+            # The connection of the fixture answers at once (autocommit); out of
+            # it, the first statement begins the transaction of the caller.
+            conn.autocommit = False
+            made = [
+                self.store.create(self.lab, self.owner, "inputs", limits=self.limits, conn=conn)
+                for _ in range(7)
+            ]
+            conn.commit()
+        times = {self.row(ident.id)["created_at"] for ident in made}
+        self.assertEqual(len(times), 1, "the seven sets were not made in one transaction")
+        with mock.patch.object(file_sets, "LIST_ROWS", 3):
+            first = self.store.list(self.lab)
+            second = self.store.list(self.lab, after=first[-1].id)
+            third = self.store.list(self.lab, after=second[-1].id)
+        ids = [row.id for row in (*first, *second, *third)]
+        self.assertEqual(len(set(ids)), 7)
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(self.store.list(self.lab, after=third[-1].id), [])
+
+    def test_upload_links_mark_activity_on_a_set_that_is_uploading(self):
+        made = self.set()
+        before = self.row(made.id)
+        time.sleep(0.002)
+        touched = self.store.touched(made.id)
+        after = self.row(made.id)
+        self.assertGreater(touched.last_activity_at, before["last_activity_at"])
+        self.assertGreaterEqual(touched.updated_at, touched.last_activity_at)
+        for column in ("state", "files", "bytes", "pages", "manifest_bytes", "label"):
+            self.assertEqual(after[column], before[column], column)
+        self.assertEqual(self.store.get(made.id), touched)
+        # The time never goes back: one that lies in the future stays, and
+        # the migration that refuses a time that goes back is not tripped.
+        self.conn.execute(
+            "UPDATE file_sets SET last_activity_at = now() + interval '1 hour' WHERE id = %s",
+            (made.id,),
+        )
+        ahead = self.row(made.id)["last_activity_at"]
+        later = self.store.touched(made.id)
+        self.assertEqual(later.last_activity_at, ahead)
+        self.assertEqual(self.row(made.id)["last_activity_at"], ahead)
+
+    def test_no_activity_is_marked_on_a_set_that_is_not_uploading(self):
+        ready = self.ready()
+        before = self.row(ready.id)
+        with self.assertRaises(FileSetStateError):
+            self.store.touched(ready.id)
+        self.assertEqual(self.row(ready.id), before)
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.touched(uuid.uuid4())

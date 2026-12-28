@@ -1,0 +1,488 @@
+"""The rules of the file store for the files of one file set (`nest.file_objects`),
+with the stand-in of the bucket on the loopback address. No database is used: the
+hashes of the pages accepted are given to the module as the store holds them."""
+
+import hashlib
+import threading
+import urllib.request
+from unittest import mock
+
+import botocore.exceptions
+import pytest
+from file_store_standin import FileStore
+
+from nest import manifest
+from nest.file_objects import (
+    LARGEST_FILE_BYTES,
+    FileSetBusyError,
+    FileSetFilesError,
+    FileSetObjects,
+    FileSetStoreUnavailableError,
+    FileSetTooLargeError,
+    SealGate,
+    check_page,
+)
+from nest.files import FileBucketClient
+
+BUCKET = "nest-files-test"
+SET = "00000000-0000-4000-8000-000000000000"
+ZERO = "0" * 64
+OTHER = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.fixture
+def store():
+    with FileStore(bucket=BUCKET, access_key_id="testing", secret_access_key="secret") as held:
+        yield held
+
+
+def objects(store, gate: SealGate | None = None) -> FileSetObjects:
+    return FileSetObjects(
+        FileBucketClient(
+            bucket=BUCKET,
+            region="us-east-1",
+            access_key_id="testing",
+            secret_access_key="secret",
+            endpoint_url=store.endpoint_url,
+            path_style=True,
+            link_seconds=900,
+        ),
+        gate=gate,
+    )
+
+
+def body_of(path: str) -> bytes:
+    """The bytes of the file at `path` in a test: the path itself."""
+    return f"contents of {path}".encode()
+
+
+def entry_of(path: str) -> manifest.Entry:
+    body = body_of(path)
+    return manifest.Entry(path, len(body), hashlib.sha256(body).hexdigest())
+
+
+def page_of(number: int, *paths: str) -> bytes:
+    return manifest.page([entry_of(path) for path in paths], number)
+
+
+def send(link) -> None:
+    """The user's machine sends a file through an upload link and its headers."""
+    body = body_of(link.path)
+    request = urllib.request.Request(link.url, data=body, headers=link.headers, method="PUT")
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        assert answer.status == 200
+
+
+@pytest.fixture
+def full(store):
+    """A set of two pages and three files, all sent: the pages, their hashes and
+    the objects."""
+    made = objects(store)
+    pages = [page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt")]
+    hashes = []
+    for number, data in enumerate(pages):
+        assert made.put_page(SET, number, data) is True
+        hashes.append(manifest.page_hash(data))
+    placed = [(0, entry_of("a.txt")), (1, entry_of("b.txt")), (2, entry_of("c.txt"))]
+    for link in made.upload_links(SET, placed):
+        send(link)
+    return made, pages, hashes
+
+
+def test_the_largest_file_is_64_mib_until_multipart_comes():
+    assert LARGEST_FILE_BYTES == 64 * 1024 * 1024 == manifest.PART_BYTES
+    at_limit = manifest.Entry("big.bin", LARGEST_FILE_BYTES, ZERO)
+    assert check_page(manifest.page([at_limit], 4)) == ([at_limit], 4)
+    # A larger file has parts, and no link of this PR sends a part.
+    over = manifest.Entry(
+        "bigger.bin",
+        LARGEST_FILE_BYTES + 1,
+        ZERO,
+        manifest.PART_BYTES,
+        (ZERO, "1" * 64),
+    )
+    with pytest.raises(FileSetTooLargeError, match="over 64 MiB; larger files come later"):
+        check_page(manifest.page([entry_of("a.txt"), over], 0))
+    with pytest.raises(manifest.InvalidManifest):
+        check_page(b"not a page")
+
+
+def test_a_page_is_written_with_its_hash_in_its_key_and_read_back(store):
+    made = objects(store)
+    data = page_of(0, "a.txt")
+    sha256 = manifest.page_hash(data)
+    assert made.put_page(SET, 0, data) is True
+    assert store.keys() == [f"sets/{SET}/pages/0-{sha256}"]
+    # The same page again is not written twice, and other bytes with the same number
+    # do not stand in the way: the hash is in the key.
+    assert made.put_page(SET, 0, data) is False
+    other = page_of(0, "b.txt")
+    assert made.put_page(SET, 0, other) is True
+    assert made.page(SET, 0, sha256) == data
+    assert made.page(SET, 0, manifest.page_hash(other)) == other
+    # A page that is not in the store is an answer of the store, not an empty page.
+    with pytest.raises(FileSetStoreUnavailableError, match="HTTP 404"):
+        made.page(SET, 0, manifest.page_hash(page_of(0, "c.txt")))
+    with pytest.raises(ValueError):
+        made.put_page("with space", 0, data)
+    with pytest.raises(ValueError):
+        made.put_page(SET, manifest.SET_PAGES, data)
+
+
+def test_links_are_signed_for_the_key_the_size_and_the_hash_of_each_file(store):
+    made = objects(store)
+    links = made.upload_links(SET, [(0, entry_of("a.txt")), (5, entry_of("b.txt"))])
+    assert [(link.place, link.path, link.size, link.sha256) for link in links] == [
+        (0, "a.txt", len(body_of("a.txt")), entry_of("a.txt").sha256),
+        (5, "b.txt", len(body_of("b.txt")), entry_of("b.txt").sha256),
+    ]
+    assert all(link.headers for link in links)
+    for link in links:
+        send(link)
+        key = f"sets/{SET}/files/{link.place:0{manifest.PLACE_DIGITS}d}"
+        assert made.bucket.get(key) == body_of(link.path)
+    reads = made.download_links(SET, [(5, entry_of("b.txt"))])
+    with urllib.request.urlopen(reads[0].url, timeout=30) as answer:
+        assert answer.read() == body_of("b.txt")
+    assert reads[0].headers == {} and reads[0].place == 5
+
+
+def test_the_check_at_a_seal_finds_every_file_of_the_pages_at_its_place(full):
+    made, _pages, hashes = full
+    assert made.check(SET, hashes) == 3
+
+
+def test_the_listing_of_another_set_or_of_a_page_is_not_in_the_check(full):
+    made, _pages, hashes = full
+    sha256 = hashlib.sha256(b"x").hexdigest()
+    made.bucket.put(f"sets/{OTHER}/files/000000", b"x", sha256=sha256)
+    made.bucket.put(f"sets/{SET}/pages/9-{ZERO}", b"x", sha256=sha256)
+    assert made.check(SET, hashes) == 3
+    assert made.listed(SET) == {
+        place: len(body_of(path)) for place, path in enumerate(("a.txt", "b.txt", "c.txt"))
+    }
+
+
+def test_the_listing_asks_the_store_for_one_range_of_places(full, store):
+    """A listing of the places from `first` to `last` asks the store for that
+    range of keys only; one with no range asks for every key of the prefix."""
+    made, _pages, _hashes = full
+    prefix = f"sets/{SET}/files/"
+    store.put(f"{prefix}000020", b"late")
+    sizes = {place: len(body_of(path)) for place, path in enumerate(("a.txt", "b.txt", "c.txt"))}
+    store.listings.clear()
+    assert made.listed(SET, 1, 3) == {1: sizes[1], 2: sizes[2]}
+    assert made.listed(SET, 0, 1) == {0: sizes[0]}
+    assert made.listed(SET, 3) == {20: 4}
+    assert made.listed(SET) == sizes | {20: 4}
+    assert store.listings == [
+        (prefix, f"{prefix}000000"),
+        (prefix, ""),
+        (prefix, f"{prefix}000002"),
+        (prefix, ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "3",
+        "0000000000",
+        "000003.png",
+        "000003/x",
+        "00000\u0661",
+        "\u0661\u0660\u0660\u0660\u0660\u0660",
+    ],
+)
+def test_a_key_that_is_not_a_place_of_six_digits_is_refused(full, store, key):
+    """The listing refuses a key under the prefix of the files whose text after
+    the prefix is not a place written with six ASCII digits. The check of a seal
+    reads that listing, so the seal is refused too."""
+    made, _pages, hashes = full
+    store._store(f"sets/{SET}/files/{key}", b"x")
+    with pytest.raises(FileSetFilesError, match="not at a place"):
+        made.listed(SET)
+    with pytest.raises(FileSetFilesError, match="not at a place"):
+        made.check(SET, hashes)
+
+
+def _missing(store, made, hashes):
+    store._delete(f"sets/{SET}/files/000001", "null")
+
+
+def _size(store, made, hashes):
+    store._store(f"sets/{SET}/files/000002", b"short")
+
+
+def _unknown(store, made, hashes):
+    store.put(f"sets/{SET}/files/000003", b"more")
+
+
+def _place(store, made, hashes):
+    store.put(f"sets/{SET}/files/none", b"more")
+
+
+def _page(store, made, hashes):
+    store._store(f"sets/{SET}/pages/0-{hashes[0]}", b"other bytes")
+
+
+@pytest.mark.parametrize(
+    "change, reason, place, said",
+    [
+        (
+            _missing,
+            "missing",
+            1,
+            "A file of the manifest is not in the file store: the one at place 1.",
+        ),
+        (
+            _size,
+            "size",
+            2,
+            "A file in the file store has another size than its record: the one at place 2.",
+        ),
+        (
+            _unknown,
+            "unknown",
+            3,
+            "The file store holds an object at place 3, which the manifest does not list.",
+        ),
+        (
+            _place,
+            "place",
+            0,
+            "The file store holds an object of the file set that is not at a place.",
+        ),
+        (_page, "page", 0, "Page 0 in the file store is not the page that was accepted."),
+    ],
+)
+def test_a_seal_is_refused_when_the_files_are_not_those_of_the_pages(
+    full, store, change, reason, place, said
+):
+    made, _pages, hashes = full
+    assert made.check(SET, hashes) == 3
+    change(store, made, hashes)
+    with pytest.raises(FileSetFilesError) as refused:
+        made.check(SET, hashes)
+    assert (refused.value.reason, refused.value.place, str(refused.value)) == (reason, place, said)
+
+
+def test_a_store_that_refuses_or_cannot_be_reached_says_unavailable_and_nothing_changes(
+    full, store
+):
+    made, _pages, hashes = full
+    for status in (403, 503):
+        store.refusal = status
+        with pytest.raises(FileSetStoreUnavailableError, match=f"HTTP {status}") as refused:
+            made.check(SET, hashes)
+        assert "nest-files-test" not in str(refused.value) and "sets/" not in str(refused.value)
+        store.refusal = None
+    assert made.check(SET, hashes) == 3
+    store.refusal = 503
+    with pytest.raises(FileSetStoreUnavailableError):
+        made.listed(SET)
+    with pytest.raises(FileSetStoreUnavailableError):
+        made.put_page(SET, 9, page_of(9))
+    store.refusal = None
+    assert made.listed(SET) == {
+        place: len(body_of(path)) for place, path in enumerate(("a.txt", "b.txt", "c.txt"))
+    }
+
+
+def test_a_failure_while_a_link_is_signed_says_unavailable_and_tells_nothing(full):
+    """An error of the SDK while a link is signed answers "unavailable, try
+    again" for both kinds of link, as the other calls do. The text holds neither
+    the report of the SDK nor a key: a report may name the parameters."""
+    made, _pages, _hashes = full
+    placed = [(0, entry_of("a.txt"))]
+    key = f"sets/{SET}/files/000000"
+    report = f"bad parameter for {key}: a made-up secret"
+
+    def broken(*_args, **_kwargs):
+        raise botocore.exceptions.ParamValidationError(report=report)
+
+    with mock.patch.object(made.bucket._client, "generate_presigned_url", broken):
+        acts = (lambda: made.upload_links(SET, placed), lambda: made.download_links(SET, placed))
+        for act in acts:
+            with pytest.raises(FileSetStoreUnavailableError) as refused:
+                act()
+            assert not isinstance(refused.value, botocore.exceptions.BotoCoreError)
+            assert str(refused.value) == (
+                "The file store is not available now (ParamValidationError); try again later."
+            )
+            assert report not in str(refused.value)
+    assert len(made.upload_links(SET, placed)) == len(made.download_links(SET, placed)) == 1
+
+
+def chain(error: BaseException) -> list[BaseException]:
+    """Every exception joined to `error`, as a cause or as the exception handled
+    when it was raised, and those joined to them: each one once."""
+    seen: list[BaseException] = []
+    todo: list[BaseException | None] = [error]
+    while todo:
+        one = todo.pop()
+        if one is None or any(one is other for other in seen):
+            continue
+        seen.append(one)
+        todo += [one.__cause__, one.__context__]
+    return seen
+
+
+def test_nothing_the_store_answered_stays_in_the_chain_of_an_error(full, store):
+    """When the store refuses or the SDK fails, the error the caller gets has no
+    exception of the SDK in its chain and no text the store or the SDK chose:
+    not as a cause, not as the exception that was handled when it was raised,
+    and not further back. Such a text may hold a key or a parameter."""
+    made, _pages, hashes = full
+    placed = [(0, entry_of("a.txt"))]
+    acts = {
+        "page written": lambda: made.put_page(SET, 9, page_of(9)),
+        "page read": lambda: made.page(SET, 0, hashes[0]),
+        "upload links": lambda: made.upload_links(SET, placed),
+        "download links": lambda: made.download_links(SET, placed),
+        "listing": lambda: made.listed(SET),
+        "check": lambda: made.check(SET, hashes),
+    }
+    # The signing of a link asks nothing of the store, so a refusal cannot
+    # reach it; the SDK fails there in the second part of the test.
+    asks_store = ("page written", "page read", "listing", "check")
+    seen = ("The request is refused", "AccessDenied", "SlowDown", BUCKET, f"sets/{SET}/")
+    for status in (403, 503):
+        store.refusal = status
+        for name in asks_store:
+            with pytest.raises(FileSetStoreUnavailableError) as refused:
+                acts[name]()
+            joined = chain(refused.value)
+            assert [type(one).__name__ for one in joined] == [
+                "FileSetStoreUnavailableError",
+                "StoreFailed",
+            ], name
+            for one in joined:
+                for text in seen:
+                    assert text not in str(one), (name, text)
+    store.refusal = None
+    canary = "a made-up secret of the store 0123456789abcdef"
+
+    def broken(*_args, **_kwargs):
+        answer = {"Error": {"Code": "AccessDenied", "Message": f"{canary} at sets/x/files/0"}}
+        raise botocore.exceptions.ClientError(answer, "GetObject")
+
+    for call, names in (
+        ("generate_presigned_url", ("upload links", "download links")),
+        ("get_object", ("page read", "check")),
+        ("put_object", ("page written",)),
+    ):
+        with mock.patch.object(made.bucket._client, call, broken):
+            for name in names:
+                with pytest.raises(FileSetStoreUnavailableError) as refused:
+                    acts[name]()
+                for one in chain(refused.value):
+                    assert canary not in str(one), name
+                    assert not isinstance(one, botocore.exceptions.BotoCoreError), name
+
+
+class _HeldBucket:
+    """The bucket of a test, where the read of an object waits until the test
+    lets it go."""
+
+    def __init__(self, real: FileBucketClient):
+        self.real = real
+        self.reading = threading.Event()
+        self.go = threading.Event()
+
+    def get(self, key: str) -> bytes:
+        self.reading.set()
+        assert self.go.wait(30)
+        return self.real.get(key)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+def test_two_checks_do_not_run_side_by_side_and_the_gate_is_given_back(full, store):
+    made, _pages, hashes = full
+    gate = SealGate()
+    held = _HeldBucket(made.bucket)
+    slow = FileSetObjects(held, gate=gate)
+    answers: list[object] = []
+    first = threading.Thread(target=lambda: answers.append(slow.check(SET, hashes)))
+    first.start()
+    try:
+        assert held.reading.wait(30)
+        other = FileSetObjects(made.bucket, gate=gate)
+        with pytest.raises(FileSetBusyError, match="Another file set is being checked"):
+            other.check(SET, hashes)
+        assert gate.taken
+    finally:
+        held.go.set()
+        first.join(30)
+    assert answers == [3]
+    assert not gate.taken
+    assert other.check(SET, hashes) == 3
+
+
+class _HeldListing:
+    """The bucket of a test, where the listing of the objects waits until the
+    test lets it go."""
+
+    def __init__(self, real: FileBucketClient):
+        self.real = real
+        self.listing = threading.Event()
+        self.go = threading.Event()
+
+    def list_objects(self, prefix: str, **bounds):
+        self.listing.set()
+        assert self.go.wait(30)
+        return self.real.list_objects(prefix, **bounds)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+def test_the_gate_is_held_while_the_objects_are_listed(full, store):
+    """The listing of the objects is part of the check: a second check that
+    comes while the first lists finds the gate taken."""
+    made, _pages, hashes = full
+    gate = SealGate()
+    held = _HeldListing(made.bucket)
+    slow = FileSetObjects(held, gate=gate)
+    answers: list[object] = []
+    first = threading.Thread(target=lambda: answers.append(slow.check(SET, hashes)))
+    first.start()
+    try:
+        assert held.listing.wait(30)
+        assert gate.taken
+        other = FileSetObjects(made.bucket, gate=gate)
+        with pytest.raises(FileSetBusyError, match="Another file set is being checked"):
+            other.check(SET, hashes)
+        assert gate.taken
+    finally:
+        held.go.set()
+        first.join(30)
+    assert answers == [3]
+    assert not gate.taken
+    assert other.check(SET, hashes) == 3
+
+
+def test_the_gate_is_given_back_when_the_check_fails(full, store):
+    made, _pages, hashes = full
+    gate = SealGate()
+    made = FileSetObjects(made.bucket, gate=gate)
+    lone = manifest.page([entry_of("a.txt")], 1)
+    assert made.put_page(SET, 1, lone) is True
+    wrong = [hashes[0], manifest.page_hash(lone)]
+    with pytest.raises(
+        manifest.InvalidManifest, match="The path a.txt comes before the path b.txt"
+    ):
+        made.check(SET, wrong)
+    assert not gate.taken
+    store._store(f"sets/{SET}/pages/0-{hashes[0]}", b"other bytes")
+    with pytest.raises(
+        FileSetFilesError, match="Page 0 in the file store is not the page that was accepted"
+    ):
+        made.check(SET, hashes)
+    assert not gate.taken
+    store.refusal = 503
+    with pytest.raises(FileSetStoreUnavailableError):
+        made.check(SET, hashes)
+    assert not gate.taken

@@ -48,6 +48,10 @@ has, 5 MiB, never binds here.
 A file is never split by lines or by meaning: every part is a run of bytes, and
 the cut depends on the size of the file only.
 
+**What the Controller takes today.** A file of one part, of at most 64 MiB: the
+number is `nest.file_objects.LARGEST_FILE_BYTES`. The Controller refuses a page that
+lists a file of more than one part, and the error says that larger files come later.
+
 ## Paths
 
 A path in the manifest is relative to the root of the file set. For inputs, the
@@ -172,13 +176,22 @@ Every file set has an ID. Its parts and its pages live under that ID:
 
 ```text
 sets/<ID>/files/<place>     a file, one object sent in its parts
-sets/<ID>/pages/<number>    a page of the manifest
+sets/<ID>/pages/<number>-<sha256>    a page of the manifest, with the SHA-256 of its bytes
 ```
 
 The place of a file counts through the whole file set and starts at 0, and so
-does the number of a page. The order of the entries in the manifest is the order
-of these places. A file set has at most 100,000 files and 1,000 pages, so no
-place is 100,000 or over for a file, or 1,000 or over for a page.
+does the number of a page. The place in the key of a file is written with six
+digits (`000123`), so that the order of the keys in the store is the order of
+the places: the Controller asks the store for the keys from the first place of
+one page and reads them to the last place of that page. The listing refuses a
+key under `files/` that is not a place written this way. A file set has at most
+100,000 files, so no place is 1,000,000 or over and six digits are enough.
+
+The key of a page holds the SHA-256 of its bytes, so that a page written to the
+store whose row was never accepted does not stand in the way of a page with
+other bytes and the same number. The order of the entries in the manifest is
+the order of these places. A file set has at most 100,000 files and 1,000
+pages, so no place is 100,000 or over for a file, or 1,000 or over for a page.
 
 ## What the Controller keeps
 
@@ -201,6 +214,14 @@ after that neither the pages nor the totals change.
 The files of the pages count towards the limit of a Project as well as the
 bytes of the files they list: both are added to the totals when a page is
 accepted.
+
+A page reaches the file store before PostgreSQL accepts it. The Controller first
+checks that the caller may send the page and that the page is the next one and
+fits the limits, without the file store. It writes the bytes of the page to the
+file store, with the SHA-256 of the bytes in the key, outside any transaction.
+Then it accepts the page in a transaction that checks the right again. A page
+that is refused is written nowhere. When the transaction that accepts a page
+does not commit, its bytes stay in the file store under the prefix of the set.
 
 A User can give a set a label of at most 200 characters. The label is a name,
 like the paths in the pages. "Remove names" deletes the label and the pages of

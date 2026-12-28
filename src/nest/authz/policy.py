@@ -266,8 +266,8 @@ def decide(
     | Read sensitive artifacts | yes | yes | own Runs | no |
     | See a file set: ID, kind, state, totals, time of creation | yes | yes | yes | yes |
     | Make a file set | yes | yes | yes | no |
-    | Send a page of a file set, seal it | yes | yes | creator | creator |
-    | Read the file list of a file set, ask for its deletion, remove its names | creator | yes | yes | creator |
+    | Send a page of a file set, seal it | creator | creator | creator | creator |
+    | Read the file list of a file set, ask for its deletion, remove its names | yes | yes | creator | creator |
     | Mark a file set kept | yes | yes | creator | no |
     | Change the days of retention of a Project's files (browser only) | yes | yes | no | no |
 

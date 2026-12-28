@@ -65,7 +65,7 @@ from .execution import (
     ServicePrincipalCall,
     UnauthenticatedError,
 )
-from .file_sets import FileSetService, FileSetView
+from .file_sets import FileSetService, FileSetView, MissingFile
 from .hpc_access import (
     HUMAN_SESSION_KINDS,
     AuthorityDecision,
@@ -194,6 +194,7 @@ __all__ = [
     "LastPlatformAdminError",
     "LimitChange",
     "LimitService",
+    "MissingFile",
     "Organization",
     "OrganizationAction",
     "OrganizationMembership",

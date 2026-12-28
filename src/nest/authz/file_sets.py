@@ -31,10 +31,20 @@ act is not.
 An allowed act is recorded in the transaction of the act itself, so the event and
 the act are committed together or not at all. The details hold counts, sizes, states
 and times only: never the label of a file set, a path or a link.
+
+The acts on the objects of a set in the bucket (PR 4a) take a
+[`file_objects.FileSetObjects`]. A page is written to the bucket outside any
+transaction, after a short read of the right and checks that need no bucket; the
+row of the page is accepted after that in a transaction, as before. A link is
+given only for a file of an accepted page, read from the bucket. The bucket is
+never read or listed while a transaction is open: a slow bucket then holds no
+connection of the pool, and other acts of the Controller go on. A failure of
+the bucket changes nothing and writes no row of the audit log.
 """
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -62,20 +72,27 @@ from .service import HIDDEN_REASONS, AccessDeniedError, Authorizer
 if TYPE_CHECKING:
     import psycopg
 
-__all__ = ["FileSetService", "FileSetView"]
+    # Imported where they are used, not here: `nest.manifest` and `nest.files`
+    # import `nest.archive`, which imports this package while it is loaded.
+    from ..file_objects import FileSetObjects, Link
+    from ..manifest import Entry
+
+__all__ = ["FileSetService", "FileSetView", "MissingFile"]
 
 _NO_SET = "No file set with that ID"
 _NO_PROJECT = "No Project with that ID that is not deleted"
 _LOCK_PROJECT = "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE"
-
-
+# The statement of `Authorizer.role_in`, with one change: the clock of the database is
+# read at this statement and not at the start of the transaction. A support grant that
+# ends while the caller waits for a lock is then refused. `tests/test_authz.py` holds
+# this statement to the Authorizer's.
 _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
     "WHERE m.project_id = %s AND m.user_id = %s AND " + LIVE_MEMBERSHIP_AT_READ
 )
-# What a caller gets who asks for a file set of artifacts.
+# What a caller gets who asks to make a file set of artifacts.
 _NO_ARTIFACTS = (
     "Only a file set of inputs is made through a caller: a file set of artifacts is "
     "made by the Controller for a run"
@@ -120,6 +137,22 @@ class FileSetView:
         )
 
 
+_NO_UPLOADING = "is given no upload link and lists no missing file"
+_NO_STORE = "no file store is set for this Controller"
+
+
+@dataclass(frozen=True)
+class MissingFile:
+    """A file of an accepted page of a file set that is not in the bucket, or is
+    there with another size than its record. Its place is where the file has in
+    the file set."""
+
+    place: int
+    path: str
+    size: int
+    sha256: str
+
+
 def _totals(found: FileSet) -> dict[str, object]:
     """What a file set holds, for an audit event: counts and sizes only."""
     return {
@@ -156,6 +189,10 @@ class FileSetService:
         store ([`db.FileSetStore`], *optional*): Defaults to one on `database`.
         authorizer ([`authz.Authorizer`], *optional*): Records the refusals.
         audit ([`audit.AuditLog`], *optional*): Seals the events after each act.
+        objects ([`file_objects.FileSetObjects`], *optional*): The rules of the
+            bucket for the files of a set. None says that the file store is off
+            for this Controller: the acts that need the bucket are refused as
+            "unavailable, try again".
     """
 
     def __init__(
@@ -164,11 +201,21 @@ class FileSetService:
         store: FileSetStore | None = None,
         authorizer: Authorizer | None = None,
         audit: AuditLog | None = None,
+        objects: FileSetObjects | None = None,
     ):
         self.database = database
         self.store = store or FileSetStore(database)
         self.authorizer = authorizer or Authorizer(database)
         self.audit = audit or AuditLog(database)
+        self.objects = objects
+
+    def _objects(self) -> FileSetObjects:
+        """The rules of the bucket. A Controller with the file store off has none."""
+        from ..file_objects import FileSetStoreUnavailableError
+
+        if self.objects is None:
+            raise FileSetStoreUnavailableError(_NO_STORE)
+        return self.objects
 
     # Helpers -----------------------------------------------------------------
 
@@ -232,7 +279,13 @@ class FileSetService:
 
     @contextmanager
     def _allowed(
-        self, principal: Principal, file_set_id: UUID, action: Action, what: str
+        self,
+        principal: Principal,
+        file_set_id: UUID,
+        action: Action,
+        what: str,
+        *,
+        by_store: bool = False,
     ) -> Generator[_Grant]:
         """Runs the block in one transaction only if the caller may do `action` now.
 
@@ -240,6 +293,12 @@ class FileSetService:
         of the file set are read after the lock, so a removal or a demotion of the
         caller, or another act on the file set, cannot come between the check and
         the change.
+
+        Args:
+            by_store (`bool`, *optional*): The store locks and reads the row of
+                the file set itself, later in the block, as the page of a
+                manifest does. The block then gets the row as it was read before
+                the lock of the Project.
         """
         refused: tuple[Action, Decision, UUID] | None = None
         with (
@@ -253,11 +312,7 @@ class FileSetService:
             # block and the events. A page is the exception: the store locks the
             # settings of the Project before the row of the set, reads that row
             # itself and answers it as it is then.
-            found = (
-                seen
-                if action == Action.FILE_SET_PAGE_PUT
-                else self.store.get(file_set_id, conn=conn, lock=True)
-            )
+            found = seen if by_store else self.store.get(file_set_id, conn=conn, lock=True)
             # The role is read after the last lock the act takes here: a support
             # grant that ends while this call waits for that lock is then refused.
             role = self._role_in(cursor, seen.project_id, principal.user_id)
@@ -280,7 +335,8 @@ class FileSetService:
             not a member of its Project.
         Raises [`authz.AccessDeniedError`]: The session of the caller may not see it.
         """
-        with self._reading(principal, file_set_id, "read a file set") as (found, role, _):
+        with self._reading(principal, file_set_id, "read a file set") as read:
+            found, role = read.found, read.role
             seen = decide(principal, role, Action.FILE_SET_SEE)
             names = decide(principal, role, Action.FILE_SET_READ, self._target(found))
             view = FileSetView.of(found, names=bool(names))
@@ -291,39 +347,199 @@ class FileSetService:
     @contextmanager
     def _reading(
         self, principal: Principal, file_set_id: UUID | str, what: str
-    ) -> Generator[tuple[FileSet, str | None, psycopg.Connection]]:
-        """The file set, the role of the caller and the connection of the
-        transaction that read them, so that a caller reads more in the same one."""
+    ) -> Generator[_Grant]:
+        """The file set and the role of the caller, read in one transaction that
+        locks nothing. The block can read more through the same transaction."""
         ident = as_uuid(file_set_id, "file_set_id")
         with (
             self.database.connection() as conn,
             transaction(self.database, conn, what) as cursor,
         ):
             found = self.store.get(ident, conn=conn)
-            yield (
-                found,
-                self._role_in(cursor, found.project_id, principal.user_id),
-                cursor.connection,
-            )
+            yield _Grant(cursor, found, self._role_in(cursor, found.project_id, principal.user_id))
 
-    def pages(self, principal: Principal, file_set_id: UUID | str) -> list[Page]:
+    def pages(self, principal: Principal, file_set_id: UUID | str) -> builtins.list[Page]:
         """
         The pages of the manifest the Controller accepted, for the creator of the file
         set and for the Owners and Admins of its Project.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         """
-        with self._reading(principal, file_set_id, "read the pages of a manifest") as (
-            found,
-            role,
-            conn,
-        ):
+        with self._reading(principal, file_set_id, "read the pages of a manifest") as read:
+            found, role = read.found, read.role
             allowed = decide(principal, role, Action.FILE_SET_READ, self._target(found))
             if allowed:
-                pages = self.store.pages(found.id, conn=conn)
+                pages = self.store.pages(found.id, conn=read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_READ, allowed, found.project_id)
         return pages
+
+    def list(
+        self, principal: Principal, project_id: UUID | str, *, after: UUID | str | None = None
+    ) -> builtins.list[FileSetView]:
+        """
+        The file sets of a Project, newest first, 100 at a time; `after`, the ID of
+        the last file set of a page, asks for the next page. A file set that is
+        `deleted` is not listed. Every member of the Project lists them, viewers
+        too. The label comes only with the right to read the names of that file
+        set. Nothing is recorded: listing the sets of a Project shows no file name.
+
+        Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not
+            deleted, the caller is not a member of it, or `after` is not the ID of
+            a file set of this Project.
+        Raises [`authz.AccessDeniedError`]: The session of the caller may not see
+            the file sets of the Project.
+        """
+        pid = as_uuid(project_id, "project_id")
+        views: list[FileSetView] = []
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "list the file sets of a Project") as cursor,
+        ):
+            role = self._role_in(cursor, pid, principal.user_id)
+            seen = decide(principal, role, Action.FILE_SET_SEE)
+            if seen:
+                views = [
+                    FileSetView.of(
+                        found,
+                        names=bool(
+                            decide(principal, role, Action.FILE_SET_READ, self._target(found))
+                        ),
+                    )
+                    for found in self.store.list(pid, after=after, conn=cursor.connection)
+                ]
+        if not seen:
+            self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
+        return views
+
+    def upload_links(
+        self, principal: Principal, file_set_id: UUID | str, number: int
+    ) -> builtins.list[Link]:
+        """
+        One link to send a file for each record of page `number` of the manifest, a
+        page the Controller accepted. Only the User who made the file set asks for
+        them, and only while the file set is `uploading`: a link given for a set
+        that is not would outlive its seal. Each link is signed for the key, the
+        size and the SHA-256 of its file and lets the file not be replaced.
+
+        Asking marks activity on the file set, so that a set is not deleted as
+        idle while its files are still being sent. The time of that activity is the
+        clock of the database when it is written, after the last link was signed and
+        in the same transaction, with the row of the set still locked; it never goes
+        back. The event `file_set.links.issued` is written with the direction
+        `upload`, the number of the page and counts; no link or path is recorded.
+
+        Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
+        Raises [`db.FileSetStateError`]: The file set is not `uploading`, or the
+            page was not accepted.
+        Raises [`file_objects.FileSetStoreUnavailableError`]: The bucket could not
+            be read, or this Controller has the file store off.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        with self._reading(principal, ident, "read a page before links are given") as read:
+            allowed = decide(
+                principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
+            )
+            if allowed:
+                # What the rows of the pages say is read in the transaction; the
+                # page itself is read from the bucket after it, outside it.
+                accepted = self._accepted_page(read.found, number, read.conn)
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
+        placed = self._placed_page(read.found, number, accepted)
+        with self._allowed(
+            principal, ident, Action.FILE_SET_PAGE_PUT, "give upload links"
+        ) as grant:
+            if grant.found.state != "uploading":
+                raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_UPLOADING}")
+            links = self._objects().upload_links(str(grant.found.id), placed)
+            found = self.store.touched(grant.found.id, conn=grant.conn)
+            self._record(
+                grant.cursor,
+                principal,
+                "file_set.links.issued",
+                found.project_id,
+                {
+                    "direction": "upload",
+                    "page": number,
+                    "links": len(links),
+                    "bytes": sum(entry.size for _, entry in placed),
+                },
+                resource_id=str(found.id),
+            )
+        self.audit.seal()
+        return links
+
+    def missing(
+        self, principal: Principal, file_set_id: UUID | str, number: int
+    ) -> builtins.list[MissingFile]:
+        """
+        The files of page `number` of the manifest, a page the Controller accepted,
+        that are not in the bucket or are there with another size than their
+        record. Only the User who made the file set asks, and only while the file
+        set is `uploading`. No link is given here and nothing is recorded: asking
+        which files are missing is not activity on the file set.
+
+        Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
+        Raises [`db.FileSetStateError`]: The file set is not `uploading`, or the
+            page was not accepted.
+        Raises [`file_objects.FileSetStoreUnavailableError`]: The bucket could not
+            be read, or this Controller has the file store off.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        with self._reading(principal, ident, "read a page before its files are listed") as read:
+            allowed = decide(
+                principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
+            )
+            if allowed:
+                if read.found.state != "uploading":
+                    raise FileSetStateError(
+                        f"A file set that is {read.found.state} {_NO_UPLOADING}"
+                    )
+                accepted = self._accepted_page(read.found, number, read.conn)
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
+        # Outside the transaction: the page is read, and only the objects of the
+        # places of this page are listed.
+        placed = self._placed_page(read.found, number, accepted)
+        sizes = self._objects().listed(str(read.found.id), accepted[1], accepted[1] + len(placed))
+        return [
+            MissingFile(place, entry.path, entry.size, entry.sha256)
+            for place, entry in placed
+            if sizes.get(place) != entry.size
+        ]
+
+    def _accepted_page(
+        self, found: FileSet, number: int, conn: psycopg.Connection
+    ) -> tuple[str, int]:
+        """What the rows of the pages say of page `number` of the manifest of a file
+        set: the hash the Controller accepted and the place of its first file. Read
+        in the transaction of the caller, on its connection. A page that was accepted
+        never changes, so the bucket can be read after the transaction.
+
+        Raises [`db.FileSetStateError`]: No page with that number was accepted.
+        """
+        pages = self.store.pages(found.id, conn=conn)
+        before = sum(page.files for page in pages if page.number < number)
+        accepted = [page for page in pages if page.number == number]
+        if not accepted:
+            raise FileSetStateError(f"Page {number} of the manifest was not accepted")
+        return accepted[0].sha256, before
+
+    def _placed_page(
+        self, found: FileSet, number: int, accepted: tuple[str, int]
+    ) -> builtins.list[tuple[int, Entry]]:
+        """The records of the page `accepted` names, each with the place of its file
+        in the file set, read from the bucket and checked against the hash the
+        Controller accepted. Called outside any transaction.
+        """
+        from ..file_objects import check_page
+
+        data = self._objects().page(str(found.id), number, accepted[0])
+        entries, _ = check_page(data)
+        return [(accepted[1] + place, entry) for place, entry in enumerate(entries)]
 
     # Changes -----------------------------------------------------------------
 
@@ -379,46 +595,108 @@ class FileSetService:
         return found
 
     def put_page(
-        self,
-        principal: Principal,
-        file_set_id: UUID | str,
-        number: int,
-        sha256: str,
-        *,
-        files: int,
-        bytes: int,
-        size: int,
-        limits: FileLimits,
+        self, principal: Principal, file_set_id: UUID | str, data: bytes, *, limits: FileLimits
     ) -> FileSetView:
         """
         Accepts the next page of the manifest of a file set. Only the User who made the
-        file set sends its pages. No page accepted is recorded: a sealed set is.
-        A file set of artifacts takes no page from a caller: its pages are the
-        Controller's own act for a run.
+        file set sends its pages. The page is its bytes: the Controller reads the
+        number and the totals of the page from them and takes none from the caller.
+        No page accepted is recorded: a sealed set is. A file set of artifacts takes
+        no page from a caller: its pages are the Controller's own act for a run.
 
-        The role is read after the lock of the Project, and that lock is enough,
-        as the ruling says: a caller is the member they were when the lock of the
-        Project became theirs.
+        The page reaches the bucket before the database, as the ruling orders. In a
+        short read with no lock the right is checked first. Then, without the
+        bucket, the page is checked: its form, a file of at most 64 MiB, a file set
+        that is `uploading`, the number of the page due and the limits. A page
+        refused here is written nowhere. Then its bytes go to the bucket, outside
+        any transaction. Then the row of the page is accepted in a transaction,
+        which decides the right again under the locks. A failure of the bucket
+        changes nothing and writes no row of the audit log.
+
+        The role is read again under the lock of the Project when the page is
+        accepted, and that lock is enough, as the ruling says: a caller is the
+        member they were when the lock of the Project became theirs.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
-        Raises [`db.FileSetStateError`]: The file set is of artifacts, or as
-            `FileSetStore.accept_page`.
-        Raises [`db.FileSetStateError`], [`db.FileSetLimitError`]: As `FileSetStore.accept_page`.
+        Raises [`db.FileSetStateError`], [`db.FileSetLimitError`]: The page is not
+            the next one or takes the Project over its limit, before anything is
+            written; or as `FileSetStore.accept_page`, after the locks.
+        Raises [`manifest.InvalidManifest`], [`file_objects.FileSetTooLargeError`]:
+            The page is not in the exact form of a page, or lists a file over
+            64 MiB.
+        Raises [`file_objects.FileSetStoreUnavailableError`]: The bucket could not
+            be written, or this Controller has the file store off.
         """
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        with self._reading(principal, ident, "look at a file set before a page") as read:
+            allowed = decide(
+                principal, read.role, Action.FILE_SET_PAGE_PUT, self._target(read.found)
+            )
+            if allowed:
+                checked = self._page_checked(read, data, limits)
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
+        # Outside any transaction: the object is written first.
+        self._objects().put_page(str(ident), checked[0], data)
+        return self._page_accepted(principal, ident, checked, data, limits)
+
+    def _page_checked(
+        self, read: _Grant, data: bytes, limits: FileLimits
+    ) -> tuple[int, int, int, int]:
+        """Checks a page the caller may send against the file set as it was read,
+        without the lock and without the bucket. Answers the number of the page and
+        what it lists: the number, its files, their bytes and its own size.
+
+        Raises [`db.FileSetStateError`]: The file set is of artifacts or is not
+            `uploading`, or as `FileSetStore.check_page`.
+        Raises [`db.FileSetLimitError`]: As `FileSetStore.check_page`.
+        """
+        from ..file_objects import check_page
+
+        entries, number = check_page(data)
+        if read.found.kind == "artifacts":
+            raise FileSetStateError(_RUN_OWN_SET)
+        if read.found.state != "uploading":
+            raise FileSetStateError(f"A file set that is {read.found.state} takes no page")
+        files = len(entries)
+        total = sum(entry.size for entry in entries)
+        self.store.check_page(
+            read.found.id,
+            number,
+            files=files,
+            bytes=total,
+            size=len(data),
+            limits=limits,
+            conn=read.conn,
+        )
+        return number, files, total, len(data)
+
+    def _page_accepted(
+        self,
+        principal: Principal,
+        ident: UUID,
+        page: tuple[int, int, int, int],
+        data: bytes,
+        limits: FileLimits,
+    ) -> FileSetView:
+        """Accepts in a transaction the page whose bytes are in the bucket."""
+        from ..manifest import page_hash
+
+        number, files, total, size = page
         with self._allowed(
             principal,
-            as_uuid(file_set_id, "file_set_id"),
+            ident,
             Action.FILE_SET_PAGE_PUT,
             "accept a page",
+            by_store=True,
         ) as grant:
-            if grant.found.kind == "artifacts":
-                raise FileSetStateError(_RUN_OWN_SET)
             found = self.store.accept_page(
                 grant.found.id,
                 number,
-                sha256,
+                page_hash(data),
                 files=files,
-                bytes=bytes,
+                bytes=total,
                 size=size,
                 limits=limits,
                 conn=grant.conn,
@@ -440,6 +718,10 @@ class FileSetService:
         the caller must also have the right to mark it kept. A file set of artifacts
         is not sealed by a caller: its pages and its seal are the Controller's own
         act for a run.
+
+        The seal looks at the rows of the pages of the file set and not at the
+        bucket. The check of the files in the bucket against the manifest comes
+        with PR 4a-2; until that PR has merged, nothing here reads the bucket.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: The file set is of

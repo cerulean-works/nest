@@ -162,7 +162,10 @@ role in the Project changes afterwards.
 | See its ID, kind, state, totals and time of creation | yes | yes | yes | yes | yes |
 | See its label | yes | yes | no | no | yes |
 | Read the list of files | yes | yes | no | no | yes |
+| List the file sets of the Project (newest first, 100 at a time) | yes | yes | yes | yes | yes |
 | Send a page of its manifest | yes | no | no | no | yes |
+| Ask for upload links for a page the Controller accepted | yes | no | no | no | yes |
+| Ask which files of an accepted page are not in the file store yet | yes | no | no | no | yes |
 | Seal it | yes | no | no | no | yes |
 | Mark it kept, or not kept any more | yes | yes | no | no | no |
 | Ask for its deletion | yes | yes | no | no | yes |
@@ -187,11 +190,21 @@ role in the Project changes afterwards.
   set, sends a page of it or seals it, not even the member recorded as its
   maker; the service refuses all three. Seeing such a set, reading it, keeping it
   and asking for its deletion work as for a set of inputs.
+- **Pages, links and files.** A page of the manifest is sent as its bytes. The
+  Controller checks the page and writes it to the file store before it accepts
+  the page. An upload link is given only for a file of a page the Controller
+  accepted, and only while the file set is `uploading`. Asking for links marks
+  activity on the file set; asking which files are missing does not. A file is
+  at most 64 MiB. The listing of the sets of a Project leaves out the sets that
+  are `deleted`, and it shows the label only to a caller who may read the names
+  of that set. If the file store cannot be reached or refuses, the caller gets
+  "unavailable, try again" and nothing changes.
 - **Who is not a member** gets the answer of a file set that does not exist, for
   a former Member as for a User who never was one.
 - **Sessions.** A CLI session needs `jobs:run` to make, change or read the list
-  of files of a file set, and `projects:read` to see one. A browser session needs
-  nothing more.
+  of files of a file set and to ask for upload links or for the files that are
+  missing, and `projects:read` to see one or to list the sets of a Project. A
+  browser session needs nothing more.
 - **Days of a Project.** Only Owners and Admins, in a browser session, set or
   clear how many days the file sets of their Project stay (`project.file_settings.update`).
   No call of the SDK or command of the CLI does it yet.
