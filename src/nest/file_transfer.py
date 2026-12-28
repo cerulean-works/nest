@@ -13,16 +13,24 @@ on the machine of the user.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
+import hashlib
 import os
+import stat
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
+from urllib.request import OpenerDirector
 
-from . import manifest
-from .errors import InvalidManifestError
+from . import manifest, no_redirect
+from .errors import FileChangedError, FileSetBusyError, FileTransferError, InvalidManifestError
 from .file_objects import LARGEST_FILE_BYTES
+from .file_set_calls import FileLink
 
 BLOCK = 1024 * 1024
 """How many bytes of a file are read at one time while it is sent."""
@@ -263,3 +271,169 @@ def tell(walked: Walked) -> None:
         f"nest: sending {count:,} file{'s' if count != 1 else ''} ({_size_text(walked.size)}).{second}",
         file=sys.stderr,
     )
+
+
+SEND_SECONDS = 30.0
+"""How many seconds one call to the file store may take, as on the Controller
+(`files.SEND_SECONDS`), which this module does not read: it is the module of
+the server."""
+
+
+def _changed(path: str) -> FileChangedError:
+    """The error of a file that is no longer the one the link was made for."""
+    return FileChangedError(
+        f"The file {path} changed while the folder was sent. Send the folder again."
+    )
+
+
+def _opened(where, path: str) -> tuple[IO[bytes], os.stat_result]:
+    """The file at `where`, opened as `manifest.hash_file` opens one, and what
+    `fstat` says of it then. What is not a regular file, or cannot be opened,
+    raises [`errors.InvalidManifestError`] that names `path`, the path of the
+    file in the folder. The file is opened without waiting, so that a FIFO
+    does not hold the caller until something writes to it."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        handle = os.open(os.fspath(where), flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise InvalidManifestError(
+                f"The path {path} is a symbolic link, which is not sent."
+            ) from None
+        raise InvalidManifestError(_unread("file", path, error)) from None
+    try:
+        before = os.fstat(handle)
+        if not stat.S_ISREG(before.st_mode):
+            raise InvalidManifestError(f"The path {path} is not a regular file.")
+        source = os.fdopen(handle, "rb")
+    except BaseException:
+        os.close(handle)
+        raise
+    return source, before
+
+
+class _Body:
+    """The body of the `PUT` that sends a file: the bytes of the open file,
+    read by blocks of `BLOCK`. The SHA-256 is made as the bytes pass, and the
+    last block is held back until the bytes read, their SHA-256 and `fstat` of
+    the file agree with what the link was made for. So the store never gets a
+    whole body of a file that changed: it lacks the last block.
+
+    Raises [`errors.FileChangedError`]: from `read`, when the file is not the
+        one the link was made for. The store then gets no last block.
+    """
+
+    def __init__(self, source: IO[bytes], before: os.stat_result, link: FileLink) -> None:
+        self._source = source
+        self._before = (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        self._link = link
+        self._whole = hashlib.sha256()
+        self._read = 0
+        self._block = b""
+        """The bytes that the next `read` answers."""
+        self._held = b""
+        """The bytes read last, which may be the last block of the file."""
+
+    def _pass(self, fresh: bytes) -> None:
+        """Counts and hashes one block as it was read from the file."""
+        self._read += len(fresh)
+        if self._read > self._link.size:
+            raise _changed(self._link.path)
+        self._whole.update(fresh)
+
+    def _check(self) -> None:
+        """Says, at the last byte of the file, whether it is still the one the
+        link was made for: as many bytes as the link says, their SHA-256, and
+        the size and times of `fstat` as they were read first."""
+        after = os.fstat(self._source.fileno())
+        if (
+            self._read != self._link.size
+            or self._whole.hexdigest() != self._link.sha256
+            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != self._before
+        ):
+            raise _changed(self._link.path)
+
+    def _fill(self) -> None:
+        """Reads on until a block may be answered: one that is not held back."""
+        while not self._block:
+            fresh = self._source.read(BLOCK)
+            self._pass(fresh)
+            self._block, self._held = self._held, fresh
+            if fresh == b"":
+                # Nothing follows the block that was held back: it is the last.
+                self._check()
+                return
+
+    def read(self, size: int = -1) -> bytes:
+        """The next bytes, at most `size` of them when `size` is not negative,
+        and `b""` after the last byte."""
+        self._fill()
+        take = self._block if size is None or size < 0 else self._block[:size]
+        self._block = self._block[len(take) :]
+        return take
+
+
+def _refused(link: FileLink, times: int) -> FileSetBusyError:
+    """The error of a file whose link the store refused `times` times. It names
+    the file and its place, and it never holds the link or a part of it."""
+    said = "once" if times == 1 else f"{times} times"
+    return FileSetBusyError(
+        f"The link of the file {link.path} (place {link.place}) was refused {said}"
+        " by the file store; ask again later."
+    )
+
+
+def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> tuple[int, str]:
+    """Send the file at `path` through `link`, with its last block held back
+    until the file is still the one the link was made for. Nothing here asks
+    for a new link: the one given is used once.
+
+    Args:
+        link (`FileLink`): The link of the file and what it was made for.
+        path: Where the file is on this machine.
+        opener (`OpenerDirector`, *optional*): What makes the `PUT`; the one
+            that follows no redirect when unset.
+
+    Returns:
+        `tuple[int, str]`: The size and the SHA-256 of the bytes that were sent.
+
+    Raises:
+        [`errors.InvalidManifestError`]: The file is a link, is not a regular
+            file or cannot be opened. Nothing was sent.
+        [`errors.FileChangedError`]: The file is not the one the link was made
+            for. The store got no last block of it.
+        [`errors.FileSetBusyError`]: The store refused the link.
+        [`errors.FileTransferError`]: The store answered another status, or
+            could not be reached.
+    """
+    place = f"The file {link.path} (place {link.place}) could not be sent"
+    source, before = _opened(path, link.path)
+    with source:
+        if before.st_size != link.size:
+            raise _changed(link.path)
+        body = _Body(source, before, link)
+        request = urllib.request.Request(link.url, data=body, headers=link.headers, method="PUT")
+        status, failed = None, False
+        try:
+            ask = opener if opener is not None else no_redirect.opener()
+            with ask.open(request, timeout=SEND_SECONDS) as answer:
+                status = answer.status
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+        except OSError:
+            failed = True
+        # The errors are made here and not in the blocks above: an error of
+        # `urllib` holds the link, and no error of the SDK may keep it.
+        if failed:
+            raise FileTransferError(
+                f"{place}: the file store could not be reached.", link.path, link.place
+            )
+        if status in (401, 403):
+            raise _refused(link, 1)
+        if status is None or not 200 <= status < 300:
+            raise FileTransferError(
+                f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
+            )
+    return link.size, link.sha256

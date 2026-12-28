@@ -42,6 +42,7 @@ import hashlib
 import hmac
 import os
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self, cast
@@ -54,6 +55,8 @@ XML_HEAD = '<?xml version="1.0" encoding="UTF-8"?>\n'
 S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 NO_CONFIGURATION = "The bucket does not have this configuration."
+PUT_PART = 1024 * 1024
+"""How many bytes of the body of a `PUT` are read before `during_put` is called."""
 
 
 class FileStore:
@@ -124,6 +127,15 @@ class FileStore:
         self.failures: list[str] = []
         self.now = _now
         """The clock; a test sets it to make a link expired."""
+        self.refuse_links = 0
+        """How many requests through a link are refused next, each with the 403
+        a store answers to a link that ran out or was not signed right; each
+        such request takes one off the count."""
+        self.during_put: Callable[[str], None] | None = None
+        """A call made after the first `PUT_PART` bytes of the body of a `PUT`
+        were read and before the rest, with the key of the object: a test
+        changes a file in the middle of its sending. The body of any other
+        request is read at once."""
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -445,9 +457,20 @@ class _Handler(BaseHTTPRequestHandler):
     def answer(self) -> None:
         store = cast(_Server, self.server).store
         try:
-            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            length = int(self.headers.get("Content-Length", "0"))
+            if store.during_put is None or self.command != "PUT":
+                body = self.rfile.read(length)
+            else:
+                first = self.rfile.read(min(length, PUT_PART))
         except ValueError, OSError:
-            body = b""
+            body, length, first = b"", 0, b""
+        if store.during_put is not None and self.command == "PUT":
+            key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
+            store.during_put(key)
+            try:
+                body = first + self.rfile.read(length - len(first))
+            except OSError:
+                body = first
         try:
             self._answer(store, body)
         except Exception as exc:  # noqa: BLE001
@@ -474,6 +497,10 @@ class _Handler(BaseHTTPRequestHandler):
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         if bucket != store.bucket:
             self._send(404, _error("NoSuchBucket", "The specified bucket does not exist."))
+            return
+        if store.refuse_links and self.command == "PUT" and "X-Amz-Algorithm" in query:
+            store.refuse_links -= 1
+            self._send(403, _error("AccessDenied", "Access Denied."))
             return
         code = store.auth_error(self.command, parts.path, parts.query, self.headers, body)
         if code is not None:
