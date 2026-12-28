@@ -17,6 +17,7 @@ import grpc
 import pytest
 from file_set_service_standin import FileSetServiceStandIn
 
+from nest import file_set_rpc
 from nest.authz import FileSetService, FileSetView, Principal
 from nest.authz.execution import ExecutionAccess, ServicePrincipalCall, UnauthenticatedError
 from nest.authz.policy import Decision
@@ -38,6 +39,7 @@ from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import (
     FileSetStoreUnavailableError,
     FileSetTooLargeError,
+    Link,
 )
 from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE, MANIFEST_MESSAGE, FileSetRpc
 from nest.manifest import InvalidManifest
@@ -452,3 +454,152 @@ def test_put_page_ends_on_an_error_of_the_service_with_its_status_and_kind(
     assert context.details() == (str(error) if text is None else text)
     assert MARKER not in context.details()
     assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+# GetFileSetUploadLinks ---------------------------------------------------------------------
+
+URL = "https://store.invalid/link?signature=" + MARKER
+
+
+def links(count: int) -> list[Link]:
+    """`count` links of a page, at the places 0 to `count - 1`, with a marker in each."""
+    return [
+        Link(place, f"folder/{MARKER}-{place}", 100 + place, "0" * 64, URL, {"x-amz-tag": MARKER})
+        for place in range(count)
+    ]
+
+
+def test_upload_links_hands_the_set_and_the_page_to_the_service_and_answers_the_links():
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(2)
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=3)
+
+    answer, context, service = call("GetFileSetUploadLinks", request, service=service)
+
+    assert context.status is None
+    assert service.calls == [("upload_links", (PRINCIPAL, SET, 3), {})]
+    assert not answer.HasField("next_after")
+    assert [
+        (link.place, link.path, link.size, link.sha256, link.headers) for link in answer.links
+    ] == [
+        (0, f"folder/{MARKER}-0", 100, "0" * 64, {"x-amz-tag": MARKER}),
+        (1, f"folder/{MARKER}-1", 101, "0" * 64, {"x-amz-tag": MARKER}),
+    ]
+
+
+def test_upload_links_after_a_place_is_not_given_and_no_link_is_made_twice():
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(4)
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0, after=2)
+
+    answer, _, _ = call("GetFileSetUploadLinks", request, service=service)
+
+    assert [link.place for link in answer.links] == [2, 3]
+    assert not answer.HasField("next_after")
+
+
+@pytest.mark.parametrize("number, after", [(-1, 0), (1000, 0), (0, -1)])
+def test_a_number_or_a_place_outside_its_range_ends_links_before_the_service_is_asked(
+    number, after
+):
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(1)
+    request = execution_pb2.GetFileSetUploadLinksRequest(
+        file_set_id=str(SET), number=number, after=after
+    )
+
+    answer, context, service = call("GetFileSetUploadLinks", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert context.trailers == ()
+    assert service.calls == []
+
+
+def _size(count: int) -> int:
+    """The size of an answer of `count` links of the test, as gRPC encodes it. The
+    links are not at the place 0: a field that is 0 is not encoded."""
+    piece = execution_pb2.FileSetLinks()
+    for link in links(count + 1)[1:]:
+        made = piece.links.add(
+            place=link.place, path=link.path, size=link.size, sha256=link.sha256, url=link.url
+        )
+        made.headers.update(link.headers)
+    return piece.ByteSize()
+
+
+def test_the_links_of_a_page_are_answered_in_pieces_that_stay_under_the_bound(monkeypatch):
+    """The bound is made small here, so that a piece holds two links. On a store the cut
+    comes at `ANSWER_BYTES` only: every link of a page fits in one answer there."""
+    monkeypatch.setattr(file_set_rpc, "ANSWER_BYTES", _size(2) + 1)
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(5)
+    pieces, after = [], 0
+
+    while after is not None:
+        request = execution_pb2.GetFileSetUploadLinksRequest(
+            file_set_id=str(SET), number=0, after=after
+        )
+        answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+        assert context.status is None
+        pieces.append([link.place for link in answer.links])
+        after = answer.next_after if answer.HasField("next_after") else None
+
+    assert pieces == [[0, 1], [2, 3], [4]]
+    assert service.calls == [("upload_links", (PRINCIPAL, SET, 0), {})] * 3
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStateError("A file set that is ready is given no upload link"),
+            "FAILED_PRECONDITION",
+            "state",
+            None,
+        ),
+        (
+            FileSetStoreUnavailableError(f"HTTP 503 of {MARKER}"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+        (
+            FileSetStoreUnavailableError("no file store is set for this Controller"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+    ],
+)
+def test_upload_links_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    error, status, kind, text
+):
+    """The store that did not answer, and a Controller with the store off, answer the same
+    words: neither the name of the bucket nor the text of the service is given."""
+    service = FileSetServiceStandIn()
+    service.raises["upload_links"] = error
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert MARKER not in context.details()
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+def test_a_link_is_given_even_when_it_is_alone_over_the_bound(monkeypatch):
+    """The rest is asked for by a place that moves on: a link that is alone over the
+    bound is given too, or a caller would ask for the same piece without end."""
+    monkeypatch.setattr(file_set_rpc, "ANSWER_BYTES", 1)
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(1)
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+
+    assert (context.status, [link.place for link in answer.links]) == (None, [0])
+    assert not answer.HasField("next_after")

@@ -51,3 +51,6 @@ class FileSetServiceStandIn:
 
     def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
         return self._asked("put_page", principal, file_set_id, data, limits=limits)
+
+    def upload_links(self, principal: Any, file_set_id: Any, number: int) -> Any:
+        return self._asked("upload_links", principal, file_set_id, number)

@@ -3141,6 +3141,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.file_sets.put_page(principal, request, context)
 
     @_logged_rpc
+    def GetFileSetUploadLinks(self, request, context):
+        """Gives a link for each file of a page of a file set of inputs, to send it
+        through, through [`file_set_rpc.FileSetRpc.upload_links`] (#527). A service
+        principal is refused."""
+        principal = self._authenticate_user(context, "GetFileSetUploadLinks")
+        assert self.file_sets is not None and principal is not None
+        return self.file_sets.upload_links(principal, request, context)
+
+    @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
         Reports the limits admission enforces for the `x-nest-project-id` Project
