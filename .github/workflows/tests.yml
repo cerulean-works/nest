@@ -99,7 +99,8 @@ jobs:
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: true
+          # Evergreen downloads the packages faster from PyPI than from GitHub's cache.
+          enable-cache: ${{ needs.route.outputs.self-hosted != 'true' }}
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
       # outside Azure sometimes get 403 from; see the script for what it removes.
