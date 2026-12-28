@@ -230,6 +230,10 @@ def hash_file(path: Path, relative: str) -> Entry:
     `ManifestRefused`, naming `relative`, for a path the manifest allows no, a
     symbolic link, a file that is not a regular file, a file over the largest
     size and a file that changes while it is read.
+
+    The entry describes the file as it was opened. A file put under the same
+    path during the read is not seen here. The caller sends the bytes of the same
+    open file, or looks at the path again before it sends.
     """
     try:
         check_path(relative)

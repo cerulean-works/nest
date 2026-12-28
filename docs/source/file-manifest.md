@@ -147,6 +147,10 @@ read first. The change time of the file is compared too. It is only a guard
 against a file that changes by accident, such as a rewrite that puts the old
 modification time back. An empty file is a file, with the hash of no bytes.
 
+An entry describes the file as it was opened. A file put under the same path
+during the read is not seen by these checks: the bytes of a file are sent from
+the same open file, or the path is looked at again before anything is sent.
+
 The change time was measured on Linux, where reading a file moves its access time
 and not its change time. No promise is made for macOS or for Windows.
 
