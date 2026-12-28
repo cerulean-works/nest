@@ -1714,6 +1714,14 @@ class MaintainerTests(unittest.TestCase):
         self.assertIn(" expired=1 ", logs.output[-2])
         reviewer.review.assert_called_once_with(unchecked)
 
+    def test_the_unknown_ones_of_every_group_are_checked(self):
+        ids = sorted(f"{i:064x}" for i in range(2 * MAX_GC_CHUNK))
+        first, last = ({(env, "x86_64"): None} for env in (ids[0], ids[-1]))
+        answers = (Rebuildable(unchecked=dict(first)), Rebuildable(unchecked=dict(last)))
+        maintainer, _, reviewer = self.reviewed(ids, *answers)
+        self.assertEqual(maintainer.collect_environments(), 0)
+        reviewer.review.assert_called_once_with({**first, **last})
+
     def test_an_environment_in_use_by_now_is_not_checked(self):
         kept, used = "a" * 64, "b" * 64
         answer = Rebuildable(unchecked={(kept, "x86_64"): None, (used, "x86_64"): None})

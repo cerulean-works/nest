@@ -293,6 +293,26 @@ def test_a_run_whose_environment_is_gone_gets_no_old_answer(world):
     world.settled()
 
 
+def test_an_environment_that_is_there_again_is_asked_about_once(world):
+    world.answers = [True, True]
+    with world.join() as other:
+        assert other.check(1).state == "ready"
+        with _again(world) as member:
+            world.until(lambda: state(member) == ("ready", None))
+            assert len(world.asked) == 2
+    world.settled()
+
+
+def test_a_run_that_joins_a_ready_environment_doesnt_ask_again(world):
+    world.answers = [True]
+    with world.join() as first:
+        assert first.check(1).state == "ready"
+        with world.join("bob") as second:
+            assert second.check(1).state == "ready"
+            assert len(world.asked) == 1
+    world.settled()
+
+
 @pytest.mark.parametrize("answers", [[True, False], [True, True], [None, False], [False]])
 def test_a_question_that_was_asked_before_the_environment_was_gone(world, monkeypatch, answers):
     """Only its yes is out of date."""

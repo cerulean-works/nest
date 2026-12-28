@@ -52,7 +52,7 @@ from nest.detached import DetachedRunner
 from nest.environment_checks import Review
 from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
 from nest.package_errors import PackageError
-from nest.package_runs import PackageRun, PackageRuns, preparation_key
+from nest.package_runs import EnvironmentGoneError, PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.scratch import ScratchMaintainer
 from nest.shared_preparation import Key, Preparations, Times, WaitingFull
@@ -1629,6 +1629,27 @@ class BuildTests(_StoreBase):
         self.runs.preparations._times = dataclasses.replace(self.times, update=0.1)
         with self.seen_ready(None, True):
             self.ended(self.detached())
+        self.assertEqual((len(self.builds()), len(self.workers())), (1, 1))
+        self.free()
+
+    def test_a_run_that_waits_again_has_its_whole_time_for_a_build(self):
+        self.runs.preparations._times = dataclasses.replace(self.times, update=0.1)
+        before_build, seen = PackageRun.before_build, []
+
+        def late(run):
+            try:
+                before_build(run)
+            except EnvironmentGoneError:
+                seen.append(run._since)
+                run._since -= self.times.build + 1  # It has waited for that long already.
+                raise
+
+        with (
+            self.seen_ready(None, True),
+            mock.patch.object(PackageRun, "before_build", autospec=True, side_effect=late),
+        ):
+            self.ended(self.detached())
+        self.assertTrue(len(seen) == 1 and seen[0], seen)
         self.assertEqual((len(self.builds()), len(self.workers())), (1, 1))
         self.free()
 
