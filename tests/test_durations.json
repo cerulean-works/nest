@@ -734,7 +734,6 @@
   "tests/test_version.py::VersionTests": 0.01,
   "tests/test_virtual_member_build.py": 0.64,
   "tests/test_wheel_selection.py": 27.18,
-  "tests/test_wheel_selection.py::test_urls_nest_does_not_fetch[https://[": 0.0,
   "tests/test_wheel_store.py": 711.98,
   "tests/test_worker_bundle.py": 76.78,
   "tests/test_workload_identity.py::CLITests": 1.76,

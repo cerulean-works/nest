@@ -44,6 +44,7 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(group_key("tests/test_a.py::ATests::test_one"), "tests/test_a.py::ATests")
         self.assertEqual(group_key("tests/test_b.py::test_function"), "tests/test_b.py")
         self.assertEqual(group_key("tests/test_b.py"), "tests/test_b.py")
+        self.assertEqual(group_key("tests/test_b.py::test_url[https://[::1]/]"), "tests/test_b.py")
 
     def test_shards_are_disjoint_and_complete(self):
         for count in range(1, 6):
