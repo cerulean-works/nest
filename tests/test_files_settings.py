@@ -247,6 +247,50 @@ class FilesSettingsTests(unittest.TestCase):
             ],
         )
 
+    def test_a_port_the_endpoint_cannot_use_is_refused_for_both_stores(self):
+        # The reader of the S3 settings is one for the run archive and the file store
+        # (ruling on #546). `urlsplit(...).port` raises on such a port, so the problem
+        # is reported and the settings are read without an exception.
+        def problems_or_nothing(settings: dict[str, str]) -> list[str]:
+            try:
+                load_controller_config(settings)
+            except ConfigError as caught:
+                return list(caught.problems)
+            return []
+
+        port_message = (
+            "{} must be an https:// URL with no path, user or query (http:// only to a "
+            "loopback address), and must name a port from 1 to 65535"
+        )
+        for port, refused in (
+            ("99999", True),
+            ("abc", True),
+            ("0", True),
+            ("443", False),
+            ("", False),
+        ):
+            with self.subTest(port=port):
+                archive_problems = problems_or_nothing(
+                    {
+                        **base(),
+                        **archive(NEST_ARCHIVE_S3_ENDPOINT=f"https://files.example.test:{port}"),
+                    }
+                )
+                files_problems = self.problems(
+                    {**store(), "NEST_FILES_S3_ENDPOINT": f"https://files.example.test:{port}"}
+                )
+                if refused:
+                    self.assertEqual(
+                        archive_problems, [port_message.format("NEST_ARCHIVE_S3_ENDPOINT")]
+                    )
+                    self.assertEqual(
+                        files_problems,
+                        [port_message.format("NEST_FILES_S3_ENDPOINT"), REFUSAL],
+                    )
+                else:
+                    self.assertEqual(archive_problems, [])
+                    self.assertEqual(files_problems, [REFUSAL])
+
     def test_the_archive_still_starts_with_its_own_settings(self):
         # Both backends read their settings through one reader now.
         config = load_controller_config({**base(), **archive()})

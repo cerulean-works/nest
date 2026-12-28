@@ -540,6 +540,9 @@
   or `not reachable` (a connection error, a timeout or an answer of 500 or above). The check
   is not run at the Controller's start yet, and with `NEST_FILES_BACKEND=s3` the Controller
   refuses to start until file transfer is complete; no setting turns the refusal off.
+- **S3 endpoints (#527).** An endpoint that names a port which is not a number from 1 to
+  65535 (`:0`, `:99999`, `:abc`) is refused with a message, for the run archive and for
+  the file store alike. Before, the port was not checked when the settings were read.
 
 ## Run archive
 

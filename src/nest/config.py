@@ -4989,6 +4989,20 @@ def _session_cleanup(reader: _Reader, database: DatabaseConfig | None) -> float 
     return interval
 
 
+def _endpoint_port_is_usable(endpoint: str) -> bool:
+    """
+    Whether the port an S3 endpoint names can be used: a number from 1 to 65535,
+    or no port. [`urlsplit`]'s `port` raises on any other value (`:0`, `:99999`,
+    `:abc`), so it is read here, where the problem is reported and the start
+    does not fail on the exception.
+    """
+    try:
+        port = urlsplit(endpoint).port
+    except ValueError:
+        return False
+    return port is None or port >= 1
+
+
 def _s3(
     reader: _Reader,
     owner: str,
@@ -5040,6 +5054,11 @@ def _s3(
             reader.fail(
                 f"{names['endpoint']} must be an https:// URL with no path, user or query "
                 "(http:// only to a loopback address)"
+            )
+        if not _endpoint_port_is_usable(endpoint):
+            reader.fail(
+                f"{names['endpoint']} must be an https:// URL with no path, user or query "
+                "(http:// only to a loopback address), and must name a port from 1 to 65535"
             )
     if prefix is not None and check_key is not None:
         try:

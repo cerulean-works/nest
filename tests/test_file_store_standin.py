@@ -4,16 +4,22 @@ to the stand-in on the loopback address with nothing replaced."""
 
 import base64
 import hashlib
+import logging
+import os
 import socket
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
+import boto3
 import pytest
 from botocore.exceptions import ClientError
 from file_store_standin import FileStore
 
+from nest import files
 from nest.files import PASSED, REFUSED, UNREACHABLE, FileBucketClient
 
 BUCKET = "nest-files-test"
@@ -287,3 +293,105 @@ def test_an_upload_through_a_link_that_cannot_be_sent_is_not_reachable():
         outcome, message = product.check_store()
         assert outcome == UNREACHABLE
         assert message.startswith("The file store could not be checked: ")
+
+
+def test_an_ambient_endpoint_is_ignored(tmp_path):
+    # The settings page says that ambient `AWS_ENDPOINT_URL*` settings and `~/.aws/config`
+    # endpoints are ignored. The config file is the one `AWS_CONFIG_FILE` names here, in
+    # both forms the SDK reads.
+    config_file = tmp_path / "aws-config"
+    config_file.write_text(
+        "[profile testing]\nservices = testing-services\n\n"
+        "[services testing-services]\ns3 =\n"
+        "  endpoint_url = http://198.51.100.7:9000\n\n"
+        "[profile global]\nendpoint_url = http://198.51.100.8:9000\n",
+        encoding="utf-8",
+    )
+    # Each source on its own: the address a client without the setting would use.
+    sources = (
+        ("AWS_ENDPOINT_URL_S3", "testing", {"AWS_ENDPOINT_URL_S3": "203.0.113.6"}),
+        ("AWS_ENDPOINT_URL", "testing", {"AWS_ENDPOINT_URL": "203.0.113.5"}),
+        ("a service in the config file", "testing", {}),
+        ("the profile in the config file", "global", {}),
+    )
+    try:
+        for source, profile, variables in sources:
+            environment = {name: f"http://{address}:9000" for name, address in variables.items()}
+            environment |= {
+                "AWS_CONFIG_FILE": str(config_file),
+                "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "no-credentials"),
+                "AWS_PROFILE": profile,
+            }
+            with mock.patch.dict(os.environ, environment):
+                # A new session reads the environment and the file as they are now.
+                boto3.setup_default_session()
+                product = client(store=None)
+                plain = boto3.client(
+                    "s3",
+                    region_name="us-east-1",
+                    aws_access_key_id=KEY_ID,
+                    aws_secret_access_key=SECRET,
+                )
+            assert product._client.meta.endpoint_url == "https://s3.amazonaws.com", source
+            # Without the client's setting the SDK uses the ambient endpoint.
+            assert plain.meta.endpoint_url != "https://s3.amazonaws.com", source
+            ambient = [address for name, address in variables.items()]
+            ambient += ["198.51.100.7", "198.51.100.8"] if not variables else []
+            assert any(address in plain.meta.endpoint_url for address in ambient), source
+    finally:
+        boto3.setup_default_session()
+
+
+def test_a_link_is_never_logged_or_shown_in_an_error(store):
+    # The settings page says: "A link is for one file only and is never logged."
+    product = client(store)
+    url, headers, body = link(product)
+    download = product.download_link("dir/file")
+    # The signature is what makes a link work; it is different for each link. The
+    # credential scope in a link's query is plain text in every link and in every
+    # signed request, so it is not what is looked for here.
+    signatures = [parse_qs(urlsplit(one).query)["X-Amz-Signature"][0] for one in (url, download)]
+    assert signatures[0] != signatures[1]
+    held: list[str] = []
+
+    class Holding(logging.Handler):
+        """Every record, at every level, as it would be written."""
+
+        def emit(self, record: logging.LogRecord) -> None:
+            held.append(self.format(record))
+
+    root = logging.getLogger()
+    handler = Holding(level=logging.DEBUG)
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        assert answer(url, headers, body) == (200, "")
+        messages = []
+        for setting in ("error", "unsupported"):
+            store.object_lock = setting
+            messages.append(product.check_store()[1])
+            store.object_lock = False
+        store.encryption = None
+        messages.append(product.check_store()[1])
+        store.encryption = RULES
+        assert product.check_store() == (PASSED, "")
+        # The hold sees every record: one that holds a link is caught, and is then
+        # taken out, as it is the test's own.
+        logging.getLogger("nest.probe").debug("a link, to show that the hold sees it: %s", url)
+        assert signatures[0] in held[-1]
+        del held[-1]
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    # An error that is raised names the store's address only, never the link.
+    with socket.socket() as quiet:
+        quiet.bind(("127.0.0.1", 0))
+        silent = client(store=None, endpoint_url=f"http://127.0.0.1:{quiet.getsockname()[1]}")
+        url, headers, body = link(silent)
+        with pytest.raises(OSError) as caught:
+            files._send(url, headers, body)
+    for value in signatures:
+        assert value not in "\n".join([*held, *messages])
+        assert value not in str(caught.value)
+    assert store.failures == []
