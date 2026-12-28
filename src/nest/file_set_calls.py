@@ -11,9 +11,13 @@ Nothing of a request or of an answer reaches a logger or the text of an error.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Self, cast
+from uuid import UUID
 
 import grpc
 
@@ -32,6 +36,7 @@ from .errors import (
     UnsupportedFeatureError,
     rpc_context,
 )
+from .manifest import PAGE_BYTES, SET_PAGES
 from .project_selection import is_interactive
 from .proto import execution_pb2_grpc
 
@@ -65,6 +70,12 @@ _ACCESS_KINDS = frozenset({"role", "scope", "browser_only"})
 _FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown"})
 """The kinds of a file fault, which answers `FileSetFilesError` with its trailers."""
 
+LABEL_CHARACTERS = 200
+"""The most characters the name of a file set holds."""
+
+_HEX = "0123456789abcdef"
+"""The letters of a hash as the Controller takes it: lowercase."""
+
 PACE_BURST = 20
 """How many calls an act sends before its calls are paced."""
 
@@ -74,6 +85,202 @@ PACE_CALLS_A_SECOND = 4
 _now = time.monotonic
 _sleep = time.sleep
 """The clock and the wait of the pacing, by one name each, so that a test moves them."""
+
+
+@dataclass(frozen=True)
+class FileSet:
+    """A file set of a Project as its caller may see it.
+
+    Attributes:
+        file_set_id (`str`): The ID of the file set.
+        project_id (`str`): The Project it belongs to.
+        kind (`str`): `inputs` or `artifacts`.
+        state (`str`): `uploading`, `collecting`, `ready`, `pending`, `failed`,
+            `deleting` or `deleted`.
+        files (`int`): How many files the set holds.
+        bytes (`int`): How many bytes they hold together.
+        pages (`int`): How many pages of the manifest were accepted.
+        manifest_bytes (`int`): The bytes of the pages of the manifest.
+        created_at (`datetime`): When the file set was made, by the clock of the
+            Controller.
+        label (`str | None`): The name the caller gave the set; `None` when the
+            caller may not read the names of the file set.
+    """
+
+    file_set_id: str
+    project_id: str
+    kind: str
+    state: str
+    files: int
+    bytes: int
+    pages: int
+    manifest_bytes: int
+    created_at: datetime
+    label: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def _read(cls, answer: Any) -> FileSet:
+        """The file set of an answer of the protocol."""
+        return cls(
+            file_set_id=answer.file_set_id,
+            project_id=answer.project_id,
+            kind=answer.kind,
+            state=answer.state,
+            files=answer.files,
+            bytes=answer.bytes,
+            pages=answer.pages,
+            manifest_bytes=answer.manifest_bytes,
+            created_at=datetime.fromisoformat(answer.created_at),
+            label=answer.label if answer.HasField("label") else None,
+        )
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """One file of a page of the manifest, with its place in the file set.
+
+    Attributes:
+        place (`int`): Where the file has in the file set.
+        path (`str`): Its path in the folder of the sender.
+        size (`int`): Its size in bytes.
+        sha256 (`str`): The SHA-256 of its content, as 64 lowercase hex letters.
+    """
+
+    place: int
+    path: str
+    size: int
+    sha256: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def _read(cls, answer: Any) -> FileRecord:
+        """The file of a record of the protocol."""
+        return cls(answer.place, answer.path, answer.size, answer.sha256)
+
+
+@dataclass(frozen=True)
+class FileLink:
+    """A file of a file set with the link to send it or to read it. For an upload,
+    `headers` are signed with the link and are sent with it.
+
+    The link and the headers are left out of the text that `repr` writes, and the
+    class has no `as_dict`: no line that dumps a value writes a link.
+
+    Attributes:
+        place (`int`): Where the file has in the file set.
+        path (`str`): Its path in the folder of the sender.
+        size (`int`): Its size in bytes.
+        sha256 (`str`): The SHA-256 of its content.
+        url (`str`): The link, which ends after a time.
+        headers (`dict[str, str]`): The headers signed with the link.
+    """
+
+    place: int
+    path: str
+    size: int
+    sha256: str
+    url: str = field(repr=False)
+    headers: dict[str, str] = field(repr=False)
+
+    @classmethod
+    def _read(cls, answer: Any) -> FileLink:
+        """The file of a link of the protocol."""
+        return cls(
+            answer.place,
+            answer.path,
+            answer.size,
+            answer.sha256,
+            answer.url,
+            dict(answer.headers),
+        )
+
+
+@dataclass(frozen=True)
+class ProjectFileDays:
+    """The days a file set of the Project that is not kept is kept.
+
+    Attributes:
+        retention_days (`int`): The days that apply.
+        own (`bool`): Whether the Project set its own days.
+    """
+
+    retention_days: int
+    own: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class FileSetPage:
+    """One page of the file sets of a Project, newest first.
+
+    Attributes:
+        file_sets (`tuple[FileSet, ...]`): The sets of the page.
+        next_after (`str | None`): The ID of the last file set of the page, to
+            ask for the page after it; `None` when this page is the last.
+        held_bytes (`int | None`): The bytes the file sets of the Project hold
+            together, with the first page alone.
+    """
+
+    file_sets: tuple[FileSet, ...]
+    next_after: str | None
+    held_bytes: int | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def _id(text: str) -> str:
+    """`text` as the ID of a file set. `ValueError` when it is no UUID; nothing
+    was sent then."""
+    try:
+        UUID(text)
+    except TypeError, ValueError, AttributeError:
+        raise ValueError("file_set_id is not a valid UUID") from None
+    return text
+
+
+def _hash(text: str) -> str:
+    """`text` as the hash of a manifest: 64 lowercase hex letters, or `ValueError`."""
+    if not isinstance(text, str) or len(text) != 64 or any(c not in _HEX for c in text):
+        raise ValueError("The hash of a manifest is 64 lowercase hex letters.")
+    return text
+
+
+def _number(number: int) -> int:
+    """`number` as the number of a page, from 0 to [`manifest.SET_PAGES`] minus one,
+    or `ValueError`."""
+    if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number < SET_PAGES:
+        raise ValueError(f"The number of a page is a whole number from 0 to {SET_PAGES - 1}.")
+    return number
+
+
+def _after(after: int) -> int:
+    """`after` as the place of the first link wanted, from 0, or `ValueError`."""
+    if not isinstance(after, int) or isinstance(after, bool) or after < 0:
+        raise ValueError("after is the place of a file in the file set, from 0.")
+    return after
+
+
+def _label(text: str) -> str:
+    """`text` as the name of a file set: at most 200 characters, or `ValueError`."""
+    if not isinstance(text, str) or len(text) > LABEL_CHARACTERS:
+        raise ValueError(f"A label has at most {LABEL_CHARACTERS} characters.")
+    return text
+
+
+def _page(data: bytes) -> bytes:
+    """`data` as one page of the manifest: at most [`manifest.PAGE_BYTES`], or
+    `ValueError`."""
+    if not isinstance(data, bytes) or len(data) > PAGE_BYTES:
+        raise ValueError(f"A page of the manifest is over {PAGE_BYTES} bytes.")
+    return data
 
 
 class _Act:

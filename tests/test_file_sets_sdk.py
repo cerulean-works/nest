@@ -2,6 +2,8 @@
 them on a stand-in Controller."""
 
 import os
+import re
+from datetime import UTC, datetime
 from unittest import mock
 from uuid import UUID
 
@@ -42,6 +44,7 @@ from nest.file_set_rpc import (
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 NOT_FOUND = "No file set with that ID"
+PROJECT_ID = UUID("00000000-0000-4000-8000-000000000002")
 WIRE_NAMES = tuple(code.name for code in grpc.StatusCode)
 
 
@@ -545,3 +548,100 @@ def test_the_first_twenty_calls_wait_for_nothing_with_the_clock_of_the_machine(
 
     assert len(waits) == 1
     assert 0 < waits[0] <= PACE_BURST / PACE_CALLS_A_SECOND
+
+
+MADE = datetime(2026, 12, 1, tzinfo=UTC)
+A_LINK = "https://files.example.test/a/b/c?X-Amz-Signature=7f" + "0" * 8
+
+
+def test_a_file_set_is_read_from_the_answer_of_the_protocol_and_answers_a_dict():
+    answer = execution_pb2.FileSet(
+        file_set_id=str(SET),
+        project_id=str(PROJECT_ID),
+        kind="inputs",
+        state="uploading",
+        created_at=MADE.isoformat(),
+        label="faces of the test",
+    )
+
+    found = file_set_calls.FileSet._read(answer)
+
+    assert found == file_set_calls.FileSet(
+        str(SET), str(PROJECT_ID), "inputs", "uploading", 0, 0, 0, 0, MADE, "faces of the test"
+    )
+    assert found.as_dict() == {
+        "file_set_id": str(SET),
+        "project_id": str(PROJECT_ID),
+        "kind": "inputs",
+        "state": "uploading",
+        "files": 0,
+        "bytes": 0,
+        "pages": 0,
+        "manifest_bytes": 0,
+        "created_at": MADE,
+        "label": "faces of the test",
+    }
+    answer.ClearField("label")
+
+    assert file_set_calls.FileSet._read(answer).label is None
+
+
+def test_a_link_holds_its_link_and_its_headers_out_of_the_text_that_dumps_it():
+    answer = execution_pb2.FileLink(place=3, path="a/b.bin", size=10, sha256="0" * 64, url=A_LINK)
+    answer.headers["x-amz-tag"] = "tag of the test"
+
+    link = file_set_calls.FileLink._read(answer)
+
+    assert (link.place, link.path, link.size, link.sha256) == (3, "a/b.bin", 10, "0" * 64)
+    assert (link.url, link.headers) == (A_LINK, {"x-amz-tag": "tag of the test"})
+    assert A_LINK not in repr(link) and "X-Amz-Signature" not in repr(link)
+    assert not hasattr(link, "as_dict")
+
+
+def test_a_record_the_days_and_a_page_answer_a_dict():
+    record = file_set_calls.FileRecord(3, "a/b.bin", 10, "0" * 64)
+    days = file_set_calls.ProjectFileDays(7, True)
+    page = file_set_calls.FileSetPage((), None, 0)
+
+    assert record.as_dict() == {"place": 3, "path": "a/b.bin", "size": 10, "sha256": "0" * 64}
+    assert days.as_dict() == {"retention_days": 7, "own": True}
+    assert page.as_dict() == {"file_sets": (), "next_after": None, "held_bytes": 0}
+    assert (
+        file_set_calls.FileRecord._read(
+            execution_pb2.FileRecord(place=3, path="a/b.bin", size=10, sha256="0" * 64)
+        )
+        == record
+    )
+
+
+CHECKS = [
+    ("_id", "no ID", "file_set_id is not a valid UUID"),
+    ("_hash", "A" * 64, "The hash of a manifest is 64 lowercase hex letters."),
+    ("_hash", "a" * 63, "The hash of a manifest is 64 lowercase hex letters."),
+    ("_number", -1, "The number of a page is a whole number from 0 to 999."),
+    ("_number", 1000, "The number of a page is a whole number from 0 to 999."),
+    ("_after", -1, "after is the place of a file in the file set, from 0."),
+    ("_label", "x" * 201, "A label has at most 200 characters."),
+    ("_page", b"x" * (1024 * 1024 + 1), "A page of the manifest is over 1048576 bytes."),
+]
+
+
+@pytest.mark.parametrize(("check", "given", "said"), CHECKS)
+def test_a_field_over_its_bound_is_refused_with_a_value_error(check, given, said):
+    with pytest.raises(ValueError, match=re.escape(said)):
+        getattr(file_set_calls, check)(given)
+
+
+@pytest.mark.parametrize(
+    ("check", "given", "answer"),
+    [
+        ("_id", str(SET), str(SET)),
+        ("_hash", "a" * 64, "a" * 64),
+        ("_number", 0, 0),
+        ("_number", 999, 999),
+        ("_after", 0, 0),
+        ("_label", "", ""),
+    ],
+)
+def test_a_field_within_its_bounds_is_given_to_the_call_as_it_is(check, given, answer):
+    assert getattr(file_set_calls, check)(given) == answer
