@@ -1599,6 +1599,56 @@ class FileListTests(_Base):
             self.assertNotIn(hidden, logged.records[0].getMessage())
         self.assertEqual(self.audit_rows(), rows)
 
+    def test_no_transaction_is_open_while_the_store_holds_the_page_back(self):
+        """While the stand-in holds back the page that the file list or the
+        download links read, no transaction of the act is open: another connection
+        sees none in `pg_stat_activity`. The event of each act is written after
+        the read ended well."""
+        who = self.caller("creator")
+        ready = self.sealed(page_of(0, "a.txt", "b.txt"))
+        self.bucket.put(f"sets/{ready}/files/000000", body_of("a.txt"))
+        open_now = (
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND state IN ('idle in transaction', 'idle in transaction (aborted)') "
+            "AND pid <> pg_backend_pid()"
+        )
+        acts = (
+            ("the file list", "file_set.listed", lambda: self.service.manifest_page(who, ready, 0)),
+            (
+                "the download links",
+                "file_set.links.issued",
+                lambda: self.service.download_links(who, ready, 0),
+            ),
+        )
+        for act, event, call in acts:
+            with self.subTest(act=act):
+                rows = self.audit_rows()
+                held = _HeldAnswers(self.objects.bucket, "get")
+                outcomes: list[str] = []
+
+                def ask(call=call, outcomes=outcomes) -> None:
+                    try:
+                        call()
+                        outcomes.append("answered")
+                    except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                        outcomes.append(f"error: {type(error).__name__}: {error}")
+
+                with mock.patch.object(self.objects, "bucket", held):
+                    changer = threading.Thread(target=ask)
+                    changer.start()
+                    try:
+                        self.assertTrue(held.asking.wait(30), "the store was not asked")
+                        self.assertEqual(self.conn.execute(open_now).fetchone()[0], 0)
+                        self.assertEqual(self.audit_rows(), rows, "nothing is written yet")
+                    finally:
+                        # An answer held back would keep the act waiting after a failed check.
+                        held.go.set()
+                        changer.join(timeout=120)
+                self.assertEqual(outcomes, ["answered"])
+                self.assertEqual(self.audit_rows(), rows + 1)
+                [row] = self.events(event)
+                self.assertEqual((row[1], row[9]["page"]), ("succeeded", 0))
+
 
 class _HeldBucket:
     """The bucket of a service, where the read of a page waits until the test

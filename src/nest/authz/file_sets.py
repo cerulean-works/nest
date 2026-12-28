@@ -410,37 +410,47 @@ class FileSetService:
         same right.
 
         The page is read from the bucket and must hash to the page the
-        Controller accepted. Each call is recorded: the event `file_set.listed`
-        holds the number of the page and how many records it holds, never a path.
+        Controller accepted. It is read after the transaction that read the
+        right, the state and the rows of the pages, outside any transaction.
+        Each call is recorded once the read ended well: the event
+        `file_set.listed` holds the number of the page and how many records it
+        holds, never a path.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: The file set is not `ready`, or the page
             was not accepted. No row is written.
         Raises [`file_objects.FileSetStoreUnavailableError`]: The bucket could not
-            be read, or this Controller has the file store off.
+            be read, or this Controller has the file store off. No row is written.
         """
         ident = as_uuid(file_set_id, "file_set_id")
         allowed = Decision(False, "not_a_member")
-        records: builtins.list[FileRecord] = []
         with self._reading(principal, ident, "read a page of the file list") as read:
             allowed = decide(principal, read.role, Action.FILE_SET_READ, self._target(read.found))
             if allowed:
                 if read.found.state != "ready":
                     raise FileSetStateError(f"A file set that is {read.found.state} {_NO_READY}")
-                records = [
-                    FileRecord(place, entry.path, entry.size, entry.sha256)
-                    for place, entry in self._placed_page(read.found, number, read.conn)
-                ]
-                self._record(
-                    read.cursor,
-                    principal,
-                    "file_set.listed",
-                    read.found.project_id,
-                    {"page": number, "files": len(records)},
-                    resource_id=str(read.found.id),
-                )
+                # What the rows of the pages say is read in the transaction; the
+                # page itself is read from the bucket after it, outside it.
+                accepted = self._accepted_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_READ, allowed, read.found.project_id)
+        placed = self._placed_page(read.found, number, accepted)
+        records = [
+            FileRecord(place, entry.path, entry.size, entry.sha256) for place, entry in placed
+        ]
+        # The event is written after the read ended well, in a transaction of its
+        # own that decides the right and the state again under the locks.
+        with self._allowed(principal, ident, Action.FILE_SET_READ, "record a page read") as grant:
+            if grant.found.state != "ready":
+                raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_READY}")
+            self._record(
+                grant.cursor,
+                principal,
+                "file_set.listed",
+                grant.found.project_id,
+                {"page": number, "files": len(records)},
+                resource_id=str(grant.found.id),
+            )
         self.audit.seal()
         return records
 
@@ -452,9 +462,12 @@ class FileSetService:
         Project, ask for them. A caller finds a path in the file list
         ([`FileSetService.manifest_page`]) and asks for the page that holds it.
 
-        Asking for download links is no activity on the file set. The event
-        `file_set.links.issued` is written with the direction `download`, the
-        number of the page and counts; no link or path is recorded.
+        Asking for download links is no activity on the file set. The page is
+        read from the bucket after the transaction that read the right, the
+        state and the rows of the pages, outside any transaction. The event
+        `file_set.links.issued` is written once the read and the signings ended
+        well, with the direction `download`, the number of the page and counts; no
+        link or path is recorded.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `manifest_page`. No row is written.
@@ -462,29 +475,36 @@ class FileSetService:
         """
         ident = as_uuid(file_set_id, "file_set_id")
         allowed = Decision(False, "not_a_member")
-        links: builtins.list[Link] = []
         with self._reading(principal, ident, "read a page before download links") as read:
             allowed = decide(principal, read.role, Action.FILE_SET_READ, self._target(read.found))
             if allowed:
                 if read.found.state != "ready":
                     raise FileSetStateError(f"A file set that is {read.found.state} {_NO_READY}")
-                placed = self._placed_page(read.found, number, read.conn)
-                links = self._objects().download_links(str(read.found.id), placed)
-                self._record(
-                    read.cursor,
-                    principal,
-                    "file_set.links.issued",
-                    read.found.project_id,
-                    {
-                        "direction": "download",
-                        "page": number,
-                        "links": len(links),
-                        "bytes": sum(entry.size for _, entry in placed),
-                    },
-                    resource_id=str(read.found.id),
-                )
+                accepted = self._accepted_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_READ, allowed, read.found.project_id)
+        # Outside the transaction: the page is read from the bucket, then the
+        # links are signed.
+        placed = self._placed_page(read.found, number, accepted)
+        links = self._objects().download_links(str(read.found.id), placed)
+        with self._allowed(
+            principal, ident, Action.FILE_SET_READ, "record download links"
+        ) as grant:
+            if grant.found.state != "ready":
+                raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_READY}")
+            self._record(
+                grant.cursor,
+                principal,
+                "file_set.links.issued",
+                grant.found.project_id,
+                {
+                    "direction": "download",
+                    "page": number,
+                    "links": len(links),
+                    "bytes": sum(entry.size for _, entry in placed),
+                },
+                resource_id=str(grant.found.id),
+            )
         self.audit.seal()
         return links
 

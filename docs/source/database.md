@@ -590,7 +590,11 @@ the event is written if and only if the act is. The file store is never read
 or listed while a transaction is open: the rows of the pages are read in a
 short transaction, and the page in the store is read, or the objects of the
 set listed, after it has ended, so a slow store holds no connection of the
-pool. The store itself writes no
+pool. This holds for the links of an upload, for the files missing, for the
+file list and for the links of a download. Each of the three that writes an
+event writes it in a second short transaction, which decides the right and
+the state again under the locks, after the store answered and before the
+caller gets its answer. The store itself writes no
 event: a change made with the store alone, or with plain SQL, is not in the
 security audit log. No table changes in part 3b and there is no migration.
 
