@@ -139,8 +139,8 @@ class MainRenderTest(unittest.TestCase):
 class WorkflowTest(unittest.TestCase):
     def test_only_main_builds_publish_the_main_render(self):
         text = WORKFLOW.read_text()
-        build = text[text.index("\n  build:\n") : text.index("\n  build-main-channel:\n")]
-        check = text[text.index("\n  build-main-channel:\n") : text.index("\n  publish:\n")]
+        job = text[text.index("\n  build:\n") : text.index("\n  publish:\n")]
+        build, check = job.split("- name: Build the Main rendering\n")
         publish = text[text.index("\n  publish:\n") :]
         # The publishing build renders Main only on main, behind the variable.
         self.assertIn(
@@ -152,7 +152,9 @@ class WorkflowTest(unittest.TestCase):
         # The pull request check renders Main but is never published.
         self.assertIn("if: github.event_name == 'pull_request'", check)
         self.assertIn("needs: build\n", publish)
-        self.assertNotIn("build-main-channel", publish)
+        # Only the first build is uploaded, and never by a pull request.
+        self.assertIn("upload_artifact: ${{ github.event_name != 'pull_request' }}", build)
+        self.assertNotIn("upload_artifact", check)
         self.assertEqual(text.count("pre_command:"), 2)
 
 

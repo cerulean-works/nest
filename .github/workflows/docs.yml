@@ -1,8 +1,7 @@
 name: Docs
 
-# Pull requests run the build only (the Release text, plus the Main render in
-# build-main-channel): it holds no secrets and uploads short-lived `docs-build`
-# artifacts, so an autodoc or MDX failure (#107) fails the pull request
+# Pull requests run the build job only (the Release text, then the Main render): it
+# holds no secrets, so an autodoc or MDX failure (#107) fails the pull request
 # instead of main. Publishing runs only for pushes to main, release or a tag and for
 # a manual dispatch: on a pull request the production publish would overwrite
 # `main`. Pull requests into dev run the build too; pushes to dev do not run, since
@@ -41,41 +40,44 @@ concurrency:
 
 jobs:
   build:
-    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: read
-    with:
-      project: nest
-      python_version: "3.14"
-      # Keep in step with publish below. Matches the full ref, so a tag named
-      # `release` cannot select this channel; a pull request's ref is
-      # refs/pull/<n>/merge and keeps doc-builder's pr_<n> default.
-      version: ${{ github.ref == 'refs/heads/release' && 'release' || '' }}
-      # Only the main build renders the Main deployment's Quickstart values and its
-      # Main-only page into the checkout (nest/ in doc-builder's workspace) before
-      # building. Release, tag and pull request builds keep the committed Release
-      # text, so a promotion to release can never carry Main settings.
-      # The repository variable NEST_DOCS_MAIN_CHANNEL must also be `true`. Until an
-      # operator sets it, after /nest/release/ is live and README points there
-      # (docs/source/releasing.md, "Turn on the Main docs channel"), /nest/main/
-      # keeps the Release text that pilot users are linked to today.
-      pre_command: ${{ github.ref == 'refs/heads/main' && vars.NEST_DOCS_MAIN_CHANNEL == 'true' && 'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}
+    env:
+      UV_VENV_CLEAR: "1" # the second build replaces the first one's environment
+    steps:
+      - name: Build the docs
+        uses: cerulean-works/doc-builder/actions/build@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
+        with:
+          project: nest
+          python_version: "3.14"
+          # Keep in step with publish below. Matches the full ref, so a tag named
+          # `release` cannot select this channel; a pull request's ref is
+          # refs/pull/<n>/merge and keeps doc-builder's pr_<n> default.
+          version: ${{ github.ref == 'refs/heads/release' && 'release' || '' }}
+          # Only the main build renders the Main deployment's Quickstart values and its
+          # Main-only page into the checkout (nest/ in doc-builder's workspace) before
+          # building. Release, tag and pull request builds keep the committed Release
+          # text, so a promotion to release can never carry Main settings.
+          # The repository variable NEST_DOCS_MAIN_CHANNEL must also be `true`. Until an
+          # operator sets it, after /nest/release/ is live and README points there
+          # (docs/source/releasing.md, "Turn on the Main docs channel"), /nest/main/
+          # keeps the Release text that pilot users are linked to today.
+          pre_command: ${{ github.ref == 'refs/heads/main' && vars.NEST_DOCS_MAIN_CHANNEL == 'true' && 'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}
+          # What the publish job downloads.
+          upload_artifact: ${{ github.event_name != 'pull_request' }}
 
-  # Pull requests also build the Main rendering, so a broken channel block or Main
-  # page fails the pull request instead of the first main build. It holds no
-  # secrets and never publishes. doc-builder's build_docs.yml always uploads its
-  # output as a short-lived `docs-build` artifact, with no input to rename or skip
-  # it, so a pull request run has two `docs-build` artifacts: this Main render and
-  # the `build` job's Release text. Nothing here downloads them.
-  build-main-channel:
-    if: github.event_name == 'pull_request'
-    uses: cerulean-works/doc-builder/.github/workflows/build_docs.yml@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
-    permissions:
-      contents: read
-    with:
-      project: nest
-      python_version: "3.14"
-      pre_command: python nest/scripts/render_docs_channel.py main nest/docs/source
+      # Pull requests also build the Main rendering, so a broken channel block or Main
+      # page fails the pull request instead of the first main build. It is never
+      # published.
+      - name: Build the Main rendering
+        if: github.event_name == 'pull_request'
+        uses: cerulean-works/doc-builder/actions/build@a9120ad15430cb0e0b56c8c568f8d31bb244e0be # main
+        with:
+          project: nest
+          python_version: "3.14"
+          pre_command: python nest/scripts/render_docs_channel.py main nest/docs/source
 
   publish:
     needs: build
