@@ -96,7 +96,8 @@ interpreter, for example `bash run.sh`.
 
 A page is JSON in UTF-8 with no space outside strings. Keys come in the order
 of their names, letters are written as they are and numbers are plain whole
-numbers. Every page starts with `"version": 1`.
+numbers. Every page holds `"version":1` as its last key, as the keys are in the
+order of their names.
 
 This page holds one small file and one file of two parts (hashes shortened):
 
