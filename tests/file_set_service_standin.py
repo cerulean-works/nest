@@ -57,3 +57,16 @@ class FileSetServiceStandIn:
 
     def missing(self, principal: Any, file_set_id: Any, number: int) -> Any:
         return self._asked("missing", principal, file_set_id, number)
+
+    def seal(
+        self,
+        principal: Any,
+        file_set_id: Any,
+        manifest_sha256: str,
+        *,
+        limits: Any,
+        kept: bool = False,
+    ) -> Any:
+        return self._asked(
+            "seal", principal, file_set_id, manifest_sha256, limits=limits, kept=kept
+        )
