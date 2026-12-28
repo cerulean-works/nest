@@ -8,6 +8,7 @@ credential is involved: every repository, ID and run number below is made up.
 
 from __future__ import annotations
 
+import functools
 import json
 import secrets
 import threading
@@ -36,11 +37,17 @@ def new_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
+@functools.cache
+def first_key() -> rsa.RSAPrivateKey:
+    """The key every fake issuer of this process starts with: making one is slow."""
+    return new_key()
+
+
 class FakeGitHubOIDC:
     """Runs the fake JWKS endpoint in a background thread."""
 
     def __init__(self):
-        self.key = new_key()
+        self.key = first_key()
         self.kid = "fake-actions-key-1"
         self.jwks_requests = 0
         fake = self
