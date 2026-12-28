@@ -328,13 +328,15 @@ class RightsTests(_Base):
                 self.assertEqual(
                     [row for row in self.events("file_set.created") if row[3] == who.user_id], []
                 )
+        # The rows of the refusal are counted from here: three refusals are asked below.
+        first = len(self.events("file_set.create"))
         viewer = self.caller("viewer")
         self.assertEqual(self.outcome("create", viewer, self.lab), "denied: role")
         for name, got in (("former", "not_found"), ("stranger", "not_found")):
             self.assertEqual(self.outcome("create", self.caller(name), self.lab), got)
         self.assertEqual(
-            [row[8] for row in self.events("file_set.create")],
-            ["not_a_member", "role", "not_a_member", "not_a_member"],
+            [row[8] for row in self.events("file_set.create")[first:]],
+            ["role", "not_a_member", "not_a_member"],
         )
         # A file set of inputs is made as before.
         made = self.service.create(self.caller("member"), self.lab, "inputs", limits=self.limits)
