@@ -36,9 +36,16 @@ are set, bounded and guarded as described in
 | `GetFileSetUploadLinks` | `file_set_id`, `number` (int32), `after` (int32) | `FileSetLinks`: `links` (repeated `FileLink`: `place`, `path`, `size` (int64), `sha256`, `url`, `headers` (map of strings to strings)), optional `next_after` (int32) |
 | `GetFileSetMissingFiles` | `file_set_id`, `number` (int32) | `FileSetFiles`: `files` (repeated `FileRecord`: `place`, `path`, `size` (int64), `sha256`) |
 | `SealFileSet` | `file_set_id`, `manifest_sha256`, `kept` (bool) | `FileSet`: the file set, `ready` |
+| `ListFileSets` | Empty, optional `after` (the `file_set_id` of the last file set of the page before), in the `x-nest-project-id` Project | `FileSetList`: `file_sets` (repeated `FileSet`), optional `next_after`, optional `held_bytes` (int64), on the first page only |
+| `GetFileSetPages` | `file_set_id` | `FileSetPages`: `page_sha256` (repeated string), the hash of each page by its number |
+| `GetFileSetFiles` | `file_set_id`, `number` (int32) | `FileSetFilesPage`: `files` (repeated `FileRecord`: `place`, `path`, `size` (int64), `sha256`), optional `next_number` (int32) |
+| `GetFileSetDownloadLinks` | `file_set_id`, `number` (int32), `after` (int32) | `FileSetLinks`: `links` (repeated `FileLink`: `place`, `path`, `size` (int64), `sha256`, `url`, `headers` (map of strings to strings)), optional `next_after` (int32) |
+| `SetFileSetKept` | `file_set_id`, `kept` (bool) | `FileSet`: the file set, as it stands after its mark of keeping was set |
+| `GetProjectFileDays` | Empty, in the `x-nest-project-id` Project | `ProjectFileDays`: `retention_days` (int32), `own` (bool) |
+| `DeleteFileSet` | `file_set_id`, `remove_names` (bool) | `FileSet`: the file set, as it stands after the call |
 
-See [File set calls](#file-set-calls) for what the six calls on file sets take,
-answer and refuse.
+See [File set calls](#file-set-calls) for what the thirteen calls on file sets
+take, answer and refuse.
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -193,8 +200,8 @@ again. Without session authentication it answers `projects_required: false`.
 
 ## File set calls
 
-Six RPCs serve the acts of a User who sends files to a file set of a Project
-(see [File sets](../projects#file-sets) and
+Thirteen RPCs serve the acts of a User who sends files to a file set of a
+Project, reads one or deletes it (see [File sets](../projects#file-sets) and
 [File sets: the manifest, paths and hashes](../file-manifest)). They run
 [`authz.FileSetService`], so each checks the right of the caller before
 anything else, as the page of Projects says, and writes the rows of the
@@ -205,8 +212,10 @@ Each call needs a session of a User. A service principal is refused with
 `PERMISSION_DENIED` (`noninteractive_auth_unavailable`). A call without an
 accepted session fails with `UNAUTHENTICATED`. A CLI session needs `jobs:run`
 for `CreateFileSet`, `PutFileSetPage`, `GetFileSetUploadLinks`,
-`GetFileSetMissingFiles` and `SealFileSet`, and `projects:read` for
-`GetFileSet`; a browser session needs nothing more.
+`GetFileSetMissingFiles`, `SealFileSet`, `GetFileSetPages`, `GetFileSetFiles`,
+`GetFileSetDownloadLinks`, `SetFileSetKept` and `DeleteFileSet`, and
+`projects:read` for `GetFileSet` and `ListFileSets`. `GetProjectFileDays` takes
+either. A browser session needs nothing more.
 
 | Call | Who | When |
 | --- | --- | --- |
@@ -216,6 +225,13 @@ for `CreateFileSet`, `PutFileSetPage`, `GetFileSetUploadLinks`,
 | `GetFileSetUploadLinks` | The User who made the file set | The file set is `uploading` and the page was accepted |
 | `GetFileSetMissingFiles` | The User who made the file set | The file set is `uploading` and the page was accepted |
 | `SealFileSet` | The User who made the file set | The file set is `uploading` or `collecting` and has a page |
+| `ListFileSets` | Every member of the Project | Any state of the file sets; those that are `deleted` are left out |
+| `GetFileSetPages` | The User who made the file set, an Admin or the Owner of the Project | In any state |
+| `GetFileSetFiles` | The User who made the file set, an Admin or the Owner of the Project | The file set is `ready` and the page was accepted |
+| `GetFileSetDownloadLinks` | The User who made the file set, an Admin or the Owner of the Project | The file set is `ready` and the page was accepted |
+| `SetFileSetKept` | The User who made the file set while they are not a Viewer, an Admin or the Owner of the Project | The file set is `ready` |
+| `GetProjectFileDays` | Every member of the Project | Always |
+| `DeleteFileSet` | The User who made the file set, an Admin or the Owner of the Project | The file set is not `deleted`; with `remove_names`, a set that is `deleting` or `deleted` too |
 
 The User who made a file set keeps the rights of its maker when their role in
 the Project changes. One who is not a member of the Project gets the answer of
@@ -259,6 +275,41 @@ a file set that does not exist.
   set that is `ready`, with the same hash and the same mark of keeping,
   answers the sealed set without a second check. Another hash, or another
   mark of keeping, is refused.
+- **`ListFileSets`** answers the file sets of the Project given in
+  `x-nest-project-id`, newest first and 100 at a time, without those that are
+  `deleted`. The first page carries `held_bytes`, what the file sets of the
+  Project hold together in bytes. A page that is full names its last file set
+  in `next_after`; send that ID as `after` for the page after. Each file set is
+  answered as its caller may see it, as `GetFileSet` answers it: the label
+  comes only with the right to read the names of that file set.
+- **`GetFileSetPages`** answers in `page_sha256` the hash of each page of the
+  manifest the Controller accepted, by number of page, up to 1,000. The
+  answer holds no name of a file and has no trailer: it is never cut and has
+  no field to ask for more.
+- **`GetFileSetFiles`** answers in `files` the records of page `number` of
+  the manifest of a file set that is `ready`, each with the place of its file
+  in the set. `next_number` is the number of the page after, and is absent
+  when this page is the last. An answer holds the records of one page, up to
+  1,000, and is never cut.
+- **`GetFileSetDownloadLinks`** answers one link for each file of page
+  `number`, from the place `after` on, for a file set that is `ready`. The
+  answer holds the links of that page alone and comes in pieces (below), as the
+  links of an upload do. Asking is no activity on the file set. A link is
+  signed for the object of one file and for nothing else; its `headers` are
+  empty. The `path`, `size` and `sha256` of a link are those of the
+  manifest, so a client can check the file it receives.
+- **`SetFileSetKept`** marks a file set that is `ready` kept (`kept: true`),
+  so that it does not expire, or not kept. The answer is the file set as it
+  stands after.
+- **`GetProjectFileDays`** answers in `retention_days` how many days a file
+  set of the Project that is not kept stays, and in `own` whether the Project
+  set that number (`true`) or the days of the deployment apply (`false`). No
+  call sets it: an Owner or an Admin sets it in the page of the Project.
+- **`DeleteFileSet`** asks for the deletion of the file set and answers it as
+  it stands after, in the state `deleting`. With `remove_names`, the names go
+  with its deletion. On a file set that is `deleting` or `deleted` already,
+  the names are removed and the set is answered, with an empty `label`; the
+  deletion is not asked again. A set that is `deleted` is not deleted again.
 
 ### What a call takes, at most
 
@@ -268,15 +319,21 @@ a file set that does not exist.
 | `PutFileSetPage` | A page of 1 MiB with 1,000 records; a file of 64 MiB |
 | `GetFileSetUploadLinks`, `GetFileSetMissingFiles` | A `number` from 0 to 999; an `after` of 0 or more |
 | `SealFileSet` | A `manifest_sha256` of 64 lowercase hexadecimal characters |
-| Every call | One ID of a file set |
+| `GetFileSetPages` | Nothing but the ID; an answer of 1,000 hashes |
+| `GetFileSetFiles`, `GetFileSetDownloadLinks` | A `number` from 0 to 999; for the links, an `after` of 0 or more |
+| `GetFileSetDownloadLinks` | An answer of 3 MiB, cut in pieces (below) |
+| `ListFileSets` | An answer of 100 file sets |
+| `SetFileSetKept`, `GetProjectFileDays`, `DeleteFileSet` | Nothing but the ID of a file set, where the call has one |
+| Every call | One ID of a file set, where the call has one |
 
 The gateway allows 4 MiB by message. Every answer of these calls is one small
-message, the records of one page or a piece of the links of one page, under
-that bound. A field over its bound ends the call with `INVALID_ARGUMENT`
-before the service is asked: a page over 1 MiB (kind `manifest`), a number of
-a page outside 0 to 999, a negative `after`, an ID that is not a UUID, a label
-over 200 characters, a `kind` other than `inputs`, or a hash that is not 64
-lowercase hex letters. A page that names a file over 64 MiB (kind
+message, the records of one page, the hashes of the pages of one manifest or a
+piece of the links of one page, under that bound. A field over its bound ends
+the call with `INVALID_ARGUMENT` before the service is asked: a page over
+1 MiB (kind `manifest`), a number of a page outside 0 to 999, a negative
+`after`, an `after` of `ListFileSets` that is not a UUID, an ID that is not
+a UUID, a label over 200 characters, a `kind` other than `inputs`, or a
+hash that is not 64 lowercase hex letters. A page that names a file over 64 MiB (kind
 `file_too_large`) and a page that is not in the exact form of a page of the
 manifest (kind `manifest`) are refused with `INVALID_ARGUMENT` too, before
 anything is written. The message of that second refusal is one fixed
@@ -285,7 +342,8 @@ of a refused call is logged.
 
 ### The links in pieces
 
-An answer of links is cut when it would pass 3 MiB as gRPC encodes it. It then
+An answer of `GetFileSetUploadLinks` or of `GetFileSetDownloadLinks` is cut
+when it would pass 3 MiB as gRPC encodes it. It then
 holds the links of the places from `after` on, up to the last that fits, and
 `next_after`, the place of the first link not given. Ask again with that place
 as `after`, until `next_after` is absent; each place is given once. A link
@@ -307,7 +365,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `NOT_FOUND` | `not_found` | There is no file set with that ID for the caller: there is none, or the caller is not a member of its Project. Both give the same answer. |
 | `PERMISSION_DENIED` | The reason: `role` or `scope` | The caller is a member without the right, or a CLI session lacks the scope |
 | `INVALID_ARGUMENT` | None, `manifest` or `file_too_large` | A field over its bound (above) |
-| `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready` |
+| `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready`; the file set is not `ready` where its file list or its download links are asked or it is marked kept; its deletion is asked again on a set that is `deleted` |
 | `FAILED_PRECONDITION` | `limit` or `sets` | A page or a new file set takes the Project over its bytes (`limit`), or a new file set takes it over its count of file sets in `uploading` (`sets`) |
 | `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
 | `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule that holds over all of them (below) |
@@ -339,7 +397,10 @@ missing, `GetFileSetMissingFiles` answers all of them.
 No Controller has a file store today. When none is set for the Controller,
 `CreateFileSet` is refused at once with `UNAVAILABLE` (`file_store`): a file
 set made there could not receive a file. `GetFileSet` needs no file store and
-answers as before. The four other calls ask the service, which answers
+answers as before, as `ListFileSets`, `GetFileSetPages`, `GetProjectFileDays`,
+`SetFileSetKept` and `DeleteFileSet` do. `GetFileSetFiles` and
+`GetFileSetDownloadLinks` ask the file store for a page of the manifest. The
+six other calls ask the service, which answers
 `UNAVAILABLE` (`file_store`) when it needs the file store, with "unavailable,
 try again" in the message. A file store that cannot be reached or that
 refuses answers the same. Nothing changes on the file set.
@@ -367,13 +428,31 @@ traceback is written for it.
   `upload`, the number of the page, how many links and their bytes) and
   **`file_set.sealed`** are written for an allowed act, in the transaction of
   the act. Each row names the Project and has the file set as its resource.
+- **`file_set.listed`** (the number of the page and how many records it
+  holds), **`file_set.links.issued`** (with the direction `download`, the
+  number of the page, how many links and their bytes), **`file_set.keep_changed`**
+  (the mark of keeping as it stands after), **`file_set.delete_requested`**
+  (the state the file set was in and its totals) and
+  **`file_set.names_removed`** (the state of the file set and its totals) are
+  written for an allowed act of `GetFileSetFiles`, `GetFileSetDownloadLinks`,
+  `SetFileSetKept` and `DeleteFileSet`, each in the transaction of the act.
+  `GetFileSetFiles` writes one row for each call, since a page of the manifest
+  is read from the file store each time. `SetFileSetKept` writes a row only
+  when the mark of keeping changed; `DeleteFileSet` with `remove_names` writes
+  `file_set.names_removed` only when the names went in that act.
 - **`file_set.create`**, **`file_set.see`**, **`file_set.page.put`** and
   **`file_set.seal`** are written with the outcome `denied` and the reason when
   the right or the scope of the caller is refused; `file_set.keep` when the
-  mark of keeping is. Such a row names the actor, the session and the Project,
-  and no resource.
-- `GetFileSet`, `PutFileSetPage` and `GetFileSetMissingFiles` write no row
-  when they are allowed. A file fault at a seal writes no row.
+  mark of keeping is; `file_set.read` for `GetFileSetPages`, `GetFileSetFiles`
+  and `GetFileSetDownloadLinks`; `file_set.delete` and `file_set.names.remove`
+  for `DeleteFileSet`; `file_set.see` for `ListFileSets`; and `project.read`
+  for `GetProjectFileDays`. Such a row names the actor, the session and the
+  Project, and no resource.
+- `GetFileSet`, `PutFileSetPage`, `GetFileSetMissingFiles`, `ListFileSets`,
+  `GetFileSetPages` and `GetProjectFileDays` write no row when they are
+  allowed. The pages of a manifest hold no name of a file, and the listing of
+  the sets of a Project shows no name either. A file fault at a seal writes no
+  row.
 
 The row of an allowed act says where the call came from, as the row of a refusal
 does. Over gRPC it holds `grpc` in `interface`, the ID of the request and, in

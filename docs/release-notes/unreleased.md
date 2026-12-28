@@ -676,6 +676,24 @@
   and the address of the client, and `controller` when the Controller does
   the act on its own. Before, it said `database`. The seven other calls,
   the SDK and the CLI come with the next parts. No migration.
+- **File transfer, part 4b-1b (#527).** Nothing changes for users of the SDK
+  or of the CLI yet: no call of the SDK and no command of the CLI reaches a
+  file set before the next parts. The Controller now serves the seven other
+  calls of its protocol on file sets, so a client that speaks gRPC can call
+  them: `ListFileSets` (the file sets of a Project, newest first, 100 at a
+  time, with what they hold together in bytes on the first page),
+  `GetFileSetPages` (the hash of each page of the manifest),
+  `GetFileSetFiles` (the file list of a set that is `ready`, one page of the
+  manifest at a time), `GetFileSetDownloadLinks` (the download links of one
+  page, in pieces of at most 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
+  (the days that apply to a file set of the Project, for every member) and
+  `DeleteFileSet` (with or without the names of the set). They run
+  `nest.authz.FileSetService` under the rights of the parts before, and each
+  refusal sets `nest-error-kind`. `ListFileSets` and `GetProjectFileDays`
+  write no row in the audit log when they are allowed, and `GetFileSetPages`
+  writes none either, since its answer holds no name of a file; the other
+  four write the rows the parts before named, with where the call came
+  from. No migration.
 
 ## Run archive
 
