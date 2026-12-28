@@ -208,8 +208,24 @@ page, its hash, how many files and bytes the page lists, and the size of the
 page. When the sender seals the set, the Controller makes the hash of the
 manifest from the hashes of the pages it accepted, and refuses the seal when
 that is not the hash the sender expects; the set then stays open. A set with no
-page is not sealed. With the time of the seal the Controller stores the hash;
-after that neither the pages nor the totals change.
+page is not sealed.
+
+Before the set becomes `ready`, the Controller also checks the files in the
+file store against the manifest. It reads every page from the file store, and
+each must hash to the page it accepted. It checks the pages as one manifest,
+and then the objects of the set: every file of the manifest must be in the
+file store with the size of its record, and no other object may be there. A
+check that fails changes nothing: the set stays open, and the error says what
+is wrong, how many files it concerns and the first of them by their place in
+the set. A file that is missing is sent again, and the seal is asked again.
+A page in the file store that is not the page the
+Controller accepted, or an object the manifest does not list, cannot be
+corrected by sending again: the error says to delete the file set and to
+start a new one. One check runs in a Controller at a time.
+
+With the time of the seal the Controller stores the hash; after that neither
+the pages nor the totals change. A seal asked again with the same hash and
+the same mark of keeping answers the sealed set.
 
 The files of the pages count towards the limit of a Project as well as the
 bytes of the files they list: both are added to the totals when a page is

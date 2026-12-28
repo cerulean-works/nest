@@ -161,16 +161,16 @@ role in the Project changes afterwards.
 | Make a file set | yes, as a Member | yes | yes | no | no |
 | See its ID, kind, state, totals and time of creation | yes | yes | yes | yes | yes |
 | See its label | yes | yes | no | no | yes |
-| Read the list of files | yes | yes | no | no | yes |
+| Read the list of files, one page of the manifest at a time, once it is `ready` | yes | yes | no | no | yes |
 | List the file sets of the Project (newest first, 100 at a time) | yes | yes | yes | yes | yes |
 | Send a page of its manifest | yes | no | no | no | yes |
 | Ask for upload links for a page the Controller accepted | yes | no | no | no | yes |
 | Ask which files of an accepted page are not in the file store yet | yes | no | no | no | yes |
-| Seal it | yes | no | no | no | yes |
+| Seal it, after the Controller has checked the files in the file store | yes | no | no | no | yes |
 | Mark it kept, or not kept any more | yes | yes | no | no | no |
 | Ask for its deletion | yes | yes | no | no | yes |
 | Remove its names, with its deletion or after it | yes | yes | no | no | yes |
-| Download a file from it | not built yet (part 4 of #527) | | | | |
+| Ask for download links for a page, once it is `ready` | yes | yes | no | no | yes |
 | Use it in a run | not built yet (part 6 of #527) | | | | |
 
 - **The maker.** The User who made a file set keeps the rights of the maker on
@@ -199,6 +199,25 @@ role in the Project changes afterwards.
   are `deleted`, and it shows the label only to a caller who may read the names
   of that set. If the file store cannot be reached or refuses, the caller gets
   "unavailable, try again" and nothing changes.
+- **The file list and download links.** Both are given only for a file set that
+  is `ready`: before the seal the Controller has not checked that every file is
+  in the file store, and a set asked for deletion gives none. The file list is
+  read one page of the manifest at a time, and each record holds the place of
+  its file in the set, its path, its size and its SHA-256. A download link is
+  signed for one file. Asking for download links is no activity on the file set.
+- **The seal.** Before the file set becomes `ready`, the Controller checks every
+  file against the manifest: each page read from the file store must hash to the
+  page it accepted, and each file must be in the file store with the size of its
+  record. A file that is missing is sent again, and the seal is asked again.
+  If a page in the file store is not the page the
+  Controller accepted, or the file store holds a file the manifest does not
+  list, sending again does not help: the error says to delete the file set and
+  to start a new one. One check runs in a Controller at a time, on the thread
+  that serves the call: a second caller gets "try again later" at once, and a
+  seal of a large set can hold one thread of the server for a while. A seal
+  asked again with the same hash and the same mark of keeping, on a file set
+  that is `ready`, answers the sealed set without a second check. Another hash,
+  or another mark of keeping, is refused.
 - **Who is not a member** gets the answer of a file set that does not exist, for
   a former Member as for a User who never was one.
 - **Sessions.** A CLI session needs `jobs:run` to make, change or read the list

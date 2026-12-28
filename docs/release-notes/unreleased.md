@@ -626,6 +626,25 @@
   trigger. No table and no column change. See *0058: The time of activity of a page
   accepted* in the database docs.
 
+- **File transfer, part 4a-2 (#527).** Nothing changes for users yet: no call of the
+  protocol, the SDK or the CLI reaches these acts. `nest.authz.FileSetService` now
+  answers the file list of a file set that is `ready`, one page of the manifest at a
+  time, and gives download links for a page; each record holds the place of its file,
+  its path, its size and its SHA-256. A seal checks the files in the file store
+  against the manifest before the file set becomes `ready`: every page read must hash
+  to the page the Controller accepted, and every file must be there with the size of
+  its record. A check that fails changes nothing, and its error says how many files
+  are wrong and the first of them by their place. If a page in the file store is not
+  the page the Controller accepted, or the file store holds an object the manifest
+  does not list, the error says to delete the file set and to start a new one, and
+  the Controller logs a warning with the ID of the set. One check runs in a
+  Controller at a time, on the thread that serves the call: a second caller gets
+  "try again later" at once, and a seal of a large set can hold one thread of the
+  server for a while. A seal asked again with the same hash and the same mark of
+  keeping answers the sealed set. Two audit events are written: `file_set.listed`
+  for each page of the file list that is read, and `file_set.links.issued` with the
+  direction `download` for download links. No migration.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:
