@@ -1,0 +1,357 @@
+"""The store of file sets of #527 (`nest.db.file_sets`, part 3a), on PostgreSQL.
+
+The tests need a PostgreSQL server and run in CI. The limits are small numbers made up
+for the tests; no store, bucket or cluster is reached."""
+
+import hashlib
+import threading
+import unittest
+import uuid
+from datetime import timedelta
+
+from postgres_fixture import PostgresTestCase, connect
+from psycopg.rows import dict_row
+
+from nest.config import load_database_config
+from nest.db import (
+    FILE_SET_STATES,
+    Database,
+    FileLimits,
+    FileSetLimitError,
+    FileSetNotFoundError,
+    FileSetStateError,
+    FileSetStore,
+    IdentityStore,
+    ProjectStore,
+    upgrade,
+)
+
+
+def digest(number: int) -> str:
+    """A hash of a page or of a manifest: 64 lowercase hex letters."""
+    return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+class LimitTests(unittest.TestCase):
+    """The values of the limits; no database is needed."""
+
+    def test_the_values_are_checked(self):
+        FileLimits(500 * 10**9, 30)
+        FileLimits(1, 1, 1)
+        FileLimits(1, 90)
+        for project_bytes, days, sets in ((0, 30, 100), (1, 0, 100), (1, 91, 100), (1, 30, 0)):
+            with (
+                self.subTest(project_bytes=project_bytes, days=days, sets=sets),
+                self.assertRaises(ValueError),
+            ):
+                FileLimits(project_bytes, days, sets)
+
+    def test_the_states_and_the_limits_of_the_format(self):
+        self.assertEqual(
+            FILE_SET_STATES,
+            ("uploading", "collecting", "ready", "pending", "failed", "deleting", "deleted"),
+        )
+
+
+class _Base(PostgresTestCase):
+    def setUp(self):
+        super().setUp()
+        self.url = self.database()
+        with connect(self.url) as conn:
+            upgrade(conn)
+        self.db = Database(
+            load_database_config(
+                {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "8"}
+            )
+        )
+        self.db.open()
+        self.addCleanup(self.db.close)
+        self.conn = connect(self.url)
+        self.addCleanup(self.conn.close)
+        self.store = FileSetStore(self.db)
+        self.owner = IdentityStore(self.db).create_user(display_name="owner").id
+        self.projects = ProjectStore(self.db)
+        self.lab = self.projects.create_project("lab", created_by_user_id=self.owner).id
+        self.limits = FileLimits(1_000_000, 30)
+
+    def set(self, kind: str = "inputs", label: str = ""):
+        return self.store.create(self.lab, self.owner, kind, limits=self.limits, label=label)
+
+    def page(
+        self,
+        ident,
+        number: int = 0,
+        *,
+        files: int = 1,
+        size: int = 16,
+        bytes: int = 10,
+        limits: FileLimits | None = None,
+        conn=None,
+    ):
+        """Accepts page `number`, which lists `files` files of 10 bytes each by default."""
+        return self.store.accept_page(
+            ident,
+            number,
+            digest(number),
+            files=files,
+            bytes=bytes,
+            size=size,
+            limits=limits or self.limits,
+            conn=conn,
+        )
+
+    def row_of_settings(self, project) -> dict | None:
+        cursor = self.conn.cursor(row_factory=dict_row)
+        return cursor.execute(
+            "SELECT retention_days FROM project_file_settings WHERE project_id = %s", (project,)
+        ).fetchone()
+
+    def row(self, ident) -> dict:
+        cursor = self.conn.cursor(row_factory=dict_row)
+        row = cursor.execute("SELECT * FROM file_sets WHERE id = %s", (ident,)).fetchone()
+        assert row is not None
+        return row
+
+
+class StoreTests(_Base):
+    def test_a_set_is_made_by_the_user_the_controller_gave(self):
+        made = self.set(label="run 4")
+        self.assertEqual(
+            (made.project_id, made.created_by_user_id, made.kind, made.state, made.label),
+            (self.lab, self.owner, "inputs", "uploading", "run 4"),
+        )
+        self.assertEqual(self.set("artifacts").state, "pending")
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.create(uuid.uuid4(), self.owner, "inputs", limits=self.limits)
+        for kind, label in (("runs", ""), ("inputs", "x" * 201)):
+            with (
+                self.subTest(kind=kind, label_length=len(label)),
+                self.assertRaises(ValueError),
+            ):
+                self.store.create(self.lab, self.owner, kind, limits=self.limits, label=label)
+
+    def test_a_project_has_at_most_100_sets_uploading_at_a_time(self):
+        limits = FileLimits(1_000_000, 30)
+        made = [self.set() for _ in range(100)]
+        with self.assertRaises(FileSetLimitError) as caught:
+            self.store.create(self.lab, self.owner, "inputs", limits=limits)
+        self.assertEqual(caught.exception.reason, "sets")
+        self.assertEqual(
+            self.set("artifacts").state, "pending", "a set that is pending does not count as open"
+        )
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        self.assertEqual(
+            self.store.create(other, self.owner, "inputs", limits=limits).state, "uploading"
+        )
+        self.store.request_deletion(made[0].id)
+        self.assertEqual(
+            self.store.create(self.lab, self.owner, "inputs", limits=limits).state,
+            "uploading",
+            "room is given back when a set is deleting",
+        )
+
+    def test_a_page_grows_the_totals_and_comes_as_the_next_one(self):
+        made = self.set()
+        self.assertEqual(self.page(made.id, files=3, size=100).files, 3)
+        grown = self.page(made.id, 1, size=20)
+        self.assertEqual(
+            (grown.files, grown.bytes, grown.pages, grown.manifest_bytes), (4, 20, 2, 120)
+        )
+        self.assertGreaterEqual(grown.last_activity_at, made.last_activity_at)
+        self.assertEqual(
+            [(page.number, page.sha256, page.size) for page in self.store.pages(made.id)],
+            [(0, digest(0), 100), (1, digest(1), 20)],
+        )
+        with self.assertRaises(FileSetStateError) as caught:
+            self.page(made.id, 5)
+        self.assertIn("page 2 is due", str(caught.exception).lower())
+        with self.assertRaises(ValueError):
+            self.store.accept_page(
+                made.id, 2, digest(2).upper(), files=1, bytes=10, size=16, limits=self.limits
+            )
+        self.assertEqual(self.page(made.id, 2).pages, 3)
+
+    def test_the_limit_counts_the_files_and_the_pages_of_the_manifest(self):
+        limits = FileLimits(1_000, 30)
+        made = self.set()
+        self.page(made.id, 0, bytes=500, size=100, limits=limits)
+        self.page(made.id, 1, bytes=300, size=50, limits=limits)
+        self.assertEqual(self.store.held_bytes(self.lab), 950)
+        exact = self.page(made.id, 2, bytes=10, size=40, limits=limits)
+        self.assertEqual((exact.bytes, exact.manifest_bytes), (810, 190), "at the limit")
+        with self.assertRaises(FileSetLimitError) as caught:
+            self.page(made.id, 3, bytes=10, size=41, limits=limits)
+        self.assertEqual(caught.exception.reason, "limit")
+        self.assertEqual(self.store.get(made.id).pages, 3, "no page was added over the limit")
+        self.assertEqual(self.store.held_bytes(self.lab), 1_000)
+
+    def test_a_collection_that_does_not_fit_fails_with_the_reason_limit(self):
+        limits = FileLimits(1_000, 30)
+        collecting = self.store.start_collection(self.set("artifacts").id)
+        self.assertEqual(collecting.state, "collecting")
+        self.page(collecting.id, 0, bytes=900, size=50, limits=limits)
+        with self.assertRaises(FileSetLimitError) as caught:
+            self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
+        self.assertEqual(caught.exception.reason, "limit")
+        failed = self.row(collecting.id)
+        self.assertEqual(
+            (failed["state"], failed["failure"], failed["pages"]), ("failed", "limit", 1)
+        )
+        again = self.store.start_collection(collecting.id)
+        self.assertEqual((again.state, again.failure), ("collecting", None))
+        self.assertEqual(self.page(again.id, 1, bytes=80, size=1).pages, 2)
+
+    def test_two_transactions_that_accept_a_page_at_the_limit_pass_one(self):
+        limits = FileLimits(1_001, 30)
+        first, second = self.set(), self.set()
+        gate = threading.Barrier(2)
+        outcomes: dict[uuid.UUID, str] = {}
+
+        def send(ident: uuid.UUID) -> None:
+            gate.wait(timeout=60)
+            try:
+                self.page(ident, bytes=500, size=1, limits=limits)
+                outcomes[ident] = "accepted"
+            except FileSetLimitError as error:
+                outcomes[ident] = f"refused: {error.reason}"
+
+        senders = [threading.Thread(target=send, args=(made.id)) for made in (first, second)]
+        for sender in senders:
+            sender.start()
+        for sender in senders:
+            sender.join(timeout=120)
+        self.assertFalse([sender for sender in senders if sender.is_alive()])
+        self.assertCountEqual(
+            outcomes.values(), ["accepted", "refused: limit"], f"what the senders got: {outcomes}"
+        )
+        self.assertEqual(self.store.held_bytes(self.lab), 501)
+
+    def test_the_settings_row_is_made_in_the_transaction_that_locks_it(self):
+        project = self.projects.create_project("new", created_by_user_id=self.owner).id
+        self.assertIsNone(self.row_of_settings(project))
+        self.store.create(project, self.owner, "inputs", limits=self.limits)
+        self.assertEqual(self.row_of_settings(project), {"retention_days": None})
+        newest = self.projects.create_project("newest", created_by_user_id=self.owner).id
+        # A set made with SQL: the store has not locked the Project of it yet.
+        made = self.conn.execute(
+            "INSERT INTO file_sets (id, project_id, kind, created_by_user_id) "
+            "VALUES (%s, %s, 'inputs', %s) RETURNING id",
+            (uuid.uuid4(), newest, self.owner),
+        ).fetchone()[0]
+        with connect(self.url) as own:
+            own.autocommit = False
+            with own.transaction(), self.assertRaises(FileSetStateError):
+                self.page(made, 9, conn=own)
+            self.assertIsNone(
+                self.row_of_settings(newest), "the row went with the savepoint that was undone"
+            )
+            with own.transaction():
+                self.page(made, 0, conn=own)
+            self.assertIsNotNone(self.row_of_settings(newest))
+
+
+class MoveTests(_Base):
+    def sealed(self, label: str = ""):
+        made = self.set(label=label)
+        self.page(made.id)
+        return self.store.seal(made.id, digest(99), retention_days=30)
+
+    def test_what_the_store_refuses_in_a_state(self):
+        uploading = self.set()
+        ready = self.sealed("kept a while")
+        deleting = self.store.request_deletion(self.set().id)
+        deleted = self.store.mark_deleted(deleting.id)
+        for name, call in (
+            ("start a collection of inputs", lambda: self.store.start_collection(uploading.id)),
+            (
+                "seal a set that is ready",
+                lambda: self.store.seal(ready.id, digest(1), retention_days=30),
+            ),
+            (
+                "keep a set that uploads",
+                lambda: self.store.set_kept(uploading.id, True, retention_days=30),
+            ),
+            ("mark ready deleted", lambda: self.store.mark_deleted(ready.id)),
+            ("delete a deleted set", lambda: self.store.request_deletion(deleted.id)),
+            ("take a page of a ready set", lambda: self.page(ready.id, 1)),
+            ("remove the names of a ready set", lambda: self.store.remove_names(ready.id)),
+            ("take a page of a deleting set", lambda: self.page(deleting.id)),
+            (
+                "seal a deleting set",
+                lambda: self.store.seal(deleting.id, digest(1), retention_days=30),
+            ),
+        ):
+            with self.subTest(act=name), self.assertRaises(FileSetStateError):
+                call()
+
+    def test_a_sealed_set_expires_unless_it_is_kept(self):
+        ready = self.sealed()
+        self.assertEqual((ready.state, ready.manifest_sha256), ("ready", digest(99)))
+        assert ready.sealed_at is not None
+        self.assertEqual(ready.expires_at, ready.sealed_at + timedelta(days=30))
+        kept = self.store.set_kept(ready.id, True, retention_days=30)
+        self.assertEqual((kept.kept, kept.expires_at), (True, None))
+        kept = self.store.seal(self.set().id, digest(1), retention_days=7, kept=True)
+        self.assertEqual((kept.state, kept.expires_at), ("ready", None))
+        unkept = self.store.set_kept(kept.id, False, retention_days=10)
+        assert kept.sealed_at is not None
+        self.assertEqual(
+            (unkept.kept, unkept.expires_at), (False, kept.sealed_at + timedelta(days=10))
+        )
+        for days in (0, 91):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                self.store.seal(self.set().id, digest(2), retention_days=days)
+
+    def test_the_bytes_are_given_back_when_the_set_is_deleted(self):
+        made = self.set()
+        self.page(made.id, size=100)
+        self.assertEqual(self.store.held_bytes(self.lab), 110)
+        deleting = self.store.request_deletion(made.id)
+        self.assertEqual(deleting.state, "deleting")
+        self.assertEqual(self.store.held_bytes(self.lab), 110, "the files can still be there")
+        deleted = self.store.mark_deleted(made.id)
+        self.assertEqual((deleted.state, self.store.held_bytes(self.lab)), ("deleted", 0))
+
+    def test_the_names_go_with_a_deletion_and_the_totals_stay(self):
+        ready = self.sealed("run 4")
+        with self.assertRaises(FileSetStateError):
+            self.store.remove_names(ready.id)
+        self.assertEqual(self.store.get(ready.id).label, "run 4")
+        both = self.store.request_deletion(ready.id, remove_names=True)
+        self.assertEqual((both.state, both.label), ("deleting", ""))
+        self.assertIsNotNone(both.names_removed_at)
+        self.assertEqual(
+            (both.files, both.bytes, both.pages, both.manifest_sha256), (1, 10, 1, digest(99))
+        )
+        later = self.store.remove_names(self.set("later").id, delete=True)
+        self.assertEqual(
+            (later.state, later.label, later.names_removed_at is None), ("deleting", "", False)
+        )
+
+    def test_the_days_of_a_project_are_set_from_1_to_90(self):
+        self.assertIsNone(self.store.retention_days(self.lab))
+        self.store.set_retention_days(self.lab, 7)
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+        self.store.set_retention_days(self.lab, None)
+        self.assertIsNone(self.store.retention_days(self.lab))
+        for days in (0, 91):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                self.store.set_retention_days(self.lab, days)
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.set_retention_days(uuid.uuid4(), 30)
+
+
+class ProjectTests(_Base):
+    def test_a_project_is_deleted_as_today_with_its_file_sets(self):
+        """The file sets stay as they are and count as expired; a later sweep deletes them."""
+        ready = self.set()
+        self.page(ready.id)
+        self.store.seal(ready.id, digest(99), retention_days=30)
+        self.store.set_retention_days(self.lab, 7)
+        self.store.request_deletion(self.set().id)
+        projects = ProjectStore(self.db)
+        projects.delete_project(self.lab, actor_user_id=self.owner)
+        self.assertEqual(self.store.get(ready.id).state, "ready")
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+        with self.assertRaises(FileSetNotFoundError):
+            self.set()
