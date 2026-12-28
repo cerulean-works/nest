@@ -102,10 +102,10 @@ set (852 tests) with coverage:
 | 12      | 84 s      |
 
 More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
-worker per vCPU, at most 8, and buys its speed with shards instead:
-it splits the suite into four disjoint shards that run on separate runners, 4-vCPU
-GitHub-hosted ones or [self-hosted ones](ci-self-hosted-runner). `NEST_TEST_SHARD` selects one
-shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
+worker per vCPU, at most 16. Trusted runs are one job on an Evergreen runner. Fork pull
+requests run on 4-vCPU GitHub-hosted runners, where one job would exceed its time limit,
+so there CI splits the suite into four disjoint shards. `NEST_TEST_SHARD` selects one shard
+locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
 or by module for plain test functions, and the groups are balanced by the durations
 recorded in `tests/test_durations.json`. A group the file does not list yet counts as
 its number of tests times the median measured per-test duration. Unset, every test
@@ -116,27 +116,29 @@ NEST_TEST_SHARD=2/4 uv run pytest --numprocesses 4   # the second of four shards
 ```
 
 When `NEST_TEST_DURATIONS_OUT` names a file, pytest writes each group's measured
-seconds (setup, call and teardown) to it. Every CI run merges its shards' files into
-the `test-durations` artifact of the `coverage` job. When the shards' test step times
+seconds (setup, call and teardown) to it. Every CI run uploads
+them, merged if it was sharded, as its `test-durations` artifact. When the shards' test step times
 drift apart, replace `tests/test_durations.json` with that artifact from a recent `dev`
 run. A stale file only unbalances the shards; it never changes which tests run.
 
 ### CI topology
 
-Each pull request runs four workflows concurrently. A new commit cancels the pull
+Each pull request runs these workflows concurrently. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
 never cancelled. In each workflow a `route` job first decides whether its jobs run on
-GitHub-hosted runners or, for trusted events with `NEST_CI_SELF_HOSTED` set, on the
-self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
+GitHub-hosted runners or, for trusted events, on Evergreen
+(`.github/workflows/ci-route.yml`).
 
-- **Tests** (`test (3.14, shard N/4)`, `coverage` and `windows-locks`): four parallel shard jobs,
-  each with PostgreSQL 17, a TLS PostgreSQL (both throwaway, with `fsync`,
-  `synchronous_commit` and `full_page_writes` off), the PostgreSQL 17 client tools,
-  Envoy, promtool and Chromium, running its quarter of the suite with coverage on one
-  worker per vCPU. Every shard provisions every fixture, since any test can land in any
-  shard. The `coverage` job combines the shards' coverage data and reports it, and
-  merges their measured durations into the `test-durations` artifact. `windows-locks`
-  runs only the tests of the stored login's lock, on Windows, and fails if one is skipped.
+- **Tests**: on Evergreen one job, `test (3.14, shard 1/1)`; on GitHub-hosted runners four
+  parallel shards and a `coverage` job. Each test job has PostgreSQL 17, a TLS PostgreSQL
+  (both throwaway, with `fsync`, `synchronous_commit` and `full_page_writes` off), the
+  PostgreSQL 17 client tools, Envoy, promtool and Chromium, and runs its part of the suite
+  with coverage on one worker per vCPU. Every shard provisions every fixture, since any
+  test can land in any shard. The one job reports its own coverage; the `coverage` job
+  combines the shards' and merges their durations.
+- **Windows locks**: only the tests of the stored login's lock, on Windows; it fails if one
+  is skipped. A pull request runs it only when it changes the lock, the stored login or
+  those tests; every push to `dev` or `main` runs it.
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,
