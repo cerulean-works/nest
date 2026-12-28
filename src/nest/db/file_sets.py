@@ -132,6 +132,11 @@ _NOW_WRITES = {
 _NOW = object()
 """A value for `_change` that writes the time of the database."""
 
+_NO_SET = "No file set with that ID"
+"""What is said when there is no file set the caller names: the same text
+wherever it comes from, so no call tells whether an ID is a file set
+elsewhere."""
+
 _HEX64 = frozenset("0123456789abcdef")
 
 
@@ -306,7 +311,7 @@ class FileSetStore:
             (ident,),
         ).fetchone()
         if row is None:
-            raise FileSetNotFoundError("No file set with that ID")
+            raise FileSetNotFoundError(_NO_SET)
         return row
 
     @staticmethod
@@ -422,8 +427,17 @@ class FileSetStore:
         pid = as_uuid(project_id, "project_id")
         cursor_id = as_uuid(after, "after") if after else None
         with transaction(self.database, conn, "list the file sets of a Project") as cursor:
-            if cursor_id is not None and self._read(cursor, cursor_id)["project_id"] != pid:
-                raise FileSetNotFoundError("No file set with that ID in this Project")
+            # One statement finds the cursor in this Project or nowhere, and
+            # both answers say the same: a file set of another Project and no
+            # file set at all.
+            found = (
+                cursor_id is not None
+                and cursor.execute(
+                    "SELECT 1 FROM file_sets WHERE project_id = %s AND id = %s", (pid, cursor_id)
+                ).fetchone()
+            )
+            if cursor_id is not None and not found:
+                raise FileSetNotFoundError(_NO_SET)
             rows = cursor.execute(
                 f"SELECT {_COLUMNS} FROM file_sets WHERE project_id = %s "
                 "AND state <> 'deleted' "

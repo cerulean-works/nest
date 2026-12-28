@@ -618,13 +618,19 @@ class ListTests(_Base):
         self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id])
 
     def test_a_page_is_asked_after_a_set_of_this_project_only(self):
+        """A file set of another Project and no file set at all get the same answer:
+        the list does not tell whether an ID is a file set elsewhere."""
         other = self.projects.create_project("other", created_by_user_id=self.owner).id
         foreign = self.set(project=other)
         self.set()
+        said = []
         for after in (foreign.id, uuid.uuid4()):
-            with self.subTest(after=after), self.assertRaises(FileSetNotFoundError):
-                self.store.list(self.lab, after=after)
-            self.assertEqual(len(self.store.list(self.lab)), 1)
+            with self.subTest(after=after):
+                with self.assertRaises(FileSetNotFoundError) as caught:
+                    self.store.list(self.lab, after=after)
+                said.append(str(caught.exception))
+                self.assertEqual(len(self.store.list(self.lab)), 1)
+        self.assertEqual(said, ["No file set with that ID"] * 2)
         self.assertEqual([row.id for row in self.store.list(other, after=foreign.id)], [])
 
     def test_upload_links_mark_activity_on_a_set_that_is_uploading(self):
