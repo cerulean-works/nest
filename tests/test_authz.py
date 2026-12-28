@@ -112,6 +112,8 @@ class PolicyMatrixTests(unittest.TestCase):
             (Action.FILE_SET_DELETE, Target(file_set_created_by=ALICE)): set(ROLES),
             (Action.FILE_SET_KEEP, Target(file_set_created_by=BOB)): {"owner", "admin"},
             (Action.FILE_SET_KEEP, Target(file_set_created_by=ALICE)): {"owner", "admin", "member"},
+            (Action.FILE_SET_NAMES_REMOVE, Target(file_set_created_by=BOB)): {"owner", "admin"},
+            (Action.FILE_SET_NAMES_REMOVE, Target(file_set_created_by=ALICE)): set(ROLES),
         }
         for (action, target), roles in expected.items():
             for role in ROLES:

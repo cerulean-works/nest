@@ -166,15 +166,16 @@ role in the Project changes afterwards.
 | Seal it | yes | no | no | no | yes |
 | Mark it kept, or not kept any more | yes | yes | no | no | no |
 | Ask for its deletion | yes | yes | no | no | yes |
-| Remove its names, with its deletion or after it | yes | yes | no | no | no |
+| Remove its names, with its deletion or after it | yes | yes | no | no | yes |
 | Download a file from it | not built yet (part 4 of #527) | | | | |
 | Use it in a run | not built yet (part 6 of #527) | | | | |
 
 - **The maker.** The User who made a file set keeps the rights of the maker on
   that set when their role changes: made a Viewer since, they may still finish
-  and seal an upload they started, read and download the set, and ask for its
-  deletion. They may not make a new file set, mark one kept, use one in a run or
-  change how long it is kept. An Owner or an Admin has the rights of the maker
+  and seal an upload they started, read and download the set, ask for its
+  deletion and remove its names, with the deletion or after it. They may not
+  make a new file set, mark one kept, use one in a run or change how long it is
+  kept. A maker who left the Project may do none of it. An Owner or an Admin has the rights of the maker
   on a set they made, and of their role on every other set.
 - **The label and the list of files.** A Viewer and a Member who did not make the
   set learn that it exists and what it holds in total (how many files, bytes and

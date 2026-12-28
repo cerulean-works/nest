@@ -267,8 +267,8 @@ def decide(
     | See a file set: ID, kind, state, totals, time of creation | yes | yes | yes | yes |
     | Make a file set | yes | yes | yes | no |
     | Send a page of a file set, seal it | creator | creator | creator | creator |
-    | Read the file list of a file set, ask for its deletion | creator | yes | yes | creator |
-    | Mark a file set kept, remove its names | creator | yes | yes | no |
+    | Read the file list of a file set, ask for its deletion, remove its names | creator | yes | yes | creator |
+    | Mark a file set kept | creator | yes | yes | no |
     | Change the days of retention of a Project's files (browser only) | yes | yes | no | no |
 
     Nobody can grant `owner` except by an ownership transfer, and nobody can
@@ -336,16 +336,20 @@ def decide(
         # Only the creator, whatever their role is now: one made `viewer` since may
         # still finish and seal the upload they started.
         return ALLOW if target.file_set_created_by == principal.user_id else _deny("role")
-    if action in (Action.FILE_SET_READ, Action.FILE_SET_DELETE):
+    if action in (
+        Action.FILE_SET_READ,
+        Action.FILE_SET_DELETE,
+        Action.FILE_SET_NAMES_REMOVE,
+    ):
+        # The names of a set go with the same right as its deletion: one made
+        # `viewer` since may still ask for both, for the set they made.
         if role in managers or target.file_set_created_by == principal.user_id:
             return ALLOW
         return _deny("role")
-    if action in (Action.FILE_SET_KEEP, Action.FILE_SET_NAMES_REMOVE):
-        if role in managers:
-            return ALLOW
-        # The Commander has not answered yet whether a creator who is now `viewer`
-        # may remove the names (#527); that one is refused here as `keep` is.
-        if target.file_set_created_by == principal.user_id and role != "viewer":
+    if action == Action.FILE_SET_KEEP:
+        if role in managers or (
+            target.file_set_created_by == principal.user_id and role != "viewer"
+        ):
             return ALLOW
         return _deny("role")
     if action == Action.RUN_SUBMIT:
