@@ -138,11 +138,14 @@ class Walked:
         pages (`tuple[bytes, ...]`): The pages of their manifest, by number.
         dotted (`int`): How many of the files have a name, or are in a folder,
             that starts with a dot.
+        root (`Path`): The folder that was walked, as it was resolved once
+            before the walk: the files are sent from it.
     """
 
     entries: tuple[manifest.Entry, ...]
     pages: tuple[bytes, ...]
     dotted: int
+    root: Path
 
     @property
     def size(self) -> int:
@@ -185,7 +188,9 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     """The folder `directory` as it is on this machine: every regular file under
     it that `exclude` leaves out is skipped, each other one is hashed once, and
     the pages of their manifest are made. The folder may be a link; no link
-    inside it is followed. Nothing is sent to any Controller.
+    inside it is followed. Nothing is sent to any Controller. The answer holds
+    the folder that was walked (`Walked.root`): the folder is resolved once,
+    here, and a send reads the files from that one.
 
     `exclude` holds patterns on the whole path of a file, where `*` also
     matches `/`. A file is left out when its path, or the path of a folder of
@@ -205,7 +210,8 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     entries: list[manifest.Entry] = []
     dotted = 0
     met = 0
-    for path, entry in _under(_folder(directory), shown):
+    root = _folder(directory)
+    for path, entry in _under(root, shown):
         met += 1
         if leaving is not None and leaving(path):
             continue
@@ -227,7 +233,7 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
         made = tuple(manifest.pages(entries))
     except manifest.ManifestRefused as refused:
         raise InvalidManifestError(str(refused)) from None
-    return Walked(tuple(entries), made, dotted)
+    return Walked(tuple(entries), made, dotted, root)
 
 
 KIB = 1024

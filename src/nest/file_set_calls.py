@@ -1317,7 +1317,9 @@ def send_files(
     files and how many bytes are sent.
 
     Args:
-        directory: The folder. It may be a link; no link inside it is sent.
+        directory: The folder. It may be a link; it is resolved once, before
+            the walk, and the files are read from the folder that was walked. No
+            link inside it is sent.
         label (`str`, *optional*): The name of a new file set.
         file_set_id (`str`, *optional*): The file set to take up again.
         jobs (`int`, *optional*): How many files are sent at once, from 1 to
@@ -1349,7 +1351,7 @@ def send_files(
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
     walked = file_transfer.walk(directory, exclude=exclude)
     file_transfer.tell(walked)
-    root = file_transfer._folder(directory)
+    root = walked.root
     with _Act() as act:
         if taken is None:
             made = create(act, label=name)

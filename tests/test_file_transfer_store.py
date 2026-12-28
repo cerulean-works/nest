@@ -474,6 +474,43 @@ def test_a_folder_is_sent_to_a_file_set_that_is_ready(store, served, tmp_path, c
     assert capsys.readouterr().err == "nest: sending 3 files (16 bytes).\n"
 
 
+def test_the_files_are_sent_from_the_folder_that_was_walked_and_it_is_resolved_once(
+    store, served, tmp_path, monkeypatch
+):
+    """The folder is resolved once, before the walk. When the link that was
+    given is made to point elsewhere after the walk, the files are still read
+    from the folder that was walked."""
+    real = folder(tmp_path, ("a.bin", b"faces"))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.bin").write_bytes(b"other")
+    given = tmp_path / "given"
+    given.symlink_to(real, target_is_directory=True)
+    walk = file_transfer.walk
+
+    def walked_then_moved(*args, **kwargs):
+        answer = walk(*args, **kwargs)
+        given.unlink()
+        given.symlink_to(other, target_is_directory=True)
+        return answer
+
+    realpath = os.path.realpath
+    resolved = []
+
+    def counted(*args, **kwargs):
+        resolved.append(args[0])
+        return realpath(*args, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "walk", walked_then_moved)
+    monkeypatch.setattr(os.path, "realpath", counted)
+
+    sent = file_set_calls.send_files(given)
+
+    assert (sent.state, sent.files) == ("ready", 1)
+    assert resolved == [str(given)]
+    assert held_bodies(store) == [b"faces"]
+
+
 LOST = (grpc.StatusCode.UNAVAILABLE, "connection reset")
 """How a call ends when the connection to the Controller was lost."""
 

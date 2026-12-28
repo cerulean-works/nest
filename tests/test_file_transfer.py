@@ -92,6 +92,8 @@ def test_a_folder_given_as_a_link_is_followed_once_and_its_files_keep_their_path
 
     assert [entry.path for entry in walked.entries] == ["a.txt", "inner/b.txt"]
     assert not any(str(real) in entry.path for entry in walked.entries)
+    # The answer holds the folder that was walked, resolved once.
+    assert walked.root == real
 
 
 def test_a_link_to_what_is_not_a_folder_is_not_a_folder(tmp_path):
@@ -420,7 +422,7 @@ def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
     entries = (manifest.Entry("file-0", total - each * 2400, "0" * 64),) + tuple(
         manifest.Entry(f"file-{n}", each, "0" * 64) for n in range(1, 2401)
     )
-    walked = file_transfer.Walked(entries, (b"",), 9)
+    walked = file_transfer.Walked(entries, (b"",), 9, Path("."))
 
     assert walked.size == total
     file_transfer.tell(walked)
