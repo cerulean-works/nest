@@ -90,7 +90,7 @@ def full(store):
 def test_the_largest_file_is_64_mib_until_multipart_comes():
     assert LARGEST_FILE_BYTES == 64 * 1024 * 1024 == manifest.PART_BYTES
     at_limit = manifest.Entry("big.bin", LARGEST_FILE_BYTES, ZERO)
-    assert check_page(manifest.page([at_limit], 0)) == [at_limit]
+    assert check_page(manifest.page([at_limit], 4)) == ([at_limit], 4)
     # A larger file has parts, and no link of this PR sends a part.
     over = manifest.Entry(
         "bigger.bin",

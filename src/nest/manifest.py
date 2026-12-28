@@ -433,6 +433,12 @@ def check_page(data: bytes) -> list[Entry]:
     return _read_page(data)[0]
 
 
+def read_page(data: bytes) -> tuple[list[Entry], int]:
+    """The entries and the number of one page of the manifest, checked as
+    `check_page` checks them; the number is the one the sender wrote in it."""
+    return _read_page(data)
+
+
 def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     """The entries of a whole file set, or `InvalidManifest`.
 

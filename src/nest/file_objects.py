@@ -127,15 +127,16 @@ SEAL_GATE = SealGate()
 """The gate of the Controller: one for every file set."""
 
 
-def check_page(data: bytes) -> list[manifest.Entry]:
-    """The entries of a page a caller sends: as [`manifest.check_page`], and a
-    file over `LARGEST_FILE_BYTES` is refused with [`FileSetTooLargeError`]. Such
-    a file has parts in its record, which no link of this PR can send."""
-    entries = manifest.check_page(data)
+def check_page(data: bytes) -> tuple[list[manifest.Entry], int]:
+    """The entries and the number of a page a caller sends: as
+    [`manifest.check_page`], and a file over `LARGEST_FILE_BYTES` is refused with
+    [`FileSetTooLargeError`]. Such a file has parts in its record, which no link
+    of this PR can send."""
+    entries, number = manifest.read_page(data)
     for entry in entries:
         if entry.parts or entry.part_size is not None:
             raise FileSetTooLargeError()
-    return entries
+    return entries, number
 
 
 @dataclass(frozen=True)

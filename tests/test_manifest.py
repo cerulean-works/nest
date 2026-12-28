@@ -298,6 +298,13 @@ def test_a_page_is_read_back():
     assert manifest.check_manifest([GOOD]) == [entry("a")]
 
 
+def test_the_number_of_a_page_is_read_with_its_records():
+    seventh = manifest.page([entry("a")], 7)
+    assert manifest.read_page(seventh) == ([entry("a")], 7)
+    with pytest.raises(manifest.InvalidManifest):
+        manifest.read_page(b"not a page")
+
+
 @pytest.mark.parametrize(
     ("data", "word"),
     [
