@@ -55,11 +55,12 @@
 
 <style>
 	/* The library's header keeps its actions on the row of the title and never lets them shrink
-	   (ui 0.1.3), so on a phone they can run past the edge of the screen. Only a header whose
-	   actions do not fit beside its title changes: on a phone (a viewport below 640 px) the row
-	   may wrap, and the actions take a row of their own below the title, right-aligned. The row
-	   keeps its 44 px as a minimum, with its items centred, so a header with nothing to wrap is
-	   as at any other width; there, nothing below applies and the header is the library's. */
+	   (ui 0.1.3), so below 1024 px they can run past the edge of the screen or cut the title
+	   down. Only a header whose actions do not fit beside its title changes: below 1024 px the
+	   row may wrap, and the actions take a row of their own below the title, right-aligned. The
+	   row keeps its 44 px as a minimum, with its items centred, so a header with nothing to wrap
+	   is as at any other width; from 1024 px up nothing below applies, and only the range picker
+	   of a usage page can make its header taller (the last rule). */
 
 	/* The box of the actions, laid out as the library lays out its own box beside the title. */
 	:global([data-nest-actions]) {
@@ -68,7 +69,7 @@
 		gap: 4px;
 	}
 
-	@media (max-width: 639px) {
+	@media (max-width: 1023px) {
 		:global(
 			[data-slot='page']
 				> [data-slot='page-header']
@@ -97,6 +98,67 @@
 			flex-wrap: wrap;
 			justify-content: flex-end;
 			row-gap: 4px;
+		}
+	}
+
+	@media (min-width: 1024px) {
+		/* From 1024 px the header is the library's one row, with one exception (#538): the range
+		   picker of a usage page wraps when it does not fit beside the title. The title keeps
+		   its width, and the row grows by the picker's second line: the two date fields stay
+		   on the row of the title, and the choice of range comes below them. The trail, the
+		   date fields and the page's bar buttons keep their place in the first 44 px of the
+		   row, so a header whose picker fits is as at any other width. The library's row is
+		   44 px high, its border included; here the row is as high as its items, which take
+		   the 43 px above the border. */
+		:global(
+			[data-slot='page']
+				> [data-slot='page-header']
+				> div:first-child:has(> div > [data-nest-actions] > [data-nest-range-picker])
+		) {
+			height: auto;
+			align-items: flex-start;
+		}
+
+		/* The library's box around the actions yields first, 1000 px for each px that the trail
+		   yields: the trail is cut short only when the picker has no line left to wrap to, as
+		   before for a long Project name. */
+		:global(
+			[data-slot='page']
+				> [data-slot='page-header']
+				> div:first-child
+				> div:has(> [data-nest-actions] > [data-nest-range-picker])
+		) {
+			flex-shrink: 1000;
+			align-items: flex-start;
+		}
+
+		/* The trail is centred in the first 44 px of the row. */
+		:global(
+			[data-slot='page']
+				> [data-slot='page-header']
+				> div:first-child:has(> div > [data-nest-actions] > [data-nest-range-picker])
+				> [data-slot='breadcrumbs']
+		) {
+			align-self: flex-start;
+			display: flex;
+			align-items: center;
+			height: 43px;
+			padding-top: 1px;
+			box-sizing: border-box;
+		}
+
+		:global([data-nest-actions]:has(> [data-nest-range-picker])) {
+			align-items: flex-start;
+		}
+
+		/* The picker and the page's bar buttons (28 px high) are centred in the first 44 px:
+		   8 px above them and 7 px below, the border under that. */
+		:global(
+			[data-nest-actions]:has(> [data-nest-range-picker])
+				> :is([data-nest-range-picker], [data-slot='button'])
+		) {
+			align-self: flex-start;
+			margin: 8px 0 7px;
 		}
 	}
 </style>

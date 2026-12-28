@@ -723,7 +723,7 @@ TOKEN = "7" * 32
 
 
 def _file(path: str, **changes: Any) -> StoreFile:
-    return replace(StoreFile(path, "1", "1.0", 1, 1, timedelta()), **changes)
+    return replace(StoreFile(path, "1", "1.0", 1, 1, 1, timedelta()), **changes)
 
 
 def _steps(store: WheelStore, wheel: Wheel) -> list[Callable[[], Any]]:
@@ -1003,7 +1003,7 @@ def test_a_kill_at_the_claim_leaves_no_half_made_marker(node, renamed):
     node.store.prepare([])
     assert _marks(node, left=1) == [str(PLATFORM)] and _identity(left) == before
     _days_later(node, 2)
-    assert node.store.sweep() == (1, 0) and not left.exists()
+    assert node.store.sweep() == (1, 0, 0) and not left.exists()
 
 
 def test_an_answer_that_was_lost_after_the_rename_is_no_failure(node):
@@ -1062,6 +1062,11 @@ def _aside(node: Node, *paths: Path, token: str = TOKEN) -> list[Path]:
     return [node.path / aside_path(file.path, token) for file in files]
 
 
+def _disk(*paths: Path) -> int:
+    """What these files take there, as the store's size counts them."""
+    return sum(path.stat().st_blocks for path in paths) * 512
+
+
 def _below(node: Node, path: Path) -> str:
     return str(path.relative_to(node.path))
 
@@ -1096,6 +1101,7 @@ def test_a_survey_names_what_the_store_gave_a_name(cleaned, kind, tmp_path):
     [file, empty] = found.files
     status = path.stat()
     assert (file.inode, file.size, file.links) == (str(status.st_ino), 4, 2)
+    assert (file.disk, empty.disk) == (_disk(path), 0) and file.disk > 4
     assert 5000 <= file.age.total_seconds() < 5100 and empty.age.total_seconds() < 100
     assert (file.kind, file.sha256) == (kind, A)
 
@@ -1375,10 +1381,11 @@ def test_what_killed_steps_left_goes_after_a_day(cleaned):
     for path in paths.values():
         # A rename doesn't change the modification time: it may have happened just now.
         os.utime(path, (1, 1))
-    assert cleaned.store.sweep() == (0, 0)
+    assert cleaned.store.sweep() == (0, 0, 0)
     assert all(path.exists() for path in paths.values())
     _days_later(cleaned, 2)
-    assert cleaned.store.sweep() == (4, 12)
+    size = _disk(*paths.values())
+    assert size > 12 and cleaned.store.sweep() == (4, size, 0)
     assert not any(path.exists() for path in paths.values())
     assert (cleaned.path / ".nest-store").exists() and (cleaned.path / "lock").exists()
     cleaned.store.prepare([])
@@ -1399,11 +1406,11 @@ def test_claims_that_were_never_made_go_after_a_day(cleaned):
     claims = [ours, theirs, _claim(cleaned, 3)]
     for path in claims:
         os.utime(path, (1, 1))
-    assert cleaned.store.sweep() == (0, 0) and all(path.exists() for path in claims)
+    assert cleaned.store.sweep() == (0, 0, 0) and all(path.exists() for path in claims)
     _later(cleaned, "2 days")
     late = time.time() + 2 * 86400 - 3600
     os.utime(theirs, (late, late))
-    assert cleaned.store.sweep() == (2, 0)
+    assert cleaned.store.sweep() == (2, 0, 0)
     assert [path for path in claims if path.exists()] == [theirs]
     assert _marks(cleaned, left=1) == [str(PLATFORM)]
 
@@ -1417,7 +1424,8 @@ def test_a_claim_with_anything_else_in_it_stays(cleaned, deep):
     note.write_bytes(b"x")
     named = _claim(cleaned, 3, "other")
     _days_later(cleaned, 2)
-    assert cleaned.store.sweep() == (5, 12)
+    size = _disk(*paths.values())
+    assert cleaned.store.sweep() == (5, size, 2)
     assert note.read_bytes() == b"x" and (named / "other").is_dir()
     assert not plain.exists() and not any(path.exists() for path in paths.values())
 
@@ -1448,7 +1456,7 @@ def test_a_claim_that_vanishes_during_the_look_is_no_failure(cleaned):
     other = _claim(cleaned, 2, PLATFORM)
     cleaned.tool("find", f'[[ "$1" != "{claim}" ]] || rm -r "$1"\nexec {find} "$@"')
     _days_later(cleaned, 2)
-    assert cleaned.store.sweep() == (1, 0)
+    assert cleaned.store.sweep() == (1, 0, 0)
     assert not claim.exists() and not other.exists()
 
 
@@ -1471,7 +1479,8 @@ def test_the_two_kinds_of_private_files_never_mix(cleaned, kind):
     with pytest.raises(WheelStoreError):
         cleaned.store.settle([(_below(cleaned, damaged), False)])
     _days_later(cleaned, 400)
-    assert cleaned.store.sweep() == (1, 7)
+    size = _disk(damaged)
+    assert cleaned.store.sweep() == (1, size, 0)
     assert good.exists() and not damaged.exists()
     assert cleaned.store.settle([(_below(cleaned, good), False)]) == ("back",)
     assert (cleaned.path / kind / A).read_bytes() == b"data"
@@ -1687,7 +1696,7 @@ def test_other_names_are_never_swept(cleaned, tmp_path):
     for path in folders:
         path.mkdir()
     _days_later(cleaned, 400)
-    assert cleaned.store.sweep() == (0, 0)
+    assert cleaned.store.sweep() == (0, 0, 0)
     assert all(path.exists() for path in [*others, full, link, folder, linked, *folders])
 
 
@@ -3301,7 +3310,8 @@ def test_a_long_node_name_keeps_its_hash_and_is_known_to_the_cleanup(node, lengt
     unfinished = node.path / "lists" / f".{A}.{name}.12"
     unfinished.touch()
     _days_later(node, 2)
-    assert node.store.sweep() == (2, 5)
+    size = _disk(left)
+    assert node.store.sweep() == (2, size, 0)
     assert not left.exists() and not unfinished.exists() and old.exists() and new.exists()
 
 

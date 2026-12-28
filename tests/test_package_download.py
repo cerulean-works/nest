@@ -439,7 +439,7 @@ def _own(run: str, size: int | None) -> Wheel:
 
 
 def _admits(space: Space, run: str, size: int, *, used: int | None, there: int = 0) -> bool:
-    return space.admit(run, holds(there, used=used), [_own(run, size)])
+    return not space.admit(run, holds(there, used=used), [_own(run, size)])
 
 
 @pytest.mark.parametrize(("size", "fits"), [(30, False), (21, False), (20, True)])
@@ -497,13 +497,13 @@ def test_a_run_that_is_larger_than_the_limit_is_refused(used):
 def test_a_run_with_an_unknown_size_is_stopped_also_after_another_was_admitted():
     space = Space(50 * GB)
     unsized = _own("first", None)
-    assert space.admit("first", holds(used=49 * GB + GB // 2), [unsized])
+    assert not space.admit("first", holds(used=49 * GB + GB // 2), [unsized])
     space.holds("first", unsized, GB * 6 // 10)
-    assert space.exceeded()
+    assert space.exceeded("first")
     # It has all it needs, but nobody could measure the store.
-    assert space.admit("second", holds(used=None), [_own("second", 0)])
+    assert not space.admit("second", holds(used=None), [_own("second", 0)])
     space.holds("first", unsized, GB * 12 // 10)
-    assert space.exceeded()
+    assert space.exceeded("first")
 
 
 # A wheel that two runs need. They continue the same partial file.
@@ -512,8 +512,8 @@ TORCH = _wheel(b"torch", "torch-1.0-py3-none-any.whl", size=3 * GB)
 
 def _both(space: Space, used: int | None = 44 * GB, more: int = GB) -> bool:
     """`A` needs torch, and then `B` needs it and `more`."""
-    assert space.admit("A", holds(used=used), [TORCH])
-    return space.admit("B", holds(0, 0, used=used), [TORCH, _own("B", more)])
+    assert not space.admit("A", holds(used=used), [TORCH])
+    return not space.admit("B", holds(0, 0, used=used), [TORCH, _own("B", more)])
 
 
 @pytest.mark.parametrize(("more", "fits"), [(GB, True), (3 * GB, True), (3 * GB + 1, False)])
@@ -521,8 +521,9 @@ def test_a_wheel_that_two_runs_need_is_reserved_once(more, fits):
     assert _both(Space(50 * GB), more=more) == fits
     # Also for the free space.
     space = Space(10**15)
-    assert space.admit("A", holds(free=6 * GB), [TORCH])
-    assert space.admit("B", holds(0, 0, free=6 * GB), [TORCH, _own("B", more)]) == fits
+    assert not space.admit("A", holds(free=6 * GB), [TORCH])
+    short = space.admit("B", holds(0, 0, free=6 * GB), [TORCH, _own("B", more)])
+    assert short == (0 if fits else 1)
 
 
 def test_what_one_run_fetches_of_a_shared_wheel_counts_once_for_the_other():
@@ -543,13 +544,13 @@ def test_what_one_run_fetches_of_a_shared_wheel_counts_once_for_the_other():
 @pytest.mark.parametrize(("used", "stopped"), [(47 * GB - 10, False), (47 * GB - 9, True)])
 def test_a_shared_wheel_counts_once_when_an_unknown_size_is_stopped(used, stopped):
     space, unsized = Space(50 * GB), _own("B", None)
-    assert space.admit("A", holds(used=used), [TORCH])
-    assert space.admit("B", holds(0, 0, used=used), [TORCH, unsized])
+    assert not space.admit("A", holds(used=used), [TORCH])
+    assert not space.admit("B", holds(0, 0, used=used), [TORCH, unsized])
     space.holds("B", unsized, 10)
-    assert space.exceeded() == stopped
+    assert bool(space.exceeded("B")) == stopped
     # Nor does it matter who has fetched how much of it.
     space.holds("A", TORCH, GB)
-    assert space.exceeded() == stopped
+    assert bool(space.exceeded("B")) == stopped
 
 
 @pytest.mark.parametrize("left", ["A", "B"])
@@ -573,22 +574,22 @@ def test_a_run_that_looks_again_leaves_a_shared_wheel_to_the_others():
     space = Space(50 * GB)
     assert _both(space, more=0)
     # Now `A` needs something else, beside what `B` still needs.
-    assert not space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB + 1)])
-    assert space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB)])
+    assert space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB + 1)])
+    assert not space.admit("A", holds(used=44 * GB), [_own("A", 3 * GB)])
     space.end("B")
     assert _admits(space, "C", 3 * GB, used=None)
     space.end("C")
     # And what it needed before is no other download's.
-    assert space.admit("A", holds(used=44 * GB), [_own("other", 6 * GB)])
+    assert not space.admit("A", holds(used=44 * GB), [_own("other", 6 * GB)])
 
 
 @pytest.mark.parametrize("other", [{"url": "https://b.test/torch.whl"}, {"size": 3 * GB - 1}])
 def test_the_same_hash_from_another_url_or_of_another_size_is_another_file(other):
     """Both partial files can be there at once."""
     space = Space(50 * GB)
-    assert space.admit("A", holds(used=45 * GB), [TORCH])
-    assert not space.admit("B", holds(used=45 * GB), [replace(TORCH, **other)])
-    assert space.admit("B", holds(used=45 * GB), [replace(TORCH, name="Torch")])
+    assert not space.admit("A", holds(used=45 * GB), [TORCH])
+    assert space.admit("B", holds(used=45 * GB), [replace(TORCH, **other)])
+    assert not space.admit("B", holds(used=45 * GB), [replace(TORCH, name="Torch")])
 
 
 def test_a_shared_wheel_that_is_stored_is_not_reserved_for_anyone():

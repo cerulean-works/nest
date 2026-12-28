@@ -4,20 +4,23 @@ Audit records of package downloads (#435 Phase 2): event `packages.download`.
 One is written before the first byte, and one when the download ends or another run
 leads it. A run that shares a download gets a record of its own. The random
 `download_id` links them for the operator: no record names another run, user or Project.
+
+The store's cleanup writes `wheel_store.collecting` before it deletes files, and
+`wheel_store.collected` afterwards.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
 from .audit import AuditLog
 from .db.connection import DatabaseError
 from .errors import DatabaseUnavailableError
-from .wheel_store import DownloadRecord
+from .wheel_store import DownloadRecord, StoreFile
 
-__all__ = ["DownloadAudit", "Requester"]
+__all__ = ["CleanupAudit", "DownloadAudit", "Requester"]
 
 EVENT = "packages.download"
 
@@ -116,6 +119,75 @@ class DownloadAudit:
             interface="controller",
             required=required,
         )
+
+
+class CleanupAudit:
+    """
+    Writes the records of a store's cleanup: how many files of each kind and their bytes on disk, never
+    a name or a hash.
+
+    Args:
+        log ([`audit.AuditLog`]): The security audit log.
+        platform_id (`UUID`): Whose store it is.
+    """
+
+    def __init__(self, log: AuditLog, platform_id: UUID):
+        self._log = log
+        self._platform_id = platform_id
+
+    def collecting(self, reason: str, files: Sequence[StoreFile]) -> None:
+        """
+        These files will be deleted now. Without any, the step itself decides which.
+
+        Args:
+            reason (`str`): `space` (a run needs room), `age`, or `leftovers` (of steps
+                that were cut off).
+
+        Raises:
+            [`errors.DatabaseUnavailableError`]: If the record can't be stored. Nothing may
+                be deleted then.
+        """
+        self._write("collecting", "succeeded", reason, _kinds(files), required=True)
+
+    def collected(
+        self, reason: str, done: Sequence[StoreFile] | Mapping[str, tuple[int, int]] | None
+    ) -> None:
+        """What was really deleted: the files, or files and bytes by kind. `None` when the
+        store gave no answer."""
+        outcome = "failed" if done is None else "succeeded"
+        kinds = done if isinstance(done, Mapping) else _kinds(done or ())
+        self._write("collected", outcome, reason, kinds)
+
+    def _write(
+        self,
+        what: str,
+        outcome: str,
+        reason: str,
+        kinds: Mapping[str, tuple[int, int]],
+        *,
+        required: bool = False,
+    ) -> None:
+        details = {}
+        for kind, (files, size) in kinds.items():
+            details |= {f"{kind}_files": files, f"{kind}_bytes": size}
+        self._log.record(
+            f"wheel_store.{what}",
+            outcome,
+            resource_type="platform",
+            resource_id=str(self._platform_id),
+            reason=reason,
+            details=details,
+            interface="controller",
+            required=required,
+        )
+
+
+def _kinds(files: Sequence[StoreFile]) -> dict[str, tuple[int, int]]:
+    kinds: dict[str, tuple[int, int]] = {}
+    for file in files:
+        count, size = kinds.get(file.kind, (0, 0))
+        kinds[file.kind] = (count + 1, size + file.disk)
+    return kinds
 
 
 def _hosts(hosts: Iterable[str]) -> str:

@@ -31,7 +31,7 @@ from test_service_execution import _ServiceBase
 from test_submission_golden import LOCK, PAYLOAD, PYPROJECT
 from test_wheel_store import DATA, SYSTEM, _hold, _wheel
 
-from nest import controller
+from nest import controller, wheel_store
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionFencedError
 from nest.auth.executions_api import ExecutionConsole
 from nest.backends.slurm import SlurmBackend, SlurmConfig
@@ -322,6 +322,27 @@ class RunTests(_StoreBase):
         rows = self.sql("SELECT * FROM attempt_package_downloads")
         self.assertEqual([(r["attempt_id"], r["reason"]) for r in rows], [(first["id"], None)])
         self.free()
+
+    def test_a_full_store_makes_room_for_a_run(self):
+        self.store.prepare([])
+        old = Path(self.store_path, "wheels", "a" * 64)
+        old.write_bytes(bytes(1_000_000))
+        self.sql(
+            "INSERT INTO wheel_lists (platform_id, list_sha256, wheels, created_at) "
+            "VALUES (%s, %s, %s, now() - interval '2 days')",
+            self.platform_id,
+            "1" * 64,
+            ["a" * 64],
+        )
+        used = self.store.prepare([WHEEL]).used
+        assert used is not None
+        self.runs.cleaner.space.limit = used
+        with mock.patch.object(wheel_store, "MARKER_AGE", timedelta(0)):
+            self.assertEqual(self.value(self.blocking()), 42)
+        self.assertFalse(old.exists())
+        self.free()
+        self.runs.close()
+        self.until(lambda: "nest-store-cleanup" not in [t.name for t in threading.enumerate()])
 
     def test_detached_runs_share_everything_and_wait_without_a_thread(self):
         self.hold_download()

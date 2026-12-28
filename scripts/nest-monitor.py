@@ -548,6 +548,7 @@ SIGNALS = {
     "sweep": {"outcome": ("swept", "refused", "retry")},
     "input_delete": {"outcome": ("deleted", "missing", "refused", "retry")},
     "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
+    "wheel_store_gc": {"outcome": ("removed", "put_back", "kept", "failed")},
     "disk": {"level": ("ok", "high", "critical", "unknown")},
     "slurm_command": {"command": ("squeue", "squeue_failed", "sacct", "sacct_failed")},
     "observe": {
@@ -592,6 +593,10 @@ SIGNAL_METRICS = {
     "env_gc": (
         "nest_env_gc_total",
         "Environments and stale runtimes removed by environment GC, and failed passes.",
+    ),
+    "wheel_store_gc": (
+        "nest_wheel_store_gc_total",
+        "Passes of the wheel store's cleanup, by what they did (kept and failed need a look).",
     ),
     "disk": (
         "nest_disk_checks_total",
