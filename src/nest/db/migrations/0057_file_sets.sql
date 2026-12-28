@@ -260,7 +260,9 @@ CREATE TRIGGER file_sets_no_truncate BEFORE TRUNCATE ON file_sets
 CREATE FUNCTION nest_file_set_new() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.state <> CASE WHEN NEW.kind = 'inputs' THEN 'uploading' ELSE 'pending' END
+    -- The CASE is in parentheses: a THEN that is not inside parentheses
+    -- ends the expression of the IF.
+    IF NEW.state <> (CASE WHEN NEW.kind = 'inputs' THEN 'uploading' ELSE 'pending' END)
         OR NEW.files <> 0 OR NEW.bytes <> 0 OR NEW.pages <> 0 OR NEW.manifest_bytes <> 0
         OR NEW.sealed_at IS NOT NULL OR NEW.manifest_sha256 IS NOT NULL
         OR NEW.failure IS NOT NULL OR NEW.expires_at IS NOT NULL OR NEW.kept
