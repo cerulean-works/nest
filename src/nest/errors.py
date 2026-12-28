@@ -854,8 +854,37 @@ class SubmissionNotAcknowledgedError(ConnectionError):
         return self._recover()
 
 
+class FileSetError(RuntimeError):
+    """
+    A Controller refused or failed a call on a file set. The class under this
+    one that the error comes as says what the Controller answered.
+
+    The text is the message of the Controller as it was sent. The SDK adds no
+    address, no status and no kind to it.
+
+    Attributes:
+        reason (`str | None`): The kind the Controller answered, such as
+            `not_found`, or `None` when it answered none.
+        status (`str | None`): The name of the status the Controller answered,
+            or `None` for an error the SDK makes on the machine of the user.
+    """
+
+    def __init__(self, message: str, reason: str | None = None, status: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.status = status
+
+
+class FileSetNotFoundError(FileSetError):
+    """
+    There is no file set with that ID for the caller. One who is not a member
+    of the Project of the file set gets the same answer.
+    """
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
+
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(?:bearer|basic)\s+[^\s,;\"'}]+"),
