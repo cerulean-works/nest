@@ -20,7 +20,14 @@ from nest.authz.service import AccessDeniedError
 from nest.db import FileSetNotFoundError
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import FileSetFilesError, FileSetStoreUnavailableError
-from nest.file_set_rpc import COUNT_METADATA, FILE_STORE, PLACES_METADATA, START_AGAIN_METADATA
+from nest.file_set_rpc import (
+    COUNT_METADATA,
+    FILE_STORE,
+    FILE_STORE_OFF,
+    PLACES_METADATA,
+    START_AGAIN_METADATA,
+    STORE_OFF_MESSAGE,
+)
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 PROJECT_METADATA = (("x-nest-project-id", str(PROJECT)),)
@@ -71,7 +78,7 @@ def test_a_call_answers_what_the_stand_in_was_told_to_answer(controller, stub):
 
 
 @pytest.mark.parametrize(
-    ("name", "act", "message", "error", "status", "kind"),
+    ("name", "act", "sent", "error", "status", "kind"),
     [
         (
             "GetFileSet",
@@ -92,11 +99,11 @@ def test_a_call_answers_what_the_stand_in_was_told_to_answer(controller, stub):
     ],
 )
 def test_a_refusal_reaches_the_client_with_its_status_its_message_and_its_kind(
-    controller, stub, name, act, message, error, status, kind
+    controller, stub, name, act, sent, error, status, kind
 ):
     controller.service.raises[act] = error
 
-    answer, trailers = refused(stub, name, message)
+    answer, trailers = refused(stub, name, sent)
 
     assert answer.code() == getattr(grpc.StatusCode, status)
     assert answer.details() == str(error)
@@ -141,15 +148,15 @@ def store_off():
 
 
 @pytest.mark.parametrize(
-    ("name", "message"),
+    ("name", "sent"),
     [
         ("CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs")),
         ("ListFileSets", execution_pb2.ListFileSetsRequest()),
         ("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=str(SET))),
     ],
 )
-def test_a_controller_that_predates_the_calls_answers_unimplemented(older, stub, name, message):
-    answer, trailers = refused(stub, name, message)
+def test_a_controller_that_predates_the_calls_answers_unimplemented(older, stub, name, sent):
+    answer, trailers = refused(stub, name, sent)
 
     assert answer.code() == grpc.StatusCode.UNIMPLEMENTED
     assert trailers == {}
@@ -162,9 +169,9 @@ def test_a_controller_with_the_file_store_off_makes_no_file_set(store_off, stub)
 
     assert (answer.code(), answer.details()) == (
         grpc.StatusCode.UNAVAILABLE,
-        "unavailable, try again",
+        STORE_OFF_MESSAGE,
     )
-    assert trailers == {ERROR_KIND_METADATA: FILE_STORE}
+    assert trailers == {ERROR_KIND_METADATA: FILE_STORE_OFF}
     assert store_off.service.calls == []
 
 
