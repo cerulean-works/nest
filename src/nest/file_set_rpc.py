@@ -35,6 +35,7 @@ from .file_objects import (
     FileSetFilesError,
     FileSetStoreUnavailableError,
     FileSetTooLargeError,
+    Link,
 )
 from .manifest import PAGE_BYTES, SET_PAGES, InvalidManifest
 from .proto import execution_pb2
@@ -121,6 +122,19 @@ def _set_id(context: grpc.ServicerContext, text: str) -> UUID:
     except ValueError:
         _refused(context, grpc.StatusCode.INVALID_ARGUMENT, "file_set_id is not a valid UUID")
         raise AssertionError("context.abort raises") from None
+
+
+def _link(made: execution_pb2.FileLink, link: Link) -> None:
+    """One link of the store as the protocol carries it: the record of the file, the link
+    and the headers signed with it. They go into the answer and nowhere else."""
+    made.place, made.path, made.size, made.sha256, made.url = (
+        link.place,
+        link.path,
+        link.size,
+        link.sha256,
+        link.url,
+    )
+    made.headers.update(link.headers)
 
 
 def _answer(view: FileSetView) -> execution_pb2.FileSet:
@@ -247,6 +261,36 @@ class FileSetRpc:
             self._failed(context, exc)
         logger.info("Page accepted file_set_id=%s pages=%d", ident, found.pages)
         return _answer(found)
+
+    def upload_links(
+        self, principal: Principal, request: execution_pb2.GetFileSetUploadLinksRequest, context
+    ) -> execution_pb2.FileSetLinks:
+        """`GetFileSetUploadLinks`: the links of a page from the place `after` on, as many
+        as answer under `ANSWER_BYTES`. The rest is asked for with the `next_after` given."""
+        ident = _set_id(context, request.file_set_id)
+        self._page_number(context, request.number)
+        if request.after < 0:
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, AFTER_MESSAGE)
+        try:
+            links = self.service.upload_links(principal, ident, request.number)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetLinks()
+        for link in links:
+            if link.place < request.after:
+                continue
+            _link(answer.links.add(), link)
+            if answer.ByteSize() > ANSWER_BYTES and len(answer.links) > 1:
+                answer.links.pop()
+                answer.next_after = link.place
+                break
+        logger.info(
+            "Links given file_set_id=%s page=%d links=%d",
+            ident,
+            request.number,
+            len(answer.links),
+        )
+        return answer
 
     def get(
         self, principal: Principal, request: execution_pb2.GetFileSetRequest, context
