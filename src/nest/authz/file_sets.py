@@ -59,10 +59,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
-from psycopg.types.json import Jsonb
-
-from ..audit import AuditLog, redact_details
-from ..db._transaction import as_uuid, audit_context, transaction
+from ..audit import AuditLog
+from ..db._transaction import as_uuid, transaction
 from ..db.connection import Database
 from ..db.file_sets import (
     FileLimits,
@@ -282,8 +280,8 @@ class FileSetService:
             raise FileSetNotFoundError(hidden)
         raise AccessDeniedError(str(action), decision)
 
-    @staticmethod
     def _record(
+        self,
         cursor: psycopg.Cursor[Any],
         principal: Principal,
         event: str,
@@ -293,21 +291,18 @@ class FileSetService:
         resource_type: str = "file_set",
         resource_id: str | None = None,
     ) -> None:
-        """Records an allowed act in the transaction of it, with details made safe."""
-        with audit_context(cursor, actor_user_id=principal.user_id):
-            cursor.execute(
-                "SELECT nest_security_audit(%s, p_actor => %s, p_project => %s, "
-                "p_resource_type => %s, p_resource_id => %s, p_details => %s, p_session => %s)",
-                (
-                    event,
-                    principal.user_id,
-                    project_id,
-                    resource_type,
-                    resource_id,
-                    Jsonb(redact_details(details)),
-                    principal.session_id,
-                ),
-            )
+        """Records an allowed act in the transaction of it. The row says where the
+        call came from, as the row of a refusal does, and holds no secret."""
+        self.audit.record_on(
+            cursor,
+            event,
+            actor_user_id=principal.user_id,
+            session_id=principal.session_id,
+            project_id=project_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        )
 
     @contextmanager
     def _allowed(
