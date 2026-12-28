@@ -659,6 +659,19 @@
   time of a file set that is sealed. A file set whose "kept" mark is taken away
   later gets its time from the days that apply then, counted from its seal, so it
   can expire at once. No migration.
+- **File transfer, part 4b-1 (#527).** Nothing changes for users yet: no call of
+  the SDK and no command of the CLI reaches a file set before the next parts.
+  The Controller now serves six calls of its protocol on file sets:
+  `CreateFileSet`, `GetFileSet`, `PutFileSetPage`, `GetFileSetUploadLinks`,
+  `GetFileSetMissingFiles` and `SealFileSet`. They run
+  `nest.authz.FileSetService`, so the rights, the limits and the audit events
+  are those of the parts before, and each refusal sets `nest-error-kind`. When
+  the files in the file store are not those of the manifest at a seal, the
+  answer also carries, as three trailing metadata, the first places of the
+  files, how many there are and whether sending them again can help. A file
+  store that is off, cannot be reached or refuses answers "unavailable, try
+  again". An answer of upload links is cut in pieces of at most 3 MiB. The
+  seven other calls, the SDK and the CLI come with the next parts. No migration.
 
 ## Run archive
 
