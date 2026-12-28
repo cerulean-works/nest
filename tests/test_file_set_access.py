@@ -725,3 +725,49 @@ class ExpiryTests(_Waiting):
                 "SELECT 1 FROM file_sets WHERE id = %s FOR UPDATE", (ident,)
             ).fetchall()
         )
+
+    def test_a_grant_that_ends_while_a_page_waits_for_the_row_of_the_file_set(self):
+        """A page is the one act whose row the store locks and reads itself, after
+        the role was read. `held` keeps the row of the file set, not committed, and
+        the support grant of the maker ends while the page waits for it. The page
+        is then refused as one who is not a member and is not accepted: with a
+        role read only before the store, the page would be accepted.
+        """
+        self.support_admin()
+        who = self.caller("support")
+        ident = self.store.create(self.lab, self.users["support"], "inputs", limits=self.limits).id
+        before = self.store.get(ident)
+        outcomes: list[str] = []
+
+        def send(who=who, ident=ident, outcomes=outcomes) -> None:
+            try:
+                self.service.put_page(
+                    who, ident, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
+                )
+                outcomes.append("allowed")
+            except FileSetNotFoundError:
+                outcomes.append("not_found")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            held.execute("SELECT 1 FROM file_sets WHERE id = %s FOR UPDATE", (ident,)).fetchall()
+            changer = threading.Thread(target=send)
+            changer.start()
+            try:
+                self.see_waiting(held, changer, outcomes)
+                self.wait_for_the_end()
+                held.commit()
+            finally:
+                # A lock left open would keep the page waiting after a failed check.
+                held.rollback()
+                changer.join(timeout=120)
+        self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
+        self.assertEqual(self.store.get(ident), before)
+        self.assertEqual(self.store.pages(ident), [])
+        [refused, *more] = self.events("file_set.page.put")
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["support"], "not_a_member"),
+        )
