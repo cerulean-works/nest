@@ -2311,7 +2311,7 @@ DEFAULT_FILES_LINK_SECONDS = 900
 promises at most 15 minutes."""
 MIN_FILES_LINK_SECONDS = 60
 MAX_FILES_LINK_SECONDS = 900
-FILES_BACKENDS = ("none", "s3")
+_FILES_BACKENDS = ("none", "s3")
 """The values `NEST_FILES_BACKEND` takes: `none` and `s3`. The one list of the backends of
 file transfer."""
 
@@ -5154,7 +5154,7 @@ def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
     on. Every setting is still checked first, so that an operator sees all the
     problems at once.
     """
-    backend = reader.choice("NEST_FILES_BACKEND", FILES_BACKENDS, "none")
+    backend = reader.choice("NEST_FILES_BACKEND", _FILES_BACKENDS, "none")
     seconds = reader.integer(
         "NEST_FILES_LINK_SECONDS", DEFAULT_FILES_LINK_SECONDS, MIN_FILES_LINK_SECONDS
     )
