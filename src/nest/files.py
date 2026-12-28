@@ -1,0 +1,396 @@
+"""
+File transfer (#527): a bucket client and the checks a Controller makes of the
+file store before it uses it. The settings are `NEST_FILES_*` (`config`).
+
+Off by default (`NEST_FILES_BACKEND=none`). With `s3` the Controller refuses to
+start until the feature is complete: there is no setting that turns the refusal
+off, and merged code turns nothing on. Until then only the tests call into this
+module.
+
+A file goes straight between a user's machine and the store through a link that
+[`files.FileBucketClient.upload_link`] signs for one key, size and sha256, and
+"don't overwrite". The store must refuse other bytes, or a damaged file would be
+taken for a good one. Whether it does cannot be seen from its answers to
+ordinary calls, so [`files.FileBucketClient.check_store`] sends wrong bytes through
+a real link at every start, and tells three outcomes apart:
+
+- `passed`: every check held;
+- `refused`: the store gave a wrong answer. The start is refused, or, after the
+  start, file transfer stays unavailable;
+- `not reachable`: a connection error, a timeout, or an answer of 500 or above
+  other than 501. The Controller starts, file transfer stays unavailable, and
+  the checks are made again. A 501 answer is a wrong answer: the store says it
+  does not support the call, and waiting does not help.
+
+A link works for one file and for a short time, so it is never logged, shown in
+an error or put on a command line. An error names an HTTP status or the name of
+an exception's type, never the text a store sends.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import urllib.error
+import urllib.request
+from typing import Any
+from uuid import uuid4
+
+from .archive import check_key
+
+__all__ = ["PASSED", "REFUSED", "UNREACHABLE", "FileBucketClient"]
+
+PASSED = "passed"
+REFUSED = "refused"
+UNREACHABLE = "not reachable"
+"""The outcomes of a check of the file store."""
+
+NO_OBJECT_LOCK_CODE = "ObjectLockConfigurationNotFoundError"
+"""The error code of `GetObjectLockConfiguration` for a bucket without an Object Lock
+configuration, which means that Object Lock is off. Another code with the same status
+(a bucket that does not exist) is a wrong answer."""
+
+NO_ENCRYPTION_RULE_CODE = "ServerSideEncryptionConfigurationNotFoundError"
+"""The error code of `GetBucketEncryption` for a bucket without a default encryption
+rule. Another code with the same status (a bucket that does not exist) is a wrong answer."""
+
+NOT_SUPPORTED = 501
+"""The status of an answer that says the call is not supported: a wrong answer, not a
+store that cannot be reached."""
+
+SEND_SECONDS = 30.0
+"""Seconds a request sent through a link may take."""
+PROBE_PREFIX = "nest-check"
+"""The checks write below this prefix, under a random name made for each start, so
+that two Controllers starting at the same time never touch each other's objects."""
+
+
+def _send(url: str, headers: dict[str, str], body: bytes) -> int:
+    """The HTTP status of one PUT through a link. The store's answer is not read."""
+    request = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(request, timeout=SEND_SECONDS) as answer:
+            return answer.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None:
+    """The HTTP status of one PUT through a link, or `None` when the store could
+    not be reached: a connection error, a timeout, or an answer of 500 or above
+    other than 501 (see [`files._why`])."""
+    try:
+        status = _send(url, headers, body)
+    except OSError:
+        return None
+    return None if status >= 500 and status != NOT_SUPPORTED else status
+
+
+def _status(exc: Exception) -> int | None:
+    status = getattr(exc, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return status if type(status) is int else None
+
+
+def _connection_error(exc: Exception) -> bool:
+    import botocore.exceptions
+
+    return isinstance(
+        exc,
+        (
+            botocore.exceptions.ConnectionError,
+            botocore.exceptions.HTTPClientError,
+            botocore.exceptions.SSLError,
+            TimeoutError,
+        ),
+    )
+
+
+def _why(exc: Exception) -> str:
+    """The outcome an error means: a store that could not be reached, or that
+    answered with a 5xx status other than 501, is `not reachable`; anything else
+    is a wrong answer. A 501 answer is a definite "not supported": waiting does
+    not help."""
+    status = _status(exc)
+    if status is not None:
+        return UNREACHABLE if status >= 500 and status != NOT_SUPPORTED else REFUSED
+    if isinstance(exc, OSError):
+        return UNREACHABLE
+    return UNREACHABLE if _connection_error(exc) else REFUSED
+
+
+def _describe(exc: Exception) -> str:
+    """What an error is, without any text a store chose: its HTTP status, or else
+    the name of its type."""
+    status = _status(exc)
+    return f"HTTP {status}" if status is not None else type(exc).__name__
+
+
+class FileBucketClient:
+    """
+    The client of the bucket that holds users' files (`NEST_FILES_S3_*`): an
+    S3-compatible service by endpoint, region and path-style or virtual-host
+    addressing, signed with SigV4. It needs the `s3` extra.
+
+    Args:
+        bucket (`str`): The bucket.
+        region (`str`): The region requests are signed for.
+        access_key_id (`str`), secret_access_key (`str`): The credentials.
+        endpoint_url (`str | None`): An S3-compatible endpoint; AWS when unset.
+        path_style (`bool`): Path-style addressing instead of virtual hosts.
+        link_seconds (`int`): How long a link works.
+        client: A ready S3 client, for tests.
+    """
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        region: str,
+        access_key_id: str,
+        secret_access_key: str,
+        endpoint_url: str | None = None,
+        path_style: bool = False,
+        link_seconds: int,
+        client: Any = None,
+    ):
+        import botocore.exceptions
+
+        self._errors = (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError)
+        self._client_error = botocore.exceptions.ClientError
+        if client is None:
+            import boto3
+            from botocore.config import Config
+
+            client = boto3.client(
+                "s3",
+                region_name=region,
+                endpoint_url=endpoint_url,
+                aws_access_key_id=access_key_id,
+                aws_secret_access_key=secret_access_key,
+                config=Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path" if path_style else "virtual"},
+                    retries={"max_attempts": 2, "mode": "standard"},
+                    connect_timeout=10,
+                    read_timeout=60,
+                    # Only the endpoint the settings name is used: never AWS_ENDPOINT_URL*
+                    # or ~/.aws/config.
+                    ignore_configured_endpoint_urls=True,
+                    # The checksum is sent and checked here, explicitly, not by the SDK.
+                    request_checksum_calculation="when_required",
+                    response_checksum_validation="when_required",
+                ),
+            )
+        self._client = client
+        self.bucket = bucket
+        self.link_seconds = link_seconds
+        self.versioning = "off"
+        """The bucket's versioning state as the last check or removal read it:
+        `Enabled`, `Suspended` or `off`."""
+
+    def upload_link(self, key: str, *, size: int, sha256: str) -> tuple[str, dict[str, str]]:
+        """
+        A link that uploads a file of `size` bytes with `sha256` to `key`, and
+        the headers the client must send with it: they are signed, so a store
+        that checks signatures refuses the request when one is missing or
+        changed. The link is for one file and for `link_seconds`: log neither
+        the link nor the headers.
+
+        Raises:
+            `ValueError`: If `key` is not a key the bucket may hold.
+        """
+        full = check_key(key)
+        held: dict[str, Any] = {}
+
+        def hold(request, **_):
+            held["request"] = request
+
+        self._client.meta.events.register_first("before-sign.s3.PutObject", hold)
+        try:
+            self._client.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": full,
+                    "ContentLength": size,
+                    "ChecksumAlgorithm": "SHA256",
+                    "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
+                    "IfNoneMatch": "*",
+                },
+                ExpiresIn=self.link_seconds,
+            )
+        finally:
+            self._client.meta.events.unregister("before-sign.s3.PutObject", hold)
+        request = held["request"]
+        headers = {
+            name.lower(): str(value)
+            for name, value in request.headers.items()
+            if name.lower() != "content-type"
+        }
+        return request.url, headers
+
+    def download_link(self, key: str) -> str:
+        """A link that downloads `key`, for `link_seconds`. Log it never."""
+        return self._client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self.bucket, "Key": check_key(key)},
+            ExpiresIn=self.link_seconds,
+        )
+
+    def remove(self, keys: list[str]) -> None:
+        """Removes each key with all its versions and delete markers, and makes
+        no delete marker. The bucket's versioning is read at each call: a delete
+        without a version ID inserts a delete marker where versioning is on or
+        suspended, so it is made only where versioning is `off`."""
+        state = self._client.get_bucket_versioning(Bucket=self.bucket).get("Status") or "off"
+        self.versioning = state
+        for key in keys:
+            full = check_key(key)
+            pages = self._client.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket, Prefix=full
+            )
+            for page in pages:
+                for name in ("Versions", "DeleteMarkers"):
+                    for entry in page.get(name, ()):
+                        if entry["Key"] == full:
+                            self._client.delete_object(
+                                Bucket=self.bucket, Key=full, VersionId=entry["VersionId"]
+                            )
+            if state == "off":
+                self._client.delete_object(Bucket=self.bucket, Key=full)
+
+    def check_store(self) -> tuple[str, str]:
+        """
+        The checks a Controller makes of the file store before it uses it:
+        Object Lock is off, the store says whether versioning is on, the bucket
+        has a default encryption rule, and a link is checked the way the design
+        needs (see [`files.FileBucketClient._check_links`]).
+
+        Returns:
+            `tuple[str, str]`: The outcome, one of `passed`, `refused` and
+            `not reachable`, and a message, empty when all held and otherwise
+            made for operators. It names no link and no text the store sent.
+        """
+        for check in (
+            self._check_object_lock,
+            self._check_versioning,
+            self._check_encryption,
+            self._check_links,
+        ):
+            try:
+                outcome, message = check()
+            except (OSError, KeyError, *self._errors) as exc:
+                outcome, message = _why(exc), _describe(exc)
+            if outcome == REFUSED:
+                return REFUSED, f"The file store is refused: {message}"
+            if outcome == UNREACHABLE:
+                return UNREACHABLE, f"The file store could not be checked: {message}"
+        return PASSED, ""
+
+    def _check_object_lock(self) -> tuple[str, str]:
+        try:
+            self._client.get_object_lock_configuration(Bucket=self.bucket)
+        except self._client_error as exc:
+            status = _status(exc)
+            # A 404 alone says nothing: it is also the answer to a bucket that
+            # does not exist. Only this code means that Object Lock is off. Any
+            # other status goes up and is named by its status alone.
+            if status != 404:
+                raise
+            if exc.response.get("Error", {}).get("Code") != NO_OBJECT_LOCK_CODE:
+                return REFUSED, f"it did not say whether Object Lock is on (HTTP {status})"
+            return PASSED, ""
+        return REFUSED, "the bucket has Object Lock on, which keeps objects from being deleted"
+
+    def _check_versioning(self) -> tuple[str, str]:
+        state = self._client.get_bucket_versioning(Bucket=self.bucket).get("Status") or "off"
+        if state not in ("Enabled", "Suspended", "off"):
+            return REFUSED, "it does not say whether versioning is on"
+        self.versioning = state
+        return PASSED, ""
+
+    def _check_encryption(self) -> tuple[str, str]:
+        try:
+            answer = self._client.get_bucket_encryption(Bucket=self.bucket)
+        except self._client_error as exc:
+            status = _status(exc)
+            # A 404 alone says nothing: it is also the answer to a bucket that
+            # does not exist. Only this code means that there is no rule. Any
+            # other status goes up and is named by its status alone.
+            if status != 404:
+                raise
+            if exc.response.get("Error", {}).get("Code") != NO_ENCRYPTION_RULE_CODE:
+                return REFUSED, (
+                    f"it did not say whether it has a default encryption rule (HTTP {status})"
+                )
+            return REFUSED, "it has no default encryption rule"
+        rules = answer["ServerSideEncryptionConfiguration"]["Rules"]
+        algorithms = {
+            rule.get("ApplyServerSideEncryptionByDefault", {}).get("SSEAlgorithm") for rule in rules
+        }
+        if algorithms & {"AES256", "aws:kms"}:
+            return PASSED, ""
+        return REFUSED, "its default encryption rule names neither AES256 nor aws:kms"
+
+    def _check_links(self) -> tuple[str, str]:
+        """Wrong bytes through a link are refused, a file whose sha256 the link
+        signed is taken, the same file again through a second link is refused, and
+        an upload whose signed header was left out is refused. The last is what a
+        store that does not check signatures lets through. The objects the checks
+        write are removed afterwards, with all their versions."""
+        good = bytes(1024)
+        probes = [f"{PROBE_PREFIX}/{uuid4().hex}/probe" for _ in range(2)]
+        result: tuple[str, str] = (UNREACHABLE, "the uploads through a link were not made")
+        try:
+            result = self._upload_probes(probes, good, b"\xff" * len(good))
+        finally:
+            cleanup = self._removed(probes)
+            if result[0] == PASSED and cleanup is not None:
+                result = cleanup
+        return result
+
+    def _removed(self, probes: list[str]) -> tuple[str, str] | None:
+        try:
+            self.remove(probes)
+        except (OSError, KeyError, *self._errors) as exc:
+            return _why(exc), _describe(exc)
+        return None
+
+    def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:
+        def put(key: str, body: bytes, *, condition: bool = True) -> int | None:
+            """The HTTP status of one upload through a link, or `None` when the
+            store could not be reached. Without `condition`, the signed header
+            that says "don't overwrite" is left out."""
+            link, headers = self.upload_link(key, size=len(good), sha256=sha)
+            if not condition:
+                del headers["if-none-match"]
+            return _status_of_put(link, headers, body)
+
+        def refused(what: str) -> tuple[str, str]:
+            return REFUSED, f"the store {what}"
+
+        sha = hashlib.sha256(good).hexdigest()
+        status = put(probes[0], other)
+        if status is None:
+            return UNREACHABLE, "the uploads through a link could not reach the store"
+        if status < 400:
+            return refused("accepted bytes whose sha256 is not the one the link signed")
+        status = put(probes[0], good)
+        if status is None:
+            return UNREACHABLE, "the uploads through a link could not reach the store"
+        if status >= 400:
+            return refused(f"refused a file whose sha256 the link signed (HTTP {status})")
+        status = put(probes[0], good)
+        if status is None:
+            return UNREACHABLE, "the uploads through a link could not reach the store"
+        if status < 400:
+            return refused("replaced an object although the link said not to")
+        status = put(probes[1], good, condition=False)
+        if status is None:
+            return UNREACHABLE, "the uploads through a link could not reach the store"
+        if status < 400:
+            return refused(
+                "does not check a link's signature: it accepted an upload whose signed "
+                "header was left out"
+            )
+        return PASSED, ""

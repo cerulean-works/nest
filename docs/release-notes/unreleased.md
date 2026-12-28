@@ -531,7 +531,14 @@
   credentials of their own, not the run archive's. With `NEST_FILES_BACKEND=s3` the Controller
   refuses to start until file transfer is complete, and no setting turns the refusal off.
   `s3` also needs `NEST_FILES_S3_ENCRYPTION_AT_REST=true`, the operator's statement that the
-  storage service encrypts stored data at rest, which no API call can show.
+  storage service encrypts stored data at rest, which no API call can show. A client for the
+  file store is new: it makes links for one file, signed for its key, its size and its sha256,
+  that cannot overwrite an existing file, and it checks the store (Object Lock, versioning,
+  the default encryption rule, and whether uploads through a link follow what the link
+  signed). A check ends in `passed`, `refused` (a wrong or unsupported answer, 501 among them)
+  or `not reachable` (a connection error, a timeout or an answer of 500 or above). The check
+  is not run at the Controller's start yet, and with `NEST_FILES_BACKEND=s3` the Controller
+  refuses to start until file transfer is complete; no setting turns the refusal off.
 
 ## Run archive
 
