@@ -277,13 +277,16 @@ class RightsTests(_Base):
         self.assertEqual(self.outcome("create", jobs, self.lab), "allowed")
 
     def test_a_set_of_artifacts_takes_no_page_and_no_seal_from_a_caller(self):
-        """A member who made a file set of artifacts through the service, with no
-        run, sends it no page and seals it not, whether the set is `pending` or
-        `collecting`. With a service that checks only who made the set, the page
-        would be accepted for a set that is `collecting`, and the set sealed.
+        """A file set of artifacts is made by the store, as the Controller makes it
+        for a run, with a User as its maker. That User, a member with no run, sends
+        it no page and seals it not, whether the set is `pending` or `collecting`.
+        With a service that checks only who made the set, the page would be
+        accepted for a set that is `collecting`, and the set sealed.
         """
         who = self.caller("member")
-        made = self.service.create(who, self.lab, "artifacts", limits=self.limits, label=LABEL)
+        made = self.store.create(
+            self.lab, self.users["member"], "artifacts", limits=self.limits, label=LABEL
+        )
         self.assertEqual((made.kind, made.state), ("artifacts", "pending"))
         for state in ("pending", "collecting"):
             if state == "collecting":
@@ -306,6 +309,33 @@ class RightsTests(_Base):
         # The maker sees the set they made and may ask for its deletion.
         self.assertEqual(self.service.get(who, made.id).label, LABEL)
         self.assertEqual(self.service.request_deletion(who, made.id).state, "deleting")
+
+    def test_a_set_of_artifacts_is_not_made_through_a_caller(self):
+        """Only a file set of inputs is made through the service. The right is
+        checked first: one who is not a member gets `not_found` and a viewer gets
+        `role` before the kind is looked at."""
+        sets = "SELECT id FROM file_sets WHERE project_id = %s"
+        rows = self.conn.execute(sets, (self.lab,)).fetchall()
+        for name in ("owner", "admin", "member", "creator"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                with self.assertRaisesRegex(ValueError, "artifacts is made by the Controller"):
+                    self.service.create(who, self.lab, "artifacts", limits=self.limits)
+                self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), rows)
+                self.assertEqual(
+                    [row for row in self.events("file_set.created") if row[3] == who.user_id], []
+                )
+        viewer = self.caller("viewer")
+        self.assertEqual(self.outcome("create", viewer, self.lab), "denied: role")
+        for name, got in (("former", "not_found"), ("stranger", "not_found")):
+            self.assertEqual(self.outcome("create", self.caller(name), self.lab), got)
+        self.assertEqual(
+            [row[8] for row in self.events("file_set.create")],
+            ["not_a_member", "role", "not_a_member", "not_a_member"],
+        )
+        # A file set of inputs is made as before.
+        made = self.service.create(self.caller("member"), self.lab, "inputs", limits=self.limits)
+        self.assertEqual(made.kind, "inputs")
 
 
 class ViewTests(_Base):

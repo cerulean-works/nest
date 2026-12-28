@@ -75,6 +75,11 @@ _ROLE_QUERY = (
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
     "WHERE m.project_id = %s AND m.user_id = %s AND " + LIVE_MEMBERSHIP_AT_READ
 )
+# What a caller gets who asks for a file set of artifacts.
+_NO_ARTIFACTS = (
+    "Only a file set of inputs is made through a caller: a file set of artifacts is "
+    "made by the Controller for a run"
+)
 # What a caller gets who sends a page of a file set of artifacts, or seals one.
 _RUN_OWN_SET = (
     "The pages of a file set of artifacts are the Controller's own act for a run: "
@@ -318,13 +323,15 @@ class FileSetService:
     ) -> FileSetView:
         """
         Makes a file set of the Project, made by the caller: an Owner, an Admin or a
-        member. `kind` is `inputs` or `artifacts`. A file set of artifacts made here
-        takes no page and no seal from a caller: they are the Controller's own act
-        for a run.
+        member. Only a file set of `inputs` is made through a caller: the right is
+        checked first, and `kind` is then refused with a `ValueError` for anything
+        else. The Controller makes a file set of artifacts itself for a run, with
+        its pages and its seal (part 7 of #527); the store takes one for that act.
 
         Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not deleted,
             or the caller is not a member of it.
         Raises [`authz.AccessDeniedError`], [`db.FileSetLimitError`].
+        Raises `ValueError`: `kind` is not `inputs`.
         """
         pid = as_uuid(project_id, "project_id")
         decision = Decision(False, "not_a_member")
@@ -337,6 +344,8 @@ class FileSetService:
             role = self._role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.FILE_SET_CREATE)
             if decision:
+                if kind != "inputs":
+                    raise ValueError(_NO_ARTIFACTS)
                 made = self.store.create(
                     pid, principal.user_id, kind, limits=limits, label=label, conn=conn
                 )
