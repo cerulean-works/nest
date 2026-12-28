@@ -701,6 +701,12 @@
   are removed and `file_set.names_removed` is written alone. A file set that is
   `deleted` is not deleted again, unless the call removes names that are still
   there. The right is checked first in every case. No migration.
+- **File transfer, part 4b-1b: the kind `file_store_off` (#527).** On a Controller
+  that has the file store off, a call that needs the file store answers
+  `UNAVAILABLE` with the kind `file_store_off` and the message "This Controller
+  has the file store off. Ask the operator to turn it on." A file store that is
+  set but cannot be reached or that refuses keeps the kind `file_store`, with
+  "unavailable, try again". No migration.
 
 ## Run archive
 

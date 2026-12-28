@@ -52,10 +52,12 @@ from nest.file_set_rpc import (
     COUNT_METADATA,
     DATABASE_MESSAGE,
     FILE_STORE,
+    FILE_STORE_OFF,
     MANIFEST_MESSAGE,
     NUMBER_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
+    STORE_OFF_MESSAGE,
     FileSetRpc,
 )
 from nest.manifest import PAGE_FILES, SET_PAGES, InvalidManifest
@@ -284,9 +286,9 @@ def test_a_controller_with_the_file_store_off_makes_no_file_set():
     assert (answer, context.status, context.details()) == (
         None,
         grpc.StatusCode.UNAVAILABLE,
-        "unavailable, try again",
+        STORE_OFF_MESSAGE,
     )
-    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE),)
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE_OFF),)
     assert service.calls == []
 
 
@@ -388,6 +390,64 @@ def test_a_service_principal_is_refused_before_the_service_is_asked(name, act, m
     assert (answer, context.status) == (None, grpc.StatusCode.PERMISSION_DENIED)
     assert context.trailers == ((ERROR_KIND_METADATA, HPC_AUTHORITY_REASON),)
     assert service.calls == []
+
+
+# The calls that ask the file store once the service has the right and the state of the
+# file set. `CreateFileSet` is refused before the service when the store is off, and
+# never asks the store otherwise. The six others raise `FileSetStoreUnavailableError`
+# from the store itself, here through the stand-in of the service.
+STORE_ACTS = (
+    "put_page",
+    "upload_links",
+    "missing",
+    "manifest_page",
+    "download_links",
+    "seal",
+)
+STORE_CALLS = [row for row in CALLS if row[1] in STORE_ACTS]
+assert [row[1] for row in STORE_CALLS] == list(STORE_ACTS)
+NO_STORE = "no file store is set for this Controller"
+
+
+@pytest.mark.parametrize("name, act, make", STORE_CALLS)
+def test_a_call_that_needs_the_store_answers_file_store_off_where_the_store_is_off(name, act, make):
+    """The Commander ruled: the kind `file_store_off`, and the SDK says to ask the
+    operator. The service raises its error of the store that is off; neither its text
+    nor the text of the call before it is given."""
+    service = FileSetServiceStandIn(objects=None)
+    service.raises[act] = FileSetStoreUnavailableError(f"{NO_STORE} {MARKER}")
+    # `GetFileSetFiles` reads the pages of the manifest before the store is asked.
+    service.answers["pages"] = [page()]
+
+    answer, context, service = call(name, make(), service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.UNAVAILABLE)
+    assert context.details() == STORE_OFF_MESSAGE
+    assert MARKER not in context.details()
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE_OFF),)
+    assert service.calls[-1][0] == act
+
+
+@pytest.mark.parametrize("name, act, make", STORE_CALLS)
+def test_a_call_that_needs_the_store_answers_file_store_when_the_store_does_not_answer(
+    name, act, make
+):
+    """A store that is set and cannot be reached keeps the kind `file_store` and
+    "unavailable, try again": the caller can ask again, and the text of the store is
+    not given."""
+    service = FileSetServiceStandIn()
+    service.raises[act] = FileSetStoreUnavailableError(f"HTTP 503 {MARKER}")
+    service.answers["pages"] = [page()]
+
+    answer, context, service = call(name, make(), service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.UNAVAILABLE,
+        "unavailable, try again",
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE),)
+    assert service.calls[-1][0] == act
 
 
 class _Kept(logging.Handler):
@@ -715,19 +775,14 @@ def test_the_cut_comes_where_the_whole_answer_goes_over_the_bound(monkeypatch, b
             "file_store",
             "unavailable, try again",
         ),
-        (
-            FileSetStoreUnavailableError("no file store is set for this Controller"),
-            "UNAVAILABLE",
-            "file_store",
-            "unavailable, try again",
-        ),
     ],
 )
 def test_upload_links_ends_on_an_error_of_the_service_with_its_status_and_kind(
     error, status, kind, text
 ):
-    """The store that did not answer, and a Controller with the store off, answer the same
-    words: neither the name of the bucket nor the text of the service is given."""
+    """The store that did not answer answers the ruled words: neither the name of the
+    bucket nor the text of the service is given. A Controller with the store off is
+    read in the tests of the calls that need the store, by `objects`."""
     service = FileSetServiceStandIn()
     service.raises["upload_links"] = error
     request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0)
@@ -806,11 +861,6 @@ def test_a_number_of_a_page_outside_its_range_ends_missing_before_the_service_is
             FileSetStateError("A file set that is ready lists no missing file"),
             "FAILED_PRECONDITION",
             "state",
-        ),
-        (
-            FileSetStoreUnavailableError("no file store is set for this Controller"),
-            "UNAVAILABLE",
-            "file_store",
         ),
     ],
 )

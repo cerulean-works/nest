@@ -70,11 +70,18 @@ MANIFEST_MESSAGE = (
 of the page that is refused, and no file name reaches a log: the status is logged."""
 
 FILE_STORE = "file_store"
-"""The kind of an answer for a file store that is off on this Controller, that
-cannot be reached or that refuses: this version answers one kind for the three,
-with "unavailable, try again". The Commander ruled on #527 that a Controller with
-the file store off has its own kind, `file_store_off`, with a message that says
-to ask the operator: it comes with the part that tells the two cases apart."""
+"""The kind of an answer for a file store that is set for this Controller and cannot be
+reached or refuses: the caller can ask again later."""
+
+FILE_STORE_OFF = "file_store_off"
+"""The kind of an answer for a Controller that has the file store off. The Commander
+ruled: the kind `file_store_off`, and the SDK says to ask the operator."""
+
+_UNAVAILABLE = "unavailable, try again"
+"""The ruled words for a file store that cannot be reached or that refuses."""
+
+STORE_OFF_MESSAGE = "This Controller has the file store off. Ask the operator to turn it on."
+"""What a caller is told on a Controller that has the file store off."""
 
 DATABASE_MESSAGE = (
     "The Controller database is unavailable, so the call was not run. Try again later."
@@ -131,6 +138,11 @@ def _refused(
         context.set_trailing_metadata(trailers)
     context.abort(status, message)
     raise AssertionError("context.abort raises")
+
+
+def _store_off(context: grpc.ServicerContext) -> NoReturn:
+    """Ends a call that needs the file store on a Controller that has it off."""
+    _refused(context, grpc.StatusCode.UNAVAILABLE, STORE_OFF_MESSAGE, FILE_STORE_OFF)
 
 
 def _set_id(context: grpc.ServicerContext, text: str) -> UUID:
@@ -254,14 +266,17 @@ class FileSetRpc:
         if not 0 <= number < SET_PAGES:
             _refused(context, grpc.StatusCode.INVALID_ARGUMENT, NUMBER_MESSAGE)
 
-    @staticmethod
-    def _failed(context: grpc.ServicerContext, exc: Exception) -> NoReturn:
+    def _failed(self, context: grpc.ServicerContext, exc: Exception) -> NoReturn:
         """Ends a call that the service refused or could not finish. The text of the
         answer is one the service wrote, or one written here: never a key nor a link."""
         if isinstance(exc, (DatabaseError, psycopg.Error)):
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "database_unavailable"),))
             context.abort(grpc.StatusCode.UNAVAILABLE, DATABASE_MESSAGE)
         elif isinstance(exc, FileSetStoreUnavailableError):
+            # The service raises this before it asks the bucket when this Controller
+            # has no file store; a store that is set did not answer otherwise.
+            if self.service.objects is None:
+                _store_off(context)
             _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE)
         elif isinstance(exc, FileSetNotFoundError):
             _refused(context, grpc.StatusCode.NOT_FOUND, str(exc), NOT_FOUND)
@@ -300,7 +315,7 @@ class FileSetRpc:
         """`CreateFileSet`: a file set of inputs in the Project the metadata names. A
         Controller with the file store off makes none, as the set could not receive a file."""
         if self.service.objects is None:
-            _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE)
+            _store_off(context)
         if request.kind != "inputs":
             _refused(
                 context,

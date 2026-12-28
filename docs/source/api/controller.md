@@ -374,7 +374,8 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
 | `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule that holds over all of them (below) |
 | `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
-| `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses. A Controller with the file store off gets its own kind, `file_store_off`, with a later part of #527 |
+| `UNAVAILABLE` | `file_store_off` | The file store is off for this Controller: the operator has to turn it on |
+| `UNAVAILABLE` | `file_store` | The file store is set for this Controller and cannot be reached or refuses; the caller can ask again later |
 | `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |
 | `UNIMPLEMENTED` | None | The Controller predates these calls |
 
@@ -399,21 +400,18 @@ missing, `GetFileSetMissingFiles` answers all of them.
 ### A Controller with the file store off
 
 No Controller has a file store today. When none is set for the Controller,
-`CreateFileSet` is refused at once with `UNAVAILABLE` (`file_store`): a file
-set made there could not receive a file. `GetFileSet` needs no file store and
-answers as before, as `ListFileSets`, `GetFileSetPages`, `GetProjectFileDays`,
-`SetFileSetKept` and `DeleteFileSet` do. `GetFileSetFiles` and
-`GetFileSetDownloadLinks` ask the file store for a page of the manifest. The
-six other calls ask the service, which answers
-`UNAVAILABLE` (`file_store`) when it needs the file store, with "unavailable,
-try again" in the message. A file store that cannot be reached or that
-refuses answers the same. Nothing changes on the file set.
-
-One kind answers the two cases on this version. The Commander ruled on #527
-that a Controller with the file store off has its own kind, `file_store_off`,
-with a message that says to ask the operator to turn the file store on, so that
-nobody asks again for what only the operator can change. That kind comes with a
-later part of #527; until then "try again" is said for both.
+a call that needs the file store answers `UNAVAILABLE` with the kind
+`file_store_off` and the message "This Controller has the file store off.
+Ask the operator to turn it on." `CreateFileSet` is refused at once, before
+the service is asked: a file set made there could not receive a file.
+`GetFileSet` needs no file store and answers as before, as `ListFileSets`,
+`GetFileSetPages`, `GetProjectFileDays`, `SetFileSetKept` and `DeleteFileSet`
+do. `GetFileSetFiles` and `GetFileSetDownloadLinks` ask the file store for a
+page of the manifest. The six other calls ask the service, which answers
+`UNAVAILABLE` when it needs the file store. A file store that is set but
+cannot be reached or that refuses answers `UNAVAILABLE` with the kind
+`file_store` and "unavailable, try again" in the message. Nothing changes on
+the file set in either case.
 
 ### What is written to a log
 
