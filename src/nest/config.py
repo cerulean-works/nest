@@ -657,6 +657,7 @@ SECRET_SETTINGS = (
     "NEST_GOOGLE_CLIENT_SECRET",
     "NEST_TAILSCALE_AUTHKEY",
     "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY",
+    "NEST_FILES_S3_SECRET_ACCESS_KEY",
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
@@ -5115,7 +5116,7 @@ def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
     Reads the file transfer's settings (#527): `NEST_FILES_BACKEND` (`none`, the
     default, or `s3`), `NEST_FILES_LINK_SECONDS` and the S3 store's
     `NEST_FILES_S3_*`. The store must not be the run archive's: another bucket
-    on the same endpoint, and another access key.
+    name, whatever the endpoint, and another access key ID.
 
     With `s3` the Controller refuses to start until the feature is complete,
     and there is no setting that turns the refusal off: merged code turns nothing
@@ -5144,13 +5145,12 @@ def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
     settings = _s3(reader, "NEST_FILES_BACKEND=s3", _FILES_S3_NAMES)
     other = archive["archive_s3"]
     if settings is not None and other is not None:
-        if (settings["bucket"], settings["endpoint_url"]) == (
-            other.bucket,
-            other.endpoint_url,
-        ):
+        # The bucket names are compared alone, whatever the endpoints are: two
+        # names that are the same can be one store written another way.
+        if settings["bucket"] == other.bucket:
             reader.fail(
-                "NEST_FILES_S3_BUCKET names the run archive's bucket on the same endpoint: "
-                "user files need a bucket of their own"
+                "NEST_FILES_S3_BUCKET must differ from NEST_ARCHIVE_S3_BUCKET: the file store "
+                "needs a bucket name of its own, whatever the endpoint"
             )
         if settings["access_key_id"] == other.access_key_id:
             reader.fail(
