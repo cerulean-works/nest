@@ -1,29 +1,33 @@
-"""The rights on file sets of #527, part 3b (`nest.authz.file_sets`), on PostgreSQL.
+"""The rights on file sets of #527 (`nest.authz.file_sets`), on PostgreSQL.
 
 The tests need a PostgreSQL server and run in CI. They use made-up Users, Projects and
-file sets; no store, bucket or cluster is reached."""
+file sets, and the stand-in of the bucket on the loopback address; no real store, bucket
+or cluster is reached."""
 
 import dataclasses
 import hashlib
 import json
 import threading
 import time
+import urllib.request
 import uuid
 from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
 import psycopg
+from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
 from psycopg import pq
 
 from nest import manifest
-from nest.authz import AccessDeniedError, FileSetService, FileSetView, Principal
+from nest.authz import AccessDeniedError, FileSetService, FileSetView, MissingFile, Principal
 from nest.config import load_database_config
 from nest.db import (
     Database,
     FileLimits,
     FileSetError,
+    FileSetLimitError,
     FileSetNotFoundError,
     FileSetStateError,
     FileSetStore,
@@ -32,6 +36,13 @@ from nest.db import (
     ProjectStore,
     upgrade,
 )
+from nest.file_objects import (
+    FileSetObjects,
+    FileSetStoreUnavailableError,
+    FileSetTooLargeError,
+    Link,
+)
+from nest.files import FileBucketClient
 
 CALLERS = ("creator", "owner", "admin", "member", "viewer", "late_viewer", "former", "stranger")
 """Who acts: the member who made the file set, the Owner, an Admin, a member who is
@@ -48,6 +59,8 @@ ALLOWED = {
     "keep": {"creator", "owner", "admin"},
     "delete": {"creator", "owner", "admin", "late_viewer"},
     "names.remove": {"creator", "owner", "admin", "late_viewer"},
+    "links": {"creator", "late_viewer"},
+    "missing": {"creator", "late_viewer"},
 }
 EVENTS = {
     "create": "file_set.created",
@@ -61,6 +74,27 @@ LABEL = "run 4"
 def digest(number: int) -> str:
     """A hash of a page: 64 lowercase hex letters."""
     return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+FILE = "a.txt"
+
+
+def body_of(path: str = FILE) -> bytes:
+    """The bytes of a file in a test: the path itself."""
+    return f"contents of {path}".encode()
+
+
+def entry_of(path: str = FILE) -> manifest.Entry:
+    body = body_of(path)
+    return manifest.Entry(path, len(body), hashlib.sha256(body).hexdigest())
+
+
+def page_of(number: int, *paths: str) -> bytes:
+    return manifest.page([entry_of(path) for path in paths], number)
+
+
+PAGE = page_of(0, FILE)
+"""One page of one file, in the exact form the Controller accepts."""
 
 
 def whole(*numbers: int) -> str:
@@ -96,7 +130,23 @@ class _Base(PostgresTestCase):
         self.projects.set_role(self.lab, self.users["late_viewer"], "viewer")
         self.projects.remove_member(self.lab, self.users["former"])
         self.store = FileSetStore(self.db)
-        self.service = FileSetService(self.db)
+        self.bucket = FileStore(
+            bucket="nest-files-test", access_key_id="testing", secret_access_key="secret"
+        )
+        self.bucket.start()
+        self.addCleanup(self.bucket.stop)
+        self.objects = FileSetObjects(
+            FileBucketClient(
+                bucket="nest-files-test",
+                region="us-east-1",
+                access_key_id="testing",
+                secret_access_key="secret",
+                endpoint_url=self.bucket.endpoint_url,
+                path_style=True,
+                link_seconds=900,
+            )
+        )
+        self.service = FileSetService(self.db, objects=self.objects)
         self.limits = FileLimits(1_000_000, 30)
         self.sessions: dict[tuple[str, str], uuid.UUID] = {}
 
@@ -121,6 +171,18 @@ class _Base(PostgresTestCase):
             self.store.seal(ident, whole(0), retention_days=30)
         if act == "names.remove":
             self.store.request_deletion(ident)
+        if act in ("links", "missing"):
+            # A page the store accepted, with its bytes in the bucket.
+            self.objects.put_page(str(ident), 0, PAGE)
+            self.store.accept_page(
+                ident,
+                0,
+                manifest.page_hash(PAGE),
+                files=1,
+                bytes=len(body_of()),
+                size=len(PAGE),
+                limits=self.limits,
+            )
         return ident
 
     def empty_open_sets(self) -> int:
@@ -134,7 +196,9 @@ class _Base(PostgresTestCase):
             self.store.request_deletion(ident)
         return len(opened)
 
-    def act(self, act: str, who: Principal, ident: uuid.UUID) -> FileSetView | list[Page]:
+    def act(
+        self, act: str, who: Principal, ident: uuid.UUID
+    ) -> FileSetView | list[Page] | list[Link] | list[MissingFile]:
         """Does `act` as `who` on the file set `ident` and answers what the service did."""
         service, limits = self.service, self.limits
         if act == "create":
@@ -144,9 +208,11 @@ class _Base(PostgresTestCase):
         elif act == "read":
             return service.pages(who, ident)
         elif act == "page.put":
-            return service.put_page(
-                who, ident, 0, digest(0), files=1, bytes=10, size=16, limits=limits
-            )
+            return service.put_page(who, ident, PAGE, limits=limits)
+        elif act == "links":
+            return service.upload_links(who, ident, 0)
+        elif act == "missing":
+            return service.missing(who, ident, 0)
         elif act == "seal":
             return service.seal(who, ident, whole(0), limits=limits)
         elif act == "keep":
@@ -298,9 +364,7 @@ class RightsTests(_Base):
             self.assertEqual(before.state, state)
             with self.subTest(state=state):
                 with self.assertRaises(FileSetStateError) as page:
-                    self.service.put_page(
-                        who, made.id, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
-                    )
+                    self.service.put_page(who, made.id, PAGE, limits=self.limits)
                 with self.assertRaises(FileSetStateError) as seal:
                     self.service.seal(who, made.id, whole(0), limits=self.limits)
                 for refused in (page.exception, seal.exception):
@@ -458,6 +522,43 @@ class EventTests(_Base):
             (first[9]["remove_names"], first[9]["from_state"], gone[9]["state"]),
             (True, "uploading", "deleting"),
         )
+
+    def test_upload_links_are_recorded_by_counts_and_no_row_for_a_list_or_for_missing(self):
+        """One row of `file_set.links.issued` for each call that gives upload
+        links. It names the direction, the page and counts: no link, no path and
+        no key. Listing the sets of a Project and asking which files are missing
+        write no row."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        other = self.service.create(who, self.lab, "inputs", limits=self.limits)
+        for _ in range(2):
+            self.assertEqual(len(self.service.upload_links(who, made, 0)), 1)
+        [first, second, *more] = self.events("file_set.links.issued")
+        self.assertEqual(more, [])
+        for row in (first, second):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.links.issued",
+                    "succeeded",
+                    "database",
+                    self.users["creator"],
+                    who.session_id,
+                    self.lab,
+                    "file_set",
+                    str(made),
+                    None,
+                ),
+            )
+            self.assertEqual(
+                row[9], {"direction": "upload", "page": 0, "links": 1, "bytes": len(body_of())}
+            )
+            self.assertNotIn(FILE, json.dumps(row[9]))
+        listed = self.service.list(who, self.lab)
+        self.assertEqual({view.id for view in listed}, {made, other.id})
+        self.assertEqual(len(self.service.missing(who, made, 0)), 1)
+        self.assertEqual(len(self.events("file_set.links.issued")), 2)
+        self.assertEqual(self.events("file_set.listed"), [])
 
     def test_a_refused_act_changes_nothing_and_writes_one_row_of_refusal(self):
         """Who is refused changes nothing: the row says the act, `denied` and the reason."""
@@ -855,3 +956,241 @@ class ExpiryTests(_Waiting):
             (more, refused[1], refused[3], refused[8]),
             ([], "denied", self.users["support"], "not_a_member"),
         )
+
+
+class ListTests(_Base):
+    def test_every_member_lists_the_sets_of_a_project_and_only_a_reader_sees_the_label(self):
+        own = self.prepared("see", self.users["creator"])
+        late = self.prepared("see", self.users["late_viewer"])
+        for name in MEMBERS:
+            with self.subTest(caller=name):
+                listed = self.service.list(self.caller(name), self.lab)
+                self.assertEqual([view.id for view in listed], [late, own], "newest first")
+                readers = {"creator", "owner", "admin", "late_viewer"}
+                for view in listed:
+                    self.assertEqual(view.label, LABEL if name in readers else None)
+                    row = self.store.get(view.id)
+                    for field in ViewTests.PUBLIC:
+                        self.assertEqual(getattr(view, field), getattr(row, field))
+                self.assertEqual(
+                    self.service.list(self.caller(name), self.lab, after=late)[0].id, own
+                )
+                self.assertEqual(self.service.list(self.caller(name), self.lab, after=own), [])
+        for name in ("former", "stranger"):
+            with self.subTest(caller=name), self.assertRaises(FileSetNotFoundError):
+                self.service.list(self.caller(name), self.lab)
+        [first, second, *more] = self.events("file_set.see")
+        self.assertEqual(
+            (more, first[1], first[8], second[1], second[8]),
+            ([], "denied", "not_a_member", "denied", "not_a_member"),
+        )
+        jobs = Principal(self.users["creator"], "cli", frozenset({"jobs:run"}))
+        with self.assertRaises(AccessDeniedError) as caught:
+            self.service.list(jobs, self.lab)
+        self.assertEqual(caught.exception.reason, "scope")
+        reads = Principal(self.users["creator"], "cli", frozenset({"projects:read"}))
+        self.assertEqual(len(self.service.list(reads, self.lab)), 2)
+        # A file set of another Project is no place to start a page of this one.
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        foreign = self.store.create(other, self.owner, "inputs", limits=self.limits).id
+        with self.assertRaises(FileSetNotFoundError):
+            self.service.list(self.caller("creator"), self.lab, after=foreign)
+        self.store.request_deletion(own)
+        self.store.mark_deleted(own)
+        self.assertEqual(
+            [view.id for view in self.service.list(self.caller("member"), self.lab)], [late]
+        )
+
+
+class UploadTests(_Base):
+    """The pages of a manifest and the files of a set in the bucket."""
+
+    def listed(self, ident: uuid.UUID) -> list[tuple[str, int]]:
+        """Every object under the prefix of the file set, with its size."""
+        return self.objects.bucket.list_objects(f"sets/{ident}/")
+
+    def audit_rows(self) -> int:
+        return self.conn.execute("SELECT count(*) FROM security_audit_events").fetchone()[0]
+
+    def test_a_page_that_is_refused_reaches_neither_the_bucket_nor_the_database(self):
+        """The cheap checks run before the bytes go to the bucket: the number
+        due, the form, a file over 64 MiB and the limit of the Project."""
+        who = self.caller("creator")
+        made = self.service.create(who, self.lab, "inputs", limits=self.limits)
+        before = self.store.get(made.id)
+        rows = self.audit_rows()
+        over = manifest.Entry(
+            "big.bin",
+            manifest.PART_BYTES + 1,
+            digest(1),
+            manifest.PART_BYTES,
+            (digest(2), digest(3)),
+        )
+        tight = FileLimits(len(PAGE) + len(body_of()) - 1, 30)
+        for name, data, limits, error, said in (
+            (
+                "another number",
+                page_of(1, FILE),
+                self.limits,
+                FileSetStateError,
+                "comes where page 0 is due",
+            ),
+            (
+                "not in the exact form",
+                manifest.page([], 0) + b" ",
+                self.limits,
+                manifest.InvalidManifest,
+                "not in the exact form",
+            ),
+            (
+                "a file over 64 MiB",
+                manifest.page([entry_of(), over], 0),
+                self.limits,
+                FileSetTooLargeError,
+                "larger files come later",
+            ),
+            ("over the limit of the Project", PAGE, tight, FileSetLimitError, "limit"),
+        ):
+            with self.subTest(page=name):
+                with self.assertRaisesRegex(error, said):
+                    self.service.put_page(who, made.id, data, limits=limits)
+                self.assertEqual(self.listed(made.id), [])
+                self.assertEqual(self.store.get(made.id), before)
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_a_page_is_written_to_the_bucket_and_its_row_is_accepted_after(self):
+        who = self.caller("creator")
+        made = self.service.create(who, self.lab, "inputs", limits=self.limits)
+        rows = self.audit_rows()
+        seen = self.service.put_page(who, made.id, PAGE, limits=self.limits)
+        sha256 = manifest.page_hash(PAGE)
+        self.assertEqual(self.listed(made.id), [(f"sets/{made.id}/pages/0-{sha256}", len(PAGE))])
+        [page] = self.store.pages(made.id)
+        self.assertEqual(
+            (page.number, page.sha256, page.files, page.bytes, page.size),
+            (0, sha256, 1, len(body_of()), len(PAGE)),
+        )
+        self.assertEqual(
+            (seen.pages, seen.files, seen.bytes, seen.manifest_bytes),
+            (1, 1, len(body_of()), len(PAGE)),
+        )
+        # The same bytes again: nothing is written to the bucket a second time,
+        # and the page is refused as one that is not due.
+        with self.assertRaisesRegex(FileSetStateError, "comes where page 1 is due"):
+            self.service.put_page(who, made.id, PAGE, limits=self.limits)
+        self.assertEqual(self.listed(made.id), [(f"sets/{made.id}/pages/0-{sha256}", len(PAGE))])
+        self.assertEqual(len(self.store.pages(made.id)), 1)
+        self.assertEqual(self.audit_rows(), rows, "a page accepted writes no row")
+
+    def test_a_failure_of_the_bucket_changes_nothing_and_its_text_tells_no_key(self):
+        """The bucket refuses or cannot be reached: the caller gets "unavailable,
+        try again", its text holds no bucket name, key or link, nothing changes in
+        the database and no row is written."""
+        who = self.caller("creator")
+        fresh = self.service.create(who, self.lab, "inputs", limits=self.limits)
+        with_page = self.prepared("links", self.users["creator"])
+        before = (self.store.get(fresh.id), self.store.get(with_page))
+        rows = self.audit_rows()
+        acts = (
+            ("a page", lambda: self.service.put_page(who, fresh.id, PAGE, limits=self.limits)),
+            ("upload links", lambda: self.service.upload_links(who, with_page, 0)),
+            ("the files missing", lambda: self.service.missing(who, with_page, 0)),
+        )
+        for status in (503, 403):
+            self.bucket.refusal = status
+            for act, call in acts:
+                with self.subTest(act=act, status=status):
+                    with self.assertRaises(FileSetStoreUnavailableError) as caught:
+                        call()
+                    text = str(caught.exception)
+                    self.assertIn(f"HTTP {status}", text)
+                    for hidden in (
+                        "nest-files-test",
+                        "sets/",
+                        "http://",
+                        "X-Amz",
+                        str(who.user_id),
+                    ):
+                        self.assertNotIn(hidden, text)
+            self.assertEqual(self.listed(fresh.id), [])
+            self.assertEqual((self.store.get(fresh.id), self.store.get(with_page)), before)
+        self.assertEqual(self.audit_rows(), rows)
+        self.bucket.refusal = None
+        self.assertEqual(len(self.service.upload_links(who, with_page, 0)), 1)
+        # A Controller with the file store off gives no bucket to the service.
+        off = FileSetService(self.db)
+        for act, call in (
+            ("a page", lambda: off.put_page(who, fresh.id, PAGE, limits=self.limits)),
+            ("upload links", lambda: off.upload_links(who, with_page, 0)),
+            ("the files missing", lambda: off.missing(who, with_page, 0)),
+        ):
+            with (
+                self.subTest(act=act, off=True),
+                self.assertRaisesRegex(
+                    FileSetStoreUnavailableError, "no file store is set for this Controller"
+                ),
+            ):
+                call()
+        self.assertEqual((self.store.get(fresh.id), self.store.get(with_page)), before)
+
+    def test_upload_links_mark_activity_and_asking_what_is_missing_does_not(self):
+        """One link by record of the page, signed for its file. A file sent through
+        its link is no longer missing; asking which files are missing moves no time."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        before = self.store.get(made)
+        time.sleep(0.002)
+        [link] = self.service.upload_links(who, made, 0)
+        touched = self.store.get(made)
+        self.assertGreater(touched.last_activity_at, before.last_activity_at)
+        for field in ("state", "files", "bytes", "pages", "manifest_bytes", "label", "sealed_at"):
+            self.assertEqual(getattr(touched, field), getattr(before, field), field)
+        self.assertEqual(
+            (link.place, link.path, link.size, link.sha256),
+            (0, FILE, len(body_of()), entry_of().sha256),
+        )
+        self.assertEqual(
+            self.service.missing(who, made, 0),
+            [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
+        )
+        self.assertEqual(self.store.get(made), touched, "asking is not activity")
+        self.bucket.put(f"sets/{made}/files/0", b"short")
+        self.assertEqual(
+            self.service.missing(who, made, 0),
+            [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
+            "a file of another size than its record is missing too",
+        )
+        request = urllib.request.Request(
+            link.url, data=body_of(), headers=link.headers, method="PUT"
+        )
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            self.assertEqual(answer.status, 200)
+        self.assertEqual(self.service.missing(who, made, 0), [])
+        self.assertEqual(self.store.get(made), touched)
+
+    def test_no_upload_link_and_no_list_of_missing_files_for_a_set_that_is_not_uploading(self):
+        who = self.caller("creator")
+        ready = self.prepared("links", self.users["creator"])
+        sealed = manifest.manifest_hash([manifest.page_hash(PAGE)])
+        self.store.seal(ready, sealed, retention_days=30)
+        before = self.store.get(ready)
+        for act in (
+            lambda: self.service.upload_links(who, ready, 0),
+            lambda: self.service.missing(who, ready, 0),
+        ):
+            with self.assertRaisesRegex(FileSetStateError, "uploading"):
+                act()
+        self.assertEqual(self.store.get(ready), before)
+        self.assertEqual(self.objects.listed(str(ready)), {})
+        # A page that was not accepted gives no link and no list.
+        empty = self.prepared("see", self.users["creator"])
+        rows = self.audit_rows()
+        before_empty = self.store.get(empty)
+        for act in (
+            lambda: self.service.upload_links(who, empty, 0),
+            lambda: self.service.missing(who, empty, 7),
+        ):
+            with self.assertRaisesRegex(FileSetStateError, "was not accepted"):
+                act()
+        self.assertEqual(self.store.get(empty), before_empty)
+        self.assertEqual(self.audit_rows(), rows)
