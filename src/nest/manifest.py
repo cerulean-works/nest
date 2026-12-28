@@ -146,20 +146,26 @@ def _after_normalization(paths: Iterable[str]) -> None:
 
     Two paths may not be the same text after normalization, and a path may not be
     both a file and a folder, under either spelling. Every path is taken in its
-    NFC form with `/` replaced by U+0000, which no path holds, and the paths are
-    sorted: two that are then the same are neighbours, and a file stands directly
-    before anything inside a folder of the same name, so two neighbours are
-    enough. No set of folders is kept.
+    NFC form as UTF-8 bytes, with the byte 0x00 in place of `/`, which no path
+    holds, and these keys are sorted: the order of UTF-8 bytes is the order of
+    the code points, so it is the order of the paths. Two keys that are the same
+    are neighbours, and a file stands directly before anything inside a folder
+    of the same name, so two neighbours are enough. The keys are bytes and not
+    `str`, as a path with one character outside the Basic Multilingual Plane
+    would make Python hold four bytes for every character of a `str`. No set of
+    folders is kept.
     """
-    keys = sorted(unicodedata.normalize("NFC", path).replace("/", "\0") for path in paths)
+    keys = sorted(
+        unicodedata.normalize("NFC", path).encode().replace(b"/", b"\0") for path in paths
+    )
     for first, second in itertools.pairwise(keys):
         if first == second:
-            name = first.replace("\0", "/")
+            name = first.replace(b"\0", b"/").decode()
             raise ValueError(
                 f"The path {name} is in the manifest twice after Unicode normalization."
             )
-        if second.startswith(first + "\0"):
-            name = first.replace("\0", "/")
+        if second.startswith(first + b"\0"):
+            name = first.replace(b"\0", b"/").decode()
             raise ValueError(
                 f"The path {name} is a file and also a folder after Unicode normalization."
             )
