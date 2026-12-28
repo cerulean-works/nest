@@ -48,6 +48,10 @@ has, 5 MiB, never binds here.
 A file is never split by lines or by meaning: every part is a run of bytes, and
 the cut depends on the size of the file only.
 
+**What the Controller takes today.** A file of one part, of at most 64 MiB: the
+number is `nest.file_objects.LARGEST_FILE_BYTES`. The Controller refuses a page that
+lists a file of more than one part, and the error says that larger files come later.
+
 ## Paths
 
 A path in the manifest is relative to the root of the file set. For inputs, the
@@ -203,6 +207,14 @@ after that neither the pages nor the totals change.
 The files of the pages count towards the limit of a Project as well as the
 bytes of the files they list: both are added to the totals when a page is
 accepted.
+
+A page reaches the file store before PostgreSQL accepts it. The Controller first
+checks that the caller may send the page and that the page is the next one and
+fits the limits, without the file store. It writes the bytes of the page to the
+file store, with the SHA-256 of the bytes in the key, outside any transaction.
+Then it accepts the page in a transaction that checks the right again. A page
+that is refused is written nowhere. When the transaction that accepts a page
+does not commit, its bytes stay in the file store under the prefix of the set.
 
 A User can give a set a label of at most 200 characters. The label is a name,
 like the paths in the pages. "Remove names" deletes the label and the pages of

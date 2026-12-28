@@ -608,6 +608,18 @@
   keeps the rights of its maker when their role changes; see *File sets* on the page of
   Projects. A User who is not a member of the Project gets the answer of a file set that
   does not exist. No migration: the rules of migration `0057_file_sets` are as before.
+- **File transfer, part 4a (#527).** Nothing changes for users yet: no command and no
+  call of the SDK reaches a file set before the calls of the protocol come. The Controller
+  now reads the bytes of a page: `nest.authz.FileSetService` takes a page as the page
+  itself, writes it to the file store and then accepts it, gives upload links for a page
+  the Controller accepted while the file set is `uploading`, and answers which files of
+  such a page are not in the file store yet. Every member of a Project can list its file
+  sets, 100 at a time; the label comes only with the right to read the names. A file is at
+  most 64 MiB. One audit event is added, `file_set.links.issued`, for upload links; a
+  listing of the sets of a Project and a question about missing files are not recorded. A
+  file store that cannot be reached or that refuses gives "unavailable, try again" and
+  nothing changes. The download of files, the check at a seal and the calls of the
+  protocol, the SDK and the CLI come with the next parts. No migration.
 
 ## Run archive
 
