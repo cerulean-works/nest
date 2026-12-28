@@ -537,9 +537,10 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
   neither is a run submitted by a worker older than the per-attempt directory
   layout. Each run's outcome is recorded on its archive row and audited as
   `artifact.swept` (`succeeded`, or `failed` with `copy_mismatch`); `swept_bytes`
-  counts the bytes the recording sweep deleted. Once a run is swept, the archive
-  holds its only copy: protect the bucket with versioning or Object Lock and no
-  lifecycle expiration.
+  counts the bytes the recording sweep deleted. The record does not show a hard
+  link emptied in the late-link window listed below. Once a run is swept, the
+  archive holds its only copy: protect the bucket with versioning or Object
+  Lock and no lifecycle expiration.
 - **The sweep is not yet safe to enable.** A Controller with
   `NEST_ARCHIVE_SWEEP=true` refuses to start unless
   `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` is set too, whatever the backend
@@ -562,8 +563,18 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
     defend against one. The archived bytes are destroyed only through the
     checked descriptor, so the only file that can be removed unverified is
     one put into that directory on purpose. When the sweep makes its mark, a `t` that it finds is taken as the mark without another check; `set -C` refuses only a regular file or a dangling link under that name, and the sweep stops then. Anything else put there in that moment falls under the same window: it can leave no mark, or block the sweep until its timeout.
-  - *Late hard links:* a hard link made after the link-count check is emptied
-    with the checked file.
+  - *Late hard links (accepted as a limit, by decision on #431):* the link
+    count is read for the last time before the file is emptied. A hard link
+    made between that read and the truncation is emptied with the checked
+    file. A process running as the HPC identity can make one, since it owns
+    the private directory; so can another user where the file system does not
+    enforce the directory's mode. A link that exists when the link count is
+    read makes the sweep answer `linked` and keep the file. The emptied
+    link pointed at the checked inode, whose bytes the archive holds, so
+    nothing that the archive does not hold is lost. The audit does not show
+    it: the run is recorded and audited as `artifact.swept` (`succeeded`)
+    like any other swept run, and nothing in that record says that a second
+    name was emptied.
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
     live in the attempt's own, mutable directory.
   - *flock site validation:* the work directory's file system must make

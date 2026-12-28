@@ -595,11 +595,13 @@
   quarantine, and the quarantined name in a restore) are accepted as a
   limit: a file put under one of those names inside the private directory,
   between the last check and the removal, is removed unverified. Only a
-  process running as the HPC identity can put a file there. The archived
-  bytes are destroyed only through the checked descriptor. It is not yet
-  safe to enable: a Controller with the sweep on
-  refuses to start unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development
-  and test only) until its enablement gates, listed in the run archive
+  process running as the HPC identity can put a file there. A hard link
+  made between the last read of the link count and the truncation is
+  emptied with the checked file, and the audit does not show it; the
+  archived bytes are destroyed only through the checked descriptor. It is
+  not yet safe to enable: a Controller with the sweep on refuses to start
+  unless `NEST_ARCHIVE_SWEEP_ALLOW_UNSAFE=true` (development and test only)
+  until its enablement gates, listed in the run archive
   documentation, are resolved. `NEST_RETENTION_DAYS` is no longer reserved: it is required by the
   sweep and has no effect without it. `NEST_SLURM_WORKDIR`
   (`NEST_PLATFORM_<ID>_WORKDIR`) is now checked at startup for the characters an
