@@ -3159,6 +3159,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.file_sets.missing(principal, request, context)
 
     @_logged_rpc
+    def SealFileSet(self, request, context):
+        """Seals a file set of inputs with the hash of its manifest, through
+        [`file_set_rpc.FileSetRpc.seal`] (#527). A service principal is refused."""
+        principal = self._authenticate_user(context, "SealFileSet")
+        assert self.file_sets is not None and principal is not None
+        return self.file_sets.seal(principal, request, context)
+
+    @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
         Reports the limits admission enforces for the `x-nest-project-id` Project

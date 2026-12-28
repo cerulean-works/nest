@@ -320,6 +320,27 @@ class FileSetRpc:
         )
         return answer
 
+    def seal(
+        self, principal: Principal, request: execution_pb2.SealFileSetRequest, context
+    ) -> execution_pb2.FileSet:
+        """`SealFileSet`: seals a file set with the hash of its manifest, kept or not. The
+        file set is answered as it stands: sealed, or as it was when the seal was refused."""
+        ident = _set_id(context, request.file_set_id)
+        if not _HEX.fullmatch(request.manifest_sha256):
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, HASH_MESSAGE)
+        try:
+            sealed = self.service.seal(
+                principal,
+                ident,
+                request.manifest_sha256,
+                limits=self.limits,
+                kept=request.kept,
+            )
+        except _ENDED as exc:
+            self._failed(context, exc)
+        logger.info("File set sealed file_set_id=%s kept=%s", ident, request.kept)
+        return _answer(sealed)
+
     def get(
         self, principal: Principal, request: execution_pb2.GetFileSetRequest, context
     ) -> execution_pb2.FileSet:

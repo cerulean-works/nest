@@ -32,12 +32,15 @@ from nest.controller import ExecutionService
 from nest.db import (
     DatabaseError,
     FileLimits,
+    FileSetHashError,
     FileSetLimitError,
     FileSetNotFoundError,
     FileSetStateError,
 )
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import (
+    FileSetBusyError,
+    FileSetFilesError,
     FileSetStoreUnavailableError,
     FileSetTooLargeError,
     Link,
@@ -673,4 +676,80 @@ def test_missing_ends_on_an_error_of_the_service_with_its_status_and_kind(error,
     answer, context, _ = call("GetFileSetMissingFiles", request, service=service)
 
     assert (answer, context.status) == (None, getattr(grpc.StatusCode, status))
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+# SealFileSet --------------------------------------------------------------------------------
+
+HASH = "a" * 64
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_seal_hands_the_set_the_hash_and_the_mark_to_the_service(kept):
+    service = FileSetServiceStandIn()
+    service.answers["seal"] = view()
+    request = execution_pb2.SealFileSetRequest(
+        file_set_id=str(SET), manifest_sha256=HASH, kept=kept
+    )
+
+    answer, context, service = call("SealFileSet", request, service=service)
+
+    assert context.status is None
+    assert service.calls == [("seal", (PRINCIPAL, SET, HASH), {"limits": LIMITS, "kept": kept})]
+    assert (answer.file_set_id, answer.label) == (str(SET), "faces of the test")
+
+
+@pytest.mark.parametrize("hash", ["", "a" * 63, "A" * 64, "g" * 64, "a" * 65])
+def test_a_hash_that_is_not_64_lowercase_hex_letters_ends_the_seal_before_the_service_is_asked(
+    hash,
+):
+    service = FileSetServiceStandIn()
+    service.answers["seal"] = view()
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=hash)
+
+    answer, context, service = call("SealFileSet", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStateError("A file set that is ready is sealed already"),
+            "FAILED_PRECONDITION",
+            "state",
+            None,
+        ),
+        (
+            FileSetHashError("The hash is not the hash of the pages accepted"),
+            "FAILED_PRECONDITION",
+            "manifest_hash",
+            None,
+        ),
+        (FileSetFilesError("size", [3, 4], count=2), "FAILED_PRECONDITION", "size", None),
+        (FileSetBusyError(), "UNAVAILABLE", "busy", None),
+        (
+            FileSetStoreUnavailableError("HTTP 503"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+    ],
+)
+def test_seal_ends_on_an_error_of_the_service_with_its_status_and_kind(error, status, kind, text):
+    """The error of the files says how many files and their first places, and never a
+    path: its text is given as the service wrote it."""
+    service = FileSetServiceStandIn()
+    service.raises["seal"] = error
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=HASH)
+
+    answer, context, _ = call("SealFileSet", request, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
     assert context.trailers == ((ERROR_KIND_METADATA, kind),)
