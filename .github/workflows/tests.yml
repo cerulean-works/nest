@@ -74,8 +74,6 @@ jobs:
       NEST_TEST_DATABASE_REQUIRED: "1"
       # Fail, rather than skip, if the real-browser tests cannot run.
       NEST_TEST_BROWSER_REQUIRED: "1"
-      # Fail, rather than skip, if the runner pool's in-container kill cannot be tested.
-      NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Evergreen sets TMPDIR=/home/runner/_work/.tmp on an emptyDir with fsGroup
@@ -104,9 +102,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has these packages instead
-      # (scripts/ci-runner/image/Dockerfile).
+      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # Evergreen's runner image has these packages.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -126,11 +123,6 @@ jobs:
             echo "NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
             echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin"
           } >> "$GITHUB_ENV"
-      # The runner kit's test_shellcheck reports what this version does. Evergreen's
-      # runner image does not preinstall shellcheck, so install it on both hosted and
-      # Evergreen runners.
-      - name: Install the pinned shellcheck
-        run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
       # Evergreen's runner image clears apt lists and does not preinstall zsh.
       - name: Install zsh for the submission shell tests
@@ -190,7 +182,7 @@ jobs:
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
       # The tests launch headless Chromium, which runs the headless shell only. The
-      # self-hosted runner image has Chromium's system libraries already and no sudo.
+      # Evergreen's runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
@@ -210,17 +202,6 @@ jobs:
           # Evergreen's 16-vCPU machine shows 17 CPUs: one is for the machine itself.
           cpus=$(nproc)
           uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(( cpus < 16 ? cpus : 16 ))" --dist worksteal --durations 20
-      # The pool runs as root, which kills a container that survives a failed docker
-      # kill or rm through its cgroup and keeps the runner; the step above runs as the
-      # runner's user, who can't, so its real-Docker test takes the ALERT path. This
-      # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
-      - name: Test the runner pool's kill outside Docker as root
-        if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
-        run: >-
-          sudo env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 NEST_TEST_DOCKER_REQUIRED=1
-          "NEST_CI_JOB_ID=$NEST_CI_JOB_ID-root"
-          .venv/bin/python -m pytest -p no:cacheprovider tests/test_ci_routing.py
-          -k test_a_container_that_survives_the_failed_command
       - name: Report the coverage of an unsharded run
         if: strategy.job-total == 1
         run: |

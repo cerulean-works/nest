@@ -1,5 +1,9 @@
 # Run CI on a self-hosted runner
 
+> **Not in use.** Trusted runs use Evergreen CI, and no workflow asks for this pool any
+> more, so the tests of its host kit are gone. This page and `scripts/ci-runner/` describe
+> the pool as it was; `NEST_CI_SELF_HOSTED` has no effect.
+
 Nest's trusted CI can run on a dedicated self-hosted machine instead of
 GitHub-hosted runners, which shortens the test shards and avoids queueing. The
 repository is public, so the design keeps untrusted code off that machine. Fork pull
@@ -365,126 +369,6 @@ that times out kills the job. Two cases remain, both accepted:
 The check can't run before the runner starts: with JIT registration, GitHub gives a
 runner its job only after the runner connects, so nothing on the host knows the job
 in advance.
-
-`tests/test_ci_routing.py` tests each part:
-
-- `check-job.sh`, against fixture payloads. Among them: a fork pull request whose
-  edited workflow asks for `runs-on: [self-hosted, nest-ci]`, the right name on
-  another repository ID, and a missing, broken or mismatched payload for every
-  accepted event.
-- Root's decision, with the container simulated. Root holds the worker from the
-  job's start.
-  - These cases destroy the container without ever releasing the worker: a fork's
-    job, a job GitHub doesn't list for the runner, an `accept` while the worker is
-    held, and a job root can't tell has started.
-  - With the hook killed the moment root releases the worker, only vetted jobs (a
-    push to `dev`, a pull request from a branch, a manual run) were ever released.
-    Never released: a fork's pull request, a fork with the repository's ID, a push
-    to another branch, a scheduled run, another repository, another runner's job,
-    two jobs on the runner, no job, and a failed lookup.
-  - Never released either: a push of a tag named `dev` (its head is ahead of the
-    branch, or has diverged from it, or the compare fails), and a trusted record
-    that GitHub sends 6 s into a 2 s bound.
-  - With twelve runs in progress and GitHub answering each job list after 1 s, the
-    lookup reads them concurrently and releases a trusted job within a 6 s bound;
-    answers 4 s late (with the runs listed as in progress or as queued), or a job on
-    the runner in two runs, still kill it.
-  - Four runners looking up at once, with ten runs active across statuses (some
-    listed under two of them) and every answer 1 s late: each decides within 6 s,
-    and reads each list once.
-  - A run in none of the lists by status but among the newest runs is found; one
-    completed, waiting for an approval or from a fork there is never trusted. A
-    full page of the newest runs is not read on from, while a full list by status
-    still is.
-  - With the real curl against a local HTTPS stand-in for GitHub: each of the six
-    lists, a run's jobs, and a push's branch and compare calls in turn get no
-    answer the first time; the call is tried again alone, on a new connection,
-    after about 4 s, the other lists are asked once, and the job is released well
-    inside the hold. A list that never answers ends the lookup at the deadline,
-    each try on a new connection, and the run's journal names the list.
-  - After an update, `setup-runners.sh` reports each running runner as on the code
-    from before it, on the new code, or one it can't tell about, and changes none.
-  - Lookups captured live (`tests/fixtures/github-actions/`): a `total_count` that
-    differs from a short list, a run listed as `queued` with the runner's job in
-    progress, and a run that had just moved on and was in no list by status.
-  - The runner's job in a run listed under any of the five statuses is trusted; a
-    run listed twice is read once, and two copies that differ in event, head or
-    head repository make the lookup inconclusive, even when one of them is
-    completed. A short page whose
-    `total_count` lags is whole; a full page reads the next, and full pages past
-    the limit, or a failing next page, are no answer. Each inconclusive lookup
-    names its list and check, and never the data.
-  - A hold past `HOLD_SECONDS` is refused even with a longer `ACCEPT_SECONDS`, and
-    a container that ends during the hold is logged as such.
-  - A rate-limited answer (429; 403 with the primary limit spent, a `Retry-After`
-    or a secondary-limit message) is never retried and is recorded with its end;
-    until then no call is made, a held job is refused at once if the limit
-    outlasts the hold or waits for it otherwise, and a runner doesn't register. A
-    403 for a missing permission, 404, 408 and 5xx are not rate limits. A GET asks
-    with the kept ETag, and a 304 reuses GitHub's kept answer. A hold's lookups
-    come at 0, 2, 6 and 14 s.
-  - A registration GitHub doesn't delete is logged with its HTTP status and
-    retried later, a limited number of times; only that runner's own recorded
-    registrations are ever deleted.
-  - A list of runs or of a run's jobs with one entry not in the form expected
-    (`null`, `{}`, a field missing or of another type, a repository `{}` or without
-    its name or fork flag, a job in progress without its whole runner assignment,
-    beside the runner's own job or in another run), or not whole, is inconclusive:
-    root asks again, releases the job if GitHub then answers in full, and otherwise
-    kills it at the bound.
-  - GitHub's real answers, captured for this repository mid-CI and sanitized
-    (`tests/fixtures/github-actions/`): seven active pull request runs, jobs on
-    GitHub-hosted runners in progress and done, reusable-workflow jobs, plus jobs on
-    no runner yet (queued, waiting, requested, pending) and runs from a fork or a
-    deleted fork. Nothing in them makes the lookup inconclusive, and the runner's job
-    among them is trusted; a malformed entry put beside it makes it inconclusive.
-  - The init PID, start time or cgroup that root can't record (a write or a read
-    that fails): the worker is never released, and the job is refused at the bound.
-    A record that fails once, or a partial record of an earlier try, is completed on
-    a later try and the job runs.
-  - After `docker kill` or `docker rm`, whatever Docker returned (success, "No
-    such container", a removal in progress, an error, no answer), the runner stays
-    in service only when the host's evidence shows the container gone: the recorded
-    cgroup gone or unpopulated, and the recorded process ended, or its PID reused by
-    a process that started later, within the window or after root kills it through
-    its recorded cgroup (also one outside the layouts Docker is expected to use). A
-    live recorded process, evidence never recorded or only in part, a hierarchy no
-    longer mounted, or an unreadable cgroup raises the `ALERT` (on stderr, a socket
-    as under systemd) and retires the runner, also at the unit's stop during a job.
-    A container never started needs no evidence.
-  - Every call to GitHub gets only the time left before the deadline, retries
-    included, and none once it is past.
-  - Root's GitHub check against every field it reads: the repository's and head's
-    ID and name, the fork flag, the run's and job's status, the runner's name, each
-    event, and the compare of a push's head with its branch.
-  - These destroy it after the release, without resuming the worker for steps: no
-    message (the hook or gate was killed, crashed, hung or never started), an
-    `accept` after the bound, a refusal, and a forged or token-less `accept`.
-  - A replayed `accept` after the acceptance kills the container too.
-  - An accepted, trusted job runs to its end, and root deletes the registration file
-    once the container exists. When the job's worker ends and the runner stays,
-    root destroys the container.
-- `docker kill` and `docker rm` against a real Docker daemon, on containers started
-  as the pool starts its runners' (`--rm --init`, with a cidfile): a normal kill, the
-  race between a kill and `--rm`'s own removal (`NEST_TEST_DOCKER_REPEAT` times), a
-  removal of a container that is gone, and a container that survives a failed
-  command (an `ALERT` and a retired runner when the test can't write its
-  `cgroup.kill`, as a non-root user can't).
-- Root's detection and signals on a real process named `Runner.Worker`, in a
-  container's own PID namespace, including a namespace that is gone, which counts as
-  "can't tell".
-- The gate, in a disposable container with the runner image's sudo rule and a
-  stand-in for the worker that starts the job's steps the moment the hook returns.
-  The test plays root, resuming the worker only for the job's `accept`.
-  - An accepted job sends its token and runs its steps.
-  - A refused job runs no step.
-  - With the hook and gate killed before the verdict (as by an OOM kill or a crash),
-    the worker stays stopped and nothing is sent.
-  - The job's user can't kill the gate.
-  - A hook whose sudo fails refuses the job.
-  - A step can't start the gate again, and can't read the token.
-
-A run with a real runner is part of the operator's [acceptance](#acceptance).
 
 ## How jobs are isolated
 
