@@ -97,7 +97,11 @@ CREATE TABLE file_sets (
     CONSTRAINT file_sets_failed
         CHECK ((state = 'failed') = (failure IS NOT NULL)),
     CONSTRAINT file_sets_kept
-        CHECK (NOT kept OR expires_at IS NULL)
+        CHECK (NOT kept OR expires_at IS NULL),
+    -- The label is a name, as the paths in the pages are: it goes when the
+    -- names are removed. This check holds when no trigger runs.
+    CONSTRAINT file_sets_names_gone
+        CHECK (names_removed_at IS NULL OR label = '')
 );
 
 CREATE INDEX file_sets_project ON file_sets (project_id, created_at DESC);

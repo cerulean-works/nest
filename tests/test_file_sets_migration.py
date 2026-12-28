@@ -461,6 +461,31 @@ class SchemaTests(_Base):
         assert row is not None
         return tuple(row)
 
+    def test_the_table_holds_that_the_label_goes_with_the_names(self):
+        """A check of the table, reached only when the rule of the trigger does
+        not run first: the trigger is switched off for three statements."""
+        ident = self.deleted_set()
+        self.conn.execute("ALTER TABLE file_sets DISABLE TRIGGER file_sets_transition")
+        try:
+            self.assert_refused(
+                "file_sets_names_gone",
+                "UPDATE file_sets SET names_removed_at = now() WHERE id = %s",
+                (ident,),
+            )
+            self.assertIsNone(
+                self.refused(
+                    "UPDATE file_sets SET names_removed_at = now(), label = '' WHERE id = %s",
+                    (ident,),
+                )
+            )
+            self.assert_refused(
+                "file_sets_names_gone",
+                "UPDATE file_sets SET label = 'run 4' WHERE id = %s",
+                (ident,),
+            )
+        finally:
+            self.conn.execute("ALTER TABLE file_sets ENABLE TRIGGER file_sets_transition")
+
     def test_a_deleted_file_set_is_final(self):
         """A statement that removes the names of a deleted set cannot change anything
         else in the same statement: every column, with the removal, is refused and the
