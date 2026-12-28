@@ -776,10 +776,14 @@ class TextTests(_Base):
             except (FileSetError, AccessDeniedError) as error:
                 errors.append(str(error))
 
+        # Every cell keeps its caller, its act and the state of its set. A cell
+        # that changes the set makes one of its own; the others share one set
+        # for each state, so that the texts are the same and fewer are made.
+        shared: dict[tuple[str, uuid.UUID], uuid.UUID] = {}
         for name in CALLERS:
             who = self.caller(name)
             for act in ALLOWED:
-                answer(act, who, self.prepared(act, maker))
+                answer(act, who, self.set_for(act, name, maker, shared))
         # The maker asks with the right to, in a state or with a hash that refuses.
         who = self.caller("creator")
         open_set = self.prepared("seal", maker)
