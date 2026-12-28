@@ -420,16 +420,17 @@ def test_a_file_fault_comes_to_the_sdk_with_its_three_trailers(controller, fault
 
 
 MANIFEST_TEXT = "The manifest of the file set breaks a rule over its pages: it has no page."
+START_AGAIN_TEXT = "Sending again does not help: delete the file set and start a new one."
 
 
 def test_a_manifest_that_breaks_a_rule_over_its_pages_comes_to_the_sdk(controller):
     """The Controller answers a seal with `FAILED_PRECONDITION`, the kind `manifest`
     and `nest-file-set-start-again: true`. The SDK raises `FileSetFilesError` with
     the reason `manifest`, which says to start again and names no file and no
-    place. The text of the fault is that of PR 4a-2, which this branch does not
-    make yet: the stand-in gives it."""
-    with mock.patch.object(file_objects, "_says", return_value=MANIFEST_TEXT):
-        fault = file_objects.FileSetFilesError("manifest", start_again=True)
+    place. The text of the fault is that of the check of the file store, which
+    names the rule broken over the pages."""
+    fault = file_objects.FileSetFilesError("manifest", start_again=True, rule="no_page")
+    assert str(fault) == MANIFEST_TEXT + " " + START_AGAIN_TEXT
     controller.service.raises["seal"] = fault
 
     with _Act() as act:
