@@ -349,6 +349,39 @@ class SchemaTests(_Base):
         assert row is not None
         self.assertEqual(tuple(row), (1, 10, 1, 16), "the totals stay as the page made them")
 
+    def test_a_row_is_made_only_as_a_new_set(self):
+        """The rules of a change hold on UPDATE only; an INSERT is held by its own."""
+        for kind, state in (("inputs", "uploading"), ("artifacts", "pending")):
+            with self.subTest(kind=kind):
+                self.assertIsNone(
+                    self.refused(
+                        "INSERT INTO file_sets (id, project_id, kind, state, created_by_user_id, label) "
+                        "VALUES (%s, %s, %s, %s, %s, 'run 4')",
+                        (uuid.uuid4(), self.project_id, kind, state, self.owner),
+                    )
+                )
+        for name, column, value, extra in (
+            ("a state that is not that of a new set", "state", "'ready'", ()),
+            ("the state of a set of artifacts", "state", "'pending'", ()),
+            ("files", "files", "1", ()),
+            ("bytes", "bytes", "1", ()),
+            ("pages", "pages", "1", ()),
+            ("the size of the pages", "manifest_bytes", "1", ()),
+            ("a time of seal", "sealed_at", "now()", ()),
+            ("a hash of the manifest", "manifest_sha256", "%s", (digest(1),)),
+            ("a reason of failure", "failure", "'limit'", ()),
+            ("a time of expiry", "expires_at", "now()", ()),
+            ("kept", "kept", "true", ()),
+            ("names removed", "names_removed_at", "now()", ()),
+        ):
+            with self.subTest(change=name):
+                self.assert_refused(
+                    "file_sets_new",
+                    f"INSERT INTO file_sets (id, project_id, created_by_user_id, kind, {column}) "
+                    f"VALUES (%s, %s, %s, 'inputs', {value})",
+                    (uuid.uuid4(), self.project_id, self.owner, *extra),
+                )
+
     def test_a_page_is_the_next_one_of_a_set_that_takes_pages(self):
         ident = self.make_set()
         self.assert_refused(
@@ -376,6 +409,69 @@ class SchemaTests(_Base):
                     (closed, digest(0)),
                 )
         self.page(self.in_state("collecting"))
+
+    def test_the_totals_of_a_set_are_those_of_its_pages(self):
+        """Totals written by hand are refused on a set that is open. On a sealed set
+        the rule of the contents refuses first. The totals of both stay those of
+        the pages."""
+        open_set = self.in_state("uploading")
+        for state in ("uploading", "collecting", "ready"):
+            ident = self.in_state(state)
+            rule = "file_sets_contents" if state == "ready" else "file_sets_pages_totals"
+            for change in (
+                "files = files + 1",
+                "bytes = bytes + 1",
+                "pages = pages + 1",
+                "manifest_bytes = manifest_bytes + 1",
+            ):
+                with self.subTest(state=state, change=change):
+                    self.assert_refused(
+                        rule, f"UPDATE file_sets SET {change} WHERE id = %s", (ident,)
+                    )
+        # Totals written by hand could let a page come where none is due.
+        self.assert_refused(
+            "file_set_pages_order",
+            "INSERT INTO file_set_pages (file_set_id, number, sha256, files, bytes, size) "
+            "VALUES (%s, 1, %s, 1, 10, 16)",
+            (open_set, digest(1)),
+        )
+        row = self.conn.execute(
+            "SELECT files, bytes, pages, manifest_bytes FROM file_sets WHERE id = %s",
+            (open_set,),
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(tuple(row), (0, 0, 0, 0), "the set holds no page and no total")
+
+    def test_a_row_of_a_file_set_is_never_removed(self):
+        """A set is marked `deleted`; its row stays, as a page does."""
+        for state in ("uploading", "ready", "deleted"):
+            with self.subTest(state=state):
+                self.assert_refused(
+                    "file_sets_rows_stay",
+                    "DELETE FROM file_sets WHERE id = %s",
+                    (self.in_state(state),),
+                )
+
+    def test_the_names_are_removed_once_and_the_label_stays_empty(self):
+        """A comparison with `<>` let a change back to an empty time and an empty
+        label pass; `IS DISTINCT FROM` refuses both."""
+        remove = "UPDATE file_sets SET names_removed_at = now(), label = '' WHERE id = %s"
+        for state in ("uploading", "ready"):
+            with self.subTest(state=state):
+                self.assert_refused("file_sets_names", remove, (self.in_state(state),))
+        for state in ("deleting", "deleted"):
+            ident = self.in_state(state)
+            with self.subTest(state=state):
+                self.assertIsNone(self.refused(remove, (ident,)))
+                for change in ("names_removed_at = NULL", "label = 'run 4'"):
+                    refused = self.refused(f"UPDATE file_sets SET {change} WHERE id = %s", (ident,))
+                    # On a deleted set the rule that it never changes comes first.
+                    self.assertIn(refused, ("file_sets_names_once", "file_sets_final"))
+                row = self.conn.execute(
+                    "SELECT label, names_removed_at FROM file_sets WHERE id = %s", (ident,)
+                ).fetchone()
+                assert row is not None
+                self.assertEqual((row[0], row[1] is None), ("", False))
 
     def test_a_run_input_and_a_cluster_copy_need_a_ready_set(self):
         """The trigger refuses first; with a ready set the foreign key refuses next,

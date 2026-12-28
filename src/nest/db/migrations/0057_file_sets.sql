@@ -27,6 +27,15 @@
 --
 -- The moves are held by nest_file_sets_transition(). Every state but deleted can
 -- go to deleting.
+--
+-- The rules hold for every writer, the store and direct SQL alike:
+--
+--   * a row is made only as the store makes one (nest_file_set_new), and a row
+--     is never removed: a set is marked deleted (nest_file_set_rows_stay);
+--   * the totals of a set are what its pages say. Only the trigger that accepts
+--     a page grows them, and a change that differs from the pages is refused;
+--   * the names are removed once, with a deletion or after it, and the label
+--     stays empty from then on.
 
 CREATE TABLE project_file_settings (
     project_id      uuid PRIMARY KEY REFERENCES projects (id) ON DELETE RESTRICT,
@@ -93,9 +102,15 @@ CREATE INDEX file_sets_project ON file_sets (project_id, created_at DESC);
 CREATE INDEX file_sets_uploading ON file_sets (project_id) WHERE state = 'uploading';
 CREATE INDEX file_sets_expiring ON file_sets (expires_at) WHERE expires_at IS NOT NULL;
 
--- The totals of a file set change only while a page can be added.
+-- What a change of a row of file_sets must hold, for every writer.
 CREATE FUNCTION nest_file_sets_transition() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    -- What the pages of the set say it holds.
+    page_files bigint;
+    page_bytes bigint;
+    page_pages bigint;
+    page_manifest_bytes bigint;
 BEGIN
     -- The names can still be removed after the set is deleted; nothing else changes.
     IF OLD.state = 'deleted' AND NOT (
@@ -120,6 +135,19 @@ BEGIN
         AND NEW.state NOT IN ('uploading', 'collecting') THEN
         RAISE EXCEPTION 'the contents of a file set change only while it uploads or collects'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_contents';
+    END IF;
+    -- The totals are grown by nest_file_set_page_counted() alone. A statement
+    -- that writes other totals than the pages of the set give is refused, also
+    -- on a set that is open: a page could otherwise be added after them.
+    SELECT COALESCE(sum(files), 0), COALESCE(sum(bytes), 0),
+           count(*), COALESCE(sum(size), 0)
+      INTO page_files, page_bytes, page_pages, page_manifest_bytes
+      FROM file_set_pages
+     WHERE file_set_id = NEW.id;
+    IF (NEW.files, NEW.bytes, NEW.pages, NEW.manifest_bytes)
+        IS DISTINCT FROM (page_files, page_bytes, page_pages, page_manifest_bytes) THEN
+        RAISE EXCEPTION 'the totals of a file set are those of its pages'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_pages_totals';
     END IF;
     IF NEW.state <> OLD.state AND NOT (
         NEW.state = 'deleting'
@@ -150,15 +178,18 @@ BEGIN
         RAISE EXCEPTION 'the time a file set expires is set while it is ready'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_expires';
     END IF;
-    IF OLD.names_removed_at IS NOT NULL AND NEW.names_removed_at <> OLD.names_removed_at THEN
-        RAISE EXCEPTION 'the names of a file set are removed once'
+    -- IS DISTINCT FROM: with <> an empty value passed both rules.
+    IF OLD.names_removed_at IS NOT NULL AND (
+        NEW.names_removed_at IS DISTINCT FROM OLD.names_removed_at OR NEW.label <> ''
+    ) THEN
+        RAISE EXCEPTION 'the names of a file set are removed once, and its label stays empty'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_names_once';
     END IF;
-    IF OLD.names_removed_at IS NULL AND NEW.names_removed_at IS NOT NULL THEN
-        IF NEW.state NOT IN ('deleting', 'deleted') OR NEW.label <> '' THEN
-            RAISE EXCEPTION 'the names are removed only with a deletion, and the label goes with them'
-                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_names';
-        END IF;
+    IF NEW.names_removed_at IS DISTINCT FROM OLD.names_removed_at AND (
+        NEW.state NOT IN ('deleting', 'deleted') OR NEW.label <> ''
+    ) THEN
+        RAISE EXCEPTION 'the names are removed only with a deletion, and the label goes with them'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_names';
     END IF;
     IF NEW.last_activity_at < OLD.last_activity_at THEN
         RAISE EXCEPTION 'the last activity of a file set never goes back'
@@ -172,6 +203,40 @@ CREATE TRIGGER file_sets_transition BEFORE UPDATE ON file_sets
     FOR EACH ROW EXECUTE FUNCTION nest_file_sets_transition();
 CREATE TRIGGER file_sets_no_truncate BEFORE TRUNCATE ON file_sets
     FOR EACH STATEMENT EXECUTE FUNCTION nest_forbid_change();
+
+-- A row is made only as the store makes one: a new set is `uploading` for
+-- inputs and `pending` for artifacts, with nothing held, sealed or failed.
+-- The transition rule holds on UPDATE only; this one closes the INSERT.
+CREATE FUNCTION nest_file_set_new() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.state <> CASE WHEN NEW.kind = 'inputs' THEN 'uploading' ELSE 'pending' END
+        OR NEW.files <> 0 OR NEW.bytes <> 0 OR NEW.pages <> 0 OR NEW.manifest_bytes <> 0
+        OR NEW.sealed_at IS NOT NULL OR NEW.manifest_sha256 IS NOT NULL
+        OR NEW.failure IS NOT NULL OR NEW.expires_at IS NOT NULL OR NEW.kept
+        OR NEW.names_removed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'a file set is made as a new one: uploading or pending, with nothing held or sealed'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_new';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER file_sets_new BEFORE INSERT ON file_sets
+    FOR EACH ROW EXECUTE FUNCTION nest_file_set_new();
+
+-- A row is never removed, for any writer: a set is marked `deleted`. Its row
+-- and its pages say what was uploaded, and what a run used.
+CREATE FUNCTION nest_file_set_rows_stay() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'a file set is never removed; it is marked deleted'
+        USING ERRCODE = 'integrity_constraint_violation', CONSTRAINT = 'file_sets_rows_stay';
+END;
+$$;
+
+CREATE TRIGGER file_sets_rows_stay BEFORE DELETE ON file_sets
+    FOR EACH ROW EXECUTE FUNCTION nest_file_set_rows_stay();
 
 -- One row for each page of the manifest the Controller accepted: its hash and
 -- its totals. A row is added when the page is accepted and never changes or
