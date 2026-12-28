@@ -1324,6 +1324,19 @@ class UploadTests(_Base):
         self.assertEqual(self.store.get(empty), before_empty)
         self.assertEqual(self.audit_rows(), rows)
 
+    def test_a_page_sent_again_after_its_bytes_were_written_is_accepted(self):
+        """The bytes of a page reached the store, and its row was not accepted:
+        the caller sends the page again. Nothing is written to the store twice,
+        and the row of the page is accepted then."""
+        who = self.caller("creator")
+        made = self.service.create(who, self.lab, "inputs", limits=self.limits)
+        assert self.objects.put_page(str(made.id), 0, PAGE) is True
+        seen = self.service.put_page(who, made.id, PAGE, limits=self.limits)
+        self.assertEqual((seen.pages, seen.files), (1, 1))
+        sha256 = manifest.page_hash(PAGE)
+        self.assertEqual(self.listed(made.id), [(f"sets/{made.id}/pages/0-{sha256}", len(PAGE))])
+        self.assertEqual(len(self.store.pages(made.id)), 1)
+
     def test_no_transaction_is_open_while_the_store_holds_its_answer_back(self):
         """While the stand-in holds back the page that is read, or the listing of
         the objects, no transaction of the act is open: another connection sees
