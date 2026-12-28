@@ -1008,6 +1008,30 @@ class FileChangedError(ValueError):
     """
 
 
+class FileTransferError(OSError):
+    """
+    A file could not be sent to the file store through its link: the store
+    answered another status than the one that takes the file, or it could not be
+    reached. Nothing was changed in the file set by the error.
+
+    The message names the file and its place in the file set, and says what the
+    store answered: its HTTP status, or that it could not be reached. It never
+    holds a link, a header sent with it, or what the store wrote in its answer.
+
+    Attributes:
+        path (`str`): The path of the file as the caller gave it.
+        place (`int`): The place of the file in the file set.
+        status (`int | None`): The HTTP status the store answered, or `None`
+            when the store answered none.
+    """
+
+    def __init__(self, message: str, path: str, place: int, status: int | None = None):
+        super().__init__(message)
+        self.path = path
+        self.place = place
+        self.status = status
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
 
