@@ -1,5 +1,6 @@
-"""The settings of file transfer (#527), part 1: `NEST_FILES_BACKEND`, `NEST_FILES_LINK_SECONDS`
-and `NEST_FILES_S3_*` are read and checked, and a Controller refuses to start with
+"""The settings of file transfer (#527), parts 1 and 3a: `NEST_FILES_BACKEND`,
+`NEST_FILES_LINK_SECONDS`, `NEST_FILES_PROJECT_BYTES`, `NEST_FILES_RETENTION_DAYS` and
+`NEST_FILES_S3_*` are read and checked, and a Controller refuses to start with
 `NEST_FILES_BACKEND=s3` until file transfer is complete. Nothing is built from them yet, and
 nothing here talks to a storage service: the values are names made up for the tests."""
 
@@ -105,6 +106,43 @@ class FilesSettingsTests(unittest.TestCase):
         for seconds in ("60", "300", "900"):
             config = load_controller_config({**base(), "NEST_FILES_LINK_SECONDS": seconds})
             self.assertEqual(config.files_link_seconds, int(seconds))
+
+    def test_a_project_holds_at_most_500_gb_and_its_files_stay_30_days_by_default(self):
+        config = load_controller_config(base())
+        self.assertEqual(
+            (config.files_project_bytes, config.files_retention_days), (500 * 10**9, 30)
+        )
+        self.assertIn("files_project_bytes", config.summary())
+        self.assertIn("files_retention_days", config.summary())
+        config = load_controller_config(
+            {**base(), "NEST_FILES_PROJECT_BYTES": "1000000000", "NEST_FILES_RETENTION_DAYS": "7"}
+        )
+        self.assertEqual((config.files_project_bytes, config.files_retention_days), (10**9, 7))
+
+    def test_the_limit_of_a_project_is_a_whole_number_of_bytes_from_1(self):
+        for value in ("0", "-1", "500 GB", "1e12"):
+            with self.subTest(value=value):
+                self.assertIn(
+                    f"NEST_FILES_PROJECT_BYTES must be a whole number of at least 1, got {value!r}",
+                    self.problems({**base(), "NEST_FILES_PROJECT_BYTES": value}),
+                )
+
+    def test_the_days_of_retention_are_from_1_to_90(self):
+        for days in ("0", "91", "month"):
+            with self.subTest(days=days):
+                self.assertTrue(
+                    any(
+                        problem.startswith("NEST_FILES_RETENTION_DAYS must be")
+                        for problem in self.problems({**base(), "NEST_FILES_RETENTION_DAYS": days})
+                    )
+                )
+        self.assertIn(
+            "NEST_FILES_RETENTION_DAYS must be at most 90, got 91",
+            self.problems({**base(), "NEST_FILES_RETENTION_DAYS": "91"}),
+        )
+        for days in ("1", "45", "90"):
+            config = load_controller_config({**base(), "NEST_FILES_RETENTION_DAYS": days})
+            self.assertEqual(config.files_retention_days, int(days))
 
     def test_an_unknown_backend_is_refused(self):
         settings = {**base(), "NEST_FILES_BACKEND": "S3"}
@@ -362,6 +400,8 @@ class FilesConfigFileTests(unittest.TestCase):
 [files]
 backend = "s3"
 link_seconds = 120
+project_bytes = 1000000000
+retention_days = 7
 
 [files.s3]
 bucket = "{BUCKET}"
@@ -375,6 +415,8 @@ encryption_at_rest = true
             {
                 "NEST_FILES_BACKEND": "s3",
                 "NEST_FILES_LINK_SECONDS": "120",
+                "NEST_FILES_PROJECT_BYTES": "1000000000",
+                "NEST_FILES_RETENTION_DAYS": "7",
                 "NEST_FILES_S3_BUCKET": BUCKET,
                 "NEST_FILES_S3_REGION": "us-east-1",
                 "NEST_FILES_S3_ENDPOINT": "https://files.example.test",
@@ -388,6 +430,8 @@ encryption_at_rest = true
         # The file checks the type of a value; the settings check what the value says.
         for text, key in (
             ('[files]\nlink_seconds = "many"', "files.link_seconds"),
+            ('[files]\nretention_days = "week"', "files.retention_days"),
+            ("[files]\nproject_bytes = 1.5", "files.project_bytes"),
             ("[files]\nlink_seconds = 1.5", "files.link_seconds"),
             ('[files.s3]\npath_style = "yes"', "files.s3.path_style"),
             ("[files.s3]\nencryption_at_rest = 1", "files.s3.encryption_at_rest"),

@@ -263,6 +263,8 @@ The `[files]` and `[files.s3]` sections hold the settings of file transfer. With
 | --- | --- | --- |
 | `backend` | `NEST_FILES_BACKEND` | string |
 | `link_seconds` | `NEST_FILES_LINK_SECONDS` | integer |
+| `project_bytes` | `NEST_FILES_PROJECT_BYTES` | integer |
+| `retention_days` | `NEST_FILES_RETENTION_DAYS` | integer |
 
 ### `[files.s3]`
 
