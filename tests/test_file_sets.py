@@ -590,9 +590,10 @@ class ListTests(_Base):
             second = self.store.list(self.lab, after=page[-1].id)
             self.assertEqual([row.id for row in second], [first[1].id, first[0].id])
             self.assertEqual(self.store.list(self.lab, after=second[-1].id), [])
+            # A cursor given as text answers the next page under the limit too.
             self.assertEqual(
-                self.store.list(self.lab, after=str(uploading.id)),
-                [row.id for row in (first[2], first[1], first[0])],
+                [row.id for row in self.store.list(self.lab, after=str(uploading.id))],
+                [first[2].id, first[1].id],
             )
         self.assertEqual(len(self.store.list(self.lab)), 4)
 
