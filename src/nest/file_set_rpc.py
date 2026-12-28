@@ -292,6 +292,34 @@ class FileSetRpc:
         )
         return answer
 
+    def missing(
+        self, principal: Principal, request: execution_pb2.GetFileSetMissingFilesRequest, context
+    ) -> execution_pb2.FileSetFiles:
+        """`GetFileSetMissingFiles`: the files of a page that are not in the file store
+        with the size of their record."""
+        ident = _set_id(context, request.file_set_id)
+        self._page_number(context, request.number)
+        try:
+            absent = self.service.missing(principal, ident, request.number)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetFiles()
+        for record in absent:
+            made = answer.files.add()
+            made.place, made.path, made.size, made.sha256 = (
+                record.place,
+                record.path,
+                record.size,
+                record.sha256,
+            )
+        logger.info(
+            "Files missing file_set_id=%s page=%d files=%d",
+            ident,
+            request.number,
+            len(answer.files),
+        )
+        return answer
+
     def get(
         self, principal: Principal, request: execution_pb2.GetFileSetRequest, context
     ) -> execution_pb2.FileSet:
