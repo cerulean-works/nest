@@ -114,6 +114,14 @@ def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None
     return None if status >= 500 and status != NOT_SUPPORTED else status
 
 
+def _changed_signature(link: str) -> str:
+    """The link with one character of its signature changed and all else as it is:
+    the key in its path, and every signed header, among them the length and the
+    checksum."""
+    head, mark, tail = link.partition("X-Amz-Signature=")
+    return head + mark + ("0" if tail[:1] != "0" else "1") + tail[1:]
+
+
 def _status(exc: Exception) -> int | None:
     """The HTTP status of the answer an error of the SDK names, or `None` when it
     names none: the error has no answer (`HTTPClientError` and its subclasses
@@ -379,14 +387,18 @@ class FileBucketClient:
     def _check_links(self) -> tuple[str, str]:
         """Wrong bytes through a link are refused, a file whose sha256 the link
         signed is taken, the same file again through a second link is refused, and
-        an upload whose signed header was left out is refused. The last is what a
-        store that does not check signatures lets through. The objects the checks
+        an upload whose signed header was left out is refused. Then two more, each
+        with every signed header as it is: a link whose signature was changed by one
+        character, and a body one byte longer than its link was signed for, with
+        the checksum of the whole body. The last three are what a store that does
+        not check signatures, or the size a link was signed for, lets through. The
+        objects the checks
         write are removed afterwards, with all their versions, and the store is
         read again after that: a store that says it deletes and does not cannot
         hold user files. An outcome the uploads gave before is kept, as the first
         failure names the store's problem."""
         good = bytes(1024)
-        probes = [f"{PROBE_PREFIX}/{uuid4().hex}/probe" for _ in range(2)]
+        probes = [f"{PROBE_PREFIX}/{uuid4().hex}/probe" for _ in range(4)]
         result: tuple[str, str] = (UNREACHABLE, "the uploads through a link were not made")
         try:
             result = self._upload_probes(probes, good, b"\xff" * len(good))
@@ -433,16 +445,15 @@ class FileBucketClient:
         return False
 
     def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:
-        def put(key: str, body: bytes, *, condition: bool = True) -> int | tuple[str, str]:
+        """The link checks, each with its own probe file: see `_check_links`. The
+        status rules of an upload through a link are in `sent`; a probe that must
+        be refused is read in `not_refused`."""
+
+        def sent(link: str, headers: dict[str, str], body: bytes) -> int | tuple[str, str]:
             """The HTTP status of one upload through a link, or the outcome that
             ends the checks: the store could not be reached, its answer is not
-            an HTTP answer, or it answers 501, so it does not support what a link
-            uses, or a redirect, whatever the upload was.
-            Without `condition`, the signed header that says "don't overwrite"
-            is left out."""
-            link, headers = self.upload_link(key, size=len(good), sha256=sha)
-            if not condition:
-                del headers["if-none-match"]
+            an HTTP answer, it answers 501, so it does not support what a link
+            uses, or a redirect, whatever the upload was."""
             try:
                 status = _status_of_put(link, headers, body)
             except NotAnAnswer as exc:
@@ -455,10 +466,20 @@ class FileBucketClient:
             if status == NOT_SUPPORTED:
                 return REFUSED, "the store does not support an upload through a link (HTTP 501)"
             if 300 <= status < 400:
-                return REFUSED, (
-                    f"the store answered an upload through a link with a redirect (HTTP {status})"
+                return (
+                    REFUSED,
+                    f"the store answered an upload through a link with a redirect (HTTP {status})",
                 )
             return status
+
+        def put(key: str, body: bytes, *, condition: bool = True) -> int | tuple[str, str]:
+            """What `sent` answers for a link made for `good` bytes and its signed
+            headers. Without `condition`, the signed header that says "don't
+            overwrite" is left out."""
+            link, headers = self.upload_link(key, size=len(good), sha256=sha)
+            if not condition:
+                del headers["if-none-match"]
+            return sent(link, headers, body)
 
         def refused(what: str) -> tuple[str, str]:
             return REFUSED, f"the store {what}"
@@ -513,6 +534,31 @@ class FileBucketClient:
             lambda: put(probes[1], good, condition=False),
             "an upload whose signed header was left out",
             "does not check a link's signature: it accepted an upload whose signed header was left out",
+        )
+        if answer is not None:
+            return answer
+
+        # Every signed header as it is, and one character of the signature changed.
+        # A store that only looks for the signed headers takes this one.
+        link, headers = self.upload_link(probes[2], size=len(good), sha256=sha)
+        answer = not_refused(
+            lambda: sent(_changed_signature(link), headers, good),
+            "an upload whose link's signature was changed",
+            "does not check a link's signature: it accepted an upload whose link's signature was changed",
+        )
+        if answer is not None:
+            return answer
+
+        # A link for a file one byte shorter, with the checksum of the whole body,
+        # which the body then matches: only the signed length can refuse it. The
+        # length sent is the body's own. A store that lets it through lets a user
+        # say a smaller size than the file has.
+        link, headers = self.upload_link(probes[3], size=len(good) - 1, sha256=sha)
+        headers["content-length"] = str(len(good))
+        answer = not_refused(
+            lambda: sent(link, headers, good),
+            "a body one byte longer than its link was signed for",
+            "does not check the size a link was signed for: it accepted a body longer than its link was signed for",
         )
         if answer is not None:
             return answer

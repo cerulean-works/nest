@@ -813,6 +813,93 @@ def test_a_redirect_at_any_upload_is_refused(store, where, status):
     assert store.failures == []
 
 
+CHANGED_SIGNATURE = (
+    "The file store is refused: the store does not check a link's signature: it accepted an "
+    "upload whose link's signature was changed"
+)
+LONGER_BODY = (
+    "The file store is refused: the store does not check the size a link was signed for: it "
+    "accepted a body longer than its link was signed for"
+)
+
+
+def test_a_store_that_only_looks_for_the_signed_headers_is_refused(store):
+    # The stand-in with the comparison of the signature left out: it still asks for
+    # every signed header and still checks the checksum. Before the probe of the
+    # changed signature, the check passed this store.
+    product = client(store)
+    store.unchecked.add("signature")
+    assert product.check_store() == (REFUSED, CHANGED_SIGNATURE)
+    assert store.failures == []
+
+
+def test_the_probe_of_the_size_sends_the_whole_body_with_its_own_length(store):
+    # The link is signed for a file one byte shorter than the body, with the
+    # checksum of the whole body, and the length sent is the body's own: so the
+    # checksum matches, and only the signed length can refuse the upload. A store
+    # that checks signatures refuses it, as the signature covers the length sent.
+    product = client(store)
+    good = bytes(1024)
+    made = []
+    real = product.upload_link
+
+    def noting(key, *, size, sha256):
+        made.append((key, size, sha256))
+        return real(key, size=size, sha256=sha256)
+
+    with mock.patch.object(product, "upload_link", noting):
+        assert product.check_store() == (PASSED, "")
+    assert made[-1][1:] == (len(good) - 1, hashlib.sha256(good).hexdigest())
+    assert [size for _key, size, _sha in made] == [len(good)] * 5 + [len(good) - 1]
+    url, headers = real("dir/file", size=len(good) - 1, sha256=hashlib.sha256(good).hexdigest())
+    headers["content-length"] = str(len(good))
+    assert answer(url, headers, good) == (403, "SignatureDoesNotMatch")
+    # The same request to a store that does not compare the signature: nothing else
+    # in it is wrong, so the store takes it. On the stand-in that store is refused
+    # by the probe of the changed signature first.
+    store.unchecked.add("signature")
+    assert answer(url, headers, good) == (200, "")
+    assert product.check_store() == (REFUSED, CHANGED_SIGNATURE)
+    assert store.failures == []
+
+
+def test_a_store_that_takes_a_body_longer_than_its_link_was_signed_for_is_refused(store):
+    # The stand-in cannot be this store: it makes the signature again over the
+    # length sent, so it refuses the upload before its length could matter. The
+    # store is made here by answering 200 to that one upload, the sixth and last,
+    # which the stand-in refuses; every other answer is the stand-in's own.
+    product = client(store)
+    statuses = []
+    real = files._status_of_put
+
+    def taking(link, headers, body):
+        status = real(link, headers, body)
+        statuses.append(status)
+        return 200 if len(statuses) == 6 else status
+
+    with mock.patch.object(files, "_status_of_put", taking):
+        assert product.check_store() == (REFUSED, LONGER_BODY)
+    assert statuses == [400, 200, 412, 403, 403, 403]
+    assert store.failures == []
+
+
+def test_the_stand_in_with_the_signature_unchecked_still_asks_for_the_signed_headers(store):
+    product = client(store)
+    url, headers, body = link(product)
+    changed = files._changed_signature(url)
+    assert changed != url and urlsplit(changed).path == urlsplit(url).path
+    assert answer(changed, headers, body) == (403, "SignatureDoesNotMatch")
+    store.unchecked.add("signature")
+    assert answer(changed, headers, body) == (200, "")
+    assert answer(
+        changed, {name: value for name, value in headers.items() if name != "if-none-match"}, body
+    ) == (
+        403,
+        "SignatureDoesNotMatch",
+    )
+    assert answer(changed, headers, bytes(len(body))) == (400, "BadDigest")
+
+
 def test_a_link_made_while_another_is_signed_is_its_own(store):
     # Two clients of one S3 client, each on a thread of its own. The other link
     # is made after the hook of the first link ran and before the first link is

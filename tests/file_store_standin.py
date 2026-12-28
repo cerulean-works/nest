@@ -17,7 +17,8 @@ stopped by the handle a test holds: a thread and a socket. It logs nothing: a
 signed link carries its signature in its query, so no request line is printed.
 
 What it answers: the upload of an object through a link and of one part of a
-multipart upload, with the signature made again and the body's sha256 checked;
+multipart upload, with the signature made again and the body's sha256 checked (`unchecked` leaves
+a check out);
 `GetBucketVersioning`, `GetBucketEncryption` and `GetObjectLockConfiguration`
 as a test sets them; the listing of versions; and `DeleteObject`, with or
 without a version ID. It knows path-style addressing, one bucket, the checksum
@@ -78,6 +79,11 @@ class FileStore:
         self.redirect: int | None = None
         """The status sent to any upload the stand-in would take, in place of 200:
         a store that answers a redirect."""
+        self.unchecked: set[str] = set()
+        """The checks the stand-in leaves out, by name: `signature` makes it send
+        no request back for a signature that differs from the one it makes again,
+        as a store that only looks for the signed headers does. The signed headers
+        must still be there, and the checksum must still match."""
         self.uploads: dict[str, int] = {}
         """The status sent to an upload in place of its refusal, by the error code
         of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
@@ -223,7 +229,7 @@ class FileStore:
             )
         )
         made = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(made, given):
+        if not hmac.compare_digest(made, given) and "signature" not in self.unchecked:
             return "SignatureDoesNotMatch"
         if "X-Amz-Algorithm" in query_values:
             try:
