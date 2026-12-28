@@ -45,7 +45,15 @@ from nest.file_objects import (
     FileSetTooLargeError,
     Link,
 )
-from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE, MANIFEST_MESSAGE, FileSetRpc
+from nest.file_set_rpc import (
+    COUNT_METADATA,
+    DATABASE_MESSAGE,
+    FILE_STORE,
+    MANIFEST_MESSAGE,
+    PLACES_METADATA,
+    START_AGAIN_METADATA,
+    FileSetRpc,
+)
 from nest.manifest import InvalidManifest
 from nest.proto import execution_pb2
 
@@ -809,4 +817,60 @@ def test_seal_ends_on_an_error_of_the_service_with_its_status_and_kind(error, st
     assert answer is None
     assert context.status == getattr(grpc.StatusCode, status)
     assert context.details() == (str(error) if text is None else text)
-    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+    # A fault of the files answers its three trailers too (the next tests).
+    assert context.trailers[:1] == ((ERROR_KIND_METADATA, kind),)
+    assert len(context.trailers) == (4 if isinstance(error, FileSetFilesError) else 1)
+
+
+# The trailers of a file fault -------------------------------------------------------------
+
+FAULTS = [
+    (
+        FileSetFilesError("missing", [3, 4, 9], count=7),
+        ((PLACES_METADATA, "3,4,9"), (COUNT_METADATA, "7"), (START_AGAIN_METADATA, "false")),
+    ),
+    (
+        FileSetFilesError("unknown", [12], start_again=True),
+        ((PLACES_METADATA, "12"), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
+    ),
+    (
+        FileSetFilesError("place", start_again=True),
+        ((PLACES_METADATA, ""), (COUNT_METADATA, "0"), (START_AGAIN_METADATA, "true")),
+    ),
+]
+
+
+@pytest.mark.parametrize("error, trailers", FAULTS)
+def test_a_file_fault_answers_its_three_trailers_with_the_kind_of_the_fault(error, trailers):
+    """The places are the first five at most, the count is what the fault says, and the
+    last says whether sending the files again can help."""
+    service = FileSetServiceStandIn()
+    service.raises["seal"] = error
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=HASH)
+
+    answer, context, _ = call("SealFileSet", request, service=service)
+
+    assert answer is None
+    assert context.trailers == ((ERROR_KIND_METADATA, error.reason),) + trailers
+    assert all(value.isascii() and value.isprintable() for _, value in context.trailers)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileSetNotFoundError("No file set with that ID"),
+        REFUSED,
+        FileSetStateError("A file set that is ready is sealed already"),
+        FileSetHashError("another hash"),
+        FileSetBusyError(),
+        FileSetStoreUnavailableError("HTTP 503"),
+    ],
+)
+def test_a_call_that_ends_on_another_error_has_no_trailer_of_a_file_fault(error):
+    service = FileSetServiceStandIn()
+    service.raises["seal"] = error
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=HASH)
+
+    answer, context, _ = call("SealFileSet", request, service=service)
+
+    assert (answer, [key for key, _ in context.trailers]) == (None, [ERROR_KIND_METADATA])
