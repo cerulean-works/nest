@@ -217,11 +217,12 @@ def test_the_listing_of_versions_is_in_pages():
 @pytest.mark.parametrize("state", ["Enabled", "Suspended", "off"])
 def test_a_removal_reads_every_page_and_deletes_in_batches(store, state):
     # Ruling on #549: every page is read first, then the versions are deleted.
-    # The listing is read again from its start for each page otherwise, and the
-    # entries of the later pages are never reached. This test shows the reading
-    # of every page and the deletion in batches; it does not fail on the code of
-    # `86b2dc70`, as that code reaches every version on a store that goes on
-    # after the marker's position. The old failure is shown by the moto test
+    # The code before it deleted the versions of each page as it read it, which
+    # loses versions on a store that answers an empty page when the marker names
+    # a version that is gone, as moto does. This test shows the reading of every
+    # page and the deletion in batches; it does not fail on that code, as that
+    # code reaches every version on a store that goes on after the marker's
+    # position. The old failure is shown by the moto test
     # `test_a_removal_reads_every_page_of_the_versions`.
     store.versioning = state
     store.page_size = 2
