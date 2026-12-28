@@ -626,6 +626,40 @@
   trigger. No table and no column change. See *0058: The time of activity of a page
   accepted* in the database docs.
 
+- **File transfer, part 4a-2 (#527).** Nothing changes for users yet: no call of the
+  protocol, the SDK or the CLI reaches these acts. `nest.authz.FileSetService` now
+  answers the file list of a file set that is `ready`, one page of the manifest at a
+  time, and gives download links for a page; each record holds the place of its file,
+  its path, its size and its SHA-256. A seal checks the files in the file store
+  against the manifest before the file set becomes `ready`: every page read must hash
+  to the page the Controller accepted, and every file must be there with the size of
+  its record. A check that fails changes nothing, and its error says how many files
+  are wrong and the first of them by their place. If a page in the file store is not
+  the page the Controller accepted or is no longer there, or the file store holds
+  an object the manifest does not list, or a file is there with another size than
+  its record, or an object of the set is under a key that is not a place of six
+  digits, or the pages break a rule that holds over all of them together, the
+  error says to delete the file set and to start a new one, and the Controller
+  logs a warning with the ID of the set. Each of those is named before the files
+  that are missing. One check runs in a
+  Controller at a time, on the thread that serves the call: a second caller gets
+  "try again later" at once, and a seal of a large set can hold one thread of the
+  server for a while. A seal asked again with the same hash and the same mark of
+  keeping answers the sealed set, also when the first seal of the set was still
+  being checked. Two audit events are written: `file_set.listed`
+  for each page of the file list that is read, and `file_set.links.issued` with the
+  direction `download` for download links. No migration.
+- **The days of a Project (#527).** Nothing changes for users yet: no call reaches
+  the act. Through the service of the Controller, an Owner or an Admin of a Project
+  sets how many days the file sets of their Project stay, from 1 to 90, or clears the
+  number so that the days of the deployment apply. Each change is recorded once as
+  `project.file_settings.updated`, with the days before and after; where the days
+  of the deployment apply, the row holds the word `"default"`. Asking for the
+  days the Project already has changes nothing. A lower number does not move the
+  time of a file set that is sealed. A file set whose "kept" mark is taken away
+  later gets its time from the days that apply then, counted from its seal, so it
+  can expire at once. No migration.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:

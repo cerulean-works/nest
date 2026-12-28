@@ -5,14 +5,16 @@ file sets, and the stand-in of the bucket on the loopback address; no real store
 or cluster is reached."""
 
 import dataclasses
+import gc
 import hashlib
 import json
 import threading
 import time
 import urllib.request
 import uuid
+import weakref
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import mock
 
@@ -22,12 +24,19 @@ from postgres_fixture import PostgresTestCase, connect
 from psycopg import pq
 
 from nest import manifest
-from nest.authz import AccessDeniedError, FileSetService, FileSetView, MissingFile, Principal
+from nest.authz import (
+    AccessDeniedError,
+    FileSetService,
+    FileSetView,
+    MissingFile,
+    Principal,
+)
 from nest.config import load_database_config
 from nest.db import (
     Database,
     FileLimits,
     FileSetError,
+    FileSetHashError,
     FileSetLimitError,
     FileSetNotFoundError,
     FileSetStateError,
@@ -38,10 +47,13 @@ from nest.db import (
     upgrade,
 )
 from nest.file_objects import (
+    FileSetBusyError,
+    FileSetFilesError,
     FileSetObjects,
     FileSetStoreUnavailableError,
     FileSetTooLargeError,
     Link,
+    SealGate,
 )
 from nest.files import FileBucketClient
 
@@ -62,12 +74,40 @@ ALLOWED = {
     "names.remove": {"creator", "owner", "admin", "late_viewer"},
     "links": {"creator", "late_viewer"},
     "missing": {"creator", "late_viewer"},
+    "listed": {"creator", "owner", "admin", "late_viewer"},
+    "download": {"creator", "owner", "admin", "late_viewer"},
 }
 EVENTS = {
+    "listed": "file_set.listed",
+    "download": "file_set.links.issued",
     "create": "file_set.created",
     "seal": "file_set.sealed",
     "keep": "file_set.keep_changed",
     "delete": "file_set.delete_requested",
+}
+# The state of the set an act needs (`_Base.prepared`), named by one act of it.
+STATE_OF = {
+    "see": "see",
+    "read": "see",
+    "delete": "see",
+    "page.put": "see",
+    "links": "links",
+    "missing": "links",
+    "seal": "seal",
+    "keep": "keep",
+    "listed": "listed",
+    "download": "listed",
+    "names.remove": "names.remove",
+}
+# The acts that read a set and leave no mark on it: no page, no time of
+# activity and no row of the audit.
+READS = ("see", "read", "missing")
+# The groups of acts of the table of the rights: one state of the set by group.
+GROUPS = {
+    "open": ("create", "see", "read"),
+    "pages": ("page.put", "links", "missing"),
+    "ended": ("seal", "keep", "delete"),
+    "ready": ("names.remove", "listed", "download"),
 }
 LABEL = "run 4"
 
@@ -96,6 +136,10 @@ def page_of(number: int, *paths: str) -> bytes:
 
 PAGE = page_of(0, FILE)
 """One page of one file, in the exact form the Controller accepts."""
+
+
+SEALED = manifest.manifest_hash([manifest.page_hash(PAGE)])
+"""The hash of the manifest of one page, as the SDK gives it."""
 
 
 def whole(*numbers: int) -> str:
@@ -151,6 +195,9 @@ class _Base(PostgresTestCase):
         self.limits = FileLimits(1_000_000, 30)
         self.sessions: dict[tuple[str, str], uuid.UUID] = {}
 
+    def audit_rows(self) -> int:
+        return self.conn.execute("SELECT count(*) FROM security_audit_events").fetchone()[0]
+
     def caller(self, name: str, kind: str = "browser") -> Principal:
         """The caller `name` in a session of `kind`; a CLI session has both scopes."""
         self.sessions[name, kind] = uuid.uuid4()
@@ -164,15 +211,25 @@ class _Base(PostgresTestCase):
     def prepared(self, act: str, maker: uuid.UUID) -> uuid.UUID:
         """A file set with a label, made by `maker`, in the state the act needs."""
         ident = self.store.create(self.lab, maker, "inputs", limits=self.limits, label=LABEL).id
-        if act in ("seal", "keep"):  # a page sent by the act itself is `page.put`
+        if act in ("seal", "keep"):
+            # A page the store accepted, with its bytes and its file in the bucket:
+            # a seal through the service checks both.
+            self.objects.put_page(str(ident), 0, PAGE)
             self.store.accept_page(
-                ident, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
+                ident,
+                0,
+                manifest.page_hash(PAGE),
+                files=1,
+                bytes=len(body_of()),
+                size=len(PAGE),
+                limits=self.limits,
             )
+            self.bucket.put(f"sets/{ident}/files/000000", body_of())
         if act == "keep":
-            self.store.seal(ident, whole(0), retention_days=30)
+            self.store.seal(ident, SEALED, retention_days=30)
         if act == "names.remove":
             self.store.request_deletion(ident)
-        if act in ("links", "missing"):
+        if act in ("links", "missing", "listed", "download"):
             # A page the store accepted, with its bytes in the bucket.
             self.objects.put_page(str(ident), 0, PAGE)
             self.store.accept_page(
@@ -184,6 +241,8 @@ class _Base(PostgresTestCase):
                 size=len(PAGE),
                 limits=self.limits,
             )
+        if act in ("listed", "download"):
+            self.store.seal(ident, SEALED, retention_days=30)
         return ident
 
     def empty_open_sets(self) -> int:
@@ -196,6 +255,27 @@ class _Base(PostgresTestCase):
         for [ident] in opened:
             self.store.request_deletion(ident)
         return len(opened)
+
+    def set_for(
+        self, act: str, name: str, maker: uuid.UUID, shared: dict[tuple[str, uuid.UUID], uuid.UUID]
+    ) -> uuid.UUID:
+        """The file set of one cell of a table, the act `act` by the caller `name`
+        on a set that `maker` made.
+
+        A cell whose act changes its set makes a set of its own: an allowed act
+        but a read. A read, and any act of a caller who is refused, leaves the
+        set as it was; those cells share one set for each state and maker.
+        `shared` holds them, and is to be new for each table. The act `create`
+        makes its own set and needs none.
+        """
+        if act == "create":
+            return uuid.uuid4()
+        if name in ALLOWED[act] and act not in READS:
+            return self.prepared(act, maker)
+        state = STATE_OF[act]
+        if (state, maker) not in shared:
+            shared[state, maker] = self.prepared(state, maker)
+        return shared[state, maker]
 
     def act(
         self, act: str, who: Principal, ident: uuid.UUID
@@ -214,8 +294,12 @@ class _Base(PostgresTestCase):
             return service.upload_links(who, ident, 0)
         elif act == "missing":
             return service.missing(who, ident, 0)
+        elif act == "listed":
+            return service.manifest_page(who, ident, 0)
+        elif act == "download":
+            return service.download_links(who, ident, 0)
         elif act == "seal":
-            return service.seal(who, ident, whole(0), limits=limits)
+            return service.seal(who, ident, SEALED, limits=limits)
         elif act == "keep":
             return service.set_kept(who, ident, True, limits=limits)
         elif act == "delete":
@@ -259,22 +343,47 @@ class _Base(PostgresTestCase):
 
 
 class RightsTests(_Base):
-    def test_every_act_for_every_caller_in_both_kinds_of_session(self):
-        """One table: each act against each caller, through a browser and a CLI session."""
-        most = 0
+    """Every act against every caller, through a browser and a CLI session. The
+    table is cut into four tests by group of acts, so that the shards of a run
+    share it; each test keeps every cell of its group (`GROUPS`)."""
+
+    def table(self, acts: tuple[str, ...]) -> None:
+        """Each act of `acts` against each caller, in both kinds of session."""
+        shared: dict[tuple[str, uuid.UUID], uuid.UUID] = {}
+        cells = 0
         for kind in ("browser", "cli"):
-            for act, allowed in ALLOWED.items():
+            for act in acts:
                 for name in CALLERS:
                     with self.subTest(act=act, caller=name, session=kind):
                         who = self.caller(name, kind)
-                        ident = self.prepared(act, self.maker(name))
-                        expected = "allowed" if name in allowed else self.refused(name)
+                        ident = self.set_for(act, name, self.maker(name), shared)
+                        expected = "allowed" if name in ALLOWED[act] else self.refused(name)
+                        cells += 1
                         self.assertEqual(self.outcome(act, who, ident), expected)
-                        # The database allows 100 sets in `uploading` at a time in a
-                        # Project. The sets of the cells are asked for their deletion
-                        # after each cell, so the table does not come near that limit.
-                        most = max(most, self.empty_open_sets())
-        self.assertLess(most, 100, "sets in `uploading` in one Project at any point of the table")
+        # Every cell of the group was run: acts, callers and two kinds of session.
+        self.assertEqual(cells, len(acts) * len(CALLERS) * 2)
+        # The store allows `limits.open_sets` sets in `uploading` at a time in a
+        # Project (100 by default). A group makes fewer than that, and asks for
+        # the deletion of those it left at its end.
+        self.assertLess(
+            self.empty_open_sets(), 100, "sets in `uploading` in one Project at the end of a group"
+        )
+
+    def test_acts_on_an_open_set_for_every_caller_in_both_kinds_of_session(self):
+        """The acts on a set in `uploading` that has no page."""
+        self.table(GROUPS["open"])
+
+    def test_acts_on_a_page_for_every_caller_in_both_kinds_of_session(self):
+        """The acts that send a page, give links for it and ask which files miss."""
+        self.table(GROUPS["pages"])
+
+    def test_acts_that_end_a_set_for_every_caller_in_both_kinds_of_session(self):
+        """The seal, the mark of keeping and the deletion asked."""
+        self.table(GROUPS["ended"])
+
+    def test_acts_on_a_ready_set_for_every_caller_in_both_kinds_of_session(self):
+        """The names removed, the file list and the download links."""
+        self.table(GROUPS["ready"])
 
     @staticmethod
     def refused(name: str) -> str:
@@ -322,7 +431,7 @@ class RightsTests(_Base):
         before = self.store.get(own)
         late = self.caller("late_viewer")
         with self.assertRaises(AccessDeniedError) as caught:
-            self.service.seal(late, own, whole(0), limits=self.limits, kept=True)
+            self.service.seal(late, own, SEALED, limits=self.limits, kept=True)
         self.assertEqual(caught.exception.reason, "role")
         self.assertEqual(self.events("file_set.sealed"), [])
         [row, *more] = [
@@ -340,7 +449,7 @@ class RightsTests(_Base):
         own_of_member = self.prepared("seal", self.users["creator"])
         maker = self.caller("creator")
         self.assertEqual(
-            self.service.seal(maker, own_of_member, whole(0), limits=self.limits, kept=True).state,
+            self.service.seal(maker, own_of_member, SEALED, limits=self.limits, kept=True).state,
             "ready",
         )
         self.assertTrue(self.store.get(own_of_member).kept)
@@ -383,7 +492,7 @@ class RightsTests(_Base):
                 with self.assertRaises(FileSetStateError) as page:
                     self.service.put_page(who, made.id, PAGE, limits=self.limits)
                 with self.assertRaises(FileSetStateError) as seal:
-                    self.service.seal(who, made.id, whole(0), limits=self.limits)
+                    self.service.seal(who, made.id, SEALED, limits=self.limits)
                 for refused in (page.exception, seal.exception):
                     self.assertIn("artifacts", str(refused))
                 self.assertEqual(self.store.get(made.id), before)
@@ -496,14 +605,27 @@ class EventTests(_Base):
                         {key: details[key] for key in self.TOTALS},
                         {key: getattr(view, key) for key in self.TOTALS},
                     )
+                # The totals are read above for the two acts that hold them; the
+                # other rows hold `files` or `bytes` as a count of their own.
                 self.assertEqual(
                     details
                     if act == "create"
-                    else {key: value for key, value in details.items() if key not in self.TOTALS},
+                    else {
+                        key: value
+                        for key, value in details.items()
+                        if act not in ("seal", "delete") or key not in self.TOTALS
+                    },
                     {
                         "create": {"kind": "inputs"},
                         "seal": {"kept": False, "retention_days": 30},
                         "keep": {"kept": True},
+                        "listed": {"page": 0, "files": 1},
+                        "download": {
+                            "direction": "download",
+                            "page": 0,
+                            "links": 1,
+                            "bytes": len(body_of()),
+                        },
                         "delete": {"from_state": "uploading", "remove_names": False},
                     }[act],
                 )
@@ -654,10 +776,14 @@ class TextTests(_Base):
             except (FileSetError, AccessDeniedError) as error:
                 errors.append(str(error))
 
+        # Every cell keeps its caller, its act and the state of its set. A cell
+        # that changes the set makes one of its own; the others share one set
+        # for each state, so that the texts are the same and fewer are made.
+        shared: dict[tuple[str, uuid.UUID], uuid.UUID] = {}
         for name in CALLERS:
             who = self.caller(name)
             for act in ALLOWED:
-                answer(act, who, self.prepared(act, maker))
+                answer(act, who, self.set_for(act, name, maker, shared))
         # The maker asks with the right to, in a state or with a hash that refuses.
         who = self.caller("creator")
         open_set = self.prepared("seal", maker)
@@ -1061,6 +1187,279 @@ class ExpiryTests(_Waiting):
         )
 
 
+class DaysTests(_Waiting):
+    """The days of a Project, set through `FileSetService.set_days`."""
+
+    EVENT = "project.file_settings.updated"
+    ACTION = "project.file_settings.update"
+    ROW = "SELECT retention_days, updated_at FROM project_file_settings WHERE project_id = %s"
+
+    def settings_row(self) -> tuple | None:
+        """The row of the settings of the Project, or `None` when it has none."""
+        return self.conn.execute(self.ROW, (self.lab,)).fetchone()
+
+    def test_an_owner_and_an_admin_set_and_clear_the_days(self):
+        """The days of the Project are set and cleared. Each change is recorded
+        once: the actor, the session, the Project and the days after and before."""
+        self.assertIsNone(self.store.retention_days(self.lab))
+        callers = [self.caller("owner"), self.caller("admin")]
+        for who, days in zip(callers, (7, None), strict=True):
+            self.service.set_days(who, self.lab, days)
+            self.assertEqual(self.store.retention_days(self.lab), days)
+        [first, second, *more] = self.events(self.EVENT)
+        self.assertEqual(more, [])
+        # A row holds no null value: the word "default" stands for the days of
+        # the deployment.
+        for row, who, days, was in (
+            (first, callers[0], 7, "default"),
+            (second, callers[1], "default", 7),
+        ):
+            self.assertEqual(
+                (row[1], row[3], row[4], row[5], row[6], row[7], row[9]),
+                (
+                    "succeeded",
+                    who.user_id,
+                    who.session_id,
+                    self.lab,
+                    "project",
+                    None,
+                    {"retention_days": days, "was": was},
+                ),
+            )
+
+    def test_a_member_does_not_change_the_days(self):
+        """Only an Owner or an Admin changes the days. A member who is not one,
+        a viewer, the maker of a file set and one who made a set as a member are
+        refused, each call is recorded, and the days in place stay."""
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        for name in ("member", "viewer", "creator", "late_viewer"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                before = len(self.events(self.ACTION))
+                with self.assertRaises(AccessDeniedError) as caught:
+                    self.service.set_days(who, self.lab, 3)
+                self.assertEqual(caught.exception.reason, "role")
+                # The call of this caller wrote one row; those of the callers
+                # before it stay where they were.
+                [refused, *more] = self.events(self.ACTION)[before:]
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "role"),
+                )
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+        # The Owner set the days before the loop: that change wrote one row.
+        [changed, *more] = self.events(self.EVENT)
+        self.assertEqual(
+            (more, changed[3], changed[9]),
+            ([], self.users["owner"], {"retention_days": 7, "was": "default"}),
+        )
+
+    def test_one_who_is_not_a_member_gets_no_project(self):
+        """A former member and a User who never was one get the answer that
+        there is no such Project. The refusal is recorded, and no row of the
+        settings is made."""
+        for name in ("former", "stranger"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                before = len(self.events(self.ACTION))
+                with self.assertRaises(FileSetNotFoundError):
+                    self.service.set_days(who, self.lab, 7)
+                [refused, *more] = self.events(self.ACTION)[before:]
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "not_a_member"),
+                )
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+
+    def test_the_days_are_changed_in_a_browser_session_only(self):
+        """An Owner or an Admin in a CLI session is refused, although the
+        session has both scopes; the days in place stay."""
+        owner = self.caller("owner")
+        self.service.set_days(owner, self.lab, 7)
+        for name in ("owner", "admin"):
+            with self.subTest(caller=name):
+                who = self.caller(name, "cli")
+                before = len(self.events(self.ACTION))
+                with self.assertRaises(AccessDeniedError) as caught:
+                    self.service.set_days(who, self.lab, 3)
+                self.assertEqual(caught.exception.reason, "browser_only")
+                [refused, *more] = self.events(self.ACTION)[before:]
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "browser_only"),
+                )
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+        [changed, *more] = self.events(self.EVENT)
+        self.assertEqual(
+            (more, changed[3], changed[9]),
+            ([], owner.user_id, {"retention_days": 7, "was": "default"}),
+        )
+
+    def test_the_days_go_from_1_to_90(self):
+        """1 and 90 are set. A number outside them, a number that is not whole
+        and a `bool`, which is a whole number to the store, change nothing and
+        write no row."""
+        who = self.caller("owner")
+        for days in (1, 90):
+            self.service.set_days(who, self.lab, days)
+            self.assertEqual(self.store.retention_days(self.lab), days)
+        before, rows = self.settings_row(), self.audit_rows()
+        not_whole: Any = 7.0
+        for days in (0, 91, -1, True, not_whole):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                self.service.set_days(who, self.lab, days)
+        self.assertEqual((self.store.retention_days(self.lab), self.settings_row()), (90, before))
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_a_number_is_checked_after_the_right(self):
+        """A caller without the right is refused for the right and never learns
+        whether the number is valid. No row of the settings is made."""
+        for name, got in (("member", "denied"), ("stranger", "not_found")):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                before = len(self.events(self.ACTION))
+                with self.assertRaises(
+                    AccessDeniedError if got == "denied" else FileSetNotFoundError
+                ):
+                    self.service.set_days(who, self.lab, 0)
+                [refused, *more] = self.events(self.ACTION)[before:]
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    (
+                        [],
+                        "denied",
+                        who.user_id,
+                        who.session_id,
+                        "role" if got == "denied" else "not_a_member",
+                    ),
+                )
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+
+    def test_a_set_sealed_after_the_change_keeps_the_new_days_and_one_sealed_before_its_time(
+        self,
+    ):
+        """A lower number does not move the time of a file set that is sealed.
+        A file set sealed after the change ends as many days after its seal as
+        the Project says then."""
+        who = self.caller("creator")
+        before = self.prepared("seal", self.users["creator"])
+        self.assertEqual(self.service.seal(who, before, SEALED, limits=self.limits).state, "ready")
+        sealed = self.store.get(before)
+        assert sealed.sealed_at is not None and sealed.expires_at is not None
+        self.assertEqual(
+            sealed.expires_at, sealed.sealed_at + timedelta(days=self.limits.retention_days)
+        )
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        self.assertEqual(self.store.get(before).expires_at, sealed.expires_at)
+        after = self.prepared("seal", self.users["creator"])
+        self.assertEqual(self.service.seal(who, after, SEALED, limits=self.limits).state, "ready")
+        later = self.store.get(after)
+        assert later.sealed_at is not None and later.expires_at is not None
+        self.assertEqual(later.expires_at, later.sealed_at + timedelta(days=7))
+        [first, second, *more] = self.events("file_set.sealed")
+        self.assertEqual(
+            (more, first[9]["retention_days"], second[9]["retention_days"]), ([], 30, 7)
+        )
+
+    def test_a_set_whose_mark_of_keeping_is_taken_away_gets_the_days_that_apply_then(self):
+        """A file set that is kept has no time of expiry. When its mark is taken
+        away, its time comes from the days that apply then, counted from its
+        seal: a lower number of days makes it end sooner."""
+        owner, admin = self.caller("owner"), self.caller("admin")
+        self.service.set_days(owner, self.lab, 90)
+        ident = self.prepared("seal", self.users["creator"])
+        self.assertEqual(
+            self.service.seal(self.caller("creator"), ident, SEALED, limits=self.limits).state,
+            "ready",
+        )
+        sealed = self.store.get(ident)
+        assert sealed.sealed_at is not None and sealed.expires_at is not None
+        self.assertEqual(sealed.expires_at, sealed.sealed_at + timedelta(days=90))
+        self.service.set_kept(owner, ident, True, limits=self.limits)
+        self.assertIsNone(self.store.get(ident).expires_at)
+        self.service.set_days(owner, self.lab, 7)
+        self.assertIsNone(self.store.get(ident).expires_at)
+        self.service.set_kept(admin, ident, False, limits=self.limits)
+        found = self.store.get(ident)
+        assert found.sealed_at is not None and found.expires_at is not None
+        self.assertEqual(
+            (found.kept, found.expires_at), (False, found.sealed_at + timedelta(days=7))
+        )
+
+    def test_the_same_days_again_change_nothing(self):
+        """The same days again write no event and do not move the time of the
+        row. The days of the deployment, asked for while the Project has no
+        days of its own, make no row."""
+        owner = self.caller("owner")
+        self.service.set_days(owner, self.lab, None)
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+        self.service.set_days(owner, self.lab, 7)
+        before, rows = self.settings_row(), self.audit_rows()
+        self.service.set_days(owner, self.lab, 7)
+        self.assertEqual(self.settings_row(), before)
+        self.assertEqual(self.audit_rows(), rows)
+        admin = self.caller("admin")
+        self.service.set_days(admin, self.lab, None)
+        self.assertEqual(self.store.retention_days(self.lab), None)
+        self.service.set_days(self.caller("owner"), self.lab, None)
+        [first, second, *more] = self.events(self.EVENT)
+        self.assertEqual(more, [])
+        for row, who, days, was in ((first, owner, 7, "default"), (second, admin, "default", 7)):
+            self.assertEqual(
+                (row[1], row[3], row[9]),
+                ("succeeded", who.user_id, {"retention_days": days, "was": was}),
+            )
+        self.assertEqual(self.audit_rows(), rows + 1)
+
+    def test_the_days_are_not_set_on_a_deleted_project(self):
+        """A Project that is deleted has nobody with a role: the Owner gets the
+        answer that there is no such Project, and nothing is written."""
+        self.projects.delete_project(self.lab, actor_user_id=self.owner)
+        who = self.caller("owner")
+        with self.assertRaises(FileSetNotFoundError):
+            self.service.set_days(who, self.lab, 7)
+        self.assertIsNone(self.settings_row())
+        [refused, *more] = self.events(self.ACTION)
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", who.user_id, "not_a_member"),
+        )
+
+    def test_the_role_read_after_the_lock_is_the_one_that_decides(self):
+        """An Admin asks for the days while the change of their role to a member
+        waits for the lock of the Project and is not committed. The role is read
+        after that lock: the call is refused, and nothing changes."""
+        admin = self.caller("admin")
+        outcomes: list[str] = []
+
+        def set_days(admin=admin, outcomes=outcomes) -> None:
+            try:
+                self.service.set_days(admin, self.lab, 7)
+                outcomes.append("allowed")
+            except AccessDeniedError as error:
+                outcomes.append(f"denied: {error.reason}")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            self.projects.set_role(self.lab, self.users["admin"], "member", conn=held)
+            changer = threading.Thread(target=set_days)
+            changer.start()
+            self.wait_for_lock(held, changer, outcomes)
+        self.assertEqual(self.outcome_in(changer, outcomes), "denied: role")
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+        [refused, *more] = self.events(self.ACTION)
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["admin"], "role"),
+        )
+
+
 class ListTests(_Base):
     def test_every_member_lists_the_sets_of_a_project_and_only_a_reader_sees_the_label(self):
         own = self.prepared("see", self.users["creator"])
@@ -1109,15 +1508,933 @@ class ListTests(_Base):
         )
 
 
+class FileListTests(_Base):
+    """The file list and the download links of a file set that is ready
+    (`FileSetService.manifest_page` and `FileSetService.download_links`)."""
+
+    def sealed(self, *pages: bytes) -> uuid.UUID:
+        """A file set made through the service, whose pages are in the bucket and
+        were accepted, and which the store seals."""
+        who = self.caller("creator")
+        ident = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        for data in pages:
+            self.service.put_page(who, ident, data, limits=self.limits)
+        self.store.seal(
+            ident,
+            manifest.manifest_hash(manifest.page_hash(data) for data in pages),
+            retention_days=30,
+        )
+        return ident
+
+    def test_the_file_list_gives_the_records_of_a_page_with_their_places(self):
+        """Each record holds the place of its file in the set, its path, its size
+        and its SHA-256. One row of `file_set.listed` for each call, with the page
+        and a count."""
+        who = self.caller("creator")
+        ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
+        records = self.service.manifest_page(who, ident, 0)
+        self.assertEqual(
+            [(record.place, record.path, record.size, record.sha256) for record in records],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        [record] = self.service.manifest_page(who, ident, 1)
+        self.assertEqual(
+            (record.place, record.path, record.size, record.sha256),
+            (2, "c.txt", len(body_of("c.txt")), entry_of("c.txt").sha256),
+        )
+        [first, second, *more] = self.events("file_set.listed")
+        self.assertEqual(more, [])
+        for row, page in ((first, 0), (second, 1)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.listed",
+                    "succeeded",
+                    "database",
+                    self.users["creator"],
+                    who.session_id,
+                    self.lab,
+                    "file_set",
+                    str(ident),
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"page": page, "files": 2 if page == 0 else 1})
+            for hidden in ("a.txt", "c.txt", LABEL, "sets/"):
+                self.assertNotIn(hidden, json.dumps(row[9]))
+
+    def test_download_links_are_signed_for_each_file_of_a_page_and_mark_no_activity(self):
+        """One link by record, which downloads the file. Asking for links moves no
+        time of activity, and the event holds counts and no link."""
+        who = self.caller("creator")
+        ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
+        for place, path in enumerate(("a.txt", "b.txt", "c.txt")):
+            self.bucket.put(f"sets/{ident}/files/{place:06d}", body_of(path))
+        before = self.store.get(ident)
+        time.sleep(0.002)
+        links = self.service.download_links(who, ident, 0) + self.service.download_links(
+            who, ident, 1
+        )
+        self.assertEqual(self.store.get(ident), before, "asking for links is not activity")
+        self.assertEqual(
+            [(link.place, link.path, link.size, link.sha256) for link in links],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate(
+                    (entry_of("a.txt"), entry_of("b.txt"), entry_of("c.txt"))
+                )
+            ],
+        )
+        self.assertTrue(all(link.headers == {} for link in links))
+        for link in links:
+            with urllib.request.urlopen(link.url, timeout=30) as answer:
+                self.assertEqual(answer.read(), body_of(link.path))
+        first, second, *more = self.events("file_set.links.issued")
+        self.assertEqual(more, [])
+        for row, page, count in ((first, 0, 2), (second, 1, 1)):
+            self.assertEqual(
+                (row[1], row[3], row[4], row[6], row[7], row[8]),
+                ("succeeded", self.users["creator"], who.session_id, "file_set", str(ident), None),
+            )
+            self.assertEqual(
+                row[9],
+                {
+                    "direction": "download",
+                    "page": page,
+                    "links": count,
+                    "bytes": count * len(body_of()),
+                },
+            )
+            for hidden in ("a.txt", LABEL, "X-Amz", "http://"):
+                self.assertNotIn(hidden, json.dumps(row[9]))
+
+    def test_no_download_links_for_a_set_that_is_not_ready(self):
+        """Nothing is read from the bucket and no row is written: the bucket refuses
+        every call in this test."""
+        who = self.caller("creator")
+        uploading = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        deleting = self.sealed(PAGE)
+        self.store.request_deletion(deleting)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for ident in (uploading, deleting):
+            with self.assertRaisesRegex(
+                FileSetStateError, "gives no file list and no download link"
+            ):
+                self.service.download_links(who, ident, 0)
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_a_page_with_no_record_is_answered_as_an_empty_list(self):
+        ident = self.sealed(manifest.page([], 0))
+        self.assertEqual(self.service.manifest_page(self.caller("creator"), ident, 0), [])
+        [row] = self.events("file_set.listed")
+        self.assertEqual(row[9], {"page": 0, "files": 0})
+
+    def test_no_file_list_for_a_set_that_is_not_ready_or_for_a_page_not_accepted(self):
+        """Nothing is read from the bucket and no row is written: the bucket
+        refuses every call in this test."""
+        who = self.caller("creator")
+        uploading = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        deleting = self.sealed(PAGE)
+        self.store.request_deletion(deleting)
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for ident, number, said in (
+            (uploading, 0, "A file set that is uploading gives no file list"),
+            (deleting, 0, "A file set that is deleting gives no file list"),
+            (ready, 7, "Page 7 of the manifest was not accepted"),
+        ):
+            with self.subTest(said=said), self.assertRaisesRegex(FileSetStateError, said):
+                self.service.manifest_page(who, ident, number)
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_one_without_the_right_gets_no_file_list_and_nothing_is_read(self):
+        who = self.caller("creator")
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        self.assertEqual(self.outcome("listed", self.caller("viewer"), ready), "denied: role")
+        self.assertEqual(self.outcome("listed", self.caller("member"), ready), "denied: role")
+        self.assertEqual(self.outcome("listed", self.caller("former"), ready), "not_found")
+        self.assertEqual(self.outcome("listed", self.caller("stranger"), ready), "not_found")
+        self.bucket.refusal = None
+        self.assertEqual(len(self.service.manifest_page(who, ready, 0)), 1)
+        # Four refusals and one listing: one row each.
+        self.assertEqual(self.audit_rows() - rows, 5)
+        self.assertEqual(
+            [row[8] for row in self.events("file_set.read")],
+            ["role"] * 2 + ["not_a_member"] * 2,
+        )
+        [listed] = self.events("file_set.listed")
+        self.assertEqual((listed[1], listed[9]), ("succeeded", {"page": 0, "files": 1}))
+
+    def test_a_set_of_artifacts_that_is_ready_is_read_by_the_same_right(self):
+        """The User who made the set reads its file list, and an Admin of the
+        Project; a member who is neither does not."""
+        made = self.store.create(self.lab, self.users["owner"], "artifacts", limits=self.limits)
+        self.objects.put_page(str(made.id), 0, PAGE)
+        # A set of artifacts takes its pages while it is `collecting`.
+        self.store.start_collection(made.id)
+        self.store.accept_page(
+            made.id,
+            0,
+            manifest.page_hash(PAGE),
+            files=1,
+            bytes=len(body_of()),
+            size=len(PAGE),
+            limits=self.limits,
+        )
+        self.store.seal(made.id, SEALED, retention_days=30)
+        self.assertEqual(len(self.service.manifest_page(self.caller("owner"), made.id, 0)), 1)
+        self.assertEqual(len(self.service.manifest_page(self.caller("admin"), made.id, 0)), 1)
+        self.assertEqual(self.outcome("listed", self.caller("creator"), made.id), "denied: role")
+
+    def test_a_page_in_the_bucket_that_is_not_the_page_accepted_gives_no_file_list(self):
+        """The bytes read must hash to the hash of the row of the page. Another
+        page is refused, with no row, and the Controller logs a warning with the
+        ID of the set."""
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        sha256 = manifest.page_hash(PAGE)
+        self.bucket._store(f"sets/{ready}/pages/0-{sha256}", b"other bytes")
+        with (
+            self.assertLogs("nest.file_objects", level="WARNING") as logged,
+            self.assertRaises(FileSetFilesError) as caught,
+        ):
+            self.service.manifest_page(self.caller("creator"), ready, 0)
+        self.assertEqual((caught.exception.reason, caught.exception.start_again), ("page", True))
+        self.assertIn("delete the file set and start a new one", str(caught.exception))
+        self.assertEqual(len(logged.records), 1)
+        self.assertEqual(logged.records[0].getMessage().count(str(ready)), 1)
+        for hidden in ("sets/", "nest-files-test", "http://"):
+            self.assertNotIn(hidden, logged.records[0].getMessage())
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_no_transaction_is_open_while_the_store_holds_the_page_back(self):
+        """While the stand-in holds back the page that the file list or the
+        download links read, no transaction of the act is open: another connection
+        sees none in `pg_stat_activity`. The event of each act is written after
+        the read ended well."""
+        who = self.caller("creator")
+        ready = self.sealed(page_of(0, "a.txt", "b.txt"))
+        self.bucket.put(f"sets/{ready}/files/000000", body_of("a.txt"))
+        open_now = (
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND state IN ('idle in transaction', 'idle in transaction (aborted)') "
+            "AND pid <> pg_backend_pid()"
+        )
+        acts = (
+            ("the file list", "file_set.listed", lambda: self.service.manifest_page(who, ready, 0)),
+            (
+                "the download links",
+                "file_set.links.issued",
+                lambda: self.service.download_links(who, ready, 0),
+            ),
+        )
+        for act, event, call in acts:
+            with self.subTest(act=act):
+                rows = self.audit_rows()
+                held = _HeldAnswers(self.objects.bucket, "get")
+                outcomes: list[str] = []
+
+                def ask(call=call, outcomes=outcomes) -> None:
+                    try:
+                        call()
+                        outcomes.append("answered")
+                    except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                        outcomes.append(f"error: {type(error).__name__}: {error}")
+
+                with mock.patch.object(self.objects, "bucket", held):
+                    changer = threading.Thread(target=ask)
+                    changer.start()
+                    try:
+                        self.assertTrue(held.asking.wait(30), "the store was not asked")
+                        self.assertEqual(self.conn.execute(open_now).fetchone()[0], 0)
+                        self.assertEqual(self.audit_rows(), rows, "nothing is written yet")
+                    finally:
+                        # An answer held back would keep the act waiting after a failed check.
+                        held.go.set()
+                        changer.join(timeout=120)
+                self.assertEqual(outcomes, ["answered"])
+                self.assertEqual(self.audit_rows(), rows + 1)
+                [row] = self.events(event)
+                self.assertEqual((row[1], row[9]["page"]), ("succeeded", 0))
+
+    def test_the_last_decision_refuses_the_file_list_and_the_links_after_the_page_is_read(
+        self,
+    ):
+        """With the read of the page held, the deletion is asked for, an Admin
+        becomes a member, or the creator leaves the Project: the last transaction
+        decides the state and the right again, and the caller gets the error,
+        no file list and no link. No row of the act is written."""
+        acts = (
+            (
+                "the file list",
+                "file_set.listed",
+                lambda who, ident: self.service.manifest_page(who, ident, 0),
+            ),
+            (
+                "the download links",
+                "file_set.links.issued",
+                lambda who, ident: self.service.download_links(who, ident, 0),
+            ),
+        )
+        changes = (
+            ("the deletion is asked for", FileSetStateError),
+            ("an Admin becomes a member", AccessDeniedError),
+            ("the creator leaves the Project", FileSetNotFoundError),
+        )
+        for act, event, call in acts:
+            for changed, error in changes:
+                with self.subTest(act=act, changed=changed):
+                    ready = self.sealed(page_of(0, "a.txt", "b.txt"))
+                    who = self.caller("admin" if changed == changes[1][0] else "creator")
+                    held = _HeldAnswers(self.objects.bucket, "get")
+                    outcomes: list[str] = []
+
+                    def ask(who=who, call=call, outcomes=outcomes, ready=ready) -> None:
+                        try:
+                            call(who, ready)
+                            outcomes.append("answered")
+                        except Exception as refused:  # noqa: BLE001 - the fault of the thread is the result
+                            outcomes.append(type(refused).__name__)
+
+                    with mock.patch.object(self.objects, "bucket", held):
+                        changer = threading.Thread(target=ask)
+                        changer.start()
+                        try:
+                            self.assertTrue(held.asking.wait(30), "the store was not asked")
+                            if changed == changes[0][0]:
+                                self.store.request_deletion(ready)
+                            elif changed == changes[1][0]:
+                                self.projects.set_role(self.lab, self.users["admin"], "member")
+                            else:
+                                self.projects.remove_member(self.lab, self.users["creator"])
+                        finally:
+                            # An answer held back would keep the act waiting after a refusal.
+                            held.go.set()
+                            changer.join(timeout=120)
+                    self.assertEqual(outcomes, [error.__name__])
+                    self.assertEqual(self.events(event), [])
+                    state = "deleting" if changed == changes[0][0] else "ready"
+                    self.assertEqual(self.store.get(ready).state, state)
+                    # The roles are given back for the cases that follow.
+                    self.projects.set_role(self.lab, self.users["admin"], "admin")
+                    if changed == changes[-1][0]:
+                        self.projects.add_member(self.lab, self.users["creator"], "member")
+
+
+class _HeldAfterCheck:
+    """The objects of a service, where a call that checked the files waits, after
+    the check, until the test lets that call go on to its last transaction."""
+
+    def __init__(self, real: FileSetObjects):
+        self.real = real
+        self.done = threading.Condition()
+        self.checks = 0
+        self.held: list[threading.Event] = []
+        """The gate of each call that waits, in the order in which their checks
+        ended."""
+
+    def check(self, *args: Any) -> int:
+        found = self.real.check(*args)
+        with self.done:
+            own = threading.Event()
+            self.held.append(own)
+            self.checks += 1
+            self.done.notify_all()
+        assert own.wait(60)
+        return found
+
+    def let_go(self, count: int) -> None:
+        """Lets the `count`-th call that waits go on; `waiting(count)` was true."""
+        self.held[count - 1].set()
+
+    def waiting(self, count: int) -> bool:
+        """Whether `count` checks ended and now wait, as the test asks; it waits
+        for the last of them."""
+        with self.done:
+            return self.done.wait_for(lambda: self.checks >= count, timeout=30)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+class _HeldBucket:
+    """The bucket of a service, where the read of a page waits until the test
+    lets it go."""
+
+    def __init__(self, real: Any):
+        self.real = real
+        self.reading = threading.Event()
+        self.go = threading.Event()
+
+    def get(self, key: str) -> bytes:
+        self.reading.set()
+        assert self.go.wait(60)
+        return self.real.get(key)
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+
+class SealTests(_Base):
+    """The seal of a file set through the service, with the check of its files
+    in the bucket (`FileSetService.seal`)."""
+
+    def open_with(self, *paths: str) -> uuid.UUID:
+        """A file set made through the service with one page, which lists `paths`.
+        Its page is in the bucket; its files are not there until a test puts them."""
+        who = self.caller("creator")
+        ident = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        self.service.put_page(who, ident, page_of(0, *paths), limits=self.limits)
+        return ident
+
+    @staticmethod
+    def expected(*paths: str) -> str:
+        """The hash of the manifest of one page that lists `paths`, as the SDK gives it."""
+        return manifest.manifest_hash([manifest.page_hash(page_of(0, *paths))])
+
+    def put_file(self, ident: uuid.UUID, place: int, path: str, body: bytes | None = None) -> None:
+        self.bucket.put(f"sets/{ident}/files/{place:06d}", body_of(path) if body is None else body)
+
+    def gate_taken(self, service: FileSetService) -> bool:
+        """Whether a check of a seal runs in the gate of `service`."""
+        objects = service.objects
+        assert objects is not None, "the service has the file store on"
+        return objects.gate.taken
+
+    def held_service(self) -> tuple[FileSetService, _HeldBucket]:
+        """A service whose bucket waits, on the read of a page, until the test lets
+        it go; its gate is its own."""
+        held = _HeldBucket(self.objects.bucket)
+        return FileSetService(self.db, objects=FileSetObjects(held, gate=SealGate())), held
+
+    def ask_to_seal(
+        self,
+        service: FileSetService,
+        who: Principal,
+        ident: uuid.UUID,
+        expected: str,
+        *,
+        kept: bool = False,
+    ) -> tuple[threading.Thread, list[str]]:
+        """Asks `service` for the seal of `ident` on a thread of its own, kept
+        when `kept` is true."""
+        outcomes: list[str] = []
+
+        def seal() -> None:
+            try:
+                service.seal(who, ident, expected, limits=self.limits, kept=kept)
+                outcomes.append("sealed")
+            except FileSetNotFoundError:
+                outcomes.append("not_found")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(type(error).__name__)
+
+        changer = threading.Thread(target=seal)
+        changer.start()
+        return changer, outcomes
+
+    def let_go(self, held: _HeldBucket, changer: threading.Thread) -> None:
+        held.go.set()
+        changer.join(timeout=120)
+        self.assertFalse(changer.is_alive(), "the seal did not end")
+
+    def test_a_set_whose_files_are_in_the_bucket_becomes_ready(self):
+        who = self.caller("creator")
+        ident = self.open_with("a.txt", "b.txt")
+        self.put_file(ident, 0, "a.txt")
+        self.put_file(ident, 1, "b.txt")
+        rows = self.audit_rows()
+        sealed = self.service.seal(who, ident, self.expected("a.txt", "b.txt"), limits=self.limits)
+        self.assertEqual(
+            (sealed.id, sealed.state, sealed.files, sealed.pages, sealed.label),
+            (ident, "ready", 2, 1, ""),
+        )
+        [row, *more] = self.events("file_set.sealed")
+        self.assertEqual((more, self.audit_rows() - rows), ([], 1))
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.sealed",
+                "succeeded",
+                "database",
+                self.users["creator"],
+                who.session_id,
+                self.lab,
+                "file_set",
+                str(ident),
+                None,
+            ),
+        )
+        self.assertEqual(
+            row[9],
+            {
+                "kept": False,
+                "retention_days": 30,
+                "kind": "inputs",
+                "files": 2,
+                "bytes": 2 * len(body_of()),
+                "pages": 1,
+                "manifest_bytes": len(page_of(0, "a.txt", "b.txt")),
+            },
+        )
+        # The pages and the totals are those of the sealed set.
+        self.assertEqual(self.store.get(ident).manifest_sha256, self.expected("a.txt", "b.txt"))
+
+    def test_a_file_that_is_missing_refuses_the_seal(self):
+        """The set stays `uploading` and no row is written. The error says how many
+        files are wrong and at which place; `missing` gives the rest. The file
+        that is missing can be sent again, and the seal is asked again."""
+        who = self.caller("creator")
+        ident = self.open_with("a.txt", "b.txt", "c.txt")
+        self.put_file(ident, 1, "b.txt")
+        self.put_file(ident, 2, "c.txt")
+        before = self.store.get(ident)
+        rows = self.audit_rows()
+        with self.assertRaises(FileSetFilesError) as caught:
+            self.service.seal(
+                who, ident, self.expected("a.txt", "b.txt", "c.txt"), limits=self.limits
+            )
+        error = caught.exception
+        self.assertEqual(
+            (error.reason, error.count, error.places, error.start_again),
+            ("missing", 1, (0,), False),
+        )
+        self.assertEqual(
+            str(error),
+            "1 file of the manifest is not in the file store: at place 0. Send it and ask "
+            "for the seal again; the list of the files missing gives the rest.",
+        )
+        self.assertEqual(
+            self.service.missing(who, ident, 0),
+            [MissingFile(0, "a.txt", len(body_of("a.txt")), entry_of("a.txt").sha256)],
+        )
+        self.assertEqual(self.store.get(ident), before)
+        self.assertEqual(self.audit_rows(), rows)
+        self.put_file(ident, 0, "a.txt")
+        self.assertEqual(
+            self.service.seal(
+                who, ident, self.expected("a.txt", "b.txt", "c.txt"), limits=self.limits
+            ).state,
+            "ready",
+        )
+
+    def test_a_file_of_another_size_says_to_start_a_new_set_and_is_named_before_the_missing(
+        self,
+    ):
+        """A file of another size than its record cannot be sent again over a
+        link, so the set cannot be sealed. The error is as for the two other
+        cases in which sending again cannot help: it says to delete the set and
+        to start a new one, and the Controller logs one warning with the ID of
+        the set. With a file missing as well, the error is for the size, so
+        that nobody sends a file to a set that cannot be sealed."""
+        who = self.caller("creator")
+        ident = self.open_with("a.txt", "b.txt")
+        self.put_file(ident, 1, "b.txt", b"short")
+        before = self.store.get(ident)
+        rows = self.audit_rows()
+        said = (
+            "1 file in the file store has another size than its record: at place 1. "
+            "Sending again does not help: delete the file set and start a new one."
+        )
+        for sent in (False, True):
+            with self.subTest(file_missing_sent=sent):
+                if sent:
+                    self.put_file(ident, 0, "a.txt")
+                with (
+                    self.assertLogs("nest.file_objects", level="WARNING") as logged,
+                    self.assertRaises(FileSetFilesError) as caught,
+                ):
+                    self.service.seal(
+                        who, ident, self.expected("a.txt", "b.txt"), limits=self.limits
+                    )
+                error = caught.exception
+                self.assertEqual(
+                    (error.reason, error.count, error.places, error.start_again),
+                    ("size", 1, (1,), True),
+                )
+                self.assertEqual(str(error), said)
+                [line] = logged.records
+                self.assertEqual(
+                    line.getMessage(),
+                    f"File set {ident}: the file store does not hold the manifest of the set; "
+                    "the set is to be deleted and a new one started",
+                )
+                self.assertEqual(self.store.get(ident), before)
+                self.assertEqual(self.audit_rows(), rows)
+
+    def test_an_object_the_manifest_does_not_list_or_another_page_says_to_start_a_new_set(self):
+        """Sending again cannot help in either case: the error says to delete the
+        set and to start a new one, and the Controller logs one warning with the
+        ID of the set and nothing else."""
+        who = self.caller("creator")
+        expected = self.expected("a.txt")
+        extra = self.open_with("a.txt")
+        other = self.open_with("a.txt")
+        for ident in (extra, other):
+            self.put_file(ident, 0, "a.txt")
+        self.put_file(extra, 5, "a.txt")
+        self.bucket._store(f"sets/{other}/pages/0-{manifest.page_hash(PAGE)}", b"other bytes")
+        before = [self.store.get(ident) for ident in (extra, other)]
+        rows = self.audit_rows()
+        said = (
+            "File set {}: the file store does not hold the manifest of the set; "
+            "the set is to be deleted and a new one started"
+        )
+        for ident, reason, place in ((extra, "unknown", 5), (other, "page", 0)):
+            with self.subTest(reason=reason):
+                with (
+                    self.assertLogs("nest.file_objects", level="WARNING") as logged,
+                    self.assertRaises(FileSetFilesError) as caught,
+                ):
+                    self.service.seal(who, ident, expected, limits=self.limits)
+                error = caught.exception
+                self.assertEqual(
+                    (error.reason, error.places, error.start_again), (reason, (place,), True)
+                )
+                self.assertIn("delete the file set and start a new one", str(error))
+                [line] = logged.records
+                self.assertEqual(line.getMessage(), said.format(ident))
+        self.assertEqual([self.store.get(ident) for ident in (extra, other)], before)
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_what_the_seal_refuses_before_the_bucket_is_read(self):
+        """A set with no page, a wrong hash, a set that takes no seal and a seal
+        asked again with another hash or another mark are refused before the
+        bucket is read. The bucket refuses every call in this test."""
+        who = self.caller("creator")
+        empty = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        opened = self.open_with("a.txt")
+        deleting = self.open_with("b.txt")
+        self.store.request_deletion(deleting)
+        sealed = self.open_with("c.txt")
+        sealed_hash = self.expected("c.txt")
+        self.store.seal(sealed, sealed_hash, retention_days=30)
+        sets = (empty, opened, deleting, sealed)
+        before = [self.store.get(ident) for ident in sets]
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for ident, expected, error, said in (
+            (empty, SEALED, FileSetStateError, "A file set with no page is not sealed"),
+            (opened, self.expected("b.txt"), FileSetHashError, "is not the hash of the 1 pages"),
+            (
+                deleting,
+                self.expected("b.txt"),
+                FileSetStateError,
+                "A file set that is deleting is not sealed",
+            ),
+            (sealed, self.expected("b.txt"), FileSetStateError, "is sealed already"),
+        ):
+            with self.subTest(said=said), self.assertRaisesRegex(error, said):
+                self.service.seal(who, ident, expected, limits=self.limits)
+        with self.assertRaisesRegex(FileSetStateError, "is sealed already"):
+            self.service.seal(who, sealed, sealed_hash, limits=self.limits, kept=True)
+        self.bucket.refusal = None
+        self.assertEqual([self.store.get(ident) for ident in sets], before)
+        self.assertEqual(self.audit_rows(), rows)
+        self.assertFalse(self.gate_taken(self.service))
+
+    def test_one_without_the_right_is_refused_before_the_bucket_is_read(self):
+        """The right is read before the check, so one who knows only the ID of a
+        set starts no check. The bucket refuses every call in this test."""
+        ident = self.open_with("a.txt")
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for name in ("viewer", "admin", "member"):
+            self.assertEqual(self.outcome("seal", self.caller(name), ident), "denied: role")
+        for name in ("former", "stranger"):
+            self.assertEqual(self.outcome("seal", self.caller(name), ident), "not_found")
+        self.assertEqual(self.store.get(ident).state, "uploading")
+        self.assertEqual(
+            [row[8] for row in self.events("file_set.seal")],
+            ["role"] * 3 + ["not_a_member"] * 2,
+        )
+        self.assertEqual(self.audit_rows() - rows, 5)
+
+    def test_a_bucket_that_refuses_gives_unavailable_and_changes_nothing(self):
+        who = self.caller("creator")
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        before = self.store.get(ident)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        with self.assertRaises(FileSetStoreUnavailableError) as caught:
+            self.service.seal(who, ident, self.expected("a.txt"), limits=self.limits)
+        self.assertIn("HTTP 503", str(caught.exception))
+        for hidden in ("nest-files-test", "sets/", "http://", "X-Amz"):
+            self.assertNotIn(hidden, str(caught.exception))
+        self.assertEqual((self.store.get(ident), self.audit_rows()), (before, rows))
+        self.assertFalse(self.gate_taken(self.service))
+        self.bucket.refusal = None
+        sealed = self.service.seal(who, ident, self.expected("a.txt"), limits=self.limits)
+        self.assertEqual(sealed.state, "ready")
+
+    def test_a_set_with_no_file_is_sealed_ready(self):
+        """One page with no record is a manifest: nothing may be in the bucket."""
+        who = self.caller("creator")
+        ident = self.open_with()
+        expected = manifest.manifest_hash([manifest.page_hash(manifest.page([], 0))])
+        sealed = self.service.seal(who, ident, expected, limits=self.limits)
+        self.assertEqual((sealed.state, sealed.files), ("ready", 0))
+        self.assertEqual(self.objects.listed(str(ident)), {})
+        another = self.open_with()
+        self.put_file(another, 0, "a.txt")
+        with self.assertRaises(FileSetFilesError) as caught:
+            self.service.seal(who, another, expected, limits=self.limits)
+        self.assertEqual(caught.exception.reason, "unknown")
+
+    def test_a_seal_asked_again_with_the_same_hash_and_mark_answers_the_sealed_set(self):
+        """No second check and no second event: the bucket refuses every call after
+        the first seal."""
+        who = self.caller("creator")
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        expected = self.expected("a.txt")
+        sealed = self.service.seal(who, ident, expected, limits=self.limits)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        self.assertEqual(self.service.seal(who, ident, expected, limits=self.limits), sealed)
+        self.assertEqual(self.audit_rows(), rows)
+        # A member who is not the maker, and one who is not a member, are refused
+        # before the seal asked again is looked at.
+        self.assertEqual(self.outcome("seal", self.caller("member"), ident), "denied: role")
+        self.assertEqual(self.outcome("seal", self.caller("former"), ident), "not_found")
+        self.assertEqual(self.outcome("seal", self.caller("stranger"), ident), "not_found")
+
+    def test_two_seals_at_the_same_time_one_runs_and_the_other_tries_again_later(self):
+        """A second seal finds the gate taken and gets "try again later" at once: no
+        row, and its set stays `uploading`. Asked again, it succeeds."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        first = self.open_with("a.txt")
+        second = self.open_with("b.txt")
+        self.put_file(first, 0, "a.txt")
+        self.put_file(second, 0, "b.txt")
+        rows = self.audit_rows()
+        changer, outcomes = self.ask_to_seal(service, who, first, self.expected("a.txt"))
+        self.assertTrue(held.reading.wait(30))
+        with self.assertRaises(FileSetBusyError) as busy:
+            service.seal(who, second, self.expected("b.txt"), limits=self.limits)
+        self.assertIn("try again later", str(busy.exception))
+        self.assertTrue(self.gate_taken(service))
+        self.assertEqual((self.store.get(second).state, self.audit_rows()), ("uploading", rows))
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["sealed"])
+        self.assertEqual(self.store.get(first).state, "ready")
+        sealed = service.seal(who, second, self.expected("b.txt"), limits=self.limits)
+        self.assertEqual(sealed.state, "ready")
+        self.assertEqual(self.audit_rows() - rows, 2)
+        self.assertFalse(self.gate_taken(service))
+
+    def test_a_deletion_asked_while_the_check_runs_refuses_the_seal(self):
+        """The ruling asks for this test. The check holds no lock, so the maker can
+        ask for the deletion meanwhile; the seal then finds the set no longer
+        `uploading` under the locks and is refused, and its event is not written."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, self.expected("a.txt"))
+        self.assertTrue(held.reading.wait(30))
+        asked = service.request_deletion(who, ident)
+        self.assertEqual(asked.state, "deleting")
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["FileSetStateError"])
+        self.assertEqual(self.store.get(ident).state, "deleting")
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [row] = self.events("file_set.delete_requested")
+        self.assertEqual(row[1], "succeeded")
+        self.assertFalse(self.gate_taken(service))
+
+    def test_a_maker_who_leaves_while_the_check_runs_is_refused_under_the_locks(self):
+        """The right is decided again under the locks, after the check."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, self.expected("a.txt"))
+        self.assertTrue(held.reading.wait(30))
+        self.projects.remove_member(self.lab, self.users["creator"])
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["not_found"])
+        found = self.store.get(ident)
+        self.assertEqual((found.state, found.sealed_at), ("uploading", None))
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [refused, *more] = self.events("file_set.seal")
+        self.assertEqual((more, refused[1], refused[8]), ([], "denied", "not_a_member"))
+
+    def test_the_check_runs_on_the_thread_of_the_call_and_frees_the_manifest_before_the_seal(
+        self,
+    ):
+        """The check runs on the thread that serves the call, under the gate. No
+        entry of the parsed manifest is alive when the last transaction begins."""
+        who = self.caller("creator")
+        ident = self.open_with("a.txt", "b.txt")
+        for place, path in enumerate(("a.txt", "b.txt")):
+            self.put_file(ident, place, path)
+        threads: list[int] = []
+        entries: list[weakref.ReferenceType] = []
+        alive: list[list | None] = []
+        parsing = manifest.check_manifest
+        sealing = self.service.store.seal
+
+        def parsed(pages):
+            threads.append(threading.get_ident())
+            counted = parsing(pages)
+            entries.extend(weakref.ref(entry) for entry in counted)
+            return counted
+
+        def sealed(*args, **kwargs):
+            gc.collect()
+            alive.append([held() for held in entries])
+            return sealing(*args, **kwargs)
+
+        with (
+            mock.patch.object(manifest, "check_manifest", parsed),
+            mock.patch.object(self.service.store, "seal", sealed),
+        ):
+            view = self.service.seal(
+                who, ident, self.expected("a.txt", "b.txt"), limits=self.limits
+            )
+        self.assertEqual((view.state, threads), ("ready", [threading.get_ident()]))
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(alive, [[None, None]])
+        self.assertFalse(self.gate_taken(self.service))
+
+    def test_a_maker_who_is_a_viewer_asking_to_keep_is_refused_before_the_bucket_is_read(self):
+        """(a) The right to keep is decided in the first read, before the bucket
+        is asked for anything: a maker who is a viewer now asks to seal their set
+        kept, and is refused with `role`. The bucket fails on any call."""
+        own = self.prepared("seal", self.users["late_viewer"])
+        who = self.caller("late_viewer")
+        before = self.store.get(own)
+        rows = self.audit_rows()
+        asked = _AskedBucket()
+        with (
+            mock.patch.object(self.objects, "bucket", asked),
+            self.assertRaises(AccessDeniedError) as caught,
+        ):
+            self.service.seal(who, own, SEALED, limits=self.limits, kept=True)
+        self.assertEqual((caught.exception.reason, asked.asked), ("role", []))
+        [refused, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["late_viewer"]
+        ]
+        self.assertEqual((more, refused[1], refused[8]), ([], "denied", "role"))
+        self.assertEqual(self.events("file_set.sealed"), [])
+        self.assertEqual(self.store.get(own), before)
+        self.assertEqual(self.audit_rows() - rows, 1)
+
+    def test_a_maker_who_becomes_a_viewer_while_the_check_runs_is_refused_under_the_locks(self):
+        """(b) The right to keep is decided again under the locks, after the
+        check: the maker asks to seal their set kept, and is made a viewer while
+        the check is held. The seal is refused there: the set is not sealed and
+        is not kept."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt")
+        self.put_file(ident, 0, "a.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, self.expected("a.txt"), kept=True)
+        self.assertTrue(held.reading.wait(30))
+        self.projects.set_role(self.lab, self.users["creator"], "viewer")
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["AccessDeniedError"])
+        found = self.store.get(ident)
+        self.assertEqual((found.state, found.kept, found.sealed_at), ("uploading", False, None))
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [refused, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["creator"]
+        ]
+        self.assertEqual((more, refused[1], refused[8]), ([], "denied", "role"))
+        self.assertFalse(self.gate_taken(service))
+
+    def test_a_seal_asked_again_while_the_first_ends_answers_the_sealed_set(self):
+        """The first seal lets go of the gate before its last transaction. A seal
+        asked again meanwhile reads the set `uploading`, passes the check and
+        waits for the locks. Under the locks the set is `ready` with the same
+        hash and the same mark of keeping: the seal asked again is answered as
+        the sealed set, with no change and no event, so there is one
+        `file_set.sealed` row. With another mark of keeping it is refused."""
+        who = self.caller("creator")
+        # A service with a gate of its own, on the bucket that holds nothing:
+        # the hold of this test is after the check, not on the read of a page.
+        service = FileSetService(
+            self.db, objects=FileSetObjects(self.objects.bucket, gate=SealGate())
+        )
+        checked = service.objects
+        assert checked is not None, "the service has the file store on"
+        for asked, first_kept, again_kept, answered in (
+            ("the same mark", False, False, (["sealed"], ["sealed"])),
+            ("the same mark, kept", True, True, (["sealed"], ["sealed"])),
+            ("another mark", True, False, (["sealed"], ["FileSetStateError"])),
+        ):
+            with self.subTest(asked=asked):
+                ident = self.open_with("a.txt")
+                self.put_file(ident, 0, "a.txt")
+                expected = self.expected("a.txt")
+                # A hold of its own for each subtest, so that its counts are its own.
+                held = _HeldAfterCheck(checked)
+                with mock.patch.object(service, "objects", held):
+                    first, outcomes = self.ask_to_seal(
+                        service, who, ident, expected, kept=first_kept
+                    )
+                    self.assertTrue(held.waiting(1), "the first seal was not checked")
+                    self.assertTrue(first.is_alive())
+                    again, others = self.ask_to_seal(service, who, ident, expected, kept=again_kept)
+                    self.assertTrue(held.waiting(2), "the seal asked again was not checked")
+                    self.assertTrue(again.is_alive())
+                    # The first seal goes and ends before the one asked again
+                    # goes: the first is the one that seals the set.
+                    held.let_go(1)
+                    first.join(timeout=120)
+                    self.assertFalse(first.is_alive(), "the first seal did not end")
+                    held.let_go(2)
+                    again.join(timeout=120)
+                    self.assertFalse(again.is_alive(), "the seal asked again did not end")
+                    self.assertEqual((outcomes, others), answered)
+                    sealed = self.store.get(ident)
+                    self.assertEqual((sealed.state, sealed.kept), ("ready", first_kept))
+                    [row, *more] = [
+                        row for row in self.events("file_set.sealed") if row[7] == str(ident)
+                    ]
+                    self.assertEqual((more, row[9]["kept"]), ([], first_kept))
+                    self.assertFalse(self.gate_taken(service))
+
+    def test_a_page_accepted_while_the_check_runs_refuses_the_seal_under_the_locks(self):
+        """The check holds no lock, so the maker can send another page meanwhile.
+        Under the locks the store makes the hash of all the pages accepted, which
+        is no longer the hash the sender expects: the seal is refused, the set
+        stays `uploading`, and no event is written."""
+        who = self.caller("creator")
+        service, held = self.held_service()
+        ident = self.open_with("a.txt", "b.txt")
+        for place, path in enumerate(("a.txt", "b.txt")):
+            self.put_file(ident, place, path)
+        expected = self.expected("a.txt", "b.txt")
+        changer, outcomes = self.ask_to_seal(service, who, ident, expected)
+        self.assertTrue(held.reading.wait(30))
+        accepted = self.service.put_page(who, ident, page_of(1, "c.txt"), limits=self.limits)
+        self.assertEqual(accepted.state, "uploading")
+        self.let_go(held, changer)
+        self.assertEqual(outcomes, ["FileSetHashError"])
+        found = self.store.get(ident)
+        self.assertEqual(
+            (found.state, found.sealed_at, found.manifest_sha256), ("uploading", None, None)
+        )
+        self.assertEqual(self.events("file_set.sealed"), [])
+
+
 class UploadTests(_Base):
     """The pages of a manifest and the files of a set in the bucket."""
 
     def listed(self, ident: uuid.UUID) -> list[tuple[str, int]]:
         """Every object under the prefix of the file set, with its size."""
         return self.objects.bucket.list_objects(f"sets/{ident}/")
-
-    def audit_rows(self) -> int:
-        return self.conn.execute("SELECT count(*) FROM security_audit_events").fetchone()[0]
 
     def test_a_page_that_is_refused_reaches_neither_the_bucket_nor_the_database(self):
         """The cheap checks run before the bytes go to the bucket: the number
@@ -1347,6 +2664,44 @@ class UploadTests(_Base):
         self.assertEqual(self.store.get(empty), before_empty)
         self.assertEqual(self.audit_rows(), rows)
 
+    def test_a_set_that_is_not_uploading_is_refused_before_the_store_is_asked(self):
+        """A set that is `ready` and one that is `failed`: both acts refuse it
+        in their first transaction, and the bucket is asked for nothing. The
+        stand-in of the bucket fails the test on any call. The row of the set
+        and the rows of the audit log do not change."""
+        who = self.caller("creator")
+        ready = self.prepared("listed", self.users["creator"])
+        # A set of artifacts fails on its second page: the limit leaves room
+        # for the first only.
+        limits = FileLimits(self.store.held_bytes(self.lab) + 950, 30)
+        failed = self.store.create(self.lab, self.users["creator"], "artifacts", limits=limits).id
+        self.store.start_collection(failed)
+        self.store.accept_page(failed, 0, digest(0), files=1, bytes=900, size=50, limits=limits)
+        refused = self.store.accept_page(
+            failed, 1, digest(1), files=1, bytes=80, size=1, limits=limits
+        )
+        self.assertEqual((refused.state, refused.failure), ("failed", "limit"))
+        rows = self.audit_rows()
+        acts = (
+            ("the links of an upload", lambda ident: self.service.upload_links(who, ident, 0)),
+            ("the files missing", lambda ident: self.service.missing(who, ident, 0)),
+        )
+        silent = _AskedBucket()
+        with mock.patch.object(self.objects, "bucket", silent):
+            for state, ident in (("ready", ready), ("failed", failed)):
+                before = self.store.get(ident)
+                for act, call in acts:
+                    with (
+                        self.subTest(state=state, act=act),
+                        self.assertRaisesRegex(
+                            FileSetStateError, f"A file set that is {state} is given no upload link"
+                        ),
+                    ):
+                        call(ident)
+                self.assertEqual(self.store.get(ident), before)
+        self.assertEqual(silent.asked, [])
+        self.assertEqual(self.audit_rows(), rows)
+
     def test_a_page_sent_again_after_its_bytes_were_written_is_accepted(self):
         """The bytes of a page reached the store, and its row was not accepted:
         the caller sends the page again. Nothing is written to the store twice,
@@ -1438,3 +2793,18 @@ class _HeldAnswers:
 
     def __getattr__(self, name: str):
         return getattr(self.real, name)
+
+
+class _AskedBucket:
+    """The bucket of a test for an act that must not ask the store. Any call
+    fails the test, and its name is kept in `asked`."""
+
+    def __init__(self):
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        def asked(*args: Any, **options: Any) -> None:
+            self.asked.append(name)
+            raise AssertionError(f"the store was asked: {name}")
+
+        return asked

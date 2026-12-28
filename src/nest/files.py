@@ -97,11 +97,16 @@ class StoreFailed(Exception):
     Attributes:
         status (`int | None`): The HTTP status of the store's answer, or `None`
             when the store answered none.
+        key_is_missing (`bool`): Whether the store said that there is no object
+            at the key that was asked for. Nothing else of that answer is kept:
+            neither its code as text nor its message. A bucket that does not
+            exist answers with the same status and is not that answer.
     """
 
-    def __init__(self, described: str, status: int | None = None):
+    def __init__(self, described: str, status: int | None = None, key_is_missing: bool = False):
         super().__init__(described)
         self.status = status
+        self.key_is_missing = key_is_missing
 
 
 class NotAnAnswer(Exception):
@@ -237,6 +242,14 @@ def _why(exc: Exception) -> str:
     if isinstance(exc, OSError):
         return UNREACHABLE
     return UNREACHABLE if _connection_error(exc) else REFUSED
+
+
+def _no_key(exc: Exception) -> bool:
+    """Whether an error of the SDK says that there is no object at the key the
+    Controller asked for: that answer and no other, whatever its HTTP status."""
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    return isinstance(error, dict) and error.get("Code") == "NoSuchKey"
 
 
 def _describe(exc: Exception) -> str:
@@ -389,7 +402,7 @@ class FileBucketClient:
         try:
             return call()
         except (OSError, *self._errors) as exc:
-            failed = StoreFailed(_describe(exc), _status(exc))
+            failed = StoreFailed(_describe(exc), _status(exc), key_is_missing=_no_key(exc))
         # Raised outside the `except` block: an exception raised in it keeps the
         # one handled there as its context, even with `from None`, and that one
         # holds what the store answered. Outside, nothing of it is kept.
@@ -433,8 +446,8 @@ class FileBucketClient:
 
         Raises:
             `ValueError`: If `key` is not a key the bucket may hold.
-            `StoreFailed`: When there is no object at the key, the answer was wrong,
-                or the store could not be reached.
+            `StoreFailed`: When there is no object at the key (then `key_is_missing`
+                is true), the answer was wrong, or the store could not be reached.
         """
         full = check_key(key)
         answer = self._asked(lambda: self._client.get_object(Bucket=self.bucket, Key=full))
