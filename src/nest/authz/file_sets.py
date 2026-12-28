@@ -698,6 +698,10 @@ class FileSetService:
         is not sealed by a caller: its pages and its seal are the Controller's own
         act for a run.
 
+        The seal looks at the rows of the pages of the file set and not at the
+        bucket. The check of the files in the bucket against the manifest comes
+        with PR 4a-2; until that PR has merged, nothing here reads the bucket.
+
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: The file set is of
             artifacts, or as `FileSetStore.seal`.
