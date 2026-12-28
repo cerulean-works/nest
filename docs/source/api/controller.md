@@ -310,7 +310,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready` |
 | `FAILED_PRECONDITION` | `limit` or `sets` | A page or a new file set takes the Project over its bytes (`limit`), or a new file set takes it over its count of file sets in `uploading` (`sets`) |
 | `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
-| `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place` or `unknown` | A file fault: the files in the file store are not those of the pages (below) |
+| `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule that holds over all of them (below) |
 | `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
 | `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses |
 | `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |

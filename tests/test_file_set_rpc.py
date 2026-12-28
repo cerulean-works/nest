@@ -796,6 +796,18 @@ def test_a_hash_that_is_not_64_lowercase_hex_letters_ends_the_seal_before_the_se
             None,
         ),
         (FileSetFilesError("size", [3, 4], count=2), "FAILED_PRECONDITION", "size", None),
+        (
+            FileSetFilesError("manifest", start_again=True, rule="path_order"),
+            "FAILED_PRECONDITION",
+            "manifest",
+            None,
+        ),
+        (
+            FileSetFilesError("page", [1], start_again=True),
+            "FAILED_PRECONDITION",
+            "page",
+            None,
+        ),
         (FileSetBusyError(), "UNAVAILABLE", "busy", None),
         (
             FileSetStoreUnavailableError("HTTP 503"),
@@ -837,6 +849,18 @@ FAULTS = [
         FileSetFilesError("place", start_again=True),
         ((PLACES_METADATA, ""), (COUNT_METADATA, "0"), (START_AGAIN_METADATA, "true")),
     ),
+    (
+        FileSetFilesError("size", [3, 4], count=2, start_again=True),
+        ((PLACES_METADATA, "3,4"), (COUNT_METADATA, "2"), (START_AGAIN_METADATA, "true")),
+    ),
+    (
+        FileSetFilesError("page", [1], start_again=True),
+        ((PLACES_METADATA, "1"), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
+    ),
+    (
+        FileSetFilesError("manifest", start_again=True, rule="path_order"),
+        ((PLACES_METADATA, ""), (COUNT_METADATA, "0"), (START_AGAIN_METADATA, "true")),
+    ),
 ]
 
 
@@ -853,6 +877,77 @@ def test_a_file_fault_answers_its_three_trailers_with_the_kind_of_the_fault(erro
     assert answer is None
     assert context.trailers == ((ERROR_KIND_METADATA, error.reason),) + trailers
     assert all(value.isascii() and value.isprintable() for _, value in context.trailers)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileSetFilesError("page", [1], start_again=True),
+        FileSetFilesError("size", [3, 4], count=2, start_again=True),
+        FileSetFilesError("unknown", [12], start_again=True),
+        FileSetFilesError("place", start_again=True),
+        FileSetFilesError("manifest", start_again=True, rule="path_order"),
+    ],
+    ids=["page", "size", "unknown", "place", "manifest"],
+)
+def test_the_five_faults_that_say_to_start_again_are_answered_as_they_are(error):
+    """A page that is gone, a file of another size, an object the manifest does not list,
+    an object that is not at a place and a manifest that breaks a rule over its pages: no
+    file is to be sent again. The kind is the reason, the trailer says to start again and
+    the text is the text of the fault, which never names a path. The warning of the
+    Controller is written by the file store before the call answers."""
+    service = FileSetServiceStandIn()
+    service.raises["seal"] = error
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=HASH)
+
+    answer, context, _ = call("SealFileSet", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        str(error),
+    )
+    assert context.trailers == (
+        (ERROR_KIND_METADATA, error.reason),
+        (PLACES_METADATA, ",".join(map(str, error.places))),
+        (COUNT_METADATA, str(error.count)),
+        (START_AGAIN_METADATA, "true"),
+    )
+    assert str(error).endswith("delete the file set and start a new one.")
+
+
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (
+            FileSetFilesError("manifest", start_again=True, rule="path_order"),
+            (
+                "The manifest of the file set breaks a rule over its pages: the paths are "
+                "not in order over its pages, or one is in it twice."
+            ),
+        ),
+        (
+            FileSetFilesError("place", start_again=True),
+            "The file store holds at least one object of the file set that is not at a place.",
+        ),
+    ],
+    ids=["manifest", "place"],
+)
+def test_the_text_names_the_rule_of_a_manifest_and_says_at_least_one_for_a_place(error, said):
+    """The rule that a manifest breaks over its pages is named in the text, with no file
+    and no place; an object that is not at a place is one at least, as the listing of
+    the store stops at the first key that is not a place."""
+    service = FileSetServiceStandIn()
+    service.raises["seal"] = error
+    request = execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256=HASH)
+
+    answer, context, _ = call("SealFileSet", request, service=service)
+
+    assert (answer, context.details().startswith(said)) == (None, True)
+    assert context.trailers[1:3] == (
+        (PLACES_METADATA, ",".join(map(str, error.places))),
+        (COUNT_METADATA, str(error.count)),
+    )
 
 
 @pytest.mark.parametrize(
