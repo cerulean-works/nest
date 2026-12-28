@@ -718,3 +718,13 @@ def test_a_page_that_is_not_bytes_is_refused(data):
         else:
             with pytest.raises(manifest.InvalidManifest, match="bytes and nothing else"):
                 read(data)
+
+
+def test_a_key_refuses_a_place_past_the_last_one_of_the_format():
+    set_id = "00000000-0000-4000-8000-000000000000"
+    assert manifest.object_key(set_id, manifest.SET_FILES - 1) == f"sets/{set_id}/files/99999"
+    assert manifest.page_key(set_id, manifest.SET_PAGES - 1) == f"sets/{set_id}/pages/999"
+    for make, last in ((manifest.object_key, manifest.SET_FILES), (manifest.page_key, manifest.SET_PAGES)):
+        for number in (10**30, last, last + 1):
+            with pytest.raises(ValueError, match="past the last one"):
+                make(set_id, number)

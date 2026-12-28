@@ -470,21 +470,27 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
 
 def object_key(set_id: str, entry: int) -> str:
     """The key of the file at place `entry` of the file set `set_id`; the place starts at 0."""
-    return _key(set_id, "files", entry)
+    return _key(set_id, "files", entry, SET_FILES)
 
 
 def page_key(set_id: str, number: int) -> str:
     """The key of page `number` of the file set `set_id`."""
-    return _key(set_id, "pages", number)
+    return _key(set_id, "pages", number, SET_PAGES)
 
 
-def _key(set_id: str, kind: str, number: int) -> str:
-    """A key of the file store; `ValueError` for another ID or a negative place."""
+def _key(set_id: str, kind: str, number: int, limit: int) -> str:
+    """A key of the file store.
+
+    `ValueError` for another ID, for a place that is not a whole number from 0,
+    and for a place past the largest one the format allows (`limit`).
+    """
     archive.check_key(set_id)
     if "/" in set_id:
         raise ValueError("The ID of a file set is one segment of a key.")
     if type(number) is not int or number < 0:
         raise ValueError("The place of a file or a page is a whole number from 0.")
+    if number >= limit:
+        raise ValueError(f"The place {number} is past the last one, {limit - 1}.")
     key = f"sets/{set_id}/{kind}/{number}"
     archive.check_key(key)
     return key
