@@ -26,7 +26,6 @@ from psycopg import pq
 from nest import manifest
 from nest.authz import (
     AccessDeniedError,
-    FileRecord,
     FileSetService,
     FileSetView,
     MissingFile,
@@ -1417,13 +1416,11 @@ class FileListTests(_Base):
         and a count."""
         who = self.caller("creator")
         ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
+        records = self.service.manifest_page(who, ident, 0)
         self.assertEqual(
+            [(record.place, record.path, record.size, record.sha256) for record in records],
             [
-                (record.place, record.path, record.size, record.sha256)
-                for record in self.service.manifest_page(who, ident, 0)
-            ],
-            [
-                FileRecord(place, entry.path, entry.size, entry.sha256)
+                (place, entry.path, entry.size, entry.sha256)
                 for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
             ],
         )
@@ -1564,6 +1561,8 @@ class FileListTests(_Base):
         Project; a member who is neither does not."""
         made = self.store.create(self.lab, self.users["owner"], "artifacts", limits=self.limits)
         self.objects.put_page(str(made.id), 0, PAGE)
+        # A set of artifacts takes its pages while it is `collecting`.
+        self.store.start_collection(made.id)
         self.store.accept_page(
             made.id,
             0,
