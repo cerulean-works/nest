@@ -115,8 +115,15 @@ class _Base(PostgresTestCase):
         self.lab = self.projects.create_project("lab", created_by_user_id=self.owner).id
         self.limits = FileLimits(1_000_000, 30)
 
-    def set(self, kind: str = "inputs", label: str = ""):
-        return self.store.create(self.lab, self.owner, kind, limits=self.limits, label=label)
+    def project(self) -> uuid.UUID:
+        """A Project of its own, for a collection that must have room for its pages:
+        what the other sets of the lab hold counts for the limit as well."""
+        return self.projects.create_project("room", created_by_user_id=self.owner).id
+
+    def set(self, kind: str = "inputs", label: str = "", project: uuid.UUID | None = None):
+        return self.store.create(
+            project or self.lab, self.owner, kind, limits=self.limits, label=label
+        )
 
     def page(
         self,
@@ -247,8 +254,11 @@ class StoreTests(_Base):
         back: the caller commits the failure, or rolls back and the set stays open."""
         limits = FileLimits(1_000, 30)
 
+        # Each collection has a Project of its own: a set that failed for the limit
+        # keeps the bytes of its pages until it is deleted, so a second collection
+        # in the lab would fail at its first page.
         def collecting() -> uuid.UUID:
-            ident = self.set("artifacts").id
+            ident = self.set("artifacts", project=self.project()).id
             started = self.store.start_collection(ident)
             self.page(started.id, 0, bytes=900, size=50, limits=limits)
             return started.id
@@ -276,8 +286,12 @@ class StoreTests(_Base):
         deletion of such a set writes the state and clears the reason together."""
         limits = FileLimits(1_000, 30)
 
+        # Each set has a Project of its own: a set that failed for the limit keeps
+        # the bytes of its pages until it is deleted, so the sets before it here
+        # would make the next one fail at its first page.
         def failed() -> uuid.UUID:
-            collecting = self.store.start_collection(self.set("artifacts").id)
+            made = self.set("artifacts", project=self.project())
+            collecting = self.store.start_collection(made.id)
             self.page(collecting.id, 0, bytes=900, size=50, limits=limits)
             refused = self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
             self.assertEqual((refused.state, refused.failure), ("failed", "limit"))

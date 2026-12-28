@@ -610,8 +610,15 @@ class SchemaTests(_Base):
                     "SELECT label, names_removed_at FROM file_sets WHERE id = %s", (ident,)
                 ).fetchone()
                 assert row is not None
-                self.assertEqual(row[0], "")
-                self.assertEqual(row[1] is None, "names_removed_at" not in change)
+                # The label goes only with the removal of the names; a change of
+                # the time alone leaves it.
+                label = "" if "names_removed_at" in change else "run 4"
+                self.assertEqual(row[0], label, f"the label after `{change}`")
+                self.assertEqual(
+                    row[1] is None,
+                    "names_removed_at" not in change,
+                    f"the time of the removal after `{change}`",
+                )
                 self.assertEqual(self.state(ident), "deleted")
 
     def test_the_names_are_removed_once_and_the_label_stays_empty(self):
