@@ -48,6 +48,7 @@ from nest.db import (
     hash_token,
     upgrade,
 )
+from nest.db.projects import LIVE_MEMBERSHIP, LIVE_MEMBERSHIP_AT_READ
 
 ROLES = ("owner", "admin", "member", "viewer")
 ALICE, BOB = uuid.uuid4(), uuid.uuid4()
@@ -227,6 +228,12 @@ class PolicyMatrixTests(unittest.TestCase):
             file_sets._ROLE_QUERY,
             authz_service._ROLE_QUERY.replace("now()", "clock_timestamp()"),
         )
+        # The condition is the Authorizer's, written beside `LIVE_MEMBERSHIP` so that
+        # the two cannot drift apart.
+        self.assertEqual(
+            LIVE_MEMBERSHIP_AT_READ, LIVE_MEMBERSHIP.replace("now()", "clock_timestamp()")
+        )
+        self.assertTrue(file_sets._ROLE_QUERY.endswith(LIVE_MEMBERSHIP_AT_READ))
 
     def test_denied_by_default(self):
         for action in Action:

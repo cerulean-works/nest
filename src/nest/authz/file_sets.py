@@ -55,6 +55,7 @@ from ..db.file_sets import (
     FileSetStore,
     Page,
 )
+from ..db.projects import LIVE_MEMBERSHIP_AT_READ
 from .policy import ALLOW, Action, Decision, Principal, Target, decide
 from .service import HIDDEN_REASONS, AccessDeniedError, Authorizer
 
@@ -66,12 +67,6 @@ __all__ = ["FileSetService", "FileSetView"]
 _NO_SET = "No file set with that ID"
 _NO_PROJECT = "No Project with that ID that is not deleted"
 _LOCK_PROJECT = "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE"
-# The statement of `Authorizer.role_in`, with one change: the clock of the database is
-# read at this statement and not at the start of the transaction. A support grant that
-# ends while the caller waits for a lock is then refused. `tests/test_authz.py` holds
-# this statement to the Authorizer's. `_ROLE_NOW` is `db.projects.LIVE_MEMBERSHIP` with
-# the clock of this statement.
-_ROLE_NOW = "(m.support_expires_at IS NULL OR m.support_expires_at > clock_timestamp())"
 
 
 class _LeftTheProject(Exception):
@@ -84,7 +79,7 @@ _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
-    "WHERE m.project_id = %s AND m.user_id = %s AND " + _ROLE_NOW
+    "WHERE m.project_id = %s AND m.user_id = %s AND " + LIVE_MEMBERSHIP_AT_READ
 )
 # What a caller gets who sends a page of a file set of artifacts, or seals one.
 _RUN_OWN_SET = (
