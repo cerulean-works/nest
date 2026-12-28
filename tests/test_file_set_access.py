@@ -535,10 +535,16 @@ class EventTests(_Base):
                         {key: details[key] for key in self.TOTALS},
                         {key: getattr(view, key) for key in self.TOTALS},
                     )
+                # The totals are read above for the two acts that hold them; the
+                # other rows hold `files` or `bytes` as a count of their own.
                 self.assertEqual(
                     details
                     if act == "create"
-                    else {key: value for key, value in details.items() if key not in self.TOTALS},
+                    else {
+                        key: value
+                        for key, value in details.items()
+                        if act not in ("seal", "delete") or key not in self.TOTALS
+                    },
                     {
                         "create": {"kind": "inputs"},
                         "seal": {"kept": False, "retention_days": 30},
