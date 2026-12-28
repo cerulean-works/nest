@@ -276,7 +276,7 @@ class FileSetService:
             not a member of its Project.
         Raises [`authz.AccessDeniedError`]: The session of the caller may not see it.
         """
-        with self._reading(principal, file_set_id, "read a file set") as (found, role):
+        with self._reading(principal, file_set_id, "read a file set") as (found, role, _):
             seen = decide(principal, role, Action.FILE_SET_SEE)
             names = decide(principal, role, Action.FILE_SET_READ, self._target(found))
             view = FileSetView.of(found, names=bool(names))
@@ -287,15 +287,20 @@ class FileSetService:
     @contextmanager
     def _reading(
         self, principal: Principal, file_set_id: UUID | str, what: str
-    ) -> Generator[tuple[FileSet, str | None]]:
-        """The file set and the role of the caller, read in one transaction."""
+    ) -> Generator[tuple[FileSet, str | None, psycopg.Connection]]:
+        """The file set, the role of the caller and the connection of the
+        transaction that read them, so that a caller reads more in the same one."""
         ident = as_uuid(file_set_id, "file_set_id")
         with (
             self.database.connection() as conn,
             transaction(self.database, conn, what) as cursor,
         ):
             found = self.store.get(ident, conn=conn)
-            yield found, self._role_in(cursor, found.project_id, principal.user_id)
+            yield (
+                found,
+                self._role_in(cursor, found.project_id, principal.user_id),
+                cursor.connection,
+            )
 
     def pages(self, principal: Principal, file_set_id: UUID | str) -> list[Page]:
         """
@@ -304,11 +309,17 @@ class FileSetService:
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         """
-        with self._reading(principal, file_set_id, "read the pages of a manifest") as (found, role):
+        with self._reading(principal, file_set_id, "read the pages of a manifest") as (
+            found,
+            role,
+            conn,
+        ):
             allowed = decide(principal, role, Action.FILE_SET_READ, self._target(found))
+            if allowed:
+                pages = self.store.pages(found.id, conn=conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_READ, allowed, found.project_id)
-        return self.store.pages(found.id)
+        return pages
 
     # Changes -----------------------------------------------------------------
 

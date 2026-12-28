@@ -11,8 +11,11 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import Any
+from unittest import mock
 
+import psycopg
 from postgres_fixture import PostgresTestCase, connect
+from psycopg import pq
 
 from nest import manifest
 from nest.authz import AccessDeniedError, FileSetService, FileSetView, Principal
@@ -489,6 +492,28 @@ class EventTests(_Base):
                 )
         self.assertEqual(state(), before)
         self.assertEqual(self.events("file_set.sealed"), [])
+
+    def test_the_pages_are_read_in_the_transaction_that_read_the_role(self):
+        """The role and the pages are read through one connection, inside its
+        transaction: nothing is read after the transaction that checked the
+        right has ended."""
+        seen: list[psycopg.Connection] = []
+        read = self.store.pages
+
+        def pages(ident, *, conn=None):
+            assert conn is not None, "the pages are read with the connection of the role"
+            seen.append(conn)
+            return read(ident, conn=conn)
+
+        ident = self.prepared("seal", self.users["creator"])
+        with mock.patch.object(self.store, "pages", pages):
+            self.assertEqual(len(self.service.pages(self.caller("creator"), ident)), 1)
+        [conn] = seen
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn.info.transaction_status, pq.TransactionStatus.INTRANS)
+        with mock.patch.object(self.store, "pages", pages):
+            self.assertEqual(self.outcome("read", self.caller("viewer"), ident), "denied: role")
+        self.assertEqual(seen, [conn])
 
 
 class TextTests(_Base):

@@ -354,14 +354,20 @@ class FileSetStore:
         with transaction(self.database, conn, "read a file set") as cursor:
             return _file_set(self._read(cursor, ident, lock=lock))
 
-    def pages(self, file_set_id: UUID | str) -> list[Page]:
+    def pages(
+        self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> list[Page]:
         """
         The pages of the manifest the Controller accepted, by number.
+
+        Args:
+            file_set_id: The file set.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises [`db.FileSetNotFoundError`]: There is no file set with that ID.
         """
         ident = as_uuid(file_set_id, "file_set_id")
-        with transaction(self.database, None, "read the pages of a manifest") as cursor:
+        with transaction(self.database, conn, "read the pages of a manifest") as cursor:
             self._read(cursor, ident)
             rows = cursor.execute(
                 "SELECT number, sha256, files, bytes, size, accepted_at FROM file_set_pages "
