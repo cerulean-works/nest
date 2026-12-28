@@ -48,3 +48,6 @@ class FileSetServiceStandIn:
 
     def get(self, principal: Any, file_set_id: Any) -> Any:
         return self._asked("get", principal, file_set_id)
+
+    def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
+        return self._asked("put_page", principal, file_set_id, data, limits=limits)
