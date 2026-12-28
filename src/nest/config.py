@@ -63,7 +63,7 @@ from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -4993,8 +4993,10 @@ def _endpoint_port_is_usable(endpoint: str) -> bool:
     """
     Whether the port an S3 endpoint names can be used: a number from 1 to 65535,
     or no port. [`urlsplit`]'s `port` raises on any other value (`:0`, `:99999`,
-    `:abc`), so it is read here, where the problem is reported and the start
-    does not fail on the exception.
+    `:abc`), and [`urlsplit`] itself on a host in brackets that is not closed
+    (`https://[::1`), so both are read here, where the problem is reported and
+    the start does not fail on the exception. The reader of the settings reports
+    the host in brackets with the same message as the port.
     """
     try:
         port = urlsplit(endpoint).port
@@ -5038,28 +5040,38 @@ def _s3(
         reader.fail(f"{owner} needs {names['region']}")
     elif not _S3_REGION.fullmatch(region):
         reader.fail(f"{names['region']} is not a valid region, got {region!r}")
+    port_problem = (
+        f"{names['endpoint']} must be an https:// URL with no path, user or query "
+        "(http:// only to a loopback address), and must name a port from 1 to 65535"
+    )
     if endpoint is not None:
-        parsed = urlsplit(endpoint)
-        loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-        if (
-            parsed.scheme not in ("https", "http")
-            or (parsed.scheme == "http" and not loopback)
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path not in ("", "/")
-            or parsed.query
-            or parsed.fragment
-        ):
-            reader.fail(
-                f"{names['endpoint']} must be an https:// URL with no path, user or query "
-                "(http:// only to a loopback address)"
-            )
-        if not _endpoint_port_is_usable(endpoint):
-            reader.fail(
-                f"{names['endpoint']} must be an https:// URL with no path, user or query "
-                "(http:// only to a loopback address), and must name a port from 1 to 65535"
-            )
+        try:
+            parsed: SplitResult | None = urlsplit(endpoint)
+        except ValueError:
+            # A host in brackets that is not closed (`https://[::1`). It is
+            # reported with the problem of the port, as [`config._endpoint_port_is_usable`]
+            # reports it for the archive's endpoint.
+            parsed = None
+        if parsed is None:
+            reader.fail(port_problem)
+        else:
+            loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+            if (
+                parsed.scheme not in ("https", "http")
+                or (parsed.scheme == "http" and not loopback)
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+            ):
+                reader.fail(
+                    f"{names['endpoint']} must be an https:// URL with no path, user or query "
+                    "(http:// only to a loopback address)"
+                )
+            elif not _endpoint_port_is_usable(endpoint):
+                reader.fail(port_problem)
     if prefix is not None and check_key is not None:
         try:
             check_key(prefix)

@@ -291,6 +291,35 @@ class FilesSettingsTests(unittest.TestCase):
                     self.assertEqual(archive_problems, [])
                     self.assertEqual(files_problems, [REFUSAL])
 
+    def test_a_host_in_brackets_that_is_not_closed_is_refused_for_both_stores(self):
+        # `urlsplit` raises on it, before the port is read. The problem is reported
+        # with the message of a port that cannot be used, and the settings are read
+        # without an exception. A host in brackets that is closed is taken.
+        port_message = (
+            "{} must be an https:// URL with no path, user or query (http:// only to a "
+            "loopback address), and must name a port from 1 to 65535"
+        )
+        for host, refused in (("[::1", True), ("[::1]:443", False), ("[::1]:99999", True)):
+            with self.subTest(host=host):
+                endpoint = f"https://{host}"
+                try:
+                    load_controller_config({**base(), **archive(NEST_ARCHIVE_S3_ENDPOINT=endpoint)})
+                    archive_problems = []
+                except ConfigError as caught:
+                    archive_problems = list(caught.problems)
+                files_problems = self.problems({**store(), "NEST_FILES_S3_ENDPOINT": endpoint})
+                if refused:
+                    self.assertEqual(
+                        archive_problems, [port_message.format("NEST_ARCHIVE_S3_ENDPOINT")]
+                    )
+                    self.assertEqual(
+                        files_problems,
+                        [port_message.format("NEST_FILES_S3_ENDPOINT"), REFUSAL],
+                    )
+                else:
+                    self.assertEqual(archive_problems, [])
+                    self.assertEqual(files_problems, [REFUSAL])
+
     def test_the_archive_still_starts_with_its_own_settings(self):
         # Both backends read their settings through one reader now.
         config = load_controller_config({**base(), **archive()})
