@@ -94,6 +94,10 @@ service ExecutionService {
     // the set, an Owner or an Admin of the Project. One who is not a member gets
     // NOT_FOUND. A service principal is refused.
     rpc GetFileSet(GetFileSetRequest) returns (FileSet);
+    rpc PutFileSetPage(PutFileSetPageRequest) returns (FileSet);
+    rpc GetFileSetUploadLinks(GetFileSetUploadLinksRequest) returns (FileSetLinks);
+    rpc GetFileSetMissingFiles(GetFileSetMissingFilesRequest) returns (FileSetFiles);
+    rpc SealFileSet(SealFileSetRequest) returns (FileSet);
 }
 
 message CapabilitiesRequest {}
@@ -973,4 +977,61 @@ message CreateFileSetRequest {
 
 message GetFileSetRequest {
     string file_set_id = 1;
+}
+
+// A page of the manifest, as `nest.manifest.page` writes it: at most 1 MiB.
+message PutFileSetPageRequest {
+    string file_set_id = 1;
+    bytes data = 2;
+}
+
+// One file to send or to read, at its place in the file set.
+message FileRecord {
+    int32 place = 1;
+    string path = 2;
+    int64 size = 3;
+    string sha256 = 4;
+}
+
+// A file to send through a link: the record of the file, the link and the headers
+// signed with it. They are in this message and nowhere else.
+message FileLink {
+    int32 place = 1;
+    string path = 2;
+    int64 size = 3;
+    string sha256 = 4;
+    string url = 5;
+    map<string, string> headers = 6;
+}
+
+message GetFileSetUploadLinksRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+    // The place of the first link wanted; 0 for the first.
+    int32 after = 3;
+}
+
+// A piece of the links of a page. `next_after` is the place of the first link of
+// the rest, and is absent when every link was given.
+message FileSetLinks {
+    repeated FileLink links = 1;
+    optional int32 next_after = 2;
+}
+
+message GetFileSetMissingFilesRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+}
+
+message FileSetFiles {
+    repeated FileRecord files = 1;
+}
+
+message SealFileSetRequest {
+    string file_set_id = 1;
+    // The hash of the manifest: 64 hex letters.
+    string manifest_sha256 = 2;
+    bool kept = 3;
 }

@@ -798,3 +798,88 @@ class GetFileSetRequest(_message.Message):
     FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
     file_set_id: str
     def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
+
+class PutFileSetPageRequest(_message.Message):
+    __slots__ = ("file_set_id", "data")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    data: bytes
+    def __init__(self, file_set_id: _Optional[str] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class FileRecord(_message.Message):
+    __slots__ = ("place", "path", "size", "sha256")
+    PLACE_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    place: int
+    path: str
+    size: int
+    sha256: str
+    def __init__(self, place: _Optional[int] = ..., path: _Optional[str] = ..., size: _Optional[int] = ..., sha256: _Optional[str] = ...) -> None: ...
+
+class FileLink(_message.Message):
+    __slots__ = ("place", "path", "size", "sha256", "url", "headers")
+    class HeadersEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    PLACE_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    SHA256_FIELD_NUMBER: _ClassVar[int]
+    URL_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    place: int
+    path: str
+    size: int
+    sha256: str
+    url: str
+    headers: _containers.ScalarMap[str, str]
+    def __init__(self, place: _Optional[int] = ..., path: _Optional[str] = ..., size: _Optional[int] = ..., sha256: _Optional[str] = ..., url: _Optional[str] = ..., headers: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class GetFileSetUploadLinksRequest(_message.Message):
+    __slots__ = ("file_set_id", "number", "after")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    after: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ..., after: _Optional[int] = ...) -> None: ...
+
+class FileSetLinks(_message.Message):
+    __slots__ = ("links", "next_after")
+    LINKS_FIELD_NUMBER: _ClassVar[int]
+    NEXT_AFTER_FIELD_NUMBER: _ClassVar[int]
+    links: _containers.RepeatedCompositeFieldContainer[FileLink]
+    next_after: int
+    def __init__(self, links: _Optional[_Iterable[_Union[FileLink, _Mapping]]] = ..., next_after: _Optional[int] = ...) -> None: ...
+
+class GetFileSetMissingFilesRequest(_message.Message):
+    __slots__ = ("file_set_id", "number")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ...) -> None: ...
+
+class FileSetFiles(_message.Message):
+    __slots__ = ("files",)
+    FILES_FIELD_NUMBER: _ClassVar[int]
+    files: _containers.RepeatedCompositeFieldContainer[FileRecord]
+    def __init__(self, files: _Optional[_Iterable[_Union[FileRecord, _Mapping]]] = ...) -> None: ...
+
+class SealFileSetRequest(_message.Message):
+    __slots__ = ("file_set_id", "manifest_sha256", "kept")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    MANIFEST_SHA256_FIELD_NUMBER: _ClassVar[int]
+    KEPT_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    manifest_sha256: str
+    kept: bool
+    def __init__(self, file_set_id: _Optional[str] = ..., manifest_sha256: _Optional[str] = ..., kept: _Optional[bool] = ...) -> None: ...
