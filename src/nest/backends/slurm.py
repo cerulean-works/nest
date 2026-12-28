@@ -1836,7 +1836,12 @@ class EnvironmentCollection:
         runtimes (`list[tuple[str, str]]`): Stale runtimes removed, by environment
             and runtime ID.
         kept (`dict[str, str]`): Expired environments kept, with why: `unmarked`
-            (no use mark), `recent` (used within the period) or `absent`.
+            (no use mark), `recent` (used within the period), `absent` or `otherfs`
+            (it or its `runtimes` is on another file system than the trash; also for an
+            `idle` one).
+        stranded (`list[tuple[str, str | None]]`): Environments, or runtimes of one, that
+            were moved or copied away and are not back for certain. They stay in the trash
+            for a day. The command ends at the first one.
         image_unreadable (`bool`): No runtime was considered: the image could not
             be read, or was replaced within the period.
         done (`bool`): The pass finished.
@@ -1845,6 +1850,7 @@ class EnvironmentCollection:
     removed: list[str] = field(default_factory=list)
     runtimes: list[tuple[str, str]] = field(default_factory=list)
     kept: dict[str, str] = field(default_factory=dict)
+    stranded: list[tuple[str, str | None]] = field(default_factory=list)
     image_unreadable: bool = False
     done: bool = False
 
@@ -5503,9 +5509,10 @@ class SlurmBackend:
         return [line for line in output.decode().split() if re.fullmatch(r"[0-9a-f]{64}", line)]
 
     _GC_LINE = re.compile(
-        r"nest-gc (removed|unmarked|recent|absent) ([0-9a-f]{64})"
+        r"nest-gc (removed|unmarked|recent|absent|otherfs) ([0-9a-f]{64})"
         r"|nest-gc runtime ([0-9a-f]{64}) ([0-9a-f]{64})"
-        r"|nest-gc (noroot|mismatch|busy|noimage|done)"
+        r"|nest-gc (noroot|mismatch|filesystem|busy|noimage|done)"
+        r"|nest-gc stranded ([0-9a-f]{64})(?: ([0-9a-f]{64}))?"
     )
 
     @operation(logger, "Slurm collect_environments")
@@ -5539,8 +5546,13 @@ class SlurmBackend:
           the use mark is read again: if it was renewed since the first look
           (possible only where `flock` doesn't work between the nodes), the
           directory is put back in the same command. If a run has made it anew
-          meanwhile, the new one stays. If it can't be put back, the command fails
-          and deletes nothing; a pass after 24 hours deletes what it moved.
+          meanwhile, the new one stays. If it can't be put back, the command says so
+          (`stranded`), fails and deletes nothing; a pass after 24 hours deletes what
+          it moved.
+        - A move must be a rename, never a copy: a copy can stop half-way and pass for
+          a directory that a run has made. Nothing is moved when the trash is on another
+          file system. After each move the directory must still have its inode number.
+          If it hasn't, that is a failed put-back, too.
 
         Returns:
             [`backends.slurm.EnvironmentCollection`]: What was removed and kept.
@@ -5589,20 +5601,37 @@ class SlurmBackend:
             f"""[ -n "$s" ] && [ "$(stat -L -c '%d %i %s %Y %Z' {image} 2>/dev/null)" = "$s" ] """
             "|| keep=; "
             "[ -n \"$keep\" ] || echo 'nest-gc noimage'; "
-            f"mkdir -p {trash} && t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
+            f"mkdir -p {trash} || exit 1; "
+            # An answer that is missing never counts as the same.
+            f"v=$(stat -c %d -- {trash}); "
+            'same() { [ -n "$v" ] && [ "$(stat -c %d -- "$1" 2>/dev/null)" = "$v" ]; }; '
+            "same . || { echo 'nest-gc filesystem'; exit 0; }; "
+            f"t=$(mktemp -d {trash}/XXXXXXXX) || exit 1; "
             'aged() { test -f "$1" && ! test -L "$1" && '
             f'[ -n "$(find "$1" -maxdepth 0 -mmin +{minutes} -print)" ]; }}; '
-            # Puts a directory back, never over another. Fails when a run has made
-            # the name anew: then ours is deleted. When it is neither back nor
-            # replaced, the command ends before it deletes anything.
-            'back() { mv -nT -- "$1" "$2"; '
-            '{ test -e "$2" || test -L "$2"; } || exit 1; ! test -e "$1"; }; '
+            # Ends the command before it deletes anything.
+            'lost() { echo "nest-gc stranded $w"; exit 1; }; '
+            # Moves a directory out. Fails when nothing was moved. What `mv` returns
+            # says too little: only the same inode proves a rename. A copy, or a part of
+            # one, ends the command.
+            'out() { b=$(stat -c %d:%i -- "$1" 2>/dev/null); '
+            '[ -n "$b" ] && [ "${b%%:*}" = "$v" ] || return 1; mv -- "$1" "$2"; '
+            'test -e "$2" || test -L "$2" || return 1; '
+            '[ "$(stat -c %d:%i -- "$2" 2>/dev/null)" = "$b" ] || lost; }; '
+            # Puts back what `out` has just moved, never over another. Fails when a run
+            # has made the name anew: then ours is deleted. That is only certain when the
+            # name is there before our move: afterwards, it could be a part of a copy.
+            'back() { if test -e "$2" || test -L "$2"; then return 1; fi; '
+            'mv -nT -- "$1" "$2"; '
+            '[ "$(stat -c %d:%i -- "$2" 2>/dev/null)" = "$b" ] || lost; }; '
             f"for id in {' '.join(expired)}; do "
             '{ test -d "$id" && ! test -L "$id"; } || { echo "nest-gc absent $id"; continue; }; '
             f'm="$id/{mark}"; '
             '{ test -f "$m" && ! test -L "$m"; } || { echo "nest-gc unmarked $id"; continue; }; '
             'aged "$m" || { echo "nest-gc recent $id"; continue; }; '
-            'mv -- "$id" "$t/$id" || continue; '
+            '{ same "$id" && { ! test -d "$id/runtimes" || same "$id/runtimes"; }; } '
+            '|| { echo "nest-gc otherfs $id"; continue; }; '
+            'w=$id; out "$id" "$t/$id" || continue; '
             # A run may have renewed the mark between the look and the move.
             f'if ! aged "$t/$id/{mark}" && back "$t/$id" "$id"; '
             'then echo "nest-gc recent $id" || exit 1; continue; fi; '
@@ -5623,6 +5652,7 @@ class SlurmBackend:
             # period, as for removing it whole. Looked at before each move: a run
             # may have come since the last one.
             'aged "$m" || break; '
+            'same "$id/runtimes" || { echo "nest-gc otherfs $id"; break; }; '
             # Counted as soon as it is moved, before its line is written: the
             # count does not depend on the line. At the limit the loop is left:
             # the rest stay for a later pass. The number is the constant the
@@ -5630,7 +5660,7 @@ class SlurmBackend:
             # the whole command: no more moves, no `nest-gc done`, and a
             # failure for the caller. The one directory moved before it has
             # no line; it stays in the trash and a later pass deletes it.
-            'mkdir -p "$t/$id" && mv -- "$r" "$t/$id/$rid" || continue; '
+            'w="$id $rid"; mkdir -p "$t/$id" && out "$r" "$t/$id/$rid" || continue; '
             # As for an environment. The next look at the mark ends the loop.
             'if ! aged "$m" && back "$t/$id/$rid" "$r"; then continue; fi; '
             'n=$((n + 1)); echo "nest-gc runtime $id $rid" || exit 1; '
@@ -5645,7 +5675,7 @@ class SlurmBackend:
             "echo 'nest-gc done'"
         )
         # One line of at most 200 bytes per environment, and room for the
-        # runtime lines of each idle one.
+        # runtime lines of each idle one. At most one line for a stranded one.
         limit = (
             200 * len(expired) + (200 + 150 * GC_RUNTIME_LINES_PER_ENVIRONMENT) * len(idle) + 4096
         )
@@ -5668,6 +5698,12 @@ class SlurmBackend:
                 result.done = True
             elif found.group(5) == "noroot":
                 return result
+            elif found.group(5) == "filesystem":
+                logger.warning(
+                    "Environment GC moved nothing: %s is on another file system than environments/",
+                    ENVIRONMENT_GC_TRASH,
+                )
+                raise InfrastructureError("Environment GC refused: another file system")
             else:
                 raise InfrastructureError(f"Environment GC refused: {found.group(5)}")
         if not result.done:
@@ -5676,9 +5712,9 @@ class SlurmBackend:
 
     def arrived(self, error: InfrastructureError) -> EnvironmentCollection:
         """
-        What an environment GC command reported it removed before it failed, timed
-        out or overflowed, read from the error's `partial_output` (what the
-        transport read before it raised).
+        What an environment GC command reported it removed, or could not put back, before
+        it failed, timed out or overflowed, read from the error's `partial_output` (what
+        the transport read before it raised).
 
         A line is used only when it arrived whole (it ends with a newline): a cut
         line, and whatever came after it, is never reported as removed.
@@ -5697,6 +5733,8 @@ class SlurmBackend:
                 result.removed.append(found.group(2))
             elif found.group(3) is not None:
                 result.runtimes.append((found.group(3), found.group(4)))
+            elif found.group(6) is not None:
+                result.stranded.append((found.group(6), found.group(7)))
         return result
 
     _INPUT_ANSWER = re.compile(

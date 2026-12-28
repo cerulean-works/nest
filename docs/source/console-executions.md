@@ -695,7 +695,15 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   was renewed before the move. Putting back never replaces what a run has made
   anew under the same name; the old directory is deleted then. If a directory
   can't be put back, the command fails and deletes nothing: what it has moved
-  stays in `.gc-trash/` and a pass at least 24 hours later deletes it. A removed
+  stays in `.gc-trash/` and a pass at least 24 hours later deletes it. This also
+  goes for a name that a run makes at the very moment of the move back. Such an
+  environment or runtime is recorded as stranded: in `environment.collected`, with
+  outcome `failed` and as a count, and as `env_gc outcome=stranded`. A copy could
+  stop half-way, so GC only ever renames. If `.gc-trash/` is on another file system
+  than `environments/`, the pass moves nothing and fails. An environment that is a
+  mount point, or whose `runtimes` is on another file system, is kept, and the others
+  go on. If a directory's inode number has changed after a move, `mv` has made a
+  copy, and the command ends as after a failed put-back. A removed
   environment costs a rebuild the next time a run asks for it. Removals are audited as `environment.collected` (counts
   only), once for each login-node command as soon as its answer arrives. One
   command removes at most 16 stale runtimes of an environment and leaves the
@@ -720,6 +728,11 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
   only reads, as before. A Controller with `NEST_ENV_GC_DAYS` off does not
   renew the use mark `.last-used` on its cache hits.
+  Where a rename within `environments/` changes the
+  inode number or isn't possible (some FUSE mounts, different GPFS filesets, some
+  overlay file systems), GC stops after the first move of each pass and
+  reports it, so it hardly makes progress there; what it moved is still deleted 24
+  hours later.
   GC needs `flock` with locks that exclude across login nodes, as the
   sweep does. **Do not enable it on a work directory that another deployment
   also serves** (a Controller older than this release, or one with GC off,
@@ -738,7 +751,7 @@ sweep is a bounded `nest.signal` line, counted by `scripts/nest-monitor.py
 controller` (see [Monitoring](monitoring#storage-signals)): archive
 `archived`, `retry`, `failed` or `refused`; sweep `swept`, `refused` or
 `retry`; input.pkl `deleted`, `missing`, `refused` or `retry`; environment GC
-`removed`, `runtime_removed` or `failed`; disk `ok`, `high`, `critical` or
+`removed`, `runtime_removed`, `stranded` or `failed`; disk `ok`, `high`, `critical` or
 `unknown`. Platform administrators read the same picture as counts from
 `GET /api/admin/platforms/<platform>/storage` (see
 [Privileged API](privileged-api)), and the Console's

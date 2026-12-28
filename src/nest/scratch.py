@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -234,7 +235,8 @@ class ScratchMaintainer:
             except InfrastructureError as exc:
                 # What the login node said it removed before it stopped answering
                 # is recorded, then the failure is raised.
-                self._record_gc(self.backend.arrived(exc))
+                part = self.backend.arrived(exc)
+                self._record_gc(part, part.stranded)
                 raise
             self._gc_cursor = asked[-1]
             due += len(expired)
@@ -247,7 +249,7 @@ class ScratchMaintainer:
             self._record_gc(part)
         logger.info(
             "Environment GC found=%s idle=%s considered=%s expired=%s removed=%s "
-            "runtimes_removed=%s kept_unmarked=%s kept_recent=%s image=%s",
+            "runtimes_removed=%s kept_unmarked=%s kept_recent=%s kept_otherfs=%s image=%s",
             len(found),
             len(ordered),
             len(considered),
@@ -256,23 +258,39 @@ class ScratchMaintainer:
             len(result.runtimes),
             sum(1 for why in result.kept.values() if why == "unmarked"),
             sum(1 for why in result.kept.values() if why == "recent"),
+            sum(1 for why in result.kept.values() if why == "otherfs"),
             "skipped" if result.image_unreadable else "checked",
         )
         return len(result.removed) + len(result.runtimes)
 
-    def _record_gc(self, part: EnvironmentCollection) -> None:
-        """Signals and audits what one command of environment GC removed."""
+    def _record_gc(
+        self, part: EnvironmentCollection, stranded: Sequence[tuple[str, str | None]] = ()
+    ) -> None:
+        """Signals and audits what one command of environment GC removed, and what it moved
+        away and could not put back for certain: a later pass deletes that."""
         for _ in part.removed:
             signals.emit("env_gc", outcome="removed")
         for _ in part.runtimes:
             signals.emit("env_gc", outcome="runtime_removed")
-        if self.audit is not None and (part.removed or part.runtimes):
+        details = {"environments": len(part.removed), "runtimes": len(part.runtimes)}
+        if stranded:
+            signals.emit("env_gc", outcome="stranded")
+            runtimes = sum(runtime is not None for _, runtime in stranded)
+            details["stranded_environments"] = len(stranded) - runtimes
+            details["stranded_runtimes"] = runtimes
+            logger.warning(
+                "Environment GC could not put back environments=%s runtimes=%s: they stay in "
+                "environments/.gc-trash for a day",
+                len(stranded) - runtimes,
+                runtimes,
+            )
+        if self.audit is not None and any(details.values()):
             self.audit.record(
                 "environment.collected",
-                "succeeded",
+                "failed" if stranded else "succeeded",
                 resource_type="platform",
                 resource_id=str(self.platform_id),
-                details={"environments": len(part.removed), "runtimes": len(part.runtimes)},
+                details=details,
             )
 
     # Disk --------------------------------------------------------------------
