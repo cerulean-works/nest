@@ -649,8 +649,6 @@ def file_set(file_set_id: str) -> FileSet:
     Raises:
         `ValueError`: If `file_set_id` is no UUID; nothing was sent then.
         [`errors.FileSetNotFoundError`]: If there is no such file set for you.
-        [`errors.FileSetUnavailableError`]: If the Controller has the file
-            store off, or its file store cannot be reached.
         [`errors.UnsupportedFeatureError`]: If the Controller predates the
             calls on file sets.
         [`errors.AuthenticationRequiredError`]: If the Controller requires a
@@ -675,8 +673,6 @@ def file_sets(*, after: str | None = None) -> FileSetPage:
 
     Raises:
         `ValueError`: If `after` is no ID of a file set; nothing was sent then.
-        [`errors.FileSetUnavailableError`]: If the Controller has the file
-            store off, or its file store cannot be reached.
         [`errors.UnsupportedFeatureError`]: If the Controller predates the
             calls on file sets.
         [`errors.AuthenticationRequiredError`]: If the Controller requires a
