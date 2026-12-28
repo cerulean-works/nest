@@ -165,6 +165,9 @@ class _Answers(threading.local):
 
 
 _MADE_UP = _Answers()
+_MADE_UP_HOOK = "nest.files._note_made_up"
+"""What registers `_note_made_up` once on an S3 client's event bus, however many
+clients of the file store are made on that client."""
 
 
 def _note_made_up(response: tuple[Any, Any] | None, **_: Any) -> None:
@@ -294,7 +297,7 @@ class FileBucketClient:
         _quiet_sdk()
         events = getattr(getattr(client, "meta", None), "events", None)
         if events is not None:
-            events.register("needs-retry.s3.*", _note_made_up)
+            events.register("needs-retry.s3.*", _note_made_up, unique_id=_MADE_UP_HOOK)
         self.bucket = bucket
         self.link_seconds = link_seconds
         self.versioning = "off"

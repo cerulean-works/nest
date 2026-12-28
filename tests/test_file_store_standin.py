@@ -1040,6 +1040,39 @@ def test_a_body_that_is_not_xml_on_the_wire(store):
     assert store.failures == []
 
 
+def test_several_clients_of_one_s3_client_share_one_note_of_a_made_up_status(store):
+    # Ruling on #549: the note of a made-up status is on the event bus of the SDK
+    # once, however many clients of the file store are made on one S3 client.
+    # Every client registers what the name of the handler is bound to, so the
+    # test binds that name to a function that counts its calls. The store answers
+    # a body that is not XML; the SDK sets the event for each try of the answer
+    # it cannot read. Five clients are counted then, and the count is the one of
+    # a single client: the handler is called once for each event. The made-up
+    # status is `refused` after that, as with one client.
+    calls: list[int] = []
+    real = files._note_made_up
+
+    def counting(response: tuple[Any, Any] | None, **keywords: Any) -> None:
+        calls.append(1)
+        real(response, **keywords)
+
+    refused = (REFUSED, "The file store is refused: ClientError")
+    with (
+        mock.patch.object(files, "_note_made_up", counting),
+        mock.patch.object(store, "bucket_answer", lambda name, query: (200, "not XML")),
+    ):
+        product = client(store)
+        assert product.check_store() == refused
+        once = len(calls)
+        assert once > 0
+        for _ in range(4):
+            client(store=None, client=product._client)
+        calls.clear()
+        assert product.check_store() == refused
+        assert len(calls) == once
+    assert store.failures == []
+
+
 @pytest.mark.parametrize("status", [500, 503])
 def test_a_5xx_the_store_sent_stays_not_reachable(store, status):
     # The status is read as it came: a 500 or a 503 the store sent is `not reachable`.
