@@ -240,8 +240,11 @@ class StoreTests(_Base):
                 outcomes[ident] = "accepted"
             except FileSetLimitError as error:
                 outcomes[ident] = f"refused: {error.reason}"
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                # Without this, pytest only warns and the test sees an empty outcome.
+                outcomes[ident] = f"error: {type(error).__name__}: {error}"
 
-        senders = [threading.Thread(target=send, args=(made.id)) for made in (first, second)]
+        senders = [threading.Thread(target=send, args=(made.id,)) for made in (first, second)]
         for sender in senders:
             sender.start()
         for sender in senders:
