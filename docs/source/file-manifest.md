@@ -192,9 +192,11 @@ holds the inputs of runs or the artifacts of one run, its state, the User who
 made it, and its totals: how many files, how many bytes, how many pages and how
 many bytes the pages take. For each page it accepted it keeps the number of the
 page, its hash, how many files and bytes the page lists, and the size of the
-page. When the sender seals the set, the Controller stores the hash of the
-manifest with the time of the seal; after that neither the pages nor the totals
-change.
+page. When the sender seals the set, the Controller makes the hash of the
+manifest from the hashes of the pages it accepted, and refuses the seal when
+that is not the hash the sender expects; the set then stays open. A set with no
+page is not sealed. With the time of the seal the Controller stores the hash;
+after that neither the pages nor the totals change.
 
 The files of the pages count towards the limit of a Project as well as the
 bytes of the files they list: both are added to the totals when a page is

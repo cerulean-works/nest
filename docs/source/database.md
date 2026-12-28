@@ -539,7 +539,21 @@ or `collecting`. An accepted page never changes or goes. A sealed set keeps its
 hash and its totals, its Project, its creator and its state. The names of a set
 (its label here, and the pages of the manifest in the file store) are removed
 only with a deletion or after it; the totals, the hash and the audit events
-stay.
+stay. A set with no page is not sealed: a manifest has at least one page.
+
+**The hash of a seal.** When a set is sealed, the Controller makes the hash of
+its manifest itself, from the hashes of the pages it accepted, under the same
+lock on the row of the set that keeps a page from being accepted. The seal is
+refused when that hash is not the hash the sender expects, and the set then
+stays open: a sealed set cannot be corrected afterwards.
+
+**Direct SQL.** These rules hold for every writer, not for the store alone. A
+row of `file_sets` is inserted only as a new set: `uploading` for inputs and
+`pending` for artifacts, with no total, no seal and no reason of a failure. A
+row is never deleted; a set is marked `deleted`. The totals of a set are what
+its rows in `file_set_pages` say: only the trigger that accepts a page grows
+them, and an `UPDATE` that writes other totals is refused. The names of a set
+are removed once, and its label stays empty from then on.
 
 **Limit of a Project.** The files and the pages of the manifest of every set
 that is not `deleted` count towards `NEST_FILES_PROJECT_BYTES`, and a Project
@@ -549,9 +563,10 @@ transaction when the Project has none, so two transactions that accept a page
 for one Project at the same time cannot both pass at the limit. A page that
 does not fit is refused for inputs. For artifacts the set becomes `failed` with
 the reason `limit`: the files stay on the cluster, and a new collection works
-once there is room. `project_file_settings.retention_days` holds the days a
-Project sets for itself, from 1 to 90; without a row, or with NULL, the
-Project uses `NEST_FILES_RETENTION_DAYS`.
+once there is room. Such a set can be deleted as any other, and the reason goes
+with the request for its deletion. `project_file_settings.retention_days` holds
+the days a Project sets for itself, from 1 to 90; without a row, or with NULL,
+the Project uses `NEST_FILES_RETENTION_DAYS`.
 
 **Older Controllers.** Nothing writes these tables before part 3b is merged.
 Every foreign key of the migration refuses the removal of the row it points
