@@ -1161,16 +1161,24 @@ class DaysTests(_Waiting):
         for name in ("member", "viewer", "creator", "late_viewer"):
             with self.subTest(caller=name):
                 who = self.caller(name)
+                before = len(self.events(self.ACTION))
                 with self.assertRaises(AccessDeniedError) as caught:
                     self.service.set_days(who, self.lab, 3)
                 self.assertEqual(caught.exception.reason, "role")
-                [refused, *more] = self.events(self.ACTION)
+                # The call of this caller wrote one row; those of the callers
+                # before it stay where they were.
+                [refused, *more] = self.events(self.ACTION)[before:]
                 self.assertEqual(
-                    (more, refused[1], refused[3], refused[8]),
-                    ([], "denied", who.user_id, "role"),
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "role"),
                 )
         self.assertEqual(self.store.retention_days(self.lab), 7)
-        self.assertEqual(self.events(self.EVENT), [])
+        # The Owner set the days before the loop: that change wrote one row.
+        [changed, *more] = self.events(self.EVENT)
+        self.assertEqual(
+            (more, changed[3], changed[9]),
+            ([], self.users["owner"], {"retention_days": 7, "was": "default"}),
+        )
 
     def test_one_who_is_not_a_member_gets_no_project(self):
         """A former member and a User who never was one get the answer that
@@ -1179,12 +1187,13 @@ class DaysTests(_Waiting):
         for name in ("former", "stranger"):
             with self.subTest(caller=name):
                 who = self.caller(name)
+                before = len(self.events(self.ACTION))
                 with self.assertRaises(FileSetNotFoundError):
                     self.service.set_days(who, self.lab, 7)
-                [refused, *more] = self.events(self.ACTION)
+                [refused, *more] = self.events(self.ACTION)[before:]
                 self.assertEqual(
-                    (more, refused[1], refused[3], refused[8]),
-                    ([], "denied", who.user_id, "not_a_member"),
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "not_a_member"),
                 )
         self.assertIsNone(self.settings_row())
         self.assertEqual(self.events(self.EVENT), [])
@@ -1192,19 +1201,26 @@ class DaysTests(_Waiting):
     def test_the_days_are_changed_in_a_browser_session_only(self):
         """An Owner or an Admin in a CLI session is refused, although the
         session has both scopes; the days in place stay."""
-        self.service.set_days(self.caller("owner"), self.lab, 7)
+        owner = self.caller("owner")
+        self.service.set_days(owner, self.lab, 7)
         for name in ("owner", "admin"):
             with self.subTest(caller=name):
                 who = self.caller(name, "cli")
+                before = len(self.events(self.ACTION))
                 with self.assertRaises(AccessDeniedError) as caught:
                     self.service.set_days(who, self.lab, 3)
                 self.assertEqual(caught.exception.reason, "browser_only")
-                [refused, *more] = self.events(self.ACTION)
+                [refused, *more] = self.events(self.ACTION)[before:]
                 self.assertEqual(
-                    (more, refused[1], refused[3], refused[8]),
-                    ([], "denied", who.user_id, "browser_only"),
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    ([], "denied", who.user_id, who.session_id, "browser_only"),
                 )
         self.assertEqual(self.store.retention_days(self.lab), 7)
+        [changed, *more] = self.events(self.EVENT)
+        self.assertEqual(
+            (more, changed[3], changed[9]),
+            ([], owner.user_id, {"retention_days": 7, "was": "default"}),
+        )
 
     def test_the_days_go_from_1_to_90(self):
         """1 and 90 are set. A number outside them, a number that is not whole
@@ -1228,14 +1244,21 @@ class DaysTests(_Waiting):
         for name, got in (("member", "denied"), ("stranger", "not_found")):
             with self.subTest(caller=name):
                 who = self.caller(name)
+                before = len(self.events(self.ACTION))
                 with self.assertRaises(
                     AccessDeniedError if got == "denied" else FileSetNotFoundError
                 ):
                     self.service.set_days(who, self.lab, 0)
-                [refused, *more] = self.events(self.ACTION)
+                [refused, *more] = self.events(self.ACTION)[before:]
                 self.assertEqual(
-                    (more, refused[1], refused[8]),
-                    ([], "denied", "role" if got == "denied" else "not_a_member"),
+                    (more, refused[1], refused[3], refused[4], refused[8]),
+                    (
+                        [],
+                        "denied",
+                        who.user_id,
+                        who.session_id,
+                        "role" if got == "denied" else "not_a_member",
+                    ),
                 )
         self.assertIsNone(self.settings_row())
         self.assertEqual(self.events(self.EVENT), [])
