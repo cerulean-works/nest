@@ -69,7 +69,13 @@ from .store_cleanup import BuildJobs, StoreCleaner
 from .wheel_selection import Wheel, WheelSelector
 from .wheel_store import WheelStore, build_end
 
-__all__ = ["ControllerStoppingError", "PackageRun", "PackageRuns", "preparation_key"]
+__all__ = [
+    "ControllerStoppingError",
+    "EnvironmentGoneError",
+    "PackageRun",
+    "PackageRuns",
+    "preparation_key",
+]
 
 logger = get_logger(__name__)
 
@@ -120,6 +126,14 @@ class ControllerStoppingError(Exception):
         super().__init__("The Controller is stopping; nothing was submitted")
 
 
+class EnvironmentGoneError(Exception):
+    """The run's environment was ready before its admission, and is gone since. Nothing was
+    submitted: call [`package_runs.PackageRun.admitted`] again, and wait again."""
+
+    def __init__(self) -> None:
+        super().__init__("The environment that was ready is gone")
+
+
 class PackageRun:
     """
     One run with an environment. A context manager: every way out leaves the shared
@@ -138,6 +152,7 @@ class PackageRun:
         self._admission: Admission | None = None
         self._since = 0.0
         self._list: str | None = None
+        self._gone = False
         self.ready = False
 
     def __enter__(self) -> Self:
@@ -184,7 +199,7 @@ class PackageRun:
             self.ready = True
             self._member.leave()
 
-    def _join(self, architecture: str, *, limited: bool = False) -> None:
+    def _join(self, architecture: str, *, limited: bool = False, fresh: bool = False) -> None:
         owner = self._owner
         if self._member is not None:
             self._member.leave()
@@ -196,6 +211,7 @@ class PackageRun:
                 self._principal,
                 size=self._size,
                 may_start=owner._may_start if limited else None,
+                fresh=fresh,
             )
         except WaitingFull:
             raise waiting_full_error() from None
@@ -211,7 +227,8 @@ class PackageRun:
 
     def admitted(self, admission: Admission, principal: Principal | ServiceCaller) -> None:
         """
-        The run is admitted. It waits from now on, unless its environment is ready.
+        The run is admitted. It waits from now on, unless its environment is ready. Once
+        more after an [`package_runs.EnvironmentGoneError`]: then it always waits.
 
         Raises:
             [`package_errors.PackageError`]: If too many runs wait. The caller records it.
@@ -219,9 +236,10 @@ class PackageRun:
         self._admission = admission
         # Only admission knows the partition for certain.
         architecture = self._owner.admission.cache_architecture(admission.partition) or _LOGIN_NODE
-        if self._key is None or self._key.architecture != architecture:
+        if self._gone or self._key is None or self._key.architecture != architecture:
             self.ready = False
-            self._join(architecture)
+            self._since = 0.0
+            self._join(architecture, fresh=self._gone)
         elif self.ready:
             return
         who = _requester(admission, principal)
@@ -341,16 +359,29 @@ class PackageRun:
 
     def before_build(self) -> None:
         """
-        Raises for a run that waited for a ready environment and finds none, for example
-        because it was removed since: only a run with a list and a build slot builds.
+        Raises for a run whose environment was ready and that finds none, because it was
+        removed since: only a run with a list and a build slot builds.
+
+        That can happen once, between the look before admission and the run's record. From
+        then on, environment GC knows that the run needs it. A run whose download has a
+        record was admitted before anybody looked.
+
+        Raises:
+            [`package_runs.EnvironmentGoneError`]: The first time.
+            [`package_errors.PackageError`]: Afterwards.
         """
-        if self._list is None:
-            logger.warning(
-                "A ready environment is gone key=%s execution_id=%s",
-                self._key,
-                self._admission.execution_id if self._admission is not None else None,
-            )
+        if self._list is not None:
+            return
+        logger.warning(
+            "A ready environment is gone key=%s execution_id=%s",
+            self._key,
+            self._admission.execution_id if self._admission is not None else None,
+        )
+        assert self._member is not None
+        if self._gone or self._member.recorded:
             raise self._error(Outcome("failed", "internal"))
+        self._gone = True
+        raise EnvironmentGoneError
 
     def built(self) -> None:
         """The environment is ready, for every run that waits for it."""
@@ -551,7 +582,8 @@ class PackageRuns:
 
         Args:
             task (`Callable`): Prepares and submits the run, on a thread of the detached
-                runner, and releases the slot it gets. Must record its own outcome.
+                runner, and releases the slot it gets. Must record its own outcome, or
+                enqueue the run again.
             failed (`Callable`): Records why the run ends instead. Neither is called when
                 the Controller stops.
         """
@@ -623,11 +655,15 @@ class PackageRuns:
         with self._lock:
             self._active += 1
 
+        member = entry.run._member
+
         def work() -> None:
             try:
                 entry.task(slot)
             finally:
-                entry.run.leave()
+                # Unless it waits again: see `EnvironmentGoneError`.
+                if entry.run._member is member:
+                    entry.run.leave()
                 with self._lock:
                     self._active -= 1
                 self._wake.set()

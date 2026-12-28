@@ -178,7 +178,12 @@ from .outcome import (
     separates_output,
 )
 from .package_errors import PackageError
-from .package_runs import ControllerStoppingError, PackageRun, PackageRuns
+from .package_runs import (
+    ControllerStoppingError,
+    EnvironmentGoneError,
+    PackageRun,
+    PackageRuns,
+)
 from .package_status import (
     REBUILD_NOTICE_METADATA,
     active_downloads,
@@ -1262,9 +1267,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 if wait is not None:
                     slot = wait(check)
                 try:
-                    job_id, job_dir, protocol = self._prepare_and_submit(
-                        request, admission_service, admission, slot, check, packages
-                    )
+                    try:
+                        job_id, job_dir, protocol = self._prepare_and_submit(
+                            request, admission_service, admission, slot, check, packages
+                        )
+                    except EnvironmentGoneError:
+                        assert wait is not None
+                        slot = wait(check)  # The first one was empty.
+                        job_id, job_dir, protocol = self._prepare_and_submit(
+                            request, admission_service, admission, slot, check, packages
+                        )
                 finally:
                     if wait is not None:
                         slot.release()
@@ -1419,19 +1431,26 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         slot,
         packages: PackageRun | None = None,
         failure: Exception | None = None,
+        again: Callable[[], None] | None = None,
     ) -> None:
         """
         A detached execution's staging and `sbatch`, on a [`detached.DetachedRunner`]
         thread. Every outcome is recorded on the attempt; nothing is raised. `failure` is
-        why its wait for packages ended: only that is recorded then.
+        why its wait for packages ended: only that is recorded then. `again` makes the call
+        wait once more when its environment is gone; this thread is free then.
         """
         try:
             try:
                 if failure is not None:
                     raise failure
-                job_id, _, _ = self._prepare_and_submit(
-                    request, admission_service, admission, slot, lambda step: None, packages
-                )
+                try:
+                    job_id, _, _ = self._prepare_and_submit(
+                        request, admission_service, admission, slot, lambda step: None, packages
+                    )
+                except EnvironmentGoneError:
+                    assert again is not None
+                    again()
+                    return
             except _BuildOutcomeUnknown:
                 return  # Recorded unknown; the build may still hold its allocation.
             except SubmissionFencedError as exc:
@@ -2897,12 +2916,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
 
             def prepare(slot: BuildSlot, failure: Exception | None = None) -> None:
-                self._run_detached(request, admission_service, admission, slot, packages, failure)
+                self._run_detached(
+                    request, admission_service, admission, slot, packages, failure, again
+                )
+
+            def enqueue() -> None:
+                runs.enqueue(packages, prepare, lambda exc: prepare(BuildSlot(None), exc))
+
+            def again() -> None:
+                packages.admitted(admission, principal)
+                enqueue()
 
             if packages.ready:
                 self._start_detached(context, admission, lambda: prepare(BuildSlot(None)))
             else:
-                runs.enqueue(packages, prepare, lambda exc: prepare(BuildSlot(None), exc))
+                enqueue()
                 if reserved:
                     runner.release()
             handed_off = True

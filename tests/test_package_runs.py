@@ -20,6 +20,7 @@ from collections.abc import Callable
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest import mock
 
@@ -43,9 +44,10 @@ from nest.db.connection import DatabaseError
 from nest.db.packages import PackageRegistry
 from nest.detached import DetachedRunner
 from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
+from nest.package_errors import PackageError
 from nest.package_runs import PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
-from nest.shared_preparation import Key, Preparations, Times
+from nest.shared_preparation import Key, Preparations, Times, WaitingFull
 from nest.wheel_selection import Refusal, SelectionError, UnsupportedPackagesError
 from nest.wheel_store import WheelStore
 
@@ -1543,6 +1545,90 @@ class BuildTests(_StoreBase):
         self.assertIn("Nest couldn't prepare the packages", call.details())
         self.assertEqual((len(self.builds()), len(self.workers())), (1, workers))
         self.free()
+
+    def seen_ready(self, *answers: bool | None):
+        """The first check sees an environment that is gone right after, or gets `answers`.
+        The later ones ask the login node."""
+        left = list(answers or (True,))
+
+        def ready(key, timeout):
+            return left.pop(0) if left else self.runs._ready(key, timeout)
+
+        return mock.patch.object(self.runs.preparations, "_ready", side_effect=ready)
+
+    def test_a_blocking_run_whose_environment_is_gone_waits_again_and_builds(self):
+        with self.seen_ready() as asked:
+            self.assertEqual(self.value(self.blocking()), 42)
+        self.assertEqual(asked.call_count, 2)
+        self.assertEqual((len(self.builds()), len(self.workers()), self.curls()), (1, 1, 1))
+        [row] = self.sql("SELECT phase FROM attempt_package_downloads")
+        self.assertEqual(row["phase"], "ready")
+        # It built the environment itself, so nothing is left to find out.
+        self.assertEqual(self.background.calls, [])
+        self.free()
+
+    def test_a_detached_run_whose_environment_is_gone_waits_again_without_a_thread(self):
+        self.hold_download()
+        with self.seen_ready():
+            execution_id = self.detached()
+            self.downloading()
+        self.waiting(1)
+        self.until(lambda: self.runner._slots._value == self.capacity)
+        self.assertEqual((self.runs._active, self.sbatch_calls()), (0, []))
+        # It is still one run for the limits.
+        held = self.held()
+        self.assertEqual(len(held), 1, held)
+        self.assertEqual(self.get(execution_id).stage, "downloading_packages")
+        self.curl_gate.touch()
+        self.ended(execution_id)
+        self.assertEqual((len(self.builds()), len(self.workers())), (1, 1))
+        self.assertEqual(len(self.attempts()), 1)
+        self.free()
+
+    def test_a_run_that_waits_again_can_be_cancelled(self):
+        self.hold_download()
+        with self.seen_ready():
+            execution_id = self.detached()
+            self.downloading()
+        self.waiting(1)
+        self.cancel(execution_id)
+        self.assertEqual(self.get(execution_id).state, "CANCELLED")
+        self.waiting(0)
+        self.curl_gate.touch()
+        self.assertEqual(self.sbatch_calls(), [])
+        self.free()
+
+    def test_a_detached_run_that_cannot_wait_again_fails(self):
+        join, tries = Preparations.join, []
+
+        def full(shared, *args, **rest):
+            tries.append(rest)
+            if len(tries) > 1:
+                raise WaitingFull
+            return join(shared, *args, **rest)
+
+        with (
+            self.seen_ready(),
+            mock.patch.object(Preparations, "join", autospec=True, side_effect=full),
+        ):
+            self.ended(self.detached(), "FAILED")
+        self.assertEqual([t["fresh"] for t in tries], [False, True])
+        self.assertEqual(self.sbatch_calls(), [])
+        self.free()
+
+    def test_a_detached_run_that_waited_for_a_late_answer_waits_again(self):
+        """Its environment was seen before its admission, but the answer came after it."""
+        self.runs.preparations._times = dataclasses.replace(self.times, update=0.1)
+        with self.seen_ready(None, True):
+            self.ended(self.detached())
+        self.assertEqual((len(self.builds()), len(self.workers())), (1, 1))
+        self.free()
+
+    def test_a_run_whose_download_is_recorded_never_waits_again(self):
+        run = PackageRun(self.runs, (PYPROJECT, LOCK), "somebody", 1)
+        run._member = cast(Any, SimpleNamespace(recorded=True, wheels=lambda: (), leave=int))
+        with self.assertRaises(PackageError):
+            run.before_build()
 
     def test_the_database_that_is_away_when_the_wait_is_over_delays_the_run_only(self):
         self.hold_download()

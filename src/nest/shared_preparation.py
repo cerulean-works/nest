@@ -379,6 +379,12 @@ class Member:
             return self._outcome
 
     @property
+    def recorded(self) -> bool:
+        """Whether the run's download has a record. An attempt has one at most."""
+        with self._owner._lock:
+            return self._recorded
+
+    @property
     def gone(self) -> bool:
         """Whether the member has left, for example because its run was cancelled."""
         with self._owner._lock:
@@ -436,6 +442,8 @@ class _Group:
     # A thread asks, selects or downloads now. Only one does at a time.
     working: bool = False
     unanswered: bool = False
+    # The question that runs now was asked before the environment was found gone.
+    outdated: bool = False
     # The last selection had to ask the login node for something, and got no answer.
     unreachable: bool = False
     retry_at: float = 0.0
@@ -543,6 +551,7 @@ class Preparations:
         *,
         size: int,
         may_start: Callable[[Hashable], bool] | None = None,
+        fresh: bool = False,
     ) -> Member:
         """
         Joins the preparation of this environment, or starts one. No SSH command runs.
@@ -553,6 +562,9 @@ class Preparations:
             size (`int`): Bytes of the request that is kept while the run waits.
             may_start (`Callable`, *optional*): Asked only when no preparation of this
                 environment exists. It must not block.
+            fresh (`bool`): The environment was ready and is gone. An answer that it is
+                ready doesn't count any more, nor one that is on its way: the login node
+                is asked again, for every member.
 
         Raises:
             [`shared_preparation.TooManyStarts`]: If `may_start` says no.
@@ -575,6 +587,9 @@ class Preparations:
                 group = _Group(key, files)
                 if not self._closed:
                     self._groups[key] = group
+            elif fresh and group.ready is not False:
+                group.ready = None
+                group.outdated = group.working
             member = Member(self, group, principal, size)
             group.members.append(member)
             self._bytes += size
@@ -737,7 +752,8 @@ class Preparations:
             logger.warning("Environment check got no answer error=%s", type(error).__name__)
         finally:
             with self._lock:
-                group.ready = answer
+                again, group.outdated = answer is True and group.outdated, False
+                group.ready = None if again else answer
                 group.unanswered = answer is None
                 group.retry_at = self._clock() + (self._times.update if answer is None else 0)
                 self._worked(group)
