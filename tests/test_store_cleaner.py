@@ -181,6 +181,9 @@ class World:
                     ends.append("gone")
                 elif name.partition(".")[0] in self.stuck:
                     ends.append("aside")
+                elif not delete and directory == "builds" and f"builds/{name}" in self.files:
+                    del self.files[path]
+                    ends.append("replaced")
                 elif delete:
                     del self.files[path]
                     self.deleted.append(f"{directory}/{name}")
@@ -1207,6 +1210,59 @@ def test_without_slurm_only_the_runs_that_got_room_look_again(world, larger, sil
     assert (first.answer, second.answer) == ("freed", "unsure" if silent else "freed")
     assert world.deleted == [wheel] and set(world.files) == {build}
     assert world.cleaner._requests == [] and world.cleaner._nothing is None
+
+
+@pytest.mark.parametrize("room", [True, False])
+@pytest.mark.parametrize("silent", [True, False])
+def test_an_old_build_directory_that_is_replaced_is_seen(world, caplog, silent, room):
+    """Its job starts again while it is aside. The new one is that job's, so it may go soon,
+    and nothing is remembered."""
+    world.cleaner.jobs = slurm = cast(Any, _Slurm())
+    build = world.put("builds/7", GB, days=2)
+    world.space.removed(-10 * GB)
+
+    def on(step: str) -> None:
+        if step == "take":
+            world.on = lambda step: None
+
+            def states(jobs):
+                world.put(build, 5)
+                slurm.silent = silent
+                return {} if silent else dict.fromkeys(jobs, "queued")
+
+            slurm.states = states
+
+    world.on = on
+    slurm.look = lambda jobs: dict.fromkeys(jobs, "ended")
+    request = _waiting(world, 5 * GB) if room else None
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=room)
+    assert [file.disk for file in world.files.values()] == [5] and build in world.files
+    assert world.records[-1] == (
+        "collected",
+        "succeeded",
+        "ended",
+        {"builds_files": 1, "builds_bytes": GB},
+    )
+    said = [r for r in world.records if "builds_files" in r[3]]
+    assert len(said) == 1 and outcomes == ["removed"]
+    assert (world.space._used, world.cleaner._freed) == (9 * GB, GB)
+    [line] = [m for m in caplog.messages if "instead of put back" in m]
+    assert line.endswith(f"directories=1 bytes={GB}")
+    if request is not None:
+        assert request.answer == ("unsure" if silent else "nothing")
+        assert world.cleaner._nothing is None
+
+
+def test_more_leftovers_are_ended_after_replaced_ones(world):
+    """One look finds three."""
+    world.cleaner.jobs = cast(Any, _Slurm("queued"))
+    for job in (1, 2, 3, 4):
+        world.put(store_cleanup.aside_path(f"builds/{job}", "1" * 32), GB)
+        world.put(f"builds/{job}", 5)
+    world.cleaner.clean(room=True)
+    assert set(world.files) == {f"builds/{job}" for job in (1, 2, 3, 4)}
+    assert [r[3]["builds_files"] for r in world.records] == [3, 1]
 
 
 def test_without_slurm_a_larger_run_ends_in_the_pass_that_helps_a_smaller_one(world):

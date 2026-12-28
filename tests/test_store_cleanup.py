@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 from postgres_fixture import connect
@@ -60,6 +60,16 @@ class _Store(WheelStore):
         fields = super()._step(op, values, **options)
         self.after.pop(op, lambda: None)()
         return fields
+
+
+class _Away:
+    """A database that doesn't answer."""
+
+    def connection(self):
+        raise DatabaseError("away")
+
+    def scrub(self, text: str) -> str:
+        return text
 
 
 class _CleanupBase(_PackagesBase):
@@ -573,19 +583,151 @@ class BuildTests(_CleanupBase):
             self.assertEqual(self.end(), Collected((), 1))
         self.assert_stays(path)
 
+    def again(self) -> None:
+        """Job 7 starts again and makes its directory."""
+        self.slurm.queued.add(7)
+        path = self.path / "builds/7"
+        path.mkdir(mode=0o700)
+        (path / "new.whl").write_bytes(b"new")
+
+    def assert_replaced(self) -> None:
+        """The job's own directory is untouched, and the old one is gone."""
+        [path] = (self.path / "builds").iterdir()
+        self.assertEqual([path.name, *(p.name for p in path.iterdir())], ["7", "new.whl"])
+        self.assertEqual((path / "new.whl").read_bytes(), b"new")
+
+    def records(self) -> list[tuple]:
+        rows = self.conn.execute(
+            "SELECT event, outcome, reason, details FROM security_audit_events "
+            "WHERE event LIKE 'wheel_store.%' ORDER BY id"
+        ).fetchall()
+        return [tuple(row) for row in rows]
+
+    def record_of(self, disk: int) -> tuple:
+        numbers = {"builds_files": 1, "builds_bytes": disk}
+        return ("wheel_store.collected", "succeeded", "ended", numbers)
+
     def test_a_directory_that_the_job_made_anew_is_never_touched(self):
         """It was started again. The old one goes, and the job's own stays."""
-        path = self.build()
+        self.build()
+        [old] = self.files("builds")
+        self.store.after["take"] = self.again
+        done = self.end()
+        self.assertEqual((done.deleted, done.back), ((), 0))
+        self.assertEqual([_same(file) for file in done.replaced], [_same(old)])
+        self.assertEqual(self.told, [])
+        self.assert_replaced()
+
+    def test_a_replaced_directory_is_recorded_and_its_bytes_are_free(self):
+        self.build()
+        [old] = self.files("builds")
+        cleaner = self.cleaner()
+        cleaner.space.removed(-1_000_000)
+        self.store.after["take"] = self.again
+        with self.assertLogs("nest.store_cleanup", "INFO") as logs:
+            cleaner.clean(room=True)
+        self.assert_replaced()
+        self.assertEqual(self.records(), [self.record_of(old.disk)])
+        self.assertEqual(cleaner.space._used, 1_000_000 - old.disk)
+        [line] = logs.output
+        self.assertTrue(line.endswith(f"directories=1 bytes={old.disk}"), line)
+
+    def test_a_replaced_leftover_is_recorded(self):
+        self.build()
+        [old] = self.files("builds")
+        self.assertEqual(self.store.set_aside([old], "7" * 32), (True,))
+        self.again()
+        self.cleaner().clean(room=True)
+        self.assert_replaced()
+        self.assertEqual(self.records(), [self.record_of(old.disk)])
+
+    def test_a_replaced_directory_is_recorded_after_an_error(self):
+        """The database is away after it was set aside."""
+        self.build()
+        [old] = self.files("builds")
+        cleaner = self.cleaner()
+        away = mock.patch.object(self.packages, "build_jobs", side_effect=DatabaseError("away"))
 
         def again() -> None:
-            self.slurm.queued.add(7)
-            path.mkdir(mode=0o700)
-            (path / "new.whl").write_bytes(b"new")
+            self.again()
+            away.start()
+            self.addCleanup(away.stop)
 
         self.store.after["take"] = again
-        self.assertEqual(self.end(), Collected((), 1))
-        self.assertEqual([p.name for p in path.iterdir()], ["new.whl"])
-        self.assertEqual(self.files("aside"), [])
+        with self.assertLogs("nest", "ERROR"):
+            cleaner.clean(room=True)
+        self.assert_replaced()
+        self.assertEqual(self.records(), [self.record_of(old.disk)])
+
+    def test_a_lost_answer_says_nothing_about_a_replaced_directory(self):
+        self.build()
+        self.store.after["take"] = self.again
+
+        def lost() -> None:
+            raise SSHTimeoutError("cut off")
+
+        self.store.after["settle"] = lost
+        with self.assertLogs("nest", "ERROR"):
+            self.cleaner().clean(room=True)
+        self.assert_replaced()
+        self.assertEqual(self.records(), [])
+
+    def test_a_failed_record_of_a_replaced_directory_is_only_logged(self):
+        self.build()
+        self.store.after["take"] = self.again
+        cleaner = self.cleaner()
+        cleaner.audit = CleanupAudit(AuditLog(cast(Any, _Away())), self.alpha.id)
+        with self.assertLogs("nest", "INFO") as logs:
+            cleaner.clean(room=True)
+        self.assert_replaced()
+        text = "\n".join(logs.output)
+        self.assertIn("Audit record could not be stored", text)
+        self.assertIn("signal wheel_store_gc outcome=removed", text)
+        self.assertNotIn("outcome=failed", text)
+        self.assertGreater(cleaner._freed, 0)
+
+    def test_a_replaced_directory_that_cannot_be_deleted_stays_aside(self):
+        self.build()
+        self.no_rm("7")
+        self.store.after["take"] = self.again
+        cleaner = self.cleaner()
+        with self.assertLogs("nest", "ERROR"):
+            cleaner.clean(room=True)
+        self.assertEqual([file.job for file in self.files("aside")], [7])
+        self.assertTrue((self.path / "builds/7/new.whl").exists())
+        self.assertEqual((self.records(), cleaner._freed), ([], 0))
+        self.assertEqual(cleaner._outcomes, {"kept"})
+
+    def test_a_directory_that_cannot_go_back_is_not_deleted(self):
+        """There is no new one."""
+        path = self.build()
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True,))
+        [aside] = self.files("aside")
+        tool = self.root / "tools/mv"
+        tool.write_text("#!/bin/bash\nexit 1\n")
+        tool.chmod(0o755)
+        self.assertEqual(self.store.settle([(aside.path, False)]), ("aside",))
+        tool.unlink()
+        self.assertEqual(self.store.settle([(aside.path, False)]), ("back",))
+        self.assert_stays(path)
+
+    def test_a_directory_moved_by_mistake_is_not_deleted_unseen(self):
+        """The job makes its directory right before the move, and once more right after."""
+        path = self.build()
+        [seen] = self.files("builds")
+        mv = shutil.which("mv", path=SYSTEM)
+        tool = self.root / "tools/mv"
+        tool.write_text(
+            f"#!/bin/bash\nrm -rf {path}; mkdir -m 700 {path}\n"
+            f'{mv} "$@"; mkdir -m 700 {path}; touch {path}/new.whl\n'
+        )
+        tool.chmod(0o755)
+        self.assertEqual(self.store.set_aside([seen], "7" * 32), (False,))
+        tool.unlink()
+        self.assertTrue((path / "new.whl").exists())
+        [aside] = self.files("aside")
+        self.assertEqual(self.store.settle([(aside.path, False)]), ("replaced",))
+        self.assertTrue((path / "new.whl").exists())
 
     def test_a_directory_that_changed_since_it_was_seen_stays(self):
         path = self.build()
@@ -632,16 +774,20 @@ class BuildTests(_CleanupBase):
     def test_a_directory_that_cannot_be_deleted_stays_aside(self):
         """A process that outlived its job writes to it. The other one goes all the same."""
         stuck, other = self.build(), self.build(8)
-        real = shutil.which("rm", path=SYSTEM)
-        tool = self.root / "tools/rm"
-        tool.write_text(f'#!/bin/bash\n[[ "$*" != *.gc.*.7 ]] || exit 1\nexec {real} "$@"\n')
-        tool.chmod(0o755)
+        self.no_rm("7")
         with self.assertRaises(UnsettledError) as caught, self.assertLogs("nest", "ERROR"):
             self.end()
         assert caught.exception.collected is not None
         self.assertEqual([file.job for file in caught.exception.collected.deleted], [8])
         self.assertEqual([file.job for file in self.files("aside")], [7])
         self.assertFalse(stuck.exists() or other.exists())
+
+    def no_rm(self, job: str) -> None:
+        """The directory of this job can't be deleted once it is aside."""
+        real = shutil.which("rm", path=SYSTEM)
+        tool = self.root / "tools/rm"
+        tool.write_text(f'#!/bin/bash\n[[ "$*" != *.gc.*.{job} ]] || exit 1\nexec {real} "$@"\n')
+        tool.chmod(0o755)
 
     def cleaner(self) -> StoreCleaner:
         cleaner = StoreCleaner(

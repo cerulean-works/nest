@@ -785,15 +785,14 @@ remove_build() {
 }
 
 # Gives a file that was set aside its name back. Never replaces one that has it now: then
-# only that one stays. Fails when the private name is still there.
+# only that one stays. Fails when the private name is still there: with 2 for a directory
+# whose name is taken, which isn't deleted here, because that has to be reported.
 put_back() {
     if [[ "$TYPE" == d ]]; then
-        # A job that was started again has made its directory anew, and needs no other one.
         [[ -e "$2" || -L "$2" ]] || mv -nT -- "$1" "$2"
         [[ -e "$1" || -L "$1" ]] || return 0
         [[ -e "$2" || -L "$2" ]] || return 1
-        remove_build "$1"
-        return
+        return 2
     fi
     if ! ln -T -- "$1" "$2" && [[ ! -e "$2" && ! -L "$2" ]]; then
         mv -nT -- "$1" "$2"
@@ -838,16 +837,21 @@ take() {
         taken+=0
         if [[ -e "$private" || -L "$private" ]]; then
             check_marker
-            put_back "$private" "$DIR/$NAME" || result tool_failed tool=mv
+            # A directory whose name is taken stays aside. The next pass settles it.
+            put_back "$private" "$DIR/$NAME" || (( $? == 2 )) || result tool_failed tool=mv
         fi
     done < <(printf '%s\n' "$TAKE")
     result ok "taken=${taken:--}"
 }
 
 # Ends what `take` began. SETTLE has a line for each file: `delete` or `back`, and the
-# path of the private file. The answer has a letter for each: d(eleted), b(ack), g(one),
-# when another Controller has settled it or it was never set aside, or s(till there), when
-# that failed. One such file must not keep the others from being settled.
+# path of the private file. The answer has a letter for each: d(eleted), b(ack), r(eplaced),
+# g(one), when another Controller has settled it or it was never set aside, or s(till there),
+# when that failed. One such file must not keep the others from being settled.
+#
+# r: a build's directory should go back, but there is a new one, so the old one was deleted.
+# No job can need it: a build only makes the name anew after the last start is over, and it
+# deletes what it finds there first.
 settle() {
     local what path name old=0 ended=""
     WHAT=aside
@@ -876,8 +880,12 @@ settle() {
             if remove_build "$DIR/$NAME"; then ended+=d; else ended+=s; fi
         elif [[ "$what" == delete ]]; then
             if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
+        elif put_back "$DIR/$NAME" "$DIR/$name"; then
+            ended+=b
+        elif (( $? == 2 )) && remove_build "$DIR/$NAME"; then
+            ended+=r
         else
-            if put_back "$DIR/$NAME" "$DIR/$name"; then ended+=b; else ended+=s; fi
+            ended+=s
         fi
     done < <(printf '%s\n' "$SETTLE")
     result ok "ended=${ended:--}"

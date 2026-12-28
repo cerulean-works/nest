@@ -222,7 +222,7 @@ _VALUES = {
     "more": "[01]",
     "other": _NUMBER,
     "taken": "-|[01]+",
-    "ended": "-|[dbgs]+",
+    "ended": "-|[dbrgs]+",
     "removed": _NUMBER,
     "bytes": _NUMBER,
     "kept": _NUMBER,
@@ -645,8 +645,9 @@ class WheelStore:
 
         Returns:
             `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
-                `aside` when that failed and it still is. `back` also when another file has
-                its name by now, and stays instead.
+                `aside` when that failed and it still is. When another file has its name by
+                now, that one stays, and this one is deleted: `back` for a file, `replaced`
+                for a build's directory.
         """
         if not 0 < len(asides) <= SURVEY_FILES:
             raise ValueError("Too many files, or none")
@@ -655,7 +656,7 @@ class WheelStore:
         fields = self._step("settle", values, timeout=SETTLE_SECONDS)
         if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
             raise WheelStoreError("no_answer")
-        ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
+        ends = {"d": "deleted", "b": "back", "r": "replaced", "g": "gone", "s": "aside"}
         return tuple(ends[letter] for letter in fields["ended"])
 
     def sweep(self, age: timedelta = SWEEP_AGE) -> Swept:

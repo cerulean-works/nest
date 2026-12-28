@@ -248,10 +248,13 @@ class Collected:
     Attributes:
         deleted (`tuple[StoreFile, ...]`): Those that are gone for good.
         back (`int`): How many went back: a run or a build needs them, or may.
+        replaced (`tuple[StoreFile, ...]`): Build directories that should have gone back,
+            but there were new ones. So these are gone, too.
     """
 
     deleted: tuple[StoreFile, ...] = ()
     back: int = 0
+    replaced: tuple[StoreFile, ...] = ()
 
 
 class UnsettledError(Exception):
@@ -283,6 +286,10 @@ class Steps:
 
     def deleted(self, files: Sequence[StoreFile]) -> None:
         """Told what was deleted, during the step that did."""
+
+    def replaced(self, files: Sequence[StoreFile]) -> None:
+        """Told after a step which build directories it deleted because there were new ones.
+        They are in `deleted`, too."""
 
 
 def collect(
@@ -434,22 +441,28 @@ def _settle(
 ) -> Collected:
     """`asides` says for each of `files` where it is and whether to delete it."""
 
-    def step() -> tuple[tuple[str, ...], tuple[StoreFile, ...]]:
+    def step() -> tuple[str, ...]:
         ends = store.settle(asides)
-        deleted = tuple(file for file, end in zip(files, ends, strict=True) if end == "deleted")
-        steps.deleted(deleted)
-        return ends, deleted
+        steps.deleted(_ended(files, ends, "deleted", "replaced"))
+        return ends
 
     try:
-        ends, deleted = steps.run(step)
+        ends = steps.run(step)
     except InfrastructureError as failure:
         logger.error("Files of the wheel store may still be set aside files=%s", len(asides))
         raise UnsettledError(len(asides)) from (error or failure)
-    done = Collected(deleted, ends.count("back"))
+    replaced = _ended(files, ends, "replaced")
+    if replaced:
+        steps.replaced(replaced)  # Here, so that it is told whatever failed before or after.
+    done = Collected(_ended(files, ends, "deleted"), ends.count("back"), replaced)
     if aside := ends.count("aside"):
         logger.error("Files of the wheel store are still set aside files=%s", aside)
         raise UnsettledError(aside, done) from error
     return done
+
+
+def _ended(files: Sequence[StoreFile], ends: Sequence[str], *how: str) -> tuple[StoreFile, ...]:
+    return tuple(file for file, end in zip(files, ends, strict=True) if end in how)
 
 
 class _Closed(Exception):
@@ -505,6 +518,8 @@ class StoreCleaner(Steps):
             Platform's downloads. Each step takes a turn of its own, so downloads go on
             between them.
         audit ([`package_audit.CleanupAudit`]): Has to say yes before anything is deleted.
+            One exception is only recorded afterwards: a build's directory that should go
+            back, but there is a new one. Only the script on the login node sees that.
         jobs ([`store_cleanup.BuildJobs`], *optional*): Knows which build jobs have ended.
             Without it their directories stay.
         clock (`Callable`): Replaced only in tests.
@@ -753,7 +768,7 @@ class StoreCleaner(Steps):
                 "leftovers",
             )
             # The files that stay are found again each time.
-            if not done.deleted and not done.back:
+            if not (done.deleted or done.back or done.replaced):
                 break
             self._stuck = 0
 
@@ -995,6 +1010,18 @@ class StoreCleaner(Steps):
 
     def deleted(self, files: Sequence[StoreFile]) -> None:
         self._gained(sum(file.disk for file in files), files)
+
+    def replaced(self, files: Sequence[StoreFile]) -> None:
+        # It couldn't be announced: it was decided on the login node. If the log fails now,
+        # it says so itself, and the directories are gone all the same.
+        self.audit.collected("ended", files)
+        self._outcomes.add("removed")
+        logger.info(
+            "Old build directories were deleted instead of put back: there are new ones "
+            "directories=%s bytes=%s",
+            len(files),
+            sum(file.disk for file in files),
+        )
 
     def _gained(self, bytes: int, files: Sequence[StoreFile]) -> None:
         self.space.removed(bytes, files)
