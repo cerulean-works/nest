@@ -837,3 +837,80 @@ class SevenCallsTests(_Base):
         # A refusal that comes before the store is read changes nothing and writes no row.
         self.assertEqual(self.events()[before:], [])
         self.assertEqual(self.store.get(uploading).state, "uploading")
+
+    def test_kept_is_changed_by_the_maker_and_by_an_owner_who_is_not_the_maker(self):
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        kept = self.call("SetFileSetKept", request)
+        self.assertEqual((kept.state, kept.label), ("ready", LABEL))
+        # A set that is kept has no time at which it expires.
+        stored = self.store.get(ident)
+        self.assertEqual((stored.kept, stored.expires_at), (True, None))
+        # The ownership moves to a member who is not the maker: the maker becomes an
+        # Admin. The new Owner marks the set no longer kept.
+        self.projects.transfer_ownership(
+            self.lab, actor_user_id=self.maker, new_owner_user_id=self.member
+        )
+        loose = self.call(
+            "SetFileSetKept",
+            execution_pb2.SetFileSetKeptRequest(file_set_id=ident),
+            token=self.token(self.member),
+        )
+        self.assertEqual((loose.state, loose.label), ("ready", LABEL))
+        stored = self.store.get(ident)
+        self.assertEqual(stored.kept, False)
+        assert stored.sealed_at is not None and stored.expires_at is not None
+        self.assertEqual(
+            stored.expires_at, stored.sealed_at + timedelta(days=self.limits.retention_days)
+        )
+        # One row by change, each with the mark after it.
+        [kept_row, loose_row, *more] = self.events("file_set.keep_changed")
+        self.assertEqual(more, [])
+        for row, who, mark in ((kept_row, self.maker, True), (loose_row, self.member, False)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.keep_changed",
+                    "succeeded",
+                    "grpc",
+                    who,
+                    self.session_ids[who],
+                    self.lab,
+                    "file_set",
+                    ident,
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"client_address": "127.0.0.1", "kept": mark})
+        self.assertEqual(len(self.events()), before + 2)
+
+    def test_kept_is_refused_for_a_viewer_who_is_not_the_maker_and_the_set_stays(self):
+        ident = self.sealed((FILE,))
+        self.projects.set_role(self.lab, self.member, "viewer")
+        unchanged = self.store.get(ident)
+        before = len(self.events())
+        error = self.refused(
+            "SetFileSetKept",
+            execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True),
+            token=self.token(self.member),
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.keep",
+                "denied",
+                "grpc",
+                self.member,
+                self.session_ids[self.member],
+                self.lab,
+                None,
+                None,
+                "role",
+            ),
+        )
+        self.assertEqual(self.store.get(ident), unchanged)
