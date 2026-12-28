@@ -577,7 +577,8 @@ class FileSetStore:
         the hashes of the pages the Controller accepted, in their order, as
         `nest.manifest.manifest_hash` makes it. No page is accepted while the lock
         is held, so that hash covers exactly the pages that are sealed. The two
-        hashes must be the same: a sealed set cannot be corrected afterwards.
+        hashes must be the same: a sealed set cannot be corrected afterwards. The
+        database holds both as well, for a seal made by direct SQL.
 
         Args:
             file_set_id: The file set.

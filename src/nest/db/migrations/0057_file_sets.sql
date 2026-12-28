@@ -119,6 +119,8 @@ DECLARE
     page_bytes bigint;
     page_pages bigint;
     page_manifest_bytes bigint;
+    -- The hash of the pages of the set, as the store makes it when it seals.
+    page_hash text;
 BEGIN
     -- A deleted file set is final. Only its names can still be removed: its label
     -- becomes empty, the time of the removal is written, and `updated_at` moves
@@ -198,6 +200,27 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'a file set is sealed when it goes to ready, with the hash of its manifest'
             USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_seal';
+    END IF;
+    -- A set is sealed with at least one page, and with the hash of its pages in
+    -- order: the SHA-256 over the raw 32 bytes of each page hash, as
+    -- nest.manifest.manifest_hash makes it. The store checks both first and
+    -- answers its own errors; this holds for direct SQL.
+    IF NEW.sealed_at IS NOT NULL AND OLD.sealed_at IS NULL THEN
+        IF NEW.pages < 1 THEN
+            RAISE EXCEPTION 'a file set with no page is not sealed'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_seal';
+        END IF;
+        SELECT encode(
+                   sha256(string_agg(decode(page.sha256, 'hex'), ''::bytea ORDER BY page.number)),
+                   'hex'
+               )
+          INTO page_hash
+          FROM file_set_pages AS page
+         WHERE page.file_set_id = NEW.id;
+        IF NEW.manifest_sha256 IS DISTINCT FROM page_hash THEN
+            RAISE EXCEPTION 'the hash of a sealed file set is the hash of its pages, in order'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_seal_hash';
+        END IF;
     END IF;
     IF NEW.expires_at IS DISTINCT FROM OLD.expires_at AND NEW.state <> 'ready' THEN
         RAISE EXCEPTION 'the time a file set expires is set while it is ready'

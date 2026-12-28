@@ -11,6 +11,7 @@ from typing import LiteralString
 import psycopg
 from postgres_fixture import PostgresTestCase, connect
 
+from nest import manifest
 from nest.db import load_migrations, upgrade
 
 MIGRATION = "0057_file_sets"
@@ -55,8 +56,13 @@ CATALOG: dict[str, LiteralString] = {
 
 
 def digest(number: int) -> str:
-    """A hash of a page or of a manifest: 64 lowercase hex letters."""
+    """A hash of a page: 64 lowercase hex letters."""
     return hashlib.sha256(str(number).encode()).hexdigest()
+
+
+def whole(*numbers: int) -> str:
+    """The hash of a manifest whose pages are those of `digest`, as `nest.manifest` gives it."""
+    return manifest.manifest_hash(digest(number) for number in numbers)
 
 
 def catalog(conn: psycopg.Connection) -> dict[str, list[tuple]]:
@@ -227,7 +233,7 @@ class SchemaTests(_Base):
             self.conn.execute(
                 "UPDATE file_sets SET state = 'ready', sealed_at = now(), "
                 "manifest_sha256 = %s WHERE id = %s",
-                (digest(99), ident),
+                (whole(0), ident),
             )
         steps = {
             "collecting": ["collecting"],
@@ -278,13 +284,16 @@ class SchemaTests(_Base):
         for source, target in sorted(MOVES):
             with self.subTest(move=f"{source} to {target}"):
                 ident = self.in_state(source)
+                if target == "ready":
+                    # A set is sealed with a page and with the hash of its pages.
+                    self.page(ident)
                 seal = ", sealed_at = now(), manifest_sha256 = %s" if target == "ready" else ""
                 # A set is `failed` only with its reason.
                 reason = "limit" if target == "failed" else None
                 self.assertIsNone(
                     self.refused(
                         f"UPDATE file_sets SET state = %s, failure = %s{seal} WHERE id = %s",
-                        (target, reason, digest(99), ident) if seal else (target, reason, ident),
+                        (target, reason, whole(0), ident) if seal else (target, reason, ident),
                     )
                 )
                 self.assertEqual(self.state(ident), target)
@@ -322,7 +331,7 @@ class SchemaTests(_Base):
         assert row is not None
         self.assertEqual(
             tuple(row),
-            ("ready", 1, 10, 1, digest(99), None),
+            ("ready", 1, 10, 1, whole(0), None),
             "the sealed set is as it was after the refused changes",
         )
 
@@ -345,6 +354,35 @@ class SchemaTests(_Base):
         ).fetchone()
         assert row is not None
         self.assertEqual(tuple(row), (1, 10, 1, 16), "the totals stay as the page made them")
+
+    def test_the_database_seals_only_with_the_hash_of_the_pages(self):
+        """A seal by direct SQL needs a page and the hash of the pages in order. The
+        hash is made by the expression of the trigger; a seal with the hash that
+        `nest.manifest` gives is accepted, which holds the two to each other."""
+        seal = (
+            "UPDATE file_sets SET state = 'ready', sealed_at = now(), manifest_sha256 = %s "
+            "WHERE id = %s"
+        )
+        empty = self.make_set()
+        self.assert_refused("file_sets_seal", seal, (whole(0), empty))
+        ident = self.make_set()
+        self.page(ident)
+        self.page(ident, 1)
+        for name, value in (
+            ("the hash of the first page alone", whole(0)),
+            ("the same pages in another order", whole(1, 0)),
+            ("another hash", digest(7)),
+        ):
+            with self.subTest(hash=name):
+                self.assert_refused("file_sets_seal_hash", seal, (value, ident))
+            self.assertEqual(self.state(ident), "uploading", "the set is not sealed")
+        expected = manifest.manifest_hash([digest(0), digest(1)])
+        self.assertIsNone(self.refused(seal, (expected, ident)))
+        row = self.conn.execute(
+            "SELECT manifest_sha256 FROM file_sets WHERE id = %s", (ident,)
+        ).fetchone()
+        assert row is not None
+        self.assertEqual(row[0], expected)
 
     def test_a_row_is_made_only_as_a_new_set(self):
         """The rules of a change hold on UPDATE only; an INSERT is held by its own."""
