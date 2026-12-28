@@ -1107,6 +1107,7 @@ class SevenCallsTests(_Base):
         `deleted`, with and without the names; the names stay and no row of an
         allowed act is written."""
         self.projects.set_role(self.lab, self.member, "viewer")
+        token = self.token(self.member)
         for state in ("deleting", "deleted"):
             ident = self.deleting_or_deleted(state)
             before, row = len(self.events()), self.store.get(ident)
@@ -1116,7 +1117,7 @@ class SevenCallsTests(_Base):
                         file_set_id=ident, remove_names=names
                     )
 
-                    error = self.refused("DeleteFileSet", request, token=self.token(self.member))
+                    error = self.refused("DeleteFileSet", request, token=token)
 
                     self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
                     self.assertEqual(
