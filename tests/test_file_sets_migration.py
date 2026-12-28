@@ -449,6 +449,84 @@ class SchemaTests(_Base):
                     (self.in_state(state),),
                 )
 
+    def deleted_set(self) -> uuid.UUID:
+        """An input set with a label, made deleted by the moves the database allows."""
+        ident = self.make_set(label="run 4")
+        for state in ("deleting", "deleted"):
+            self.conn.execute("UPDATE file_sets SET state = %s WHERE id = %s", (state, ident))
+        return ident
+
+    def row_of(self, ident: uuid.UUID) -> tuple:
+        row = self.conn.execute("SELECT * FROM file_sets WHERE id = %s", (ident,)).fetchone()
+        assert row is not None
+        return tuple(row)
+
+    def test_a_deleted_file_set_is_final(self):
+        """A statement that removes the names of a deleted set cannot change anything
+        else in the same statement: every column, with the removal, is refused and the
+        row is as it was."""
+        ident = self.deleted_set()
+        before = self.row_of(ident)
+        self.assertEqual(self.state(ident), "deleted")
+        remove = "names_removed_at = now(), label = ''"
+        for change in (
+            "state = 'deleting'",
+            "kept = true",
+            "last_activity_at = now() + interval '1 hour'",
+            "expires_at = now()",
+            "bytes = 1",
+            "files = 1",
+            "pages = 1",
+            "manifest_bytes = 1",
+        ):
+            with self.subTest(change=change):
+                self.assert_refused(
+                    "file_sets_final",
+                    f"UPDATE file_sets SET {change}, {remove} WHERE id = %s",
+                    (ident,),
+                )
+        with self.subTest(change="sealed_at = now(), manifest_sha256"):
+            # The set was deleted before it was sealed; it does not get a seal now.
+            self.assert_refused(
+                "file_sets_final",
+                f"UPDATE file_sets SET sealed_at = now(), manifest_sha256 = %s, {remove} "
+                "WHERE id = %s",
+                (digest(1), ident),
+            )
+        # The label may only become empty, with the removal of the names or alone.
+        with self.subTest(change="label"):
+            self.assert_refused(
+                "file_sets_final", "UPDATE file_sets SET label = 'later' WHERE id = %s", (ident,)
+            )
+            self.assert_refused(
+                "file_sets_final",
+                "UPDATE file_sets SET label = 'later', names_removed_at = now() WHERE id = %s",
+                (ident,),
+            )
+        self.assertEqual(self.row_of(ident), before, "the deleted set is as it was")
+
+    def test_a_deleted_file_set_loses_its_names_and_nothing_else_changes(self):
+        """What a deleted set still takes: its names removed, its time of change
+        moved, and both together."""
+        accepted = (
+            "label = '', names_removed_at = now()",
+            "updated_at = now() + interval '1 hour'",
+            "label = '', names_removed_at = now(), updated_at = now() + interval '1 hour'",
+        )
+        for change in accepted:
+            with self.subTest(change=change):
+                ident = self.deleted_set()
+                self.assertIsNone(
+                    self.refused(f"UPDATE file_sets SET {change} WHERE id = %s", (ident,))
+                )
+                row = self.conn.execute(
+                    "SELECT label, names_removed_at FROM file_sets WHERE id = %s", (ident,)
+                ).fetchone()
+                assert row is not None
+                self.assertEqual(row[0], "")
+                self.assertEqual(row[1] is None, "names_removed_at" not in change)
+                self.assertEqual(self.state(ident), "deleted")
+
     def test_the_names_are_removed_once_and_the_label_stays_empty(self):
         """A comparison with `<>` let a change back to an empty time and an empty
         label pass; `IS DISTINCT FROM` refuses both."""

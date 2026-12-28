@@ -108,18 +108,33 @@ CREATE INDEX file_sets_expiring ON file_sets (expires_at) WHERE expires_at IS NO
 CREATE FUNCTION nest_file_sets_transition() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
+    -- The row of a deleted set with the three columns that may still change.
+    final file_sets%ROWTYPE;
     -- What the pages of the set say it holds.
     page_files bigint;
     page_bytes bigint;
     page_pages bigint;
     page_manifest_bytes bigint;
 BEGIN
-    -- The names can still be removed after the set is deleted; nothing else changes.
-    IF OLD.state = 'deleted' AND NOT (
-        OLD.names_removed_at IS NULL AND NEW.names_removed_at IS NOT NULL AND NEW.label = ''
-    ) THEN
-        RAISE EXCEPTION 'a deleted file set never changes; only its names can still be removed'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_final';
+    -- A deleted file set is final. Only its names can still be removed: its label
+    -- becomes empty, the time of the removal is written, and `updated_at` moves
+    -- with them. A statement that changes one of those together with any other
+    -- column is refused as well.
+    IF OLD.state = 'deleted' THEN
+        IF (NEW.label <> '' AND NEW.label <> OLD.label)
+            OR (NEW.names_removed_at IS DISTINCT FROM OLD.names_removed_at
+                AND (OLD.names_removed_at IS NOT NULL OR NEW.names_removed_at IS NULL)) THEN
+            RAISE EXCEPTION 'a deleted file set never changes; only its names can still be removed'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_final';
+        END IF;
+        final := OLD;
+        final.label := NEW.label;
+        final.names_removed_at := NEW.names_removed_at;
+        final.updated_at := NEW.updated_at;
+        IF NEW IS DISTINCT FROM final THEN
+            RAISE EXCEPTION 'a deleted file set never changes; only its names can still be removed'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_final';
+        END IF;
     END IF;
     IF NEW.id <> OLD.id OR NEW.project_id <> OLD.project_id OR NEW.kind <> OLD.kind
         OR NEW.created_by_user_id <> OLD.created_by_user_id
