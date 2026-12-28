@@ -75,6 +75,7 @@ class PolicyMatrixTests(unittest.TestCase):
                 Action.ARTIFACT_READ,
                 Action.PLATFORM_READ,
                 Action.LIMITS_READ,
+                Action.FILE_SET_SEE,
             ),
         ):
             with self.subTest(role=role, action=action):
@@ -100,6 +101,17 @@ class PolicyMatrixTests(unittest.TestCase):
             (Action.RUN_CANCEL, own_run): {"owner", "admin", "member"},
             (Action.ARTIFACT_READ_SENSITIVE, own_run): {"owner", "admin", "member"},
             (Action.ARTIFACT_READ_SENSITIVE, Target(run_submitted_by=BOB)): {"owner", "admin"},
+            (Action.FILE_SET_CREATE, Target()): {"owner", "admin", "member"},
+            (Action.PROJECT_FILE_SETTINGS_UPDATE, Target()): {"owner", "admin"},
+            (Action.FILE_SET_PAGE_PUT, Target(file_set_created_by=ALICE)): set(ROLES),
+            (Action.FILE_SET_SEAL, Target(file_set_created_by=ALICE)): set(ROLES),
+            (Action.FILE_SET_PAGE_PUT, Target(file_set_created_by=BOB)): set(),
+            (Action.FILE_SET_READ, Target(file_set_created_by=BOB)): {"owner", "admin"},
+            (Action.FILE_SET_READ, Target(file_set_created_by=ALICE)): set(ROLES),
+            (Action.FILE_SET_DELETE, Target(file_set_created_by=BOB)): {"owner", "admin"},
+            (Action.FILE_SET_DELETE, Target(file_set_created_by=ALICE)): set(ROLES),
+            (Action.FILE_SET_KEEP, Target(file_set_created_by=BOB)): {"owner", "admin"},
+            (Action.FILE_SET_KEEP, Target(file_set_created_by=ALICE)): {"owner", "admin", "member"},
         }
         for (action, target), roles in expected.items():
             for role in ROLES:
@@ -164,6 +176,7 @@ class PolicyMatrixTests(unittest.TestCase):
             Action.PLATFORM_READ,
             Action.LIMITS_READ,
             Action.USAGE_READ,
+            Action.FILE_SET_SEE,
         }
         leave = Target(member_user_id=ALICE, member_role="viewer")
         for action in Action:
@@ -175,6 +188,30 @@ class PolicyMatrixTests(unittest.TestCase):
             with self.subTest(action=action):
                 allowed = self.allowed("viewer", action, target)
                 self.assertEqual(allowed, action in reads or action == Action.MEMBER_REMOVE)
+
+    def test_file_set_scopes(self):
+        """`jobs:run` for the acts and the file list, `projects:read` to see a file set."""
+        jobs = cli(ALICE, "jobs:run")
+        reads = cli(ALICE, "projects:read")
+        everything = cli(ALICE, "projects:read", "jobs:run")
+        for action in (
+            Action.FILE_SET_CREATE,
+            Action.FILE_SET_READ,
+            Action.FILE_SET_PAGE_PUT,
+            Action.FILE_SET_SEAL,
+            Action.FILE_SET_KEEP,
+            Action.FILE_SET_DELETE,
+            Action.FILE_SET_NAMES_REMOVE,
+        ):
+            self.assertEqual(decide(reads, "owner", action).reason, "scope")
+            self.assertNotEqual(decide(jobs, "owner", action).reason, "scope")
+        self.assertTrue(decide(reads, "viewer", Action.FILE_SET_SEE))
+        self.assertEqual(decide(jobs, "viewer", Action.FILE_SET_SEE).reason, "scope")
+        self.assertEqual(decide(jobs, "owner", Action.FILE_SET_SEE, Target()).reason, "scope")
+        self.assertEqual(
+            decide(everything, "owner", Action.PROJECT_FILE_SETTINGS_UPDATE).reason,
+            "browser_only",
+        )
 
     def test_denied_by_default(self):
         for action in Action:
