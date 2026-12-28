@@ -1,10 +1,12 @@
 """The manifest of a file set (#527, part 2): the fixed examples, the cut of a file,
 the rules of paths, the form of a page, hashing and the keys. The files are made in a
-temporary directory; no store, no stand-in, no network."""
+temporary directory; no store standing in for one, no network. A stand-in is used
+only for the reading of a file and for the reader of a page."""
 
 import hashlib
 import os
 import tracemalloc
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -14,6 +16,7 @@ from nest import archive, manifest
 MIB = 1024 * 1024
 PART = 64 * MIB
 ZERO = "0" * 64
+ONE = hashlib.sha256(b"a").hexdigest()
 
 # The fixed examples. Their bytes and hashes were computed once (2026-12-28) by a
 # scratch script that imported hashlib and json only, not nest.manifest:
@@ -513,22 +516,45 @@ def test_a_key_with_another_id_or_a_negative_place_is_refused():
 
 @pytest.mark.parametrize("shape", ["arrays", "objects"])
 def test_a_page_nested_too_deeply_for_the_json_reader_is_refused(shape):
-    # 100,000 levels, in 200,001 bytes or so, under 1 MiB. Where the reader of
-    # Python stops with RecursionError itself, both readers answer InvalidManifest.
+    # 100,000 levels, in 200,001 bytes or so, under 1 MiB. The reason is not
+    # checked: the depth where the reader of Python stops with RecursionError
+    # depends on the machine. On some, it reads the page to the end, and the
+    # page is then refused for its keys. The readers answer InvalidManifest
+    # either way, and never another error.
     open_bytes, close_bytes = (b"[", b"]") if shape == "arrays" else (b'{"a":', b"}")
     data = open_bytes * 100_000 + b"0" + close_bytes * 100_000
     assert len(data) < manifest.PAGE_BYTES
     for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
-        with pytest.raises(manifest.InvalidManifest, match="nested"):
+        with pytest.raises(manifest.InvalidManifest):
             read(data)
 
 
 @pytest.mark.parametrize("shape", ["arrays", "objects"])
 def test_a_page_nested_within_what_the_json_reader_reads_is_refused(shape):
+    # 2,000 levels, which the reader of Python reads on every machine.
     open_bytes, close_bytes = (b"[", b"]") if shape == "arrays" else (b'{"a":', b"}")
     data = open_bytes * 2_000 + b"0" + close_bytes * 2_000
     for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
         with pytest.raises(manifest.InvalidManifest):
+            read(data)
+
+
+def test_the_error_of_the_json_reader_on_a_deep_page_is_refused(monkeypatch):
+    # The branch that turns the RecursionError of the reader into InvalidManifest
+    # is shown with a stand-in for the reader, as the depth where the reader of
+    # Python stops depends on the machine. The page is of the right form, so the
+    # refusal comes from the stand-in alone.
+    data = manifest.page([manifest.Entry("a", 1, ONE)], 0)
+    entry = manifest.Entry("a", 1, ONE)
+    assert manifest.check_page(data) == [entry]
+    assert manifest.check_manifest([data]) == [entry]
+
+    def reader_that_stops(text, **options):
+        raise RecursionError("The reader stopped.")
+
+    monkeypatch.setattr(manifest, "json", SimpleNamespace(loads=reader_that_stops))
+    for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
+        with pytest.raises(manifest.InvalidManifest, match="nested"):
             read(data)
 
 
