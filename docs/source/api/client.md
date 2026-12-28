@@ -236,6 +236,26 @@ When they agree, only the pages the set did not accept and the files it has
 not got are sent, then the seal is asked. A set that is `ready` is answered as
 it stands when the folder is the one it was sealed from, with no change made.
 
+**A fault found at the seal.** The seal checks that the file store holds the
+pages and the files of the set. When it does not, the send ends with
+`FileSetFilesError` and the seal is asked once. The error names what is wrong,
+and its `start_again` says whether a send of the folder again can help:
+
+- `False`: a file of the manifest is missing from the store. Send the folder
+  again with `file_set_id`: only the files the set has not got are sent, and
+  the seal is asked again.
+
+  > 1 file of the manifest is not in the file store: at place 1. Send it and
+  > ask for the seal again; the list of the files missing gives the rest.
+
+- `True`: the store does not hold the manifest of the set, as when a page is
+  not the one that was accepted or the manifest breaks a rule over its pages.
+  Sending again does not help: delete the file set and start a new one.
+
+  > The manifest of the file set breaks a rule over its pages: its pages are
+  > together larger than a file set takes. Sending again does not help: delete
+  > the file set and start a new one.
+
 The errors of the arguments end a send before any call. A `label`, a
 `file_set_id`, a `jobs` or an `exclude` of a wrong type is `TypeError`; a
 field over its bound, a folder that holds no file and a pattern that matches

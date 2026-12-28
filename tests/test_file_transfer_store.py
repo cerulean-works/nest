@@ -4,6 +4,7 @@ A link is made as the Controller makes one, for one file."""
 
 import hashlib
 import http.client
+import logging
 import os
 import socket
 import urllib.error
@@ -472,6 +473,120 @@ def test_a_folder_is_sent_to_a_file_set_that_is_ready(store, served, tmp_path, c
     ]
     assert held_bodies(store) == sorted([b"", b"faces", b"of the test"])
     assert capsys.readouterr().err == "nest: sending 3 files (16 bytes).\n"
+
+
+def _sealing(served, monkeypatch, before: Callable[[], None]) -> None:
+    """Puts `before` before the seal of the stand-in: it runs when the seal is
+    asked, before the check of the seal is made."""
+    real = served.rpc.seal
+
+    def seal(*args, **kwargs):
+        before()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(served.rpc, "seal", seal)
+
+
+def test_a_manifest_that_breaks_a_rule_over_its_pages_at_the_seal_asks_to_start_again(
+    store, served, tmp_path, monkeypatch
+):
+    """The files were sent and the seal found that the manifest breaks a rule over
+    its pages: the send ends with `FileSetFilesError` whose reason is `manifest`
+    and which says to start again. The seal is asked once, and the set stays in
+    the state `uploading`: sending again does not help."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    def before():
+        # No manifest of two bytes can be under a bound of one byte: the rule
+        # over the pages is broken when the seal checks the manifest.
+        monkeypatch.setattr(manifest, "SET_MANIFEST_BYTES", 1)
+
+    _sealing(served, monkeypatch, before)
+    with pytest.raises(FileSetFilesError) as fault:
+        file_set_calls.send_files(where)
+
+    error = fault.value
+    assert (error.reason, error.start_again) == ("manifest", True)
+    assert str(error) == (
+        "The manifest of the file set breaks a rule over its pages: its pages are "
+        "together larger than a file set takes. Sending again does not help: delete "
+        "the file set and start a new one."
+    )
+    assert names_of(served).count("SealFileSet") == 1
+    assert served.service.state == "uploading"
+    assert held_bodies(store) == [b"faces"]
+
+
+def test_a_page_object_gone_at_the_seal_asks_to_start_again(
+    store, served, tmp_path, monkeypatch, caplog
+):
+    """The object of a page is gone from the store when the seal is asked: the send
+    ends with `FileSetFilesError` whose reason is `page` and which says to start
+    again, with one warning on the logger of the file objects. The seal is asked
+    once."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    def before():
+        store._delete(f"sets/{IDENT}/pages/0-{served.service.hashes[0]}", "null")
+
+    _sealing(served, monkeypatch, before)
+    with (
+        caplog.at_level(logging.WARNING, logger="nest.file_objects"),
+        pytest.raises(FileSetFilesError) as fault,
+    ):
+        file_set_calls.send_files(where)
+
+    error = fault.value
+    assert (error.reason, error.places, error.start_again) == ("page", (0,), True)
+    assert str(error) == (
+        "Page 0 in the file store is not the page that was accepted. Sending again "
+        "does not help: delete the file set and start a new one."
+    )
+    assert names_of(served).count("SealFileSet") == 1
+    assert served.service.state == "uploading"
+    [line] = caplog.records
+    assert line.getMessage().count(IDENT) == 1
+
+
+def test_a_file_missing_at_the_seal_ends_the_send_and_a_send_taken_up_again_seals_the_set(
+    store, served, tmp_path, monkeypatch
+):
+    """One file did not reach the store and the seal found it missing: the send
+    ends with `FileSetFilesError` whose reason is `missing`, which says to send
+    the file and to ask for the seal again. The seal is asked once. A send that
+    takes the set up again sends that file alone and seals the set."""
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b/c.txt", b"of the test"))
+    real = file_transfer.send_file
+
+    def sent(link, path):
+        # The store has not got the second file when the seal is asked.
+        return None if link.path == "b/c.txt" else real(link, path)
+
+    monkeypatch.setattr(file_transfer, "send_file", sent)
+    with pytest.raises(FileSetFilesError) as fault:
+        file_set_calls.send_files(where)
+
+    error = fault.value
+    assert (error.reason, error.places, error.start_again) == ("missing", (1,), False)
+    assert str(error).startswith(
+        "1 file of the manifest is not in the file store: at place 1. "
+        "Send it and ask for the seal again;"
+    )
+    assert names_of(served).count("SealFileSet") == 1
+    assert served.service.state == "uploading"
+    assert held_bodies(store) == [b"faces"]
+    monkeypatch.setattr(file_transfer, "send_file", real)
+    sealed = file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert (sealed.file_set_id, sealed.state, sealed.files) == (IDENT, "ready", 2)
+    assert names_of(served)[-5:] == [
+        "GetFileSet",
+        "GetFileSetPages",
+        "GetFileSetMissingFiles",
+        "GetFileSetUploadLinks",
+        "SealFileSet",
+    ]
+    assert held_bodies(store) == sorted([b"faces", b"of the test"])
 
 
 def test_the_files_are_sent_from_the_folder_that_was_walked_and_it_is_resolved_once(
