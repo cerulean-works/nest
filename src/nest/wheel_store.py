@@ -203,7 +203,8 @@ _HASH = "[0-9a-f]{64}"
 _PARTIAL = rf"{_HASH}\.[0-9a-f]{{32}}\.[A-Za-z0-9_-]{{1,64}}"
 _GC = r"\.gc\.[0-9a-f]{32}\."
 _FILE = (
-    rf"(?:(?:wheels|lists)/(?:{_GC})?{_HASH}|partial/(?:{_GC})?{_PARTIAL})"
+    rf"(?:(?:wheels|lists)/(?:{_GC})?{_HASH}|partial/(?:{_GC})?{_PARTIAL}"
+    rf"|builds/(?:{_GC}(?:m\.)?)?[1-9][0-9]{{0,17}})"
     rf":{_NUMBER}:[0-9]{{1,18}}\.[0-9]{{1,12}}:{_NUMBER}:{_NUMBER}:{_NUMBER}:{_NUMBER}"
 )
 _VALUES = {
@@ -221,7 +222,7 @@ _VALUES = {
     "more": "[01]",
     "other": _NUMBER,
     "taken": "-|[01]+",
-    "ended": "-|[dbgs]+",
+    "ended": "-|[dbrmgs]+",
     "removed": _NUMBER,
     "bytes": _NUMBER,
     "kept": _NUMBER,
@@ -292,15 +293,17 @@ class FetchResult:
 @dataclass(frozen=True)
 class StoreFile:
     """
-    A file of the store, as [`wheel_store.WheelStore.survey`] saw it.
+    A file of the store, as [`wheel_store.WheelStore.survey`] saw it, or the directory of a
+    build job.
 
     Attributes:
         path (`str`): Below the store, such as `wheels/<sha256>`.
         inode (`str`), modified (`str`), size (`int`): Which file it was: one that has
             the name later is another.
         disk (`int`): The bytes that deleting it frees, as the store's limit counts them.
-            A small file takes a whole block, and one with holes less than its size.
-        links (`int`): More than 1 while a build uses it.
+            A small file takes a whole block, and one with holes less than its size. For
+            a directory, without the files that have another link.
+        links (`int`): More than 1 while a build uses it. Always 1 for a directory.
         age (`timedelta`): Since its last modification, by the clock of the server that
             keeps the store.
     """
@@ -315,7 +318,7 @@ class StoreFile:
 
     @property
     def kind(self) -> str:
-        """`wheels`, `lists` or `partial`."""
+        """`wheels`, `lists`, `partial` or `builds`."""
         return self.path.partition("/")[0]
 
     @property
@@ -324,6 +327,11 @@ class StoreFile:
         found = re.search(_HASH, self.path)
         assert found is not None
         return found[0]
+
+    @property
+    def job(self) -> int:
+        """The Slurm job that made this directory of `builds`."""
+        return int(self.path.rpartition("/")[2].rpartition(".")[2])
 
 
 @dataclass(frozen=True)
@@ -574,11 +582,14 @@ class WheelStore:
         The files of one kind, by name.
 
         Args:
-            what (`str`): `wheels`, `lists`, `partial`, or `aside` for what an earlier
+            what (`str`): `wheels`, `lists`, `partial`, `builds`, or `aside` for what an earlier
                 cleanup set aside and never settled.
             after (`str`): The path of the last file of the look before this one.
         """
-        if what not in ("wheels", "lists", "partial", "aside") or not 0 < limit <= SURVEY_FILES:
+        if (
+            what not in ("wheels", "lists", "partial", "builds", "aside")
+            or not 0 < limit <= SURVEY_FILES
+        ):
             raise ValueError("Not a look at the store")
         fields = self._step("survey", {"WHAT": what, "AFTER": after, "LIMIT": str(limit)})
         files = [part.split(":") for part in fields["files"].split(",") if part != "-"]
@@ -634,8 +645,10 @@ class WheelStore:
 
         Returns:
             `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
-                `aside` when that failed and it still is. `back` also when another file has
-                its name by now, and stays instead.
+                `aside` when that failed and it still is. When another file has its name by
+                now, that one stays, and this one is deleted: `back` for a file, `replaced`
+                for a build's directory. But one that `set_aside` moved by mistake stays
+                aside then: `moved`.
         """
         if not 0 < len(asides) <= SURVEY_FILES:
             raise ValueError("Too many files, or none")
@@ -644,7 +657,14 @@ class WheelStore:
         fields = self._step("settle", values, timeout=SETTLE_SECONDS)
         if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
             raise WheelStoreError("no_answer")
-        ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
+        ends = {
+            "d": "deleted",
+            "b": "back",
+            "r": "replaced",
+            "m": "moved",
+            "g": "gone",
+            "s": "aside",
+        }
         return tuple(ends[letter] for letter in fields["ended"])
 
     def sweep(self, age: timedelta = SWEEP_AGE) -> Swept:

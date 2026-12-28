@@ -65,7 +65,7 @@ from .shared_preparation import (
     TooManyStarts,
     WaitingFull,
 )
-from .store_cleanup import StoreCleaner
+from .store_cleanup import BuildJobs, StoreCleaner
 from .wheel_selection import Wheel, WheelSelector
 from .wheel_store import WheelStore, build_end
 
@@ -462,6 +462,7 @@ class PackageRuns:
             turns,
             space,
             CleanupAudit(admission.audit, admission.platform_id),
+            BuildJobs(self._registry, admission.backend, admission.platform_id),
         )
         self.preparations = Preparations(
             self._ready,

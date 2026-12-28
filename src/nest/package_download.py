@@ -86,9 +86,10 @@ PAUSE_AGE = 15.0
 _FIRST_PAUSE, _LONGEST_PAUSE = 2.0, 15.0
 
 
-Room = Literal["freed", "nothing", "failed"]
+Room = Literal["freed", "nothing", "unsure", "failed"]
 """What a cleanup did for a run that needs room: `freed` something, so another look is
-worth it, or `nothing`, because what is unused isn't enough. After `failed` nobody knows."""
+worth it, or `nothing`, because what is unused isn't enough. `unsure` is the same, but Slurm
+didn't say which builds have ended, so there may be more. After `failed` nobody knows."""
 
 
 class DownloadStopped(Exception):
@@ -479,24 +480,27 @@ class _Run:
                 raise DownloadFailed("store_busy")
             step = min(ROOM_STEP, left)
             # Less than a step may be all it needs, and all there is.
-            if short < step and self._ask_for_room(step, step):
+            if short < step and self._ask_for_room(step, step) == "freed":
                 self.asked[wheel.sha256] = asked + step
             else:
                 self._make_room(short, short)
                 self.asked[wheel.sha256] = asked + short
 
     def _make_room(self, short: int, needed: int) -> None:
-        if not self._ask_for_room(short, needed):
+        answer = self._ask_for_room(short, needed)
+        if answer == "unsure":
+            # Slurm had its time already: asking again would only make the run wait.
+            raise DownloadFailed("store_busy")
+        if answer != "freed":
             raise DownloadFailed("store_full")
 
-    def _ask_for_room(self, short: int, needed: int) -> bool:
-        """Whether anything was deleted."""
+    def _ask_for_room(self, short: int, needed: int) -> Room:
         for count in range(ROOM_TRIES):
             if count:
                 self._pause(_LONGEST_PAUSE)
             answer = self.owner.make_room(self, short, needed, self.wanted)
             if answer != "failed":
-                return answer == "freed"
+                return answer
         raise DownloadFailed("store_busy")
 
     # Space. Each of these runs during a turn ------------------------------------------
