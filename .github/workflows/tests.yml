@@ -23,7 +23,7 @@ jobs:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
-      evergreen: evergreen-ci-16vcpu-32gbram
+      evergreen: evergreen-ci-8vcpu-16gbram
 
   test:
     needs: route
@@ -31,7 +31,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 20
     # Evergreen runs the whole suite in one job, which also reports the coverage. On
-    # GitHub-hosted runners, with a quarter of the CPUs, that would take longer than the
+    # GitHub-hosted runners, with half the CPUs, that would take longer than the
     # timeout: there the suite is split into disjoint shards, balanced by measured
     # duration (tests/sharding.py), and the coverage job combines their coverage. Each
     # shard provisions every fixture, because a test of any kind can land in any shard
@@ -54,8 +54,8 @@ jobs:
           POSTGRES_PASSWORD: postgres
           # A throwaway test database, removed with the job: it skips the flushes that
           # make a commit durable, which the tests never rely on (a crash of the job's
-          # machine discards the database anyway). Up to 16 test workers, each with
-          # several connection pools, use it at once.
+          # machine discards the database anyway). A dozen test workers, each
+          # with several connection pools, use it at once.
           POSTGRES_INITDB_ARGS: >-
             --encoding=UTF8 --set fsync=off --set synchronous_commit=off
             --set full_page_writes=off --set max_connections=300 --set max_wal_size=512MB
@@ -188,9 +188,9 @@ jobs:
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
-      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, 16 on
-      # Evergreen's): more workers than cores finish a little sooner but leave
-      # timing-sensitive tests short of CPU (#184). See docs/source/developing.md.
+      # One pytest-xdist worker per CPU on GitHub-hosted runners, 12 on Evergreen's 8 vCPUs.
+      # The tests wait more than they compute: 8 workers left those CPUs 40% idle and took
+      # 10.6 minutes, 12 take 7.5 (docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
       # wait on one worker's backlog of slow tests. Each shard leaves its combined
       # coverage data and its tests' durations in files of its own.
@@ -199,10 +199,9 @@ jobs:
           NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
+          WORKERS: ${{ needs.route.outputs.self-hosted == 'true' && '12' || '' }}
         run: |
-          # Evergreen's 16-vCPU machine shows 17 CPUs: one is for the machine itself.
-          cpus=$(nproc)
-          uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(( cpus < 16 ? cpus : 16 ))" --dist worksteal --durations 20
+          uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "${WORKERS:-$(nproc)}" --dist worksteal --durations 20
       - name: Report the coverage of an unsharded run
         if: strategy.job-total == 1
         run: |

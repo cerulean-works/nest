@@ -101,9 +101,19 @@ set (852 tests) with coverage:
 | 8       | 88 s      |
 | 12      | 84 s      |
 
-More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
-worker per vCPU, at most 16. Trusted runs are one job on an Evergreen runner. Fork pull
-requests run on 4-vCPU GitHub-hosted runners, where one job would exceed its time limit,
+Many more workers than cores leave timing-sensitive tests short of CPU. Trusted CI runs
+are one job on an 8-vCPU Evergreen runner, with 12 workers. Measured there with the whole
+suite (8,713 tests) and coverage (12 workers: mean of three runs; 16: of two; the others
+ran once):
+
+| Runner  | Workers | Test time | Whole job | vCPU-minutes |
+| ------- | ------- | --------- | --------- | ------------ |
+| 8 vCPU  | 8       | 636 s     | 709 s     | 95           |
+| 8 vCPU  | 12      | 455 s     | 536 s     | 72           |
+| 16 vCPU | 16      | 357 s     | 433 s     | 115          |
+| 16 vCPU | 24      | 325 s     | 395 s     | 105          |
+
+Fork pull requests run on 4-vCPU GitHub-hosted runners, where one job would exceed its time limit,
 so there CI splits the suite into four disjoint shards. `NEST_TEST_SHARD` selects one shard
 locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
 or by module for plain test functions, and the groups are balanced by the durations
@@ -133,7 +143,7 @@ GitHub-hosted runners or, for trusted events, on Evergreen
   parallel shards and a `coverage` job. Each test job has PostgreSQL 17, a TLS PostgreSQL
   (both throwaway, with `fsync`, `synchronous_commit` and `full_page_writes` off), the
   PostgreSQL 17 client tools, Envoy, promtool and Chromium, and runs its part of the suite
-  with coverage on one worker per vCPU. Every shard provisions every fixture, since any
+  with coverage. Every shard provisions every fixture, since any
   test can land in any shard. The one job reports its own coverage; the `coverage` job
   combines the shards' and merges their durations.
 - **Windows locks**: only the tests of the stored login's lock, on Windows; it fails if one

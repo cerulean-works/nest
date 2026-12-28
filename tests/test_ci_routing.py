@@ -288,7 +288,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
-        self.assertIn('--numprocesses "$(( cpus < 16 ? cpus : 16 ))"', test["run"])
+        self.assertIn('--numprocesses "${WORKERS:-$(nproc)}"', test["run"])
 
     def test_routed_jobs_bind_no_fixed_host_port_or_container_name(self) -> None:
         for name, job_ids in ROUTED.items():
