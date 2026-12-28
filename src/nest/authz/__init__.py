@@ -65,6 +65,7 @@ from .execution import (
     ServicePrincipalCall,
     UnauthenticatedError,
 )
+from .file_sets import FileSetService, FileSetView
 from .hpc_access import (
     HUMAN_SESSION_KINDS,
     AuthorityDecision,
@@ -183,6 +184,8 @@ __all__ = [
     "EmailTestService",
     "EmailTestSettings",
     "ExecutionAccess",
+    "FileSetService",
+    "FileSetView",
     "HPCIdentity",
     "InvitationRateLimitError",
     "InvitationService",

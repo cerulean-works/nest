@@ -17,10 +17,15 @@ same time cannot both pass at the limit: the second reads the bytes of the
 first. The same lock is taken when a file set is made, for the limit of the
 sets that are uploading.
 
-Nothing calls these functions before part 3b is merged. The rights of the
-caller are not checked here: the Controller gives the IDs of the User and the
-Project it has checked, and the acts of a User are written to the audit log
-there.
+The rights of the caller are not checked here: `nest.authz.FileSetService`
+checks them and writes the audit events. It gives the store the IDs of the User
+and the Project it has checked.
+
+`start_collection` and `accept_page` are also the Controller's own act for a run
+of the Project: the login node sends the pages of the artifacts of that run. The
+checks the Commander asked for on that path (the login node the run was admitted
+on, the set the Controller made for that run, and an audit event that names the run
+and the recorded submitter) come with PR 7.
 """
 
 from __future__ import annotations
@@ -753,11 +758,18 @@ class FileSetStore:
             )
         return _file_set(row)
 
-    def retention_days(self, project_id: UUID | str) -> int | None:
+    def retention_days(
+        self, project_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> int | None:
         """How many days the file sets of the Project stay, or `None` when the
-        Project uses the default of the deployment."""
+        Project uses the default of the deployment.
+
+        Args:
+            project_id: The Project.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
+        """
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "read the file settings of a Project") as cursor:
+        with transaction(self.database, conn, "read the file settings of a Project") as cursor:
             row = cursor.execute(
                 "SELECT retention_days FROM project_file_settings WHERE project_id = %s",
                 (pid,),
