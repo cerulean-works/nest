@@ -109,6 +109,10 @@ class FileStore:
         listing goes on after the markers of its request even then."""
         self.made = 0
         """How many versions and delete markers were made."""
+        self.listings: list[tuple[str, str]] = []
+        """Every listing of the objects asked for since the test cleared the list:
+        the prefix and the key the request asks to start after (an empty text
+        when it asks for none)."""
         self.objects_page: int | None = None
         """The most keys one page of the listing of objects holds when the request
         asks for none; every key is on one page when it is unset."""
@@ -319,14 +323,18 @@ class FileStore:
             "</ObjectLockConfiguration>"
         )
 
-    def objects_xml(self, prefix: str, token: str = "", most: int | None = None) -> str:
+    def objects_xml(
+        self, prefix: str, token: str = "", most: int | None = None, after: str = ""
+    ) -> str:
         """One page of the answer to the listing of objects by prefix: the keys
         that start with `prefix`, in order, each with the size of its newest
         version, when that is not a delete marker (a key whose newest version is
         a marker is left out). The page holds the keys after the one `token`
         names, as many as `most` says, or as `objects_page` says when the
         request asks for none. The token of the next page is the last key of
-        this one, when there is a next page."""
+        this one, when there is a next page. `after` is the key the request asks
+        to start after (`start-after`, as S3 names it), honoured when no token is
+        given, as S3 does."""
         latest: dict[str, Any] = {}
         for v in self.versions:
             latest[v["key"]] = v
@@ -335,6 +343,8 @@ class FileStore:
         )
         if token:
             keys = [key for key in keys if key > token]
+        elif after:
+            keys = [key for key in keys if key > after]
         size = self.objects_page if most is None else most
         page = keys if size is None else keys[:size]
         out = [
@@ -470,6 +480,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, _error(code, "The request is not signed right."))
             return
         listed = self.command == "GET" and not key and query.get("list-type") == "2"
+        if listed:
+            store.listings.append((query.get("prefix", ""), query.get("start-after", "")))
         if (key or listed) and store.refusal is not None:
             code = "AccessDenied" if store.refusal == 403 else "SlowDown"
             self._send(store.refusal, _error(code, "The request is refused."))
@@ -485,6 +497,7 @@ class _Handler(BaseHTTPRequestHandler):
                     query.get("prefix", ""),
                     query.get("continuation-token", ""),
                     int(asked) if asked.isdigit() else None,
+                    query.get("start-after", ""),
                 ),
             )
             return

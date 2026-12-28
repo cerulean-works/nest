@@ -489,9 +489,19 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     return entries
 
 
+PLACE_DIGITS = 6
+"""The width of the place of a file in its key, `000123`: fixed, so that the
+order of the keys is the order of the places."""
+
+
 def object_key(set_id: str, entry: int) -> str:
-    """The key of the file at place `entry` of the file set `set_id`; the place starts at 0."""
-    return _key(set_id, "files", entry, SET_FILES)
+    """The key of the file at place `entry` of the file set `set_id`. The place
+    starts at 0 and is written with `PLACE_DIGITS` digits, so that the keys of
+    the files of a set come in the order of their places.
+
+    `ValueError`: As `_key` raises.
+    """
+    return _key(set_id, "files", entry, SET_FILES, width=PLACE_DIGITS)
 
 
 def page_key(set_id: str, number: int, sha256: str) -> str:
@@ -507,8 +517,9 @@ def page_key(set_id: str, number: int, sha256: str) -> str:
     return _key(set_id, "pages", number, SET_PAGES) + "-" + sha256
 
 
-def _key(set_id: str, kind: str, number: int, limit: int) -> str:
-    """A key of the file store.
+def _key(set_id: str, kind: str, number: int, limit: int, *, width: int = 0) -> str:
+    """A key of the file store. `width`, when it is not 0, is the number of digits
+    the place or the number of a page is written with.
 
     `ValueError` for another ID, for a place that is not a whole number from 0,
     and for a place past the largest one the format allows (`limit`).
@@ -520,6 +531,7 @@ def _key(set_id: str, kind: str, number: int, limit: int) -> str:
         raise ValueError("The place of a file or a page is a whole number from 0.")
     if number >= limit:
         raise ValueError(f"The place {number} is past the last one, {limit - 1}.")
-    key = f"sets/{set_id}/{kind}/{number}"
+    place = f"{number:0{width}d}" if width else str(number)
+    key = f"sets/{set_id}/{kind}/{place}"
     archive.check_key(key)
     return key

@@ -501,9 +501,10 @@ class FileSetService:
                 accepted = self._accepted_page(read.found, number, read.conn)
         if not allowed:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
-        # Outside the transaction: the page is read and the objects are listed.
+        # Outside the transaction: the page is read, and only the objects of the
+        # places of this page are listed.
         placed = self._placed_page(read.found, number, accepted)
-        sizes = self._objects().listed(str(read.found.id))
+        sizes = self._objects().listed(str(read.found.id), accepted[1], accepted[1] + len(placed))
         return [
             MissingFile(place, entry.path, entry.size, entry.sha256)
             for place, entry in placed

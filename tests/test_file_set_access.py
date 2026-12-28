@@ -1266,7 +1266,7 @@ class UploadTests(_Base):
             [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
         )
         self.assertEqual(self.store.get(made), touched, "asking is not activity")
-        self.bucket.put(f"sets/{made}/files/0", b"short")
+        self.bucket.put(f"sets/{made}/files/000000", b"short")
         self.assertEqual(
             self.service.missing(who, made, 0),
             [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
@@ -1274,7 +1274,7 @@ class UploadTests(_Base):
         )
         # The link lets no object be replaced: the object of another size goes
         # first, and the store finds nothing at the place when the file arrives.
-        self.objects.bucket.remove([f"sets/{made}/files/0"])
+        self.objects.bucket.remove([f"sets/{made}/files/000000"])
         request = urllib.request.Request(
             link.url, data=body_of(), headers=link.headers, method="PUT"
         )
@@ -1282,6 +1282,29 @@ class UploadTests(_Base):
             self.assertEqual(answer.status, 200)
         self.assertEqual(self.service.missing(who, made, 0), [])
         self.assertEqual(self.store.get(made), touched)
+
+    def test_what_is_missing_lists_the_range_of_its_page_only(self):
+        """The store is asked for the keys from the first place of the page asked
+        for, and the answer holds the places of that page only."""
+        who = self.caller("creator")
+        made = self.prepared("links", self.users["creator"])
+        self.service.put_page(who, made, page_of(1, "b.txt", "c.txt"), limits=self.limits)
+        self.bucket.put(f"sets/{made}/files/000002", body_of("c.txt"))
+        self.bucket.put(f"sets/{made}/files/000003", b"an object no page lists yet")
+        prefix = f"sets/{made}/files/"
+        record = entry_of("b.txt")
+        self.bucket.listings.clear()
+        self.assertEqual(
+            self.service.missing(who, made, 1),
+            [MissingFile(1, record.path, record.size, record.sha256)],
+        )
+        self.assertEqual(self.bucket.listings, [(prefix, f"{prefix}000000")])
+        self.bucket.listings.clear()
+        self.assertEqual(
+            self.service.missing(who, made, 0),
+            [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
+        )
+        self.assertEqual(self.bucket.listings, [(prefix, "")])
 
     def test_the_time_of_activity_is_read_after_the_last_link_is_signed(self):
         """The time is that of the clock of the database when it is written, with

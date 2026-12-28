@@ -497,8 +497,13 @@ def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
 
 def test_the_keys_of_a_file_set_pass_the_key_check():
     set_id = "00000000-0000-4000-8000-000000000000"
-    assert manifest.object_key(set_id, 0) == f"sets/{set_id}/files/0"
-    assert manifest.object_key(set_id, 99_999) == f"sets/{set_id}/files/99999"
+    """The place has a fixed width of six digits, so that the keys of the files
+    of a set come in the order of their places."""
+    assert manifest.object_key(set_id, 0) == f"sets/{set_id}/files/000000"
+    assert manifest.object_key(set_id, 123) == f"sets/{set_id}/files/000123"
+    assert manifest.object_key(set_id, 99_999) == f"sets/{set_id}/files/099999"
+    keys = [manifest.object_key(set_id, place) for place in (0, 1, 12, 999, 99_999)]
+    assert keys == sorted(keys)
     assert manifest.page_key(set_id, 0, ZERO) == f"sets/{set_id}/pages/0-{ZERO}"
     assert manifest.page_key(set_id, 999, ZERO) == f"sets/{set_id}/pages/999-{ZERO}"
     for key in (
@@ -764,7 +769,7 @@ def test_a_page_that_is_not_bytes_is_refused(data):
 
 def test_a_key_refuses_a_place_past_the_last_one_of_the_format():
     set_id = "00000000-0000-4000-8000-000000000000"
-    assert manifest.object_key(set_id, manifest.SET_FILES - 1) == f"sets/{set_id}/files/99999"
+    assert manifest.object_key(set_id, manifest.SET_FILES - 1) == (f"sets/{set_id}/files/099999")
     assert manifest.page_key(set_id, manifest.SET_PAGES - 1, ZERO) == (
         f"sets/{set_id}/pages/999-{ZERO}"
     )

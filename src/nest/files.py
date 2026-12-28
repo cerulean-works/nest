@@ -426,28 +426,50 @@ class FileBucketClient:
         answer = self._asked(lambda: self._client.get_object(Bucket=self.bucket, Key=full))
         return self._asked(lambda: answer["Body"].read())
 
-    def list_objects(self, prefix: str) -> list[tuple[str, int]]:
+    def list_objects(
+        self, prefix: str, *, start_after: str | None = None, stop_at: str | None = None
+    ) -> list[tuple[str, int]]:
         """Every key that starts with `prefix`, in order, with its size, over every
         page of the store's listing. An object written or removed while the pages
         are read may be listed or left out.
 
+        Args:
+            prefix (`str`): The keys all start with it.
+            start_after (`str`, *optional*): The keys come after this one, which
+                is not listed. It must start with `prefix`.
+            stop_at (`str`, *optional*): No key that is this one or comes after it
+                is listed. It must start with `prefix`.
+
         Raises:
             `ValueError`: If `prefix` is not a key the bucket may hold, or one
-                followed by a slash.
+                followed by a slash, or if `start_after` or `stop_at` does not
+                start with `prefix`.
             `StoreFailed`: When an answer was wrong or the store could not be reached.
         """
         # A prefix is a key, or a key and a slash: the start of the keys of a folder.
         check_key(prefix.removesuffix("/"))
-        pages = self._client.get_paginator("list_objects_v2").paginate(
-            Bucket=self.bucket, Prefix=prefix
-        )
-        return self._asked(
-            lambda: [
-                (entry["Key"], entry["Size"])
-                for page in pages
-                for entry in page.get("Contents", ())
-            ]
-        )
+        for bound in (start_after, stop_at):
+            if bound is not None and not bound.startswith(prefix):
+                raise ValueError("A bound of the listing starts with the prefix.")
+        # The client of the store refuses a parameter that is None, so the bound
+        # is sent only when there is one.
+        asked: dict[str, str] = {"Bucket": self.bucket, "Prefix": prefix}
+        if start_after is not None:
+            asked["StartAfter"] = start_after
+        pages = self._client.get_paginator("list_objects_v2").paginate(**asked)
+
+        def read() -> list[tuple[str, int]]:
+            # The store's listing has a start and no end: the reading stops at
+            # the first key outside the range, so no page after it is asked for.
+            found: list[tuple[str, int]] = []
+            for page in pages:
+                for entry in page.get("Contents", ()):
+                    if stop_at is not None and entry["Key"] >= stop_at:
+                        return found
+                    found.append((entry["Key"], entry["Size"]))
+            return found
+
+        return self._asked(read)
 
     def remove(self, keys: list[str]) -> None:
         """Removes each key with all its versions and delete markers, and makes

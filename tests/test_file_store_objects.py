@@ -52,10 +52,10 @@ def test_an_object_written_by_the_controller_is_read_as_it_was_sent(store):
 
 def test_an_object_at_a_key_already_is_not_replaced(store):
     made = client(store)
-    assert made.put("sets/one/files/0", b"first", sha256=sha256(b"first")) is True
+    assert made.put("sets/one/files/000000", b"first", sha256=sha256(b"first")) is True
     # "Don't overwrite" is refused by the store; the call answers that it was not written.
-    assert made.put("sets/one/files/0", b"other", sha256=sha256(b"other")) is False
-    assert made.get("sets/one/files/0") == b"first"
+    assert made.put("sets/one/files/000000", b"other", sha256=sha256(b"other")) is False
+    assert made.get("sets/one/files/000000") == b"first"
 
 
 def test_bytes_that_are_not_the_sha256_sent_are_refused_by_the_store(store):
@@ -72,25 +72,57 @@ def test_the_objects_of_a_prefix_are_listed_in_order_over_every_page(store):
     made = client(store)
     store.objects_page = 2
     for place in range(5):
-        made.put(f"sets/one/files/{place}", bytes(place + 1), sha256=sha256(bytes(place + 1)))
+        made.put(f"sets/one/files/{place:06d}", bytes(place + 1), sha256=sha256(bytes(place + 1)))
     made.put("sets/one/pages/0-abc", PAGE, sha256=sha256(PAGE))
-    made.put("sets/two/files/0", b"x", sha256=sha256(b"x"))
+    made.put("sets/two/files/000000", b"x", sha256=sha256(b"x"))
     assert made.list_objects("sets/one/files/") == [
-        (f"sets/one/files/{place}", place + 1) for place in range(5)
+        (f"sets/one/files/{place:06d}", place + 1) for place in range(5)
     ]
     assert made.list_objects("sets/") == [
-        (f"sets/one/files/{place}", place + 1) for place in range(5)
-    ] + [("sets/one/pages/0-abc", len(PAGE)), ("sets/two/files/0", 1)]
+        (f"sets/one/files/{place:06d}", place + 1) for place in range(5)
+    ] + [("sets/one/pages/0-abc", len(PAGE)), ("sets/two/files/000000", 1)]
     assert made.list_objects("sets/three/") == []
+
+
+def test_the_listing_starts_after_a_key_and_ends_before_one(store):
+    """`start_after` is asked of the store, on every page of the listing;
+    `stop_at` ends the listing before that key, and the pages of the store that
+    come after it are not asked for. Each is checked before any request: it
+    must start with the prefix."""
+    made = client(store)
+    store.objects_page = 2
+    keys = []
+    for place in range(6):
+        key = f"sets/one/files/{place:06d}"
+        keys.append((key, place + 1))
+        made.put(key, bytes(place + 1), sha256=sha256(bytes(place + 1)))
+    store.listings.clear()
+    assert made.list_objects("sets/one/files/", start_after=keys[0][0]) == keys[1:]
+    assert store.listings == [("sets/one/files/", "sets/one/files/000000")] * 3
+    store.listings.clear()
+    assert made.list_objects("sets/one/files/", stop_at=keys[3][0]) == keys[:3]
+    # Two pages of two keys each: the key that ends the range is in the second.
+    assert len(store.listings) == 2
+    both = made.list_objects("sets/one/files/", start_after=keys[1][0], stop_at=keys[4][0])
+    assert both == keys[2:4]
+    store.listings.clear()
+    assert made.list_objects("sets/one/files/", stop_at=keys[0][0]) == []
+    assert len(store.listings) == 1
+    asked = len(store.listings)
+    for bound in ("sets/one/files", "sets/two/files/000000"):
+        for bounds in ({"start_after": bound}, {"stop_at": bound}):
+            with pytest.raises(ValueError, match="starts with the prefix"):
+                made.list_objects("sets/one/files/", **bounds)
+    assert len(store.listings) == asked
 
 
 def test_a_key_whose_newest_version_is_a_delete_marker_is_not_listed(store):
     store.versioning = "Enabled"
     made = client(store)
-    made.put("sets/one/files/0", b"first", sha256=sha256(b"first"))
-    store._delete("sets/one/files/0", None)
-    made.put("sets/one/files/1", b"next", sha256=sha256(b"next"))
-    assert made.list_objects("sets/one/") == [("sets/one/files/1", 4)]
+    made.put("sets/one/files/000000", b"first", sha256=sha256(b"first"))
+    store._delete("sets/one/files/000000", None)
+    made.put("sets/one/files/000001", b"next", sha256=sha256(b"next"))
+    assert made.list_objects("sets/one/") == [("sets/one/files/000001", 4)]
 
 
 def test_a_key_that_is_not_a_key_is_refused_before_any_request(store):
@@ -129,15 +161,15 @@ def test_a_download_link_reads_one_key_and_its_signature_is_checked(store):
     an upload: a link whose signature was changed is refused, a link reads its key
     only, and a link past its time is refused."""
     made = client(store)
-    made.put("sets/one/files/0", b"a file", sha256=sha256(b"a file"))
-    link = made.download_link("sets/one/files/0")
+    made.put("sets/one/files/000000", b"a file", sha256=sha256(b"a file"))
+    link = made.download_link("sets/one/files/000000")
     with urllib.request.urlopen(link, timeout=30) as answer:
         assert answer.read() == b"a file"
     with pytest.raises(urllib.error.HTTPError) as changed:
         urllib.request.urlopen(files._changed_signature(link), timeout=30)
     assert changed.value.code == 403
     with pytest.raises(urllib.error.HTTPError) as absent:
-        urllib.request.urlopen(made.download_link("sets/one/files/1"), timeout=30)
+        urllib.request.urlopen(made.download_link("sets/one/files/000001"), timeout=30)
     assert absent.value.code == 404
     store.now = lambda: datetime.now(UTC) + timedelta(days=1)
     with pytest.raises(urllib.error.HTTPError) as late:

@@ -180,11 +180,18 @@ sets/<ID>/pages/<number>-<sha256>    a page of the manifest, with the SHA-256 of
 ```
 
 The place of a file counts through the whole file set and starts at 0, and so
-does the number of a page. The key of a page holds the SHA-256 of its bytes, so
-that a page written to the store whose row was never accepted does not stand in
-the way of a page with other bytes and the same number. The order of the entries in the manifest is the order
-of these places. A file set has at most 100,000 files and 1,000 pages, so no
-place is 100,000 or over for a file, or 1,000 or over for a page.
+does the number of a page. The place in the key of a file is written with six
+digits (`000123`), so that the order of the keys in the store is the order of
+the places: the Controller asks the store for the keys from the first place of
+one page and reads them to the last place of that page. The listing refuses a
+key under `files/` that is not a place written this way. A file set has at most
+100,000 files, so no place is 1,000,000 or over and six digits are enough.
+
+The key of a page holds the SHA-256 of its bytes, so that a page written to the
+store whose row was never accepted does not stand in the way of a page with
+other bytes and the same number. The order of the entries in the manifest is
+the order of these places. A file set has at most 100,000 files and 1,000
+pages, so no place is 100,000 or over for a file, or 1,000 or over for a page.
 
 ## What the Controller keeps
 

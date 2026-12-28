@@ -137,7 +137,8 @@ def test_links_are_signed_for_the_key_the_size_and_the_hash_of_each_file(store):
     assert all(link.headers for link in links)
     for link in links:
         send(link)
-        assert made.bucket.get(f"sets/{SET}/files/{link.place}") == body_of(link.path)
+        key = f"sets/{SET}/files/{link.place:0{manifest.PLACE_DIGITS}d}"
+        assert made.bucket.get(key) == body_of(link.path)
     reads = made.download_links(SET, [(5, entry_of("b.txt"))])
     with urllib.request.urlopen(reads[0].url, timeout=30) as answer:
         assert answer.read() == body_of("b.txt")
@@ -152,7 +153,7 @@ def test_the_check_at_a_seal_finds_every_file_of_the_pages_at_its_place(full):
 def test_the_listing_of_another_set_or_of_a_page_is_not_in_the_check(full):
     made, _pages, hashes = full
     sha256 = hashlib.sha256(b"x").hexdigest()
-    made.bucket.put(f"sets/{OTHER}/files/0", b"x", sha256=sha256)
+    made.bucket.put(f"sets/{OTHER}/files/000000", b"x", sha256=sha256)
     made.bucket.put(f"sets/{SET}/pages/9-{ZERO}", b"x", sha256=sha256)
     assert made.check(SET, hashes) == 3
     assert made.listed(SET) == {
@@ -160,16 +161,59 @@ def test_the_listing_of_another_set_or_of_a_page_is_not_in_the_check(full):
     }
 
 
+def test_the_listing_asks_the_store_for_one_range_of_places(full, store):
+    """A listing of the places from `first` to `last` asks the store for that
+    range of keys only; one with no range asks for every key of the prefix."""
+    made, _pages, _hashes = full
+    prefix = f"sets/{SET}/files/"
+    store.put(f"{prefix}000020", b"late")
+    sizes = {place: len(body_of(path)) for place, path in enumerate(("a.txt", "b.txt", "c.txt"))}
+    store.listings.clear()
+    assert made.listed(SET, 1, 3) == {1: sizes[1], 2: sizes[2]}
+    assert made.listed(SET, 0, 1) == {0: sizes[0]}
+    assert made.listed(SET, 3) == {20: 4}
+    assert made.listed(SET) == sizes | {20: 4}
+    assert store.listings == [
+        (prefix, f"{prefix}000000"),
+        (prefix, ""),
+        (prefix, f"{prefix}000002"),
+        (prefix, ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "3",
+        "0000000000",
+        "000003.png",
+        "000003/x",
+        "00000\u0661",
+        "\u0661\u0660\u0660\u0660\u0660\u0660",
+    ],
+)
+def test_a_key_that_is_not_a_place_of_six_digits_is_refused(full, store, key):
+    """The listing refuses a key under the prefix of the files whose text after
+    the prefix is not a place written with six ASCII digits. The check of a seal
+    reads that listing, so the seal is refused too."""
+    made, _pages, hashes = full
+    store._store(f"sets/{SET}/files/{key}", b"x")
+    with pytest.raises(FileSetFilesError, match="not at a place"):
+        made.listed(SET)
+    with pytest.raises(FileSetFilesError, match="not at a place"):
+        made.check(SET, hashes)
+
+
 def _missing(store, made, hashes):
-    store._delete(f"sets/{SET}/files/1", "null")
+    store._delete(f"sets/{SET}/files/000001", "null")
 
 
 def _size(store, made, hashes):
-    store._store(f"sets/{SET}/files/2", b"short")
+    store._store(f"sets/{SET}/files/000002", b"short")
 
 
 def _unknown(store, made, hashes):
-    store.put(f"sets/{SET}/files/3", b"more")
+    store.put(f"sets/{SET}/files/000003", b"more")
 
 
 def _place(store, made, hashes):
@@ -292,10 +336,10 @@ class _HeldListing:
         self.listing = threading.Event()
         self.go = threading.Event()
 
-    def list_objects(self, prefix: str):
+    def list_objects(self, prefix: str, **bounds):
         self.listing.set()
         assert self.go.wait(30)
-        return self.real.list_objects(prefix)
+        return self.real.list_objects(prefix, **bounds)
 
     def __getattr__(self, name: str):
         return getattr(self.real, name)

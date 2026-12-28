@@ -227,18 +227,33 @@ class FileSetObjects:
             for place, entry in placed
         ]
 
-    def listed(self, set_id: str) -> dict[int, int]:
+    def listed(self, set_id: str, first: int = 0, last: int | None = None) -> dict[int, int]:
         """The size of the object at each place of the file set, over every page
-        of the listing under `sets/<ID>/files/`."""
+        of the listing under `sets/<ID>/files/`.
+
+        Args:
+            set_id (`str`): The file set.
+            first (`int`, *optional*): The first place listed; 0 when unset.
+            last (`int`, *optional*): The place after the last one listed. Every
+                place is listed when unset.
+
+        The store has a start to its listing and no end: it is asked for the
+        keys from the first place of the range, and the reading stops at the
+        first key after the range. A key of another form than a place of six
+        digits is refused where it is read: no object may be there that the
+        manifest cannot name.
+        """
         prefix = f"sets/{set_id}/files/"
+        start = prefix + f"{first - 1:0{manifest.PLACE_DIGITS}d}" if first else None
+        stop = None if last is None else prefix + f"{last:0{manifest.PLACE_DIGITS}d}"
         try:
-            listed = self.bucket.list_objects(prefix)
+            listed = self.bucket.list_objects(prefix, start_after=start, stop_at=stop)
         except StoreFailed as exc:
             raise self._unavailable(exc) from None
         sizes: dict[int, int] = {}
         for key, size in listed:
             tail = key[len(prefix) :]
-            if not tail.isdigit() or str(int(tail)) != tail:
+            if len(tail) != manifest.PLACE_DIGITS or not (tail.isascii() and tail.isdigit()):
                 raise FileSetFilesError("place")
             sizes[int(tail)] = size
         return sizes
