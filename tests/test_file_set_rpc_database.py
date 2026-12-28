@@ -112,14 +112,15 @@ class _Base(PostgresTestCase):
         self.token_maker = self.token(self.maker)
 
     def token(self, user_id) -> str:
-        """A token of a new CLI session of `user_id`, which has the scope of the file
-        set acts. The ID of the session is kept: a row of the audit log names it."""
+        """A token of a new CLI session of `user_id`, which has both scopes: `jobs:run`
+        for the acts on a file set and `projects:read` to see one. The ID of the session
+        is kept: a row of the audit log names it."""
         session = self.identities.create_session(
             user_id,
             kind="cli",
             token_hash=hash_token(secrets.token_urlsafe()),
             expires_at=datetime.now(UTC) + timedelta(hours=1),
-            scope="jobs:run",
+            scope="jobs:run projects:read",
         )
         token = secrets.token_urlsafe(32)
         self.sessions.issue_access_token(session.id, token_hash=hash_token(token), ttl_seconds=600)
