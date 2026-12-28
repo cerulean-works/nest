@@ -30,6 +30,15 @@ are set, bounded and guarded as described in
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded, `observed_slurm` (26), `placement` (27) and `interconnect` (28, the validated, sanitized per-attempt preflight report: status, constant `reason` and closed `reason_code`, Controller collection time `recorded_at`, per-node details by node number, `NCCL_*` variable names only, image SHA-256 only — never hostnames, image paths, interface names, NVLink topology lines or `NCCL_*` values; unset when none was stored; a troubleshooting hint written inside the job's container, not evidence); on a Platform with a wheel store also `package_download` (29) and `rebuild_notice` (30), see [Packages of a run](#packages-of-a-run) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
 | `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, and the run search `query`, `name`, `partition` and `submitter` (strings) and `slurm_job_id` (int64), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`, `matched_attempt`), `next_page_token` |
+| `CreateFileSet` | `kind` (`inputs`), `label` (at most 200 characters), in the `x-nest-project-id` Project | `FileSet`: `file_set_id`, `project_id`, `kind`, `state`, `files`, `bytes` (int64), `pages` (int32), `manifest_bytes` (int64), `created_at` (ISO 8601 text), optional `label` |
+| `GetFileSet` | `file_set_id` | `FileSet` |
+| `PutFileSetPage` | `file_set_id`, `data` (bytes): the next page of the manifest, at most 1 MiB | `FileSet`, as it stands after the page was accepted |
+| `GetFileSetUploadLinks` | `file_set_id`, `number` (int32), `after` (int32) | `FileSetLinks`: `links` (repeated `FileLink`: `place`, `path`, `size` (int64), `sha256`, `url`, `headers` (map of strings to strings)), optional `next_after` (int32) |
+| `GetFileSetMissingFiles` | `file_set_id`, `number` (int32) | `FileSetFiles`: `files` (repeated `FileRecord`: `place`, `path`, `size` (int64), `sha256`) |
+| `SealFileSet` | `file_set_id`, `manifest_sha256`, `kept` (bool) | `FileSet`: the file set, `ready` |
+
+See [File set calls](#file-set-calls) for what the six calls on file sets take,
+answer and refuse.
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -182,6 +191,187 @@ grant), for the SDK's [Project selection](../project-selection). It only reads,
 records no per-Project refusal, and is advice: every submission is authorized
 again. Without session authentication it answers `projects_required: false`.
 
+## File set calls
+
+Six RPCs serve the acts of a User who sends files to a file set of a Project
+(see [File sets](../projects#file-sets) and
+[File sets: the manifest, paths and hashes](../file-manifest)). They run
+[`authz.FileSetService`], so each checks the right of the caller before
+anything else, as the page of Projects says, and writes the rows of the
+[audit log](../audit-log) named below. No call of the SDK and no command of
+the CLI reaches them before the next parts of #527.
+
+Each call needs a session of a User. A service principal is refused with
+`PERMISSION_DENIED` (`noninteractive_auth_unavailable`). A call without an
+accepted session fails with `UNAUTHENTICATED`. A CLI session needs `jobs:run`
+for `CreateFileSet`, `PutFileSetPage`, `GetFileSetUploadLinks`,
+`GetFileSetMissingFiles` and `SealFileSet`, and `projects:read` for
+`GetFileSet`; a browser session needs nothing more.
+
+| Call | Who | When |
+| --- | --- | --- |
+| `CreateFileSet` | A Member, an Admin or the Owner of the Project | The file store is set for the Controller |
+| `GetFileSet` | Every member of the Project | In any state |
+| `PutFileSetPage` | The User who made the file set | The file set is `uploading` and the page is the next one |
+| `GetFileSetUploadLinks` | The User who made the file set | The file set is `uploading` and the page was accepted |
+| `GetFileSetMissingFiles` | The User who made the file set | The file set is `uploading` and the page was accepted |
+| `SealFileSet` | The User who made the file set | The file set is `uploading` or `collecting` and has a page |
+
+The User who made a file set keeps the rights of its maker when their role in
+the Project changes. One who is not a member of the Project gets the answer of
+a file set that does not exist.
+
+- **`CreateFileSet`** makes a file set of inputs, made by the caller and
+  named by `label`. `kind` must be `inputs`: a file set of artifacts is made
+  by the Controller for a run and not by a caller. A Viewer may not make a
+  file set. The answer is the new file set, in the state `uploading`.
+- **`GetFileSet`** answers a file set as its caller may see it. Every member
+  sees its ID, its Project, its kind, its state, its totals and its time of
+  creation. Its maker, the Owners and the Admins see its label too. For any
+  other member `label` is absent; it is never an empty string that looks like
+  a name.
+- **`PutFileSetPage`** sends the next page of the manifest as its bytes, in
+  the exact form that `nest.manifest.page` writes it. The Controller takes the
+  number and the totals of the page from its bytes and nothing from the
+  caller. The page is checked first, written to the file store, and then
+  accepted; a page that is refused is written nowhere. The answer is the
+  file set as it stands after the page was accepted. No page accepted is
+  recorded in the audit log: a sealed file set is.
+- **`GetFileSetUploadLinks`** answers one link for each file of page `number`
+  of the manifest, from the place `after` on. A link is given whether the
+  file is in the file store or not, so ask `GetFileSetMissingFiles` first and
+  send only the files it names. A link is signed for one file, its size and
+  its SHA-256, and lets no object be replaced. Asking for links is activity
+  on the file set: an idle set is not deleted while its files are still being
+  sent. The answer comes in pieces (below).
+- **`GetFileSetMissingFiles`** answers the files of an accepted page that
+  are not in the file store or are there with another size than their
+  record. Asking is no activity on the file set and writes no row.
+- **`SealFileSet`** seals the file set with `manifest_sha256`, the hash of its
+  manifest, kept (`kept: true`) or not. To seal a file set kept, the caller
+  needs the right to mark it kept too, which its maker has while they are not
+  a Viewer. Before the file set becomes `ready`, the Controller checks the
+  files in the file store against the manifest (see
+  [File sets](../projects#file-sets)). One check runs in a Controller at a
+  time: a second caller gets `UNAVAILABLE` (`busy`) at once. A seal of a
+  large set can hold one thread of the server for a while, so a client
+  should give the call a deadline of its own. A seal asked again on a file
+  set that is `ready`, with the same hash and the same mark of keeping,
+  answers the sealed set without a second check. Another hash, or another
+  mark of keeping, is refused.
+
+### What a call takes, at most
+
+| Call | At most |
+| --- | --- |
+| `CreateFileSet` | A `label` of 200 characters |
+| `PutFileSetPage` | A page of 1 MiB with 1,000 records; a file of 64 MiB |
+| `GetFileSetUploadLinks`, `GetFileSetMissingFiles` | A `number` from 0 to 999; an `after` of 0 or more |
+| `SealFileSet` | A `manifest_sha256` of 64 lowercase hexadecimal characters |
+| Every call | One ID of a file set |
+
+The gateway allows 4 MiB by message. Every answer of these calls is one small
+message, the records of one page or a piece of the links of one page, under
+that bound. A field over its bound ends the call with `INVALID_ARGUMENT`
+before the service is asked: a page over 1 MiB (kind `manifest`), a number of
+a page outside 0 to 999, a negative `after`, an ID that is not a UUID, a label
+over 200 characters, a `kind` other than `inputs`, or a hash that is not 64
+lowercase hex letters. A page that names a file over 64 MiB (kind
+`file_too_large`) and a page that is not in the exact form of a page of the
+manifest (kind `manifest`) are refused with `INVALID_ARGUMENT` too, before
+anything is written. The message of that second refusal is one fixed
+sentence: the text of the service names a file of the page, and the message
+of a refused call is logged.
+
+### The links in pieces
+
+An answer of links is cut when it would pass 3 MiB as gRPC encodes it. It then
+holds the links of the places from `after` on, up to the last that fits, and
+`next_after`, the place of the first link not given. Ask again with that place
+as `after`, until `next_after` is absent; each place is given once. A link
+that is alone over the bound is answered alone, with `next_after` naming the
+place after it.
+
+On the stand-in of the file store that the tests use, an answer of 1,000
+links whose paths are the longest a manifest takes (1,024 bytes) is 1,699,760
+bytes: the cut is never reached there. The size of an answer was not measured
+on a real file store, whose links may be longer. The cut at 3 MiB holds
+whatever the store answers.
+
+### How a refusal reaches the client
+
+A refusal sets `nest-error-kind` and says in its message what was refused.
+
+| Status | `nest-error-kind` | When |
+| --- | --- | --- |
+| `NOT_FOUND` | `not_found` | There is no file set with that ID for the caller: there is none, or the caller is not a member of its Project. Both give the same answer. |
+| `PERMISSION_DENIED` | The reason: `role` or `scope` | The caller is a member without the right, or a CLI session lacks the scope |
+| `INVALID_ARGUMENT` | None, `manifest` or `file_too_large` | A field over its bound (above) |
+| `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready` |
+| `FAILED_PRECONDITION` | `limit` or `sets` | A page or a new file set takes the Project over its bytes (`limit`), or a new file set takes it over its count of file sets in `uploading` (`sets`) |
+| `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
+| `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place` or `unknown` | A file fault: the files in the file store are not those of the pages (below) |
+| `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
+| `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses |
+| `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |
+| `UNIMPLEMENTED` | None | The Controller predates these calls |
+
+### The three trailers of a file fault
+
+A file fault is the one error of these calls that answers more than its kind.
+With `FAILED_PRECONDITION` and the kind of the fault come three more trailing
+metadata:
+
+| Key | Value |
+| --- | --- |
+| `nest-file-set-places` | The first places, in the file set, of the files the fault concerns: at most five, from 0, apart by a comma |
+| `nest-file-set-count` | How many files the fault concerns |
+| `nest-file-set-start-again` | `true` when sending the files again cannot help, so the file set is to be deleted and a new one started; `false` when it can |
+
+The message of the status says the same in words: which fault it is, how many
+files it concerns and the first of them by their place. It holds no key of an
+object, no bucket name and no link. A file fault changes nothing: the file set
+stays as it was and no row is written in the audit log. When files are
+missing, `GetFileSetMissingFiles` answers all of them.
+
+### A Controller with the file store off
+
+No Controller has a file store today. When none is set for the Controller,
+`CreateFileSet` is refused at once with `UNAVAILABLE` (`file_store`): a file
+set made there could not receive a file. `GetFileSet` needs no file store and
+answers as before. The four other calls ask the service, which answers
+`UNAVAILABLE` (`file_store`) when it needs the file store, with "unavailable,
+try again" in the message. A file store that cannot be reached or that
+refuses answers the same. Nothing changes on the file set.
+
+### What is written to a log
+
+No call on a file set gives a request, an answer or a link to a log, and no
+text of an error holds a link, a key of an object or the name of a bucket. A
+link is only in the body of the answer that carries it. The Controller logs
+the ID of a file set and of its Project, the kind of a file set, the number of
+a page, counts, and whether a set was sealed kept; it logs no path. The status
+and the message of a refused call are logged, which is why a page that is
+refused answers one fixed sentence. Every refusal ends with a status, so no
+traceback is written for it.
+
+### The audit events
+
+- **`file_set.created`**, **`file_set.links.issued`** (with the direction
+  `upload`, the number of the page, how many links and their bytes) and
+  **`file_set.sealed`** are written for an allowed act, in the transaction of
+  the act. Each row names the Project and has the file set as its resource.
+- **`file_set.create`**, **`file_set.see`**, **`file_set.page.put`** and
+  **`file_set.seal`** are written with the outcome `denied` and the reason when
+  the right or the scope of the caller is refused; `file_set.keep` when the
+  mark of keeping is. Such a row names the actor, the session and the Project,
+  and no resource.
+- `GetFileSet`, `PutFileSetPage` and `GetFileSetMissingFiles` write no row
+  when they are allowed. A file fault at a seal writes no row.
+
+No row holds a path, a link or a key, and the label of a file set is never
+written. See [Review the security audit log](../audit-log).
+
 ## Packages of a run
 
 Only a Platform with a wheel store has these, and no Platform can have one yet (see
@@ -210,7 +400,7 @@ longer than two seconds, the reply goes out without the notice.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions`, `ListPartitions` or `GetProjectLimits` reads. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions`, `ListPartitions` or `GetProjectLimits` reads, or `CreateFileSet` makes a file set in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |
@@ -246,6 +436,10 @@ parsing messages:
 | `client_gone` | `CANCELLED` |
 | `result_too_large` | `RESOURCE_EXHAUSTED` |
 | `distributed_rpc_required` | `FAILED_PRECONDITION` (`nodes` sent through `Execute` or `SubmitExecution`) |
+
+The calls on file sets set `nest-error-kind` on a refusal and when the file store
+is off or did not answer; the three trailers of a file fault follow it. See
+[File set calls](#file-set-calls).
 
 Admission limits ([Admission limits](../admission-limits)) answer
 `RESOURCE_EXHAUSTED` or `FAILED_PRECONDITION` with the limit's reason in the

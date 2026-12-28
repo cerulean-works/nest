@@ -154,7 +154,9 @@ the inputs of runs, or the artifacts of one run (see
 checks each act on a file set and records it in the security audit log (see
 [Review the security audit log](audit-log)). Its rules follow the role, with one
 addition: some acts are for the User who made the file set, however their own
-role in the Project changes afterwards.
+role in the Project changes afterwards. The Controller serves six of these
+acts as calls of its protocol; see
+[File set calls](api/controller#file-set-calls).
 
 | Act on a file set | Maker of the set | Owner, Admin | Member | Viewer | Maker who is a Viewer now |
 | --- | --- | --- | --- | --- | --- |
