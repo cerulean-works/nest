@@ -340,6 +340,10 @@ class RunTests(_StoreBase):
         with mock.patch.object(wheel_store, "MARKER_AGE", timedelta(0)):
             self.assertEqual(self.value(self.blocking()), 42)
         self.assertFalse(old.exists())
+        jobs = self.runs.cleaner.jobs
+        assert jobs is not None
+        self.assertIs(jobs._slurm, self.backend)
+        self.assertEqual(jobs._platform_id, self.platform_id)
         self.free()
         self.runs.close()
         self.until(lambda: "nest-store-cleanup" not in [t.name for t in threading.enumerate()])

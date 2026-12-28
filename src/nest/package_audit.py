@@ -123,8 +123,8 @@ class DownloadAudit:
 
 class CleanupAudit:
     """
-    Writes the records of a store's cleanup: how many files of each kind and their bytes on disk, never
-    a name or a hash.
+    Writes the records of a store's cleanup: how many files of each kind and their bytes on
+    disk, never a name or a hash. A build's directory counts as one file.
 
     Args:
         log ([`audit.AuditLog`]): The security audit log.
@@ -140,8 +140,8 @@ class CleanupAudit:
         These files will be deleted now. Without any, the step itself decides which.
 
         Args:
-            reason (`str`): `space` (a run needs room), `age`, or `leftovers` (of steps
-                that were cut off).
+            reason (`str`): `space` (a run needs room), `age`, `ended` (of build jobs), or
+                `leftovers` (of steps that were cut off).
 
         Raises:
             [`errors.DatabaseUnavailableError`]: If the record can't be stored. Nothing may

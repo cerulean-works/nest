@@ -10,13 +10,14 @@ import shutil
 import tempfile
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from postgres_fixture import connect
 from test_package_registry import ENV, _PackagesBase
+from test_reliability import backend
 from test_wheel_store import SYSTEM, LocalShell, _wheel
 
 from nest import store_cleanup, wheel_store
@@ -26,6 +27,7 @@ from nest.errors import SSHTimeoutError
 from nest.package_audit import CleanupAudit
 from nest.package_download import DownloadFailed, PackageDownloader, Space, Turns
 from nest.store_cleanup import (
+    BuildJobs,
     Collected,
     StoreCleaner,
     UnsettledError,
@@ -394,6 +396,474 @@ class CleanerTests(_CleanupBase):
                 for event in ("collecting", "collected")
             ],
         )
+
+
+class _Slurm:
+    """`queued` jobs, and what accounting says about the others."""
+
+    def __init__(self):
+        self.queued: set[int] = set()
+        self.final: dict[int, str] = {}
+        self.since: dict[int, datetime] = {}
+        self.asked: list[str] = []
+        self.on: Callable[[str], object] = lambda question: None
+        self.now = self.seconds = 0.0
+        """The time, and how long each question takes."""
+
+    def queue_batch(self, job_ids):
+        self._ask("queue", job_ids)
+        return {job: "RUNNING" for job in job_ids if job in self.queued}
+
+    def final_states(self, job_ids, since=None):
+        self._ask("final", job_ids)
+        self.since |= since or {}
+        return {job: self.final[job] for job in job_ids if job in self.final}
+
+    def _ask(self, question, job_ids):
+        assert job_ids, "a question without a job"
+        self.asked.append(question)
+        self.now += self.seconds
+        self.on(question)
+
+
+class BuildTests(_CleanupBase):
+    """The directories of build jobs."""
+
+    def setUp(self):
+        super().setUp()
+        self.slurm = _Slurm()
+        self.jobs = BuildJobs(
+            self.packages, self.slurm, self.alpha.id, clock=lambda: self.slurm.now
+        )
+        self.known()
+        self.wheel = self.put(data=bytes(50_000))
+
+    def build(self, job: int = 7, state: str | None = "COMPLETED", *, row: bool = True) -> Path:
+        """What a job that was killed leaves: a link to a wheel, and a copy of another."""
+        path = self.path / "builds" / str(job)
+        path.mkdir(mode=0o700)
+        os.link(self.wheel, path / WHEEL.filename)
+        (path / "copy.whl").write_bytes(bytes(30_000))
+        (path / "copy.whl").chmod(0o400)
+        if row:
+            self.record(job)
+        if state is not None:
+            self.slurm.final[job] = state
+        return path
+
+    def record(self, job: int) -> int:
+        attempt = self.attempt()
+        self.conn.execute(
+            "INSERT INTO attempt_environment_builds "
+            "(attempt_id, environment_id, source, state, slurm_job_id) "
+            "VALUES (%s, %s, 'build', 'pending', %s)",
+            (attempt, ENV, job),
+        )
+        return attempt
+
+    def end(self, files=None, jobs: BuildJobs | None = None) -> Collected:
+        return collect(
+            self.store,
+            self.packages,
+            self.alpha.id,
+            self.files("builds") if files is None else files,
+            before_delete=self.tell,
+            jobs=jobs or self.jobs,
+        )
+
+    def assert_stays(self, path: Path) -> None:
+        self.assertEqual(sorted(p.name for p in path.iterdir()), ["copy.whl", WHEEL.filename])
+        self.assertEqual(self.files("aside"), [])
+
+    def test_the_directory_of_a_job_that_ended_is_deleted(self):
+        path = self.build()
+        [file] = self.files("builds")
+        self.assertEqual((file.path, file.job, file.kind, file.links), ("builds/7", 7, "builds", 1))
+        # The linked wheel frees nothing: the store still has it.
+        blocks = path.stat().st_blocks + (path / "copy.whl").stat().st_blocks
+        self.assertEqual(file.disk, blocks * 512)
+        done = self.end()
+        self.assertEqual(([_same(f) for f in done.deleted], done.back), ([_same(file)], 0))
+        self.assertEqual(self.told, [["builds/7"]])
+        self.assertEqual(list((self.path / "builds").iterdir()), [])
+        self.assertEqual(self.wheel.stat().st_nlink, 1)
+        # Slurm was asked twice, and never about a job of before.
+        self.assertEqual(self.slurm.asked, ["queue", "final"] * 2)
+        queued_at = self.one("SELECT queued_at FROM attempt_environment_builds")[0]
+        self.assertEqual(self.slurm.since, {7: queued_at})
+
+    def test_only_a_final_state_is_a_proof(self):
+        for state, goes in {
+            "COMPLETED": True,
+            "FAILED": True,
+            "CANCELLED by 1000": True,
+            "TIMEOUT": True,
+            "OUT_OF_MEMORY": True,
+            "DEADLINE": True,
+            "NODE_FAIL": False,
+            "PREEMPTED": False,
+            "BOOT_FAIL": False,
+            "RUNNING": False,
+            "REQUEUED": False,
+            None: False,
+        }.items():
+            with self.subTest(state=state):
+                path = self.build(state=state)
+                self.assertEqual(len(self.end().deleted), int(goes))
+                self.assertEqual(path.exists(), not goes)
+                if not goes:
+                    self.assert_stays(path)
+                    shutil.rmtree(path)
+                self.slurm.final.clear()
+                self.conn.execute("DELETE FROM attempt_environment_builds")
+                self.told.clear()
+
+    def test_a_job_that_slurm_still_has_keeps_its_directory(self):
+        """Whatever accounting says."""
+        path = self.build()
+        self.slurm.queued = {7}
+        self.assert_untouched(self.end(), path)
+        self.assertEqual(self.slurm.asked, ["queue"])
+
+    def test_a_job_without_a_clear_record_keeps_its_directory(self):
+        unknown, twice = self.build(row=False), self.build(8)
+        self.record(8)
+        other = self.build(9)
+        jobs = BuildJobs(self.packages, self.slurm, self.beta.id)
+        self.assert_untouched(self.end(jobs=jobs), unknown, twice, other)
+        self.assertEqual(self.slurm.asked, [])
+        self.assertEqual(self.jobs.states([7, 8, 9]), {7: "unclear", 8: "unclear", 9: "ended"})
+        self.assertEqual([file.job for file in self.end().deleted], [9])
+        self.assertTrue(unknown.exists() and twice.exists())
+
+    def test_nothing_goes_when_slurm_gives_no_answer(self):
+        path = self.build()
+
+        def fail(question: str) -> None:
+            if question == failing:
+                raise SSHTimeoutError("cut off")
+
+        for failing in ("queue", "final"):
+            with self.subTest(failing=failing), self.assertLogs("nest", "WARNING"):
+                self.slurm.on = fail
+                self.jobs.begin()
+                self.assert_untouched(self.end(), path)
+                self.jobs.begin()
+                self.assertEqual(self.jobs.states([7]), {})
+
+    def test_a_job_that_starts_again_while_its_directory_is_aside_gets_it_back(self):
+        path = self.build()
+        self.store.after["take"] = lambda: self.slurm.queued.add(7)
+        self.assertEqual(self.end(), Collected((), 1))
+        self.assertEqual(self.told, [])
+        self.assert_stays(path)
+
+    def test_no_second_answer_puts_the_directory_back(self):
+        path = self.build()
+
+        def fail(question: str) -> None:
+            if self.slurm.asked.count("queue") == 2:
+                raise SSHTimeoutError("cut off")
+
+        self.slurm.on = fail
+        with self.assertLogs("nest", "WARNING"):
+            self.assertEqual(self.end(), Collected((), 1))
+        self.assert_stays(path)
+
+    def test_a_directory_that_the_job_made_anew_is_never_touched(self):
+        """It was started again. The old one goes, and the job's own stays."""
+        path = self.build()
+
+        def again() -> None:
+            self.slurm.queued.add(7)
+            path.mkdir(mode=0o700)
+            (path / "new.whl").write_bytes(b"new")
+
+        self.store.after["take"] = again
+        self.assertEqual(self.end(), Collected((), 1))
+        self.assertEqual([p.name for p in path.iterdir()], ["new.whl"])
+        self.assertEqual(self.files("aside"), [])
+
+    def test_a_directory_that_changed_since_it_was_seen_stays(self):
+        path = self.build()
+        files = self.files("builds")
+        (path / "more.whl").write_bytes(b"more")
+        self.assertEqual(self.end(files), Collected())
+        self.assertTrue((path / "more.whl").exists())
+        self.assertEqual(self.files("aside"), [])
+
+    def test_only_directories_with_a_job_id_are_seen(self):
+        self.build()
+        builds = self.path / "builds"
+        (builds / "8").write_bytes(b"a file")
+        (builds / "9").symlink_to(builds / "7")
+        for name in ("07", "x", "7.old", ".hidden"):
+            (builds / name).mkdir()
+        look = self.store.survey("builds")
+        self.assertEqual(([file.job for file in look.files], look.other), ([7], 6))
+        # And a file's name says nothing in another directory.
+        (self.path / "wheels" / ("b" * 64)).mkdir()
+        self.assertEqual(self.store.survey("wheels").other, 1)
+
+    def test_what_a_controller_left_aside_is_ended(self):
+        ended, running = self.build(), self.build(8)
+        self.slurm.queued = {8}
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True, True))
+        self.assertFalse(ended.exists() or running.exists())
+        self.assertEqual({file.job for file in self.files("aside")}, {7, 8})
+        done = settle_leftovers(
+            self.store, self.packages, self.alpha.id, before_delete=self.tell, jobs=self.jobs
+        )
+        self.assertEqual(([file.job for file in done.deleted], done.back), ([7], 1))
+        self.assertFalse(ended.exists())
+        self.assert_stays(running)
+
+    def test_without_slurm_everything_goes_back(self):
+        path = self.build()
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True,))
+        self.assertEqual(self.leftovers(), Collected((), 1))
+        self.assert_stays(path)
+        with self.assertRaises(ValueError):
+            self.collect("builds")
+
+    def test_a_directory_that_cannot_be_deleted_stays_aside(self):
+        """A process that outlived its job writes to it. The other one goes all the same."""
+        stuck, other = self.build(), self.build(8)
+        real = shutil.which("rm", path=SYSTEM)
+        tool = self.root / "tools/rm"
+        tool.write_text(f'#!/bin/bash\n[[ "$*" != *.gc.*.7 ]] || exit 1\nexec {real} "$@"\n')
+        tool.chmod(0o755)
+        with self.assertRaises(UnsettledError) as caught, self.assertLogs("nest", "ERROR"):
+            self.end()
+        assert caught.exception.collected is not None
+        self.assertEqual([file.job for file in caught.exception.collected.deleted], [8])
+        self.assertEqual([file.job for file in self.files("aside")], [7])
+        self.assertFalse(stuck.exists() or other.exists())
+
+    def cleaner(self) -> StoreCleaner:
+        cleaner = StoreCleaner(
+            self.store,
+            self.packages,
+            self.alpha.id,
+            Turns(),
+            Space(self.store.max_store_bytes),
+            CleanupAudit(AuditLog(self.packages.database), self.alpha.id),
+            self.jobs,
+        )
+        self.addCleanup(cleaner.close)
+        return cleaner
+
+    def test_both_kinds_of_pass_delete_them(self):
+        for room, reason in ((False, "ended"), (True, "space")):
+            with self.subTest(room=room):
+                path = self.build(8 if room else 7)
+                [file] = self.files("builds")
+                cleaner = self.cleaner()
+                cleaner.space.removed(-1_000_000)
+                cleaner.clean(room=room)
+                self.assertFalse(path.exists())
+                self.assertEqual(cleaner.space._used, 1_000_000 - file.disk)
+                rows = self.conn.execute(
+                    "SELECT event, details FROM security_audit_events WHERE reason = %s "
+                    "AND event LIKE 'wheel_store.%%' ORDER BY id",
+                    (reason,),
+                ).fetchall()
+                numbers = {"builds_files": 1, "builds_bytes": file.disk}
+                self.assertEqual(
+                    [tuple(row) for row in rows],
+                    [("wheel_store.collecting", numbers), ("wheel_store.collected", numbers)],
+                )
+
+    def test_the_wheel_of_a_build_that_ended_is_room_in_the_same_pass(self):
+        path = self.build()
+        cleaner = self.cleaner()
+        cleaner.start()
+        answer = cleaner.make_room(object(), 60_000, 60_000, lambda age: True)
+        self.assertEqual((answer, path.exists(), self.wheel.exists()), ("freed", False, False))
+
+    def test_directories_that_stay_are_said_once_a_day(self):
+        """Not those of the last day, nor of jobs that Slurm still has."""
+        for job, state in ((7, "NODE_FAIL"), (8, None), (9, None), (10, None)):
+            path = self.build(job, state, row=job != 8)
+            if job != 9:
+                os.utime(path, (time.time() - 90_000, time.time() - 90_000))
+        self.slurm.queued = {10}
+        with self.assertLogs("nest", "WARNING") as logs:
+            self.cleaner().clean(room=False)
+        [line] = logs.output
+        self.assertIn("directories=2 bytes=", line)
+        self.assertEqual(len(self.files("builds")), 4)
+        with self.assertNoLogs("nest", "WARNING"):
+            self.cleaner().clean(room=True)
+
+    def test_a_pass_goes_on_when_slurm_gives_no_answer(self):
+        path = self.build()
+        os.utime(path, (time.time() - 90_000, time.time() - 90_000))
+        old = self.put(sha256="b" * 64)
+        self.known("2" * 64, ("b" * 64,))
+
+        def fail(question: str) -> None:
+            raise SSHTimeoutError("cut off")
+
+        self.slurm.on = fail
+        cleaner = self.cleaner()
+        cleaner.start()
+        with self.assertLogs("nest", "WARNING") as logs:
+            self.assertEqual(cleaner.make_room(object(), 1, 1, lambda age: True), "freed")
+        self.assertIn("error=SSHTimeoutError", logs.output[0])
+        self.assertEqual((path.exists(), old.exists()), (True, False))
+
+    def test_a_full_store_is_not_said_when_slurm_gives_no_answer(self):
+        """Nobody knows what the build could have freed."""
+        path = self.build()
+
+        def first(question: str) -> None:
+            raise SSHTimeoutError("cut off")
+
+        def later(question: str) -> None:
+            """Only when the directory is aside already."""
+            if self.slurm.asked.count("queue") == 3:
+                raise SSHTimeoutError("cut off")
+
+        for on in (first, later):
+            with self.subTest(on=on.__name__), self.assertLogs("nest", "WARNING"):
+                self.slurm.asked.clear()
+                self.slurm.on = on
+                cleaner = self.cleaner()
+                cleaner.start()
+                answer = cleaner.make_room(object(), 10**7, 10**7, lambda age: True)
+                self.assertEqual((answer, cleaner._nothing), ("unsure", None))
+                self.assertEqual("take" in self.store.steps, on is later)
+                self.assert_stays(path)
+                # The next pass gets an answer. The build isn't enough, so now it is clear.
+                self.slurm.on = lambda question: None
+                self.slurm.queued = {7}
+                answer = cleaner.make_room(object(), 10**7, 10**7, lambda age: True)
+                self.assertEqual(answer, "nothing")
+                self.slurm.queued = set()
+                cleaner.close()
+
+    def test_what_is_freed_is_what_a_new_measurement_says(self):
+        """The wheel that the store still has is only counted when it goes itself."""
+
+        def used() -> int:
+            measured = self.store.prepare([WHEEL]).used
+            assert measured is not None
+            return measured
+
+        self.build()
+        disk = self.wheel.stat().st_blocks * 512
+        cleaner, before = self.cleaner(), used()
+        cleaner.space.removed(-before)
+        cleaner.clean(room=False)
+        self.assertLess(cleaner.space._used, before - 30_000)
+        self.assertEqual((self.wheel.exists(), cleaner.space._used), (True, used()))
+        cleaner.start()
+        self.assertEqual(cleaner.make_room(object(), 1, 1, lambda age: True), "freed")
+        self.assertEqual((self.wheel.exists(), cleaner.space._used), (False, used()))
+        self.assertGreaterEqual(before - used(), disk + 30_000)
+
+    def test_slurm_has_a_minute_in_each_pass(self):
+        """Then what is aside goes back, and the pass goes on."""
+        path = self.build()
+        self.known("2" * 64, ("b" * 64,))
+        for seconds, asked, aside in (
+            (60, 1, False),
+            (59, 2, False),
+            (20, 3, False),
+            (15, 4, True),
+        ):
+            old = self.put(sha256="b" * 64)
+            for enough in (False, True):
+                with (
+                    self.subTest(seconds=seconds, enough=enough),
+                    self.assertLogs("nest", "WARNING") as logs,
+                ):
+                    self.slurm.seconds = seconds
+                    self.slurm.asked.clear()
+                    self.store.steps.clear()
+                    cleaner = self.cleaner()
+                    cleaner.start()
+                    short = 1 if enough else 10**7
+                    answer = cleaner.make_room(object(), short, short, lambda age: True)
+                    cleaner.close()
+                    self.assertEqual(answer, "freed" if enough else "unsure")
+                    self.assertEqual(self.slurm.asked, ["queue", "final", "queue", "final"][:asked])
+                    self.assertIn("error=_SlurmTooSlow", logs.output[0])
+                    self.assertEqual("take" in self.store.steps, aside or enough)
+                    self.assertEqual(old.exists(), not enough)
+                    self.assert_stays(path)
+        # With an answer in time, it goes: the limit is for each pass.
+        self.slurm.seconds = 11
+        cleaner = self.cleaner()
+        for _ in range(2):
+            cleaner.clean(room=False)
+            self.assertFalse(path.exists())
+            self.build(row=False)
+
+    def test_the_time_for_slurm_does_not_undo_what_was_done(self):
+        """More directories than one question names, or one group holds."""
+        for job in range(1, 6):
+            self.build(job)
+        self.slurm.seconds = 10
+        with (
+            mock.patch.object(store_cleanup, "JOBS_ASKED", 2),
+            self.assertLogs("nest", "WARNING"),
+        ):
+            self.cleaner().clean(room=False)
+        # Six questions for the first two of them. The next pass goes on.
+        self.assertEqual((len(self.files("builds")), len(self.slurm.asked)), (3, 6))
+        with mock.patch.object(store_cleanup, "JOBS_ASKED", 2):
+            self.slurm.seconds = 0
+            self.cleaner().clean(room=False)
+        self.assertEqual(self.files("builds"), [])
+
+    def test_slurm_is_not_asked_on_once_it_gives_no_answer(self):
+        for job in range(1, 42):
+            self.build(job)
+
+        def fail(question: str) -> None:
+            if self.slurm.asked.count("queue") == 2:
+                raise SSHTimeoutError("cut off")
+
+        self.slurm.on = fail
+        with self.assertLogs("nest", "WARNING"):
+            self.cleaner().clean(room=False)
+        self.assertEqual(self.slurm.asked, ["queue", "final", "queue"])
+        self.assertEqual((len(self.files("builds")), self.files("aside")), (41, []))
+
+    def test_slurm_is_never_asked_during_a_turn(self):
+        self.build()
+        cleaner, turns = self.cleaner(), []
+        self.slurm.on = lambda question: turns.append(len(cleaner.turns._queue))
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True,))
+        self.build(8)
+        cleaner.clean(room=False)
+        self.assertEqual((turns, self.files("builds")), ([0] * 8, []))
+
+    def test_a_clock_of_slurm_that_is_behind_keeps_the_directory(self):
+        """The record was written before `sbatch` ran. With both clocks right, Slurm's
+        submit time is never before it. One that is, may be another job's."""
+        slurm = backend()
+        jobs = BuildJobs(self.packages, slurm, self.alpha.id)
+        path = self.build()
+        [queued_at] = self.one("SELECT queued_at FROM attempt_environment_builds")
+        for seconds, goes in ((-1, False), (0, True), (3600, True)):
+            with self.subTest(seconds=seconds):
+                path = path if path.exists() else self.build(row=False)
+                stamp = (queued_at.astimezone(UTC) + timedelta(seconds=seconds)).strftime(
+                    "%Y-%m-%dT%H:%M:%S"
+                )
+
+                def answer(command: str, limit: int, stamp: str = stamp) -> bytes:
+                    if "squeue" in command:
+                        return b"nest-rc=0\n"
+                    return f"7|{stamp}|COMPLETED\n".encode()
+
+                with mock.patch.object(slurm, "_ssh_bounded", side_effect=answer):
+                    self.assertEqual(jobs.states([7]), {7: "ended" if goes else "unclear"})
+                    self.assertEqual(len(self.end(jobs=jobs).deleted), int(goes))
+                self.assertEqual(path.exists(), not goes)
 
 
 class RaceTests(_CleanupBase):

@@ -44,7 +44,7 @@ but a retry stages its environment again, so it holds nothing on the cluster."""
 
 _HEX64 = frozenset("0123456789abcdef")
 
-_SETTLED_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "DEADLINE")
+SETTLED_JOB_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "DEADLINE")
 """Slurm base states after which input deletion may proceed. An allowlist: any
 other state, including `PREEMPTED` and `NODE_FAIL` (which Slurm also logs for a
 run it requeues), a transitional or an unknown one, is not due."""
@@ -167,7 +167,7 @@ class ScratchIndex:
                     "platform": platform_id,
                     "final": list(FINAL_ATTEMPT_STATUSES),
                     "protocol": WORKER_PROTOCOL,
-                    "settled": list(_SETTLED_STATES),
+                    "settled": list(SETTLED_JOB_STATES),
                     "exclude": sorted(set(exclude)),
                     "limit": limit,
                 },

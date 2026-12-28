@@ -15,6 +15,10 @@ A run commits its list of wheels before it looks into the store. So either step 
 the list, and the file goes back, or the run looks after step 2, doesn't find the file,
 and downloads it.
 
+The directory of a build job (`builds/<job ID>`) goes the same way, but there Slurm is
+asked, both times ([`store_cleanup.BuildJobs`]): the job must have ended for good. Slurm may
+have started it again after step 1, and it then uses the same name.
+
 **Without a proof, nothing is deleted.** If anything fails before step 4, everything goes
 back. One case remains: when step 2 is cut off, it may go on for a while on its login node,
 at most for half of [`wheel_store.SETTLE_SECONDS`], and set files aside after they were put
@@ -26,15 +30,17 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Protocol
 from uuid import UUID
 
 from . import signals
 from ._logging import get_logger
 from .db.connection import DatabaseError
 from .db.packages import PackageRegistry, StoreUse
+from .db.scratch import SETTLED_JOB_STATES
 from .errors import InfrastructureError
 from .package_audit import CleanupAudit
 from .package_download import PAUSE_AGE, DownloadStopped, Room, Space, Turns
@@ -50,7 +56,14 @@ from .wheel_store import (
     new_token,
 )
 
-__all__ = ["Collected", "StoreCleaner", "UnsettledError", "collect", "settle_leftovers"]
+__all__ = [
+    "BuildJobs",
+    "Collected",
+    "StoreCleaner",
+    "UnsettledError",
+    "collect",
+    "settle_leftovers",
+]
 
 logger = get_logger(__name__)
 
@@ -78,11 +91,18 @@ BUSY_PAUSE = 15.0
 between."""
 
 NOTHING_SECONDS = 120.0
-"""How long "nothing" counts for later runs too, unless a run ends meanwhile."""
+"""How long "nothing" counts for later runs too, unless a run ends meanwhile. It doesn't
+while a build runs, or how it ended isn't clear yet: its directory may be deletable soon."""
 
 PUT_BACKS = 3
 """How often files may go back in a pass because the runs they were for are cancelled. Then
 it ends, so that the daily pass gets its turn. Runs that wait get the next one."""
+
+SLURM_SECONDS = 60.0
+"""How long a pass may wait for Slurm in all. The question that runs then still ends."""
+
+JOBS_ASKED = 200
+"""How many build jobs one question to Slurm names: as many as one `squeue` takes."""
 
 
 @dataclass(frozen=True)
@@ -98,6 +118,103 @@ class _Nothing:
     began: float
     ended: float
     possible: int
+
+
+class _SlurmTooSlow(Exception):
+    """Slurm had all the time that a pass gives it."""
+
+
+class SlurmJobs(Protocol):
+    """What [`backends.slurm.SlurmBackend`] says about jobs."""
+
+    def queue_batch(self, job_ids: list[int]) -> Mapping[int, object]: ...
+
+    def final_states(
+        self, job_ids: list[int], since: Mapping[int, datetime] | None = None
+    ) -> Mapping[int, str]: ...
+
+
+class BuildJobs:
+    """
+    Says which build jobs of a Platform have ended.
+
+    Args:
+        registry ([`db.packages.PackageRegistry`]): Knows when each was submitted.
+        slurm ([`store_cleanup.SlurmJobs`]): Knows how each ended.
+        platform_id (`UUID`): The catalog Platform.
+        clock (`Callable`): Replaced only in tests.
+
+    Attributes:
+        silent (`bool`): Whether Slurm gave no answer in this pass, or took too long. It
+            isn't asked again until the next one.
+    """
+
+    def __init__(
+        self,
+        registry: PackageRegistry,
+        slurm: SlurmJobs,
+        platform_id: UUID,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self._registry = registry
+        self._slurm = slurm
+        self._platform_id = platform_id
+        self._clock = clock
+        self.begin()
+
+    def begin(self) -> None:
+        """A new pass begins."""
+        self.silent = False
+        self._waited = 0.0
+
+    def states(self, jobs: Iterable[int]) -> dict[int, str]:
+        """
+        For each job `ended`, `queued`, or `unclear`: this deployment has no record of its
+        own for it, accounting has none, or it says something that Slurm also says about a
+        job that it starts again, such as `NODE_FAIL`. Empty when Slurm gives no answer, or
+        took more than [`store_cleanup.SLURM_SECONDS`] in this pass.
+
+        Never call it during a turn: each of the two questions may take as long as the
+        transport allows.
+
+        Raises:
+            [`db.DatabaseError`]: If the database gives none.
+        """
+        if self.silent:
+            return {}
+        asked = sorted(set(jobs))
+        begun = self._registry.build_jobs(self._platform_id, asked)
+        states = dict.fromkeys(asked, "unclear")
+        if not begun:
+            return states
+        try:
+            # In this order. Asked the other way round, a job could look final and only then
+            # go back into the queue.
+            queued = self._ask(lambda: self._slurm.queue_batch(list(begun)))
+            left = [job for job in begun if job not in queued]
+            # An older job may have had the same ID.
+            final = self._ask(lambda: self._slurm.final_states(left, since=begun)) if left else {}
+        except (InfrastructureError, _SlurmTooSlow) as error:
+            logger.warning(
+                "Slurm didn't say which build jobs have ended error=%s", type(error).__name__
+            )
+            self.silent = True
+            return {}
+        states |= dict.fromkeys(queued.keys() & begun.keys(), "queued")
+        for job, state in final.items():
+            if state.split()[0] in SETTLED_JOB_STATES:
+                states[job] = "ended"
+        return states
+
+    def _ask[T](self, question: Callable[[], T]) -> T:
+        if self._waited >= SLURM_SECONDS:
+            raise _SlurmTooSlow
+        began = self._clock()
+        try:
+            return question()
+        finally:
+            self._waited += self._clock() - began
 
 
 @dataclass(frozen=True)
@@ -153,6 +270,7 @@ def collect(
     *,
     before_delete: Callable[[Sequence[StoreFile]], None],
     steps: Steps | None = None,
+    jobs: BuildJobs | None = None,
 ) -> Collected:
     """
     Deletes those of `files` that are unused.
@@ -163,6 +281,8 @@ def collect(
         before_delete (`Callable`): Called with what will be deleted, right before that.
             If it raises, everything goes back and nothing is deleted.
         steps ([`store_cleanup.Steps`], *optional*): Runs each step on the store.
+        jobs ([`store_cleanup.BuildJobs`], *optional*): Needed for directories of
+            build jobs.
 
     Raises:
         [`store_cleanup.UnsettledError`]: If files may still be set aside.
@@ -174,9 +294,10 @@ def collect(
     """
     steps = steps or Steps()
     kinds = {file.kind for file in files}
-    if len(files) > ASIDE_FILES or len(kinds) > 1 or not kinds <= _QUESTIONS.keys():
+    known = {*_QUESTIONS, "builds"} if jobs is not None else {*_QUESTIONS}
+    if len(files) > ASIDE_FILES or len(kinds) > 1 or not kinds <= known:
         raise ValueError("Too many files, or not of one kind that can be collected")
-    unused = _unused(registry, platform_id, files)
+    unused = _unused(registry, platform_id, files, jobs)
     # A build may use a file with another link, and deleting it would free nothing.
     chosen = [file for file in files if file.path in unused and file.links == 1]
     if not chosen:
@@ -189,7 +310,7 @@ def collect(
         if not aside:
             return Collected()
         # A new transaction, which starts only now.
-        unused = _unused(registry, platform_id, aside)
+        unused = _unused(registry, platform_id, aside, jobs)
         doomed = [file for file in aside if file.path in unused]
         if doomed:
             before_delete(doomed)
@@ -211,6 +332,7 @@ def settle_leftovers(
     *,
     before_delete: Callable[[Sequence[StoreFile]], None],
     steps: Steps | None = None,
+    jobs: BuildJobs | None = None,
 ) -> Collected:
     """
     Ends what an earlier cleanup set aside and didn't finish, also another Controller's.
@@ -227,7 +349,7 @@ def settle_leftovers(
     found: Survey = steps.run(lambda: store.survey("aside"))
     if not found.files:
         return Collected()
-    unused = _unused(registry, platform_id, found.files)
+    unused = _unused(registry, platform_id, found.files, jobs)
     doomed = [file for file in found.files if file.path in unused and file.links == 1]
     if doomed:
         before_delete(doomed)
@@ -237,12 +359,19 @@ def settle_leftovers(
 
 
 def _unused(
-    registry: PackageRegistry, platform_id: UUID, files: Sequence[StoreFile]
+    registry: PackageRegistry,
+    platform_id: UUID,
+    files: Sequence[StoreFile],
+    jobs: BuildJobs | None,
 ) -> frozenset[str]:
-    """The paths of the files that no run needs, as the database says now. It is the same
-    question before and after they are set aside."""
+    """The paths of the files that no run needs, as the database and Slurm say now. It is
+    the same question before and after they are set aside."""
     unused: set[str] = set()
-    for kind in {file.kind for file in files}:
+    builds = [file for file in files if file.kind == "builds"]
+    if builds and jobs is not None:
+        states = jobs.states(file.job for file in builds)
+        unused.update(file.path for file in builds if states.get(file.job) == "ended")
+    for kind in {file.kind for file in files} - {"builds"}:
         ask, may_go = _QUESTIONS[kind]
         same = [file for file in files if file.kind == kind]
         use = ask(registry, platform_id, {file.sha256 for file in same})
@@ -323,7 +452,8 @@ class _Request:
         needed (`int`): What it still has to download.
         goal (`int`): Enough for it once `StoreCleaner` has freed so many bytes in all, if
             no other run gets any.
-        freed (`int`): What it had freed when the download asked.
+        freed (`int`): What it had freed when the download asked, or when the pass began
+            to delete files for the runs that wait.
         answer (`str` | None): Of the pass that ended meanwhile.
     """
 
@@ -339,9 +469,10 @@ class StoreCleaner(Steps):
     Cleans one Platform's wheel store, on a thread of its own: once a day, and when a
     download needs room. One pass runs at a time. Another Controller's can run beside it.
 
-    A pass first settles what an earlier one left. For room it then deletes the partial
-    files that no run needs and, as long as that isn't enough, the wheels, those unused
-    for longest first. Both go only when that helps a run that waits.
+    A pass first settles what an earlier one left, and deletes the directories of build
+    jobs that have ended. For room it then deletes the partial files that no run needs
+    and, as long as that isn't enough, the wheels, those unused for longest first. Both go
+    only when that helps a run that waits.
 
     Args:
         store ([`wheel_store.WheelStore`]): The store.
@@ -351,6 +482,8 @@ class StoreCleaner(Steps):
             Platform's downloads. Each step takes a turn of its own, so downloads go on
             between them.
         audit ([`package_audit.CleanupAudit`]): Has to say yes before anything is deleted.
+        jobs ([`store_cleanup.BuildJobs`], *optional*): Knows which build jobs have ended.
+            Without it their directories stay.
         clock (`Callable`): Replaced only in tests.
     """
 
@@ -362,6 +495,7 @@ class StoreCleaner(Steps):
         turns: Turns,
         space: Space,
         audit: CleanupAudit,
+        jobs: BuildJobs | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -371,6 +505,7 @@ class StoreCleaner(Steps):
         self.turns = turns
         self.space = space
         self.audit = audit
+        self.jobs = jobs
         self.clock = clock
         self._changed = threading.Condition()
         # All of these only with the lock held.
@@ -385,6 +520,8 @@ class StoreCleaner(Steps):
         # Only the thread that runs the pass has these.
         self._began = 0.0
         self._stuck = 0
+        self._building = False
+        """Whether build directories stay that may soon be deletable."""
         self._outcomes: set[str] = set()
 
     def start(self) -> None:
@@ -489,12 +626,21 @@ class StoreCleaner(Steps):
         self._stuck = 0
         self._outcomes = set()
         possible: int | None = 0
+        if self.jobs is not None:
+            self.jobs.begin()
         try:
             self._settle_all()
             if room:
+                self._collect_builds("space")
+                with self._changed:
+                    # Builds go whether or not that is enough for a run. What they freed only
+                    # counts for one that needs no more.
+                    for request in self._requests:
+                        request.freed = self._freed
                 possible = self._make_room()
             else:
                 self._sweep()
+                self._collect_builds("ended")
                 old = [file for file in self._unused("partial") if file.age >= PARTIAL_AGE]
                 self._collect_all(old, "age")
                 self._collect_all(self._unused("lists"), "age")
@@ -535,17 +681,25 @@ class StoreCleaner(Steps):
             self._helped = []
             waiting = self._requests
             for request in list(waiting):
-                if self._freed > request.freed:
+                if self._freed > request.freed or self._freed >= request.goal:
                     request.answer = "freed"
                 elif possible is None:
                     request.answer = "failed"
+                elif request.goal - self._freed > possible and self._unsure():
+                    request.answer = "unsure"
                 elif request.goal - self._freed > possible:
                     request.answer = "nothing"
-                    self._nothing = _Nothing(self._began, self.clock(), possible)
+                    self._nothing = (
+                        None if self._building else _Nothing(self._began, self.clock(), possible)
+                    )
                 else:
                     continue  # It came when this pass was over: the next one is for it.
                 waiting.remove(request)
             self._changed.notify_all()
+
+    def _unsure(self) -> bool:
+        """Whether ended builds may still take room: Slurm didn't say."""
+        return self.jobs is not None and self.jobs.silent
 
     # What a pass does -------------------------------------------------------------
 
@@ -555,7 +709,12 @@ class StoreCleaner(Steps):
             self._check_open()
             done = self._settled(
                 lambda before: settle_leftovers(
-                    self.store, self.registry, self.platform_id, before_delete=before, steps=self
+                    self.store,
+                    self.registry,
+                    self.platform_id,
+                    before_delete=before,
+                    steps=self,
+                    jobs=self.jobs,
                 ),
                 "leftovers",
             )
@@ -591,16 +750,7 @@ class StoreCleaner(Steps):
     def _unused(self, kind: str) -> list[StoreFile]:
         """The files of a kind that may go now, those unused for longest first. A partial
         file's age is that of its last bytes."""
-        files: list[StoreFile] = []
-        after = ""
-        while True:
-            self._check_open()
-            last = after
-            found = self.run(lambda last=last: self.store.survey(kind, after=last))
-            files += [file for file in found.files if file.links == 1]
-            if not found.more or not found.files:
-                break
-            after = found.files[-1].path
+        files = self._survey(kind)
         ask, may_go = _QUESTIONS[kind]
         unused: list[tuple[timedelta, StoreFile]] = []
         for start in range(0, len(files), SURVEY_FILES):
@@ -612,6 +762,52 @@ class StoreCleaner(Steps):
                     known = found_use is not None and kind != "partial"
                     unused.append((found_use.idle if known else file.age, file))
         return [file for _, file in sorted(unused, key=lambda item: item[0], reverse=True)]
+
+    def _collect_builds(self, reason: str) -> None:
+        """Deletes the directories of build jobs that have ended, as far as Slurm answers in
+        time. The daily pass also says how many stay although nothing shows that they are
+        needed.
+
+        They go even when that helps no run, so `_check_wanted` isn't asked: nobody can use
+        the directory of a job that has ended, and the daily pass deletes it anyway.
+        """
+        if self.jobs is None:
+            return
+        builds = self._survey("builds")
+        unclear: list[StoreFile] = []
+        waiting = 0
+        for start in range(0, len(builds), JOBS_ASKED):
+            group = builds[start : start + JOBS_ASKED]
+            states = self.jobs.states(file.job for file in group)
+            unclear += [
+                file for file in group if states.get(file.job) == "unclear" and file.age >= IDLE
+            ]
+            ended = [file for file in group if states.get(file.job) == "ended"]
+            waiting += len(group) - len(ended)
+            self._collect_all(ended, reason)
+        # A cancelled run's job may end only later, or accounting may be late.
+        self._building = waiting > len(unclear)
+        if reason == "ended" and unclear:
+            logger.warning(
+                "Build directories stay in the wheel store: it isn't clear that their jobs "
+                "have ended directories=%s bytes=%s",
+                len(unclear),
+                sum(file.disk for file in unclear),
+            )
+
+    def _survey(self, kind: str) -> list[StoreFile]:
+        """All files of a kind that have no other link."""
+        files: list[StoreFile] = []
+        after = ""
+        while True:
+            self._check_open()
+            last = after
+            found = self.run(lambda last=last: self.store.survey(kind, after=last))
+            files += [file for file in found.files if file.links == 1]
+            if not found.more or not found.files:
+                break
+            after = found.files[-1].path
+        return files
 
     def _collect_all(self, files: Sequence[StoreFile], reason: str) -> None:
         for start in range(0, len(files), ASIDE_FILES):
@@ -693,6 +889,7 @@ class StoreCleaner(Steps):
                 files,
                 before_delete=checked,
                 steps=self,
+                jobs=self.jobs,
             )
 
         self._settled(work, reason)

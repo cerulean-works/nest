@@ -45,6 +45,8 @@ from nest.wheel_store import (
 GB = 1024**3
 LIMIT = 99 * GB
 DAY = timedelta(days=1)
+TEST_SECONDS = 60.0
+"""More than any test here takes."""
 
 
 def _sha(number: int) -> str:
@@ -291,8 +293,20 @@ def _together(*calls: Callable[[], Any], world: World | None = None) -> list[Any
 def world(monkeypatch):
     monkeypatch.setattr(store_cleanup, "BUSY_PAUSE", 0.0)
     made = World()
+    # A pass that never ends would keep the test, and CI, for ever. This ends it.
+    slow = threading.Event()
+
+    def end() -> None:
+        slow.set()
+        made.cleaner.close()
+
+    limit = threading.Timer(TEST_SECONDS, end)
+    limit.daemon = True
+    limit.start()
     yield made
+    limit.cancel()
     made.cleaner.close()
+    assert not slow.is_set(), "a pass or a run took too long"
     assert not made.turns._queue, "a turn was not given back"
     assert not made.space._promised and not made.space._files, "room stays reserved"
 
@@ -717,8 +731,12 @@ def test_an_answer_counts_no_more_when_the_database_is_away(world):
     assert world.ask(GB) == "nothing" and world.passes == 2
 
 
-def test_a_run_that_comes_when_a_pass_is_over_gets_the_next_one(world):
-    """The pass has decided already that nothing more has to go."""
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_run_that_comes_when_a_pass_is_over_gets_the_next_one(world, silent):
+    """The pass has decided already that nothing more has to go, whatever Slurm said."""
+    if silent:
+        world.cleaner.jobs = cast(Any, _Silent())
+        world.put("builds/7")
     first, second = world.wheel(9), world.wheel(8)
     late: list[Any] = []
     thread = threading.Thread(target=lambda: late.append(world.ask(3 * GB)))
@@ -1031,6 +1049,130 @@ def test_small_asks_count_too(world, asked, monkeypatch):
     world.cleaner.start()
     assert world.download(_new(1, None)) == "store_busy"
     assert asked == [small - 1] * 2 and len(world.deleted) == 2
+
+
+class _Silent:
+    """`BuildJobs` for a Slurm that gives no answer."""
+
+    silent = False
+    asked = 0
+
+    def begin(self) -> None:
+        self.silent = False
+
+    def states(self, jobs):
+        self.silent = True
+        self.asked += 1
+        return {}
+
+
+class _Slurm(_Silent):
+    """`BuildJobs` for a Slurm that says the same about every job."""
+
+    def __init__(self, state: str = "ended"):
+        self.state = state
+
+    def states(self, jobs):
+        return dict.fromkeys(jobs, self.state)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_build_that_ended_goes_although_that_helps_no_run(world, cancelled):
+    """Unlike other files (`_check_wanted`). It is no room for a run that needs more."""
+    world.cleaner.jobs = cast(Any, _Slurm())
+    build = world.put("builds/7", GB)
+    partial, wheel = world.partial(_sha(7)), world.wheel(9)
+    request = _waiting(world, 4 * GB if cancelled else 6 * GB)
+
+    def on(step: str) -> None:
+        if step == "take" and cancelled:
+            world.cleaner._requests.clear()
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    assert world.deleted == [build] and set(world.files) == {partial, wheel}
+    assert world.records == [
+        ("collecting", "succeeded", "space", {"builds_files": 1, "builds_bytes": GB}),
+        ("collected", "succeeded", "space", {"builds_files": 1, "builds_bytes": GB}),
+    ]
+    if cancelled:
+        assert request.answer is None and world.cleaner._nothing is None
+    else:
+        # At once, and without the build's bytes: those are free already.
+        assert request.answer == "nothing"
+        assert world.cleaner._nothing is not None and world.cleaner._nothing.possible == 4 * GB
+
+
+@pytest.mark.parametrize("short", [1, 2])
+def test_no_more_goes_than_a_build_that_ended_leaves_to_free(world, short):
+    world.cleaner.jobs = cast(Any, _Slurm())
+    build, wheel = world.put("builds/7", GB), world.wheel(9)
+    request = _waiting(world, short * GB)
+    world.cleaner.clean(room=True)
+    assert request.answer == "freed" and world.passes == 1
+    assert world.deleted == ([build] if short == 1 else [build, wheel])
+    assert world.space._promised == {request.run: short * GB}
+    world.space.end(request.run)
+
+
+def test_a_small_build_is_not_a_whole_step(world, asked):
+    """Otherwise it would count as one, and the largest wheel would seem to be reached."""
+    world.cleaner.jobs = cast(Any, _Slurm())
+    world.max_wheel_bytes = package_download.ROOM_STEP
+    build, wheel = world.put("builds/7", 10), world.wheel(2, 1000)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [500])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None
+    assert world.deleted == [build, wheel] and sum(asked) < 500
+
+
+@pytest.mark.parametrize(
+    ("state", "days", "remembered"),
+    [("queued", 0, False), ("queued", 2, False), ("unclear", 0.9, False), ("unclear", 1, True)],
+)
+def test_nothing_is_not_remembered_while_a_build_may_end(world, state, days, remembered):
+    """The run may be cancelled already, so nobody would see that its job ends later."""
+    world.cleaner.jobs = slurm = cast(Any, _Slurm(state))
+    build = world.put("builds/7", GB, days=days)
+    world.cleaner.start()
+    assert world.ask(GB) == "nothing"
+    slurm.state = "ended"
+    assert world.ask(GB) == ("nothing" if remembered else "freed")
+    assert world.passes == (1 if remembered else 2)
+    assert world.deleted == ([] if remembered else [build])
+
+
+def test_a_run_ends_at_once_when_slurm_could_have_made_the_difference(world, caplog):
+    """It isn't said to be full, and no later run hears it either."""
+    world.cleaner.jobs = jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    old = world.wheel(2)
+    world.wheel(50, LIMIT - world.used, protected=True)
+    world.cleaner.start()
+    with _signals(caplog) as outcomes:
+        assert world.download(_new(1, 4 * GB)) == "store_busy"
+    assert (world.passes, jobs.asked, outcomes) == (1, 1, [])
+    assert world.deleted == [] and world.cleaner._nothing is None
+    # When the other files are enough, it changes nothing.
+    assert world.download(_new(2)) is None
+    assert world.deleted == [old] and "builds/7" in world.files
+    # And when Slurm answers, the store is full.
+    jobs.states = lambda jobs: dict.fromkeys(jobs, "queued")
+    assert world.download(_new(3, 4 * GB)) == "store_full"
+
+
+@pytest.mark.parametrize(("size", "answer"), [(10, None), (3, "store_busy")])
+def test_a_wheel_of_unknown_size_takes_what_there_is_without_slurm(world, size, answer):
+    """A whole step isn't there, but what it needs may be."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 10)
+    small = world.wheel(2, size)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [5, 11])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) == answer
+    assert world.deleted == ([small] if answer is None else [])
 
 
 def test_a_wheel_of_unknown_size_takes_what_there_is(world):
