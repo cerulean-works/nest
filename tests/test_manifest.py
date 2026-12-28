@@ -639,8 +639,8 @@ def test_a_page_of_deep_paths_is_read_without_holding_every_folder():
         [entry(f"{number:04d}/" + "a/" * 500 + "file") for number in range(100)], 1
     )
     assert len(data) < manifest.PAGE_BYTES
-    found = manifest.check_manifest([manifest.page([], 0), data])
-    assert len(found) == 100 and len(found[0].parts) == 0
+    found = manifest.check_manifest([manifest.page([entry("!first")], 0), data])
+    assert len(found) == 101 and len(found[-1].parts) == 0
     # The rule of a file and its folder still holds with deep paths, on both sides:
     # `0000` is a file, and every deep path then has that file for its folder.
     deep = "0000/" + "a/" * 500 + "file"
@@ -676,3 +676,24 @@ def test_deep_paths_are_read_and_written_under_a_memory_bound():
             tracemalloc.stop()
         assert len(found) == count
         assert peak < bound, peak
+
+
+def test_a_manifest_with_no_page_is_refused():
+    with pytest.raises(manifest.InvalidManifest, match="has no page"):
+        manifest.check_manifest([])
+    with pytest.raises(manifest.InvalidManifest, match="has no page"):
+        manifest.check_manifest(iter(()))
+
+
+def test_a_page_with_no_record_is_allowed_only_as_the_only_page():
+    empty = manifest.page([], 0)
+    # A file set with no file has one page with no record.
+    assert list(manifest.pages([])) == [empty]
+    assert manifest.check_manifest([empty]) == []
+    later = manifest.page([entry("a")], 1)
+    with pytest.raises(manifest.InvalidManifest, match="only as the only page"):
+        manifest.check_manifest([empty, later])
+    with pytest.raises(manifest.InvalidManifest, match="only as the only page"):
+        manifest.check_manifest([manifest.page([entry("a")], 0), manifest.page([], 1)])
+    with pytest.raises(manifest.InvalidManifest, match="only as the only page"):
+        manifest.check_manifest([empty, manifest.page([], 1)])

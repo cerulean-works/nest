@@ -421,30 +421,41 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     The pages come in their order. What one page cannot see is checked here: the
     order of paths over all pages, a path twice, two paths the same after Unicode
     normalization, a path that is a file and a folder, the number of files, the
-    number of pages and the bytes of all pages together.
+    number of pages and the bytes of all pages together. A manifest has at least
+    one page, and a page with no record is allowed only as the only page: the
+    sender writes exactly one form of a manifest for a file set.
     """
     order = _Order()
     entries: list[Entry] = []
-    total = 0
-    for seen, data in enumerate(pages):
-        if seen == SET_PAGES:
+    total = seen = emptied = 0
+    for seen, data in enumerate(pages, 1):
+        if seen > SET_PAGES:
             raise InvalidManifest(f"The manifest has more than {SET_PAGES} pages.")
         if total + len(data) > SET_MANIFEST_BYTES:
             raise InvalidManifest(
                 f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together."
             )
         found, number = _read_page(data)
-        if number != seen:
-            raise InvalidManifest(f"Page {number} of the manifest comes where page {seen} is due.")
+        if number != seen - 1:
+            raise InvalidManifest(
+                f"Page {number} of the manifest comes where page {seen - 1} is due."
+            )
         try:
             for entry in found:
                 order.add(entry.path)
         except ValueError as refused:
             raise InvalidManifest(str(refused)) from None
+        emptied += not found
         entries.extend(found)
         total += len(data)
         if len(entries) > SET_FILES:
             raise InvalidManifest(f"The file set has more than {SET_FILES} files.")
+    if not seen:
+        raise InvalidManifest("A manifest of a file set has no page.")
+    if emptied and seen > 1:
+        raise InvalidManifest(
+            "A page of the manifest with no record is allowed only as the only page."
+        )
     try:
         _no_file_is_a_folder(entry.path for entry in entries)
     except ValueError as refused:
