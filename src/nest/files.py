@@ -24,7 +24,9 @@ a real link at every start, and tells three outcomes apart:
 
 A link works for one file and for a short time, so it is never logged, shown in
 an error or put on a command line. An error names an HTTP status or the name of
-an exception's type, never the text a store sends.
+an exception's type, never the text a store sends. The SDK's libraries write a
+link's signature and an answer's bytes into DEBUG records, so a client of this
+module keeps their loggers at INFO or stricter ([`files._quiet_sdk`]).
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import logging
 import threading
 import urllib.error
 import urllib.request
@@ -112,6 +115,20 @@ def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None
     except OSError:
         return None
     return None if status >= 500 and status != NOT_SUPPORTED else status
+
+
+def _quiet_sdk() -> None:
+    """No DEBUG record of the SDK's libraries, which hold a link's signature and
+    the bytes of an answer: the levels of `botocore`, `boto3` and `urllib3` are
+    set to INFO when they are not stricter, counting the level a logger inherits.
+    A level on a parent covers its children, as `botocore.auth` and
+    `botocore.parsers` have no level of their own; a filter on the parent alone
+    would not. The same loggers serve the client of the run archive, which is
+    made quieter as well."""
+    for name in ("botocore", "boto3", "urllib3"):
+        logger = logging.getLogger(name)
+        if logger.getEffectiveLevel() <= logging.INFO:
+            logger.setLevel(logging.INFO)
 
 
 def _changed_signature(link: str) -> str:
@@ -232,6 +249,7 @@ class FileBucketClient:
                 ),
             )
         self._client = client
+        _quiet_sdk()
         self.bucket = bucket
         self.link_seconds = link_seconds
         self.versioning = "off"

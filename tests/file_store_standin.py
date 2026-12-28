@@ -46,6 +46,7 @@ LOOPBACK = "127.0.0.1"
 XML_HEAD = '<?xml version="1.0" encoding="UTF-8"?>\n'
 S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
+NO_CONFIGURATION = "The bucket does not have this configuration."
 
 
 class FileStore:
@@ -256,7 +257,7 @@ class FileStore:
             code = {"object-lock": "ObjectLockConfigurationNotFoundError"}.get(
                 name, "ServerSideEncryptionConfigurationNotFoundError"
             )
-            return 404, _error(code, "The bucket does not have this configuration.")
+            return 404, _error(code, NO_CONFIGURATION)
         if name == "versioning":
             return (
                 200,

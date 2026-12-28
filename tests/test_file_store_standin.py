@@ -23,7 +23,7 @@ import botocore.exceptions
 import pytest
 from botocore.exceptions import ClientError
 from botocore.parsers import ResponseParserError, RestXMLParser
-from file_store_standin import FileStore
+from file_store_standin import NO_CONFIGURATION, FileStore
 
 from nest import files
 from nest.files import PASSED, REFUSED, UNREACHABLE, FileBucketClient
@@ -505,6 +505,72 @@ def test_a_link_is_never_logged_or_shown_in_an_error(store):
         assert value not in str(caught.value)
     # The secret access key the links are signed with is in none of them either.
     assert SECRET not in "\n".join([*held, *messages, str(caught.value)])
+    assert store.failures == []
+
+
+def test_no_debug_record_of_the_sdk_holds_a_link_or_an_answer_during_the_checks(store):
+    # Ruling on #549: the SDK's libraries write a link's signature and the bytes of
+    # an answer into DEBUG records. The root logger is at DEBUG before the client
+    # is made, as that is when the client sets the levels of those libraries, and
+    # the checks run with a hold on every record. The signatures looked for are
+    # those of the links made inside the checks, which no test can know before.
+    class Holding(logging.Handler):
+        """Every record that reaches the root logger, at every level."""
+
+        def emit(self, record: logging.LogRecord) -> None:
+            held.append(self.format(record))
+
+    names = ("botocore", "boto3", "urllib3")
+    levels = [logging.getLogger(name).level for name in names]
+    root = logging.getLogger()
+    level = root.level
+    handler = Holding(level=logging.DEBUG)
+    held: list[str] = []
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        product = client(store)
+        assert [logging.getLogger(name).level for name in names] == [logging.INFO] * 3
+        made: list[str] = []
+        real = product.upload_link
+
+        def noting(key: str, **keywords: Any) -> tuple[str, dict[str, str]]:
+            url, headers = real(key, **keywords)
+            made.append(url)
+            return url, headers
+
+        with mock.patch.object(product, "upload_link", noting):
+            assert product.check_store() == (PASSED, "")
+        signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
+        # Six links; three are for the same file, so they can share a signature.
+        assert len(made) == 6 and len(signatures) == 4
+        logging.getLogger("nest.probe").debug("a link, to show that the hold sees it: %s", made[0])
+        # The hold sees DEBUG records: one that holds a link is caught, and is
+        # then taken out, as it is the test's own.
+        assert any(value in held[-1] for value in signatures)
+        del held[-1]
+        text = "\n".join(held)
+        for value in signatures:
+            assert value not in text, "a signature of a link is in a DEBUG record"
+        assert NO_CONFIGURATION not in text, "the bytes of an answer are in a DEBUG record"
+
+        # Without the levels the client sets, the same records hold both: this is
+        # what the client keeps from being written.
+        for name in names:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        made.clear()
+        held.clear()
+        with mock.patch.object(product, "upload_link", noting):
+            assert product.check_store() == (PASSED, "")
+        without = "\n".join(held)
+        signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
+        assert any(value in without for value in signatures)
+        assert NO_CONFIGURATION in without
+    finally:
+        root.setLevel(level)
+        root.removeHandler(handler)
+        for name, was in zip(names, levels, strict=True):
+            logging.getLogger(name).setLevel(was)
     assert store.failures == []
 
 
