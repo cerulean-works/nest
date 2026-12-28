@@ -40,6 +40,13 @@ given only for a file of an accepted page, read from the bucket. The bucket is
 never read or listed while a transaction is open: a slow bucket then holds no
 connection of the pool, and other acts of the Controller go on. A failure of
 the bucket changes nothing and writes no row of the audit log.
+
+The file list and the download links of a file set (PR 4a-2) are given only
+while the set is `ready`: before the seal, the Controller has not checked that
+every file is in the bucket, and a set asked for deletion gives none. Both
+are read in one short transaction that locks nothing: the right, then one page
+of the manifest from the bucket, which must hash to the page the Controller
+accepted. Each call is recorded.
 """
 
 from __future__ import annotations
@@ -77,7 +84,7 @@ if TYPE_CHECKING:
     from ..file_objects import FileSetObjects, Link
     from ..manifest import Entry
 
-__all__ = ["FileSetService", "FileSetView", "MissingFile"]
+__all__ = ["FileRecord", "FileSetService", "FileSetView", "MissingFile"]
 
 _NO_SET = "No file set with that ID"
 _NO_PROJECT = "No Project with that ID that is not deleted"
@@ -138,6 +145,7 @@ class FileSetView:
 
 
 _NO_UPLOADING = "is given no upload link and lists no missing file"
+_NO_READY = "gives no file list and no download link"
 _NO_STORE = "no file store is set for this Controller"
 
 
@@ -146,6 +154,18 @@ class MissingFile:
     """A file of an accepted page of a file set that is not in the bucket, or is
     there with another size than its record. Its place is where the file has in
     the file set."""
+
+    place: int
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """One file of a page of the manifest of a file set that is ready: its place
+    in the set, its path, its size and its SHA-256, as the record of the page
+    says. The place is where the file has in the set, over every page."""
 
     place: int
     path: str
@@ -373,6 +393,49 @@ class FileSetService:
         if not allowed:
             self._refuse(principal, Action.FILE_SET_READ, allowed, found.project_id)
         return pages
+
+    def manifest_page(self, principal: Principal, file_set_id: UUID | str, number: int):
+        """
+        The records of page `number` of the manifest of a file set that is ready,
+        each with the place of its file in the set: the file list of the set, one
+        page at a time. The creator of the file set, and the Owners and Admins of
+        its Project, read it. A file set of artifacts that is ready is read by the
+        same right.
+
+        The page is read from the bucket and must hash to the page the
+        Controller accepted. Each call is recorded: the event `file_set.listed`
+        holds the number of the page and how many records it holds, never a path.
+
+        Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
+        Raises [`db.FileSetStateError`]: The file set is not `ready`, or the page
+            was not accepted. No row is written.
+        Raises [`file_objects.FileSetStoreUnavailableError`]: The bucket could not
+            be read, or this Controller has the file store off.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        records: builtins.list[FileRecord] = []
+        with self._reading(principal, ident, "read a page of the file list") as read:
+            allowed = decide(principal, read.role, Action.FILE_SET_READ, self._target(read.found))
+            if allowed:
+                if read.found.state != "ready":
+                    raise FileSetStateError(f"A file set that is {read.found.state} {_NO_READY}")
+                records = [
+                    FileRecord(place, entry.path, entry.size, entry.sha256)
+                    for place, entry in self._placed_page(read.found, number, read.conn)
+                ]
+                self._record(
+                    read.cursor,
+                    principal,
+                    "file_set.listed",
+                    read.found.project_id,
+                    {"page": number, "files": len(records)},
+                    resource_id=str(read.found.id),
+                )
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_READ, allowed, read.found.project_id)
+        self.audit.seal()
+        return records
 
     def list(
         self, principal: Principal, project_id: UUID | str, *, after: UUID | str | None = None

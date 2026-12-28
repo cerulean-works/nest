@@ -22,7 +22,14 @@ from postgres_fixture import PostgresTestCase, connect
 from psycopg import pq
 
 from nest import manifest
-from nest.authz import AccessDeniedError, FileSetService, FileSetView, MissingFile, Principal
+from nest.authz import (
+    AccessDeniedError,
+    FileRecord,
+    FileSetService,
+    FileSetView,
+    MissingFile,
+    Principal,
+)
 from nest.config import load_database_config
 from nest.db import (
     Database,
@@ -38,6 +45,7 @@ from nest.db import (
     upgrade,
 )
 from nest.file_objects import (
+    FileSetFilesError,
     FileSetObjects,
     FileSetStoreUnavailableError,
     FileSetTooLargeError,
@@ -62,8 +70,10 @@ ALLOWED = {
     "names.remove": {"creator", "owner", "admin", "late_viewer"},
     "links": {"creator", "late_viewer"},
     "missing": {"creator", "late_viewer"},
+    "listed": {"creator", "owner", "admin", "late_viewer"},
 }
 EVENTS = {
+    "listed": "file_set.listed",
     "create": "file_set.created",
     "seal": "file_set.sealed",
     "keep": "file_set.keep_changed",
@@ -96,6 +106,10 @@ def page_of(number: int, *paths: str) -> bytes:
 
 PAGE = page_of(0, FILE)
 """One page of one file, in the exact form the Controller accepts."""
+
+
+SEALED = manifest.manifest_hash([manifest.page_hash(PAGE)])
+"""The hash of the manifest of one page, as the SDK gives it."""
 
 
 def whole(*numbers: int) -> str:
@@ -151,6 +165,9 @@ class _Base(PostgresTestCase):
         self.limits = FileLimits(1_000_000, 30)
         self.sessions: dict[tuple[str, str], uuid.UUID] = {}
 
+    def audit_rows(self) -> int:
+        return self.conn.execute("SELECT count(*) FROM security_audit_events").fetchone()[0]
+
     def caller(self, name: str, kind: str = "browser") -> Principal:
         """The caller `name` in a session of `kind`; a CLI session has both scopes."""
         self.sessions[name, kind] = uuid.uuid4()
@@ -172,7 +189,7 @@ class _Base(PostgresTestCase):
             self.store.seal(ident, whole(0), retention_days=30)
         if act == "names.remove":
             self.store.request_deletion(ident)
-        if act in ("links", "missing"):
+        if act in ("links", "missing", "listed"):
             # A page the store accepted, with its bytes in the bucket.
             self.objects.put_page(str(ident), 0, PAGE)
             self.store.accept_page(
@@ -184,6 +201,8 @@ class _Base(PostgresTestCase):
                 size=len(PAGE),
                 limits=self.limits,
             )
+        if act == "listed":
+            self.store.seal(ident, SEALED, retention_days=30)
         return ident
 
     def empty_open_sets(self) -> int:
@@ -214,6 +233,8 @@ class _Base(PostgresTestCase):
             return service.upload_links(who, ident, 0)
         elif act == "missing":
             return service.missing(who, ident, 0)
+        elif act == "listed":
+            return service.manifest_page(who, ident, 0)
         elif act == "seal":
             return service.seal(who, ident, whole(0), limits=limits)
         elif act == "keep":
@@ -504,6 +525,7 @@ class EventTests(_Base):
                         "create": {"kind": "inputs"},
                         "seal": {"kept": False, "retention_days": 30},
                         "keep": {"kept": True},
+                        "listed": {"page": 0, "files": 1},
                         "delete": {"from_state": "uploading", "remove_names": False},
                     }[act],
                 )
@@ -1109,15 +1131,157 @@ class ListTests(_Base):
         )
 
 
+class FileListTests(_Base):
+    """The file list of a file set that is ready (`FileSetService.manifest_page`)."""
+
+    def sealed(self, *pages: bytes) -> uuid.UUID:
+        """A file set made through the service, whose pages are in the bucket and
+        were accepted, and which the store seals."""
+        who = self.caller("creator")
+        ident = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        for data in pages:
+            self.service.put_page(who, ident, data, limits=self.limits)
+        self.store.seal(
+            ident,
+            manifest.manifest_hash(manifest.page_hash(data) for data in pages),
+            retention_days=30,
+        )
+        return ident
+
+    def test_the_file_list_gives_the_records_of_a_page_with_their_places(self):
+        """Each record holds the place of its file in the set, its path, its size
+        and its SHA-256. One row of `file_set.listed` for each call, with the page
+        and a count."""
+        who = self.caller("creator")
+        ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
+        self.assertEqual(
+            [
+                (record.place, record.path, record.size, record.sha256)
+                for record in self.service.manifest_page(who, ident, 0)
+            ],
+            [
+                FileRecord(place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        [record] = self.service.manifest_page(who, ident, 1)
+        self.assertEqual(
+            (record.place, record.path, record.size, record.sha256),
+            (2, "c.txt", len(body_of("c.txt")), entry_of("c.txt").sha256),
+        )
+        [first, second, *more] = self.events("file_set.listed")
+        self.assertEqual(more, [])
+        for row, page in ((first, 0), (second, 1)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.listed",
+                    "succeeded",
+                    "database",
+                    self.users["creator"],
+                    who.session_id,
+                    self.lab,
+                    "file_set",
+                    str(ident),
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"page": page, "files": 2 if page == 0 else 1})
+            for hidden in ("a.txt", "c.txt", LABEL, "sets/"):
+                self.assertNotIn(hidden, json.dumps(row[9]))
+
+    def test_a_page_with_no_record_is_answered_as_an_empty_list(self):
+        ident = self.sealed(manifest.page([], 0))
+        self.assertEqual(self.service.manifest_page(self.caller("creator"), ident, 0), [])
+        [row] = self.events("file_set.listed")
+        self.assertEqual(row[9], {"page": 0, "files": 0})
+
+    def test_no_file_list_for_a_set_that_is_not_ready_or_for_a_page_not_accepted(self):
+        """Nothing is read from the bucket and no row is written: the bucket
+        refuses every call in this test."""
+        who = self.caller("creator")
+        uploading = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        deleting = self.sealed(PAGE)
+        self.store.request_deletion(deleting)
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for ident, number, said in (
+            (uploading, 0, "A file set that is uploading gives no file list"),
+            (deleting, 0, "A file set that is deleting gives no file list"),
+            (ready, 7, "Page 7 of the manifest was not accepted"),
+        ):
+            with self.subTest(said=said), self.assertRaisesRegex(FileSetStateError, said):
+                self.service.manifest_page(who, ident, number)
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_one_without_the_right_gets_no_file_list_and_nothing_is_read(self):
+        who = self.caller("creator")
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        self.assertEqual(self.outcome("listed", self.caller("viewer"), ready), "denied: role")
+        self.assertEqual(self.outcome("listed", self.caller("member"), ready), "denied: role")
+        self.assertEqual(self.outcome("listed", self.caller("former"), ready), "not_found")
+        self.assertEqual(self.outcome("listed", self.caller("stranger"), ready), "not_found")
+        self.bucket.refusal = None
+        self.assertEqual(len(self.service.manifest_page(who, ready, 0)), 1)
+        # Four refusals and one listing: one row each.
+        self.assertEqual(self.audit_rows() - rows, 5)
+        self.assertEqual(
+            [(row[7], row[8]) for row in self.events("file_set.read")],
+            [("file_set", "role")] * 2 + [("file_set", "not_a_member")] * 2,
+        )
+        [listed] = self.events("file_set.listed")
+        self.assertEqual((listed[1], listed[9]), ("succeeded", {"page": 0, "files": 1}))
+
+    def test_a_set_of_artifacts_that_is_ready_is_read_by_the_same_right(self):
+        """The User who made the set reads its file list, and an Admin of the
+        Project; a member who is neither does not."""
+        made = self.store.create(self.lab, self.users["owner"], "artifacts", limits=self.limits)
+        self.objects.put_page(str(made.id), 0, PAGE)
+        self.store.accept_page(
+            made.id,
+            0,
+            manifest.page_hash(PAGE),
+            files=1,
+            bytes=len(body_of()),
+            size=len(PAGE),
+            limits=self.limits,
+        )
+        self.store.seal(made.id, SEALED, retention_days=30)
+        self.assertEqual(len(self.service.manifest_page(self.caller("owner"), made.id, 0)), 1)
+        self.assertEqual(len(self.service.manifest_page(self.caller("admin"), made.id, 0)), 1)
+        self.assertEqual(self.outcome("listed", self.caller("creator"), made.id), "denied: role")
+
+    def test_a_page_in_the_bucket_that_is_not_the_page_accepted_gives_no_file_list(self):
+        """The bytes read must hash to the hash of the row of the page. Another
+        page is refused, with no row, and the Controller logs a warning with the
+        ID of the set."""
+        ready = self.sealed(PAGE)
+        rows = self.audit_rows()
+        sha256 = manifest.page_hash(PAGE)
+        self.bucket._store(f"sets/{ready}/pages/0-{sha256}", b"other bytes")
+        with (
+            self.assertLogs("nest.file_objects", level="WARNING") as logged,
+            self.assertRaises(FileSetFilesError) as caught,
+        ):
+            self.service.manifest_page(self.caller("creator"), ready, 0)
+        self.assertEqual((caught.exception.reason, caught.exception.start_again), ("page", True))
+        self.assertIn("delete the file set and start a new one", str(caught.exception))
+        self.assertEqual(len(logged.records), 1)
+        self.assertEqual(logged.records[0].getMessage().count(str(ready)), 1)
+        for hidden in ("sets/", "nest-files-test", "http://"):
+            self.assertNotIn(hidden, logged.records[0].getMessage())
+        self.assertEqual(self.audit_rows(), rows)
+
+
 class UploadTests(_Base):
     """The pages of a manifest and the files of a set in the bucket."""
 
     def listed(self, ident: uuid.UUID) -> list[tuple[str, int]]:
         """Every object under the prefix of the file set, with its size."""
         return self.objects.bucket.list_objects(f"sets/{ident}/")
-
-    def audit_rows(self) -> int:
-        return self.conn.execute("SELECT count(*) FROM security_audit_events").fetchone()[0]
 
     def test_a_page_that_is_refused_reaches_neither_the_bucket_nor_the_database(self):
         """The cheap checks run before the bytes go to the bucket: the number
