@@ -210,6 +210,8 @@ CREATE TRIGGER file_sets_no_truncate BEFORE TRUNCATE ON file_sets
 
 -- A row is made only as the store makes one: a new set is `uploading` for
 -- inputs and `pending` for artifacts, with nothing held, sealed or failed.
+-- Each column checked here is as FileSetStore.create writes it, so a row made
+-- by direct SQL can be no other than a new set.
 -- The transition rule holds on UPDATE only; this one closes the INSERT.
 CREATE FUNCTION nest_file_set_new() RETURNS trigger
 LANGUAGE plpgsql AS $$
