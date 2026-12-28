@@ -589,7 +589,7 @@ class EventTests(_Base):
                     (
                         event,
                         "succeeded",
-                        "database",
+                        "controller",
                         self.users["creator"],
                         who.session_id,
                         self.lab,
@@ -647,7 +647,7 @@ class EventTests(_Base):
                 (
                     row[0],
                     "succeeded",
-                    "database",
+                    "controller",
                     self.users["owner"],
                     asked.session_id,
                     self.lab,
@@ -680,7 +680,7 @@ class EventTests(_Base):
                 (
                     "file_set.links.issued",
                     "succeeded",
-                    "database",
+                    "controller",
                     self.users["creator"],
                     who.session_id,
                     self.lab,
@@ -1553,7 +1553,7 @@ class FileListTests(_Base):
                 (
                     "file_set.listed",
                     "succeeded",
-                    "database",
+                    "controller",
                     self.users["creator"],
                     who.session_id,
                     self.lab,
@@ -1963,7 +1963,7 @@ class SealTests(_Base):
             (
                 "file_set.sealed",
                 "succeeded",
-                "database",
+                "controller",
                 self.users["creator"],
                 who.session_id,
                 self.lab,
