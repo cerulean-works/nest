@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import threading
 import urllib.error
 import urllib.request
@@ -66,20 +67,38 @@ PROBE_PREFIX = "nest-check"
 that two Controllers starting at the same time never touch each other's objects."""
 
 
+class NotAnAnswer(Exception):
+    """The store sent something that is not an HTTP answer. Its text is the name
+    of the exception's type only: the exception the library raised holds what the
+    store sent."""
+
+
 def _send(url: str, headers: dict[str, str], body: bytes) -> int:
-    """The HTTP status of one PUT through a link. The store's answer is not read."""
-    request = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+    """The HTTP status of one PUT through a link. The store's answer is not read.
+
+    Raises:
+        `NotAnAnswer`: The store's answer is not an HTTP answer, or the URL or
+            a header could not be sent.
+        `OSError`: The store could not be reached.
+    """
     try:
+        request = urllib.request.Request(url, data=body, headers=headers, method="PUT")
         with urllib.request.urlopen(request, timeout=SEND_SECONDS) as answer:
             return answer.status
     except urllib.error.HTTPError as exc:
         return exc.code
+    except (http.client.HTTPException, ValueError) as exc:
+        # `http.client` raises the first for an answer it cannot read; its text holds
+        # what it read. `urllib` raises the second for a URL or a header it cannot
+        # send; its text holds the URL. Neither text leaves this function.
+        raise NotAnAnswer(type(exc).__name__) from None
 
 
 def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None:
     """The HTTP status of one PUT through a link, or `None` when the store could
     not be reached: a connection error, a timeout, or an answer of 500 or above
-    other than 501 (see [`files._why`])."""
+    other than 501 (see [`files._why`]). Raises what [`files._send`] raises for
+    an answer that is not an HTTP answer."""
     try:
         status = _send(url, headers, body)
     except OSError:
@@ -405,14 +424,21 @@ class FileBucketClient:
     def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:
         def put(key: str, body: bytes, *, condition: bool = True) -> int | tuple[str, str]:
             """The HTTP status of one upload through a link, or the outcome that
-            ends the checks: the store could not be reached, or it answers 501,
-            so it does not support what a link uses, whatever the upload was.
+            ends the checks: the store could not be reached, its answer is not
+            an HTTP answer, or it answers 501, so it does not support what a link
+            uses, whatever the upload was.
             Without `condition`, the signed header that says "don't overwrite"
             is left out."""
             link, headers = self.upload_link(key, size=len(good), sha256=sha)
             if not condition:
                 del headers["if-none-match"]
-            status = _status_of_put(link, headers, body)
+            try:
+                status = _status_of_put(link, headers, body)
+            except NotAnAnswer as exc:
+                return (
+                    REFUSED,
+                    f"the store's answer to an upload through a link is not an HTTP answer ({exc})",
+                )
             if status is None:
                 return UNREACHABLE, "the uploads through a link could not reach the store"
             if status == NOT_SUPPORTED:

@@ -10,6 +10,8 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest import mock
@@ -304,6 +306,102 @@ def test_an_upload_through_a_link_that_cannot_be_sent_is_not_reachable():
         outcome, message = product.check_store()
         assert outcome == UNREACHABLE
         assert message.startswith("The file store could not be checked: ")
+
+
+@contextmanager
+def raw_store(sent: bytes) -> Generator[str]:
+    """A socket of the loopback address that answers each request with `sent`,
+    byte for byte, and closes the connection. The test holds the socket and the
+    thread, and both are closed at the end."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        # The thread looks at `stop` between two waits for a connection.
+        listener.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve() -> None:
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    # No connection came in this wait, or the listener was closed.
+                    continue
+                with connection:
+                    # The headers, and what came with them of the body.
+                    read = b""
+                    while b"\r\n\r\n" not in read:
+                        got = connection.recv(4096)
+                        if not got:
+                            break
+                        read += got
+                    head, _, body = read.partition(b"\r\n\r\n")
+                    left = next(
+                        (
+                            int(line.partition(b":")[2])
+                            for line in head.split(b"\r\n")
+                            if line.lower().startswith(b"content-length:")
+                        ),
+                        0,
+                    ) - len(body)
+                    while left > 0:
+                        got = connection.recv(min(left, 4096))
+                        if not got:
+                            break
+                        left -= len(got)
+                    connection.sendall(sent)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+            listener.close()
+
+
+NOT_AN_ANSWER = "The file store is refused: the store's answer to an upload through a link is not an HTTP answer"
+
+
+@pytest.mark.parametrize(
+    "sent, raised",
+    [
+        (b"this line is not a status line\r\n\r\n", "BadStatusLine"),
+        (b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\n\r\n", "LineTooLong"),
+        (b"HTTP/1.1 200 OK\r\n" + b"X-Test: 1\r\n" * 101 + b"\r\n", "HTTPException"),
+    ],
+    ids=["bad status line", "line too long", "too many headers"],
+)
+def test_an_answer_that_is_not_an_http_answer_is_refused(sent, raised):
+    # A store that answers an upload with something `http.client` cannot read. The
+    # exception the library raises holds what it read, so that text stays inside:
+    # the outcome is `refused` and the message names the type of the exception
+    # only. The reads before the link checks are made to pass, as the stand-in
+    # shows them elsewhere, and the probe files are not looked for in a store.
+    with raw_store(sent) as endpoint, ExitStack() as patched:
+        product = client(store=None, endpoint_url=endpoint)
+        for check in ("_check_object_lock", "_check_versioning", "_check_encryption"):
+            patched.enter_context(mock.patch.object(product, check, return_value=(PASSED, "")))
+        patched.enter_context(mock.patch.object(product, "_removed", return_value=None))
+        outcome, message = product.check_store()
+    assert (outcome, message) == (REFUSED, f"{NOT_AN_ANSWER} ({raised})")
+    assert "this line is not a status line" not in message
+
+
+def test_a_url_or_header_urllib_cannot_send_names_its_type_only():
+    # `urllib` raises `ValueError` for a URL with no scheme, and its text holds the
+    # URL, which is part of a link. The outcome is the same as for an answer that
+    # is not HTTP: `refused`, with the type only.
+    product = client(store=None)
+    with pytest.raises(files.NotAnAnswer) as caught:
+        files._send("a link without a scheme", {}, b"")
+    assert str(caught.value) == "ValueError"
+    with mock.patch.object(product, "upload_link", return_value=("a link without a scheme", {})):
+        assert product._upload_probes(["dir/file"], bytes(10), bytes(10)) == (
+            REFUSED,
+            "the store's answer to an upload through a link is not an HTTP answer (ValueError)",
+        )
 
 
 def test_an_ambient_endpoint_is_ignored(tmp_path):
