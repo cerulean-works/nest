@@ -491,6 +491,7 @@ and a database upgraded release by release end with the same schema.
 | 0054 | `slurm_observers` | **Batched observation of live attempts (#462):** `slurm_observers`, one row per Platform holding when a Controller last asked Slurm for the state of its live attempts and which pass is running (its token and last renewal), the lease that lets every replica of a Platform share one pass per `NEST_OBSERVE_INTERVAL` (off by default) and run one pass at a time, as `accounting_collectors` does for the accounting collector's `sacct`. Additive: empty while the setting is off |
 | 0055 | `ended_session_cleanup` | **Sessions of ended logins (#508):** `user_last_active`, each User's last sign-in or session refresh kept current by a trigger on `user_sessions` and filled from existing sessions; indexes for session families, Users and references; with `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set, the Controller deletes a login's sessions once every one is revoked or expired. Additive: no existing row changes or is deleted by the upgrade |
 | 0056 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report: node numbers and `NCCL_*` variable names only, never hostnames, image paths, interface names, topology lines or `NCCL_*` values; at most 512 KiB from the Controller, JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at` (the Controller's collection time, not the worker's clock). All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
+| 0057 | `file_sets` | **File sets of #527, part 3a:** `project_file_settings` (the days of retention a Project sets for itself, from 1 to 90), `file_sets` (each batch of files: its Project, inputs or artifacts, its state, the User who made it, a label, the totals, the hash of the manifest, when it expires and when it was last active), `file_set_pages` (each accepted page of a manifest: number, hash, files, bytes and size; append-only), and `file_set_uploads`, `attempt_file_set_inputs` and `file_set_cluster_copies`, empty until later parts. Triggers hold the moves of a state and refuse a change of a sealed set. Additive: no existing table and no existing row changes. |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -499,6 +500,67 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0057: File sets
+
+**Upgrade.** `nest-db upgrade` adds six tables: `project_file_settings`,
+`file_sets`, `file_set_pages`, `file_set_uploads`,
+`attempt_file_set_inputs` and `file_set_cluster_copies`, with their checks,
+indexes, triggers and trigger functions. No existing table and no existing row
+changes, and no table is rewritten.
+
+**What is stored.** A file set is a batch of files in the file store: the inputs
+of runs, or the artifacts of one run. PostgreSQL holds what a run and what the
+sweep need, and never a path of a user's files: the pages of the manifest,
+which hold the paths, are in the file store. For each file set it holds the
+Project it belongs to and its kind (`inputs` or `artifacts`), its state, the
+User who made it, a label of at most 200 characters that the User chose, the
+totals (how many files, how many bytes, how many pages and how many bytes the
+pages take), the hash of the manifest once the set is sealed, whether the set is
+kept, when it expires, the reason of a failure, when its names were removed and
+when it was last active.
+
+| State | Meaning |
+| --- | --- |
+| `uploading` | Inputs: the sender has not sealed the set yet. |
+| `collecting` | Artifacts: the login node sends the files. |
+| `ready` | Sealed. No page is added and no file changes. |
+| `pending` | Artifacts: the run has ended and nothing was sent yet. |
+| `failed` | Artifacts: a collection that did not fit the limit of the Project. It can start again. |
+| `deleting` | A deletion was asked. A new run cannot use the set. |
+| `deleted` | Nothing of the set is left in the file store. |
+
+The database holds the moves of a state itself, in the trigger
+`nest_file_sets_transition`. Every state but `deleted` can go to `deleting`;
+`pending` goes to `collecting`, `uploading` and `collecting` go to `ready`,
+`collecting` goes to `failed` and back to `collecting`, and `deleting` goes to
+`deleted`. A page is added only as the next page of a set that is `uploading`
+or `collecting`. An accepted page never changes or goes. A sealed set keeps its
+hash and its totals, its Project, its creator and its state. The names of a set
+(its label here, and the pages of the manifest in the file store) are removed
+only with a deletion or after it; the totals, the hash and the audit events
+stay.
+
+**Limit of a Project.** The files and the pages of the manifest of every set
+that is not `deleted` count towards `NEST_FILES_PROJECT_BYTES`, and a Project
+has at most 100 sets in `uploading` at a time. Both are checked under a lock on
+the row of the Project in `project_file_settings`, which is made in the same
+transaction when the Project has none, so two transactions that accept a page
+for one Project at the same time cannot both pass at the limit. A page that
+does not fit is refused for inputs. For artifacts the set becomes `failed` with
+the reason `limit`: the files stay on the cluster, and a new collection works
+once there is room. `project_file_settings.retention_days` holds the days a
+Project sets for itself, from 1 to 90; without a row, or with NULL, the
+Project uses `NEST_FILES_RETENTION_DAYS`.
+
+**Older Controllers.** Nothing writes these tables before part 3b is merged.
+Every foreign key of the migration refuses the removal of the row it points
+to. A Project and a User are never removed: they are only marked deleted, as
+before. **Deleting a Project works as before.** Its file sets stay as they are
+and count as expired; the sweep of PR 9 deletes them.
+
+**Rollback.** Restore the backup taken before the upgrade, as for every
+migration. The file sets made since are lost with the backup.
 
 #### 0056: Interconnect preflight results
 

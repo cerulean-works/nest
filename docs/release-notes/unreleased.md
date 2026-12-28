@@ -584,6 +584,20 @@
   manifest is not sent or stored yet. See *File sets: the manifest, paths and
   hashes*.
 
+- **File transfer, part 3a (#527).** Nothing changes for users yet: no command and no
+  call of the SDK makes a file set before part 3b. The database learns what the Controller
+  keeps about a file set (migration `0057_file_sets`): the days of retention a Project sets for
+  itself, each file set with its state and its totals, and each page of a manifest the
+  Controller accepted, by its hash. The database itself holds the moves of a state: every
+  state but `deleted` can go to `deleting`, a sealed set keeps its hash and its totals,
+  and an accepted page never changes. Nothing that names a user's files is stored: the
+  pages that hold the paths stay in the file store. Two settings of the deployment are
+  read: `NEST_FILES_PROJECT_BYTES` (500 GB, which is 500 × 10^9 bytes, by default) is the
+  most the file sets of a Project hold together, counting the pages of their manifests,
+  and `NEST_FILES_RETENTION_DAYS` (30 by default, from 1 to 90) is how many days a sealed
+  file set that is not kept stays. Deleting a Project works as before; its file sets count
+  as expired, and the sweep of PR 9 deletes them.
+
 ## Run archive
 
 - **Run archive, Phase 1 (#392, #431).** Do not enable it on a deployment yet:

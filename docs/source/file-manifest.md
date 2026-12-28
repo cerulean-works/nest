@@ -179,3 +179,27 @@ The place of a file counts through the whole file set and starts at 0, and so
 does the number of a page. The order of the entries in the manifest is the order
 of these places. A file set has at most 100,000 files and 1,000 pages, so no
 place is 100,000 or over for a file, or 1,000 or over for a page.
+
+## What the Controller keeps
+
+PostgreSQL keeps what a run and what the sweep need about a file set, and never
+a path of a user's files: the pages of the manifest, which hold the paths, are
+in the file store (see *Keys in the file store* above); migration `0057` adds
+the tables (see *0057: File sets* in the database docs).
+
+For each file set the Controller keeps the Project it belongs to, whether it
+holds the inputs of runs or the artifacts of one run, its state, the User who
+made it, and its totals: how many files, how many bytes, how many pages and how
+many bytes the pages take. For each page it accepted it keeps the number of the
+page, its hash, how many files and bytes the page lists, and the size of the
+page. When the sender seals the set, the Controller stores the hash of the
+manifest with the time of the seal; after that neither the pages nor the totals
+change.
+
+The files of the pages count towards the limit of a Project as well as the
+bytes of the files they list: both are added to the totals when a page is
+accepted.
+
+A User can give a set a label of at most 200 characters. The label is a name,
+like the paths in the pages. "Remove names" deletes the label and the pages of
+the manifest; the totals, the hash of the manifest and the audit events stay.
