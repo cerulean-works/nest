@@ -1,6 +1,5 @@
-"""The errors of the SDK on file sets, made as the SDK makes them from what the
-Controller answers. That each row on the wire gives its own error is read by
-another file."""
+"""The errors of the SDK on file sets and the frame of its calls, as the SDK meets
+them on a stand-in Controller."""
 
 import os
 from unittest import mock
@@ -12,8 +11,15 @@ from file_set_servicer import FileSetServicer
 from test_file_set_rpc import LIMITS, PRINCIPAL, SET, view
 from test_project_limits_rpc import _serve
 
-from nest import client
+from nest import client, db, file_objects, file_set_calls
+from nest.authz.policy import Decision
+from nest.authz.service import AccessDeniedError
+from nest.db import DatabaseError
 from nest.errors import (
+    ERROR_KIND_METADATA,
+    AuthenticationRequiredError,
+    ControllerRefusalError,
+    DatabaseUnavailableError,
     FileSetBusyError,
     FileSetError,
     FileSetFilesError,
@@ -22,11 +28,18 @@ from nest.errors import (
     FileSetNotFoundError,
     FileSetStateError,
     FileSetUnavailableError,
+    RemoteAccessDeniedError,
     UnsupportedFeatureError,
 )
-from nest.file_set_calls import _Act
-from nest.file_set_rpc import STORE_OFF_MESSAGE
-from nest.proto import execution_pb2
+from nest.file_set_calls import _Act, _failed
+from nest.file_set_rpc import (
+    COUNT_METADATA,
+    DATABASE_MESSAGE,
+    PLACES_METADATA,
+    START_AGAIN_METADATA,
+    STORE_OFF_MESSAGE,
+)
+from nest.proto import execution_pb2, execution_pb2_grpc
 
 NOT_FOUND = "No file set with that ID"
 WIRE_NAMES = tuple(code.name for code in grpc.StatusCode)
@@ -219,3 +232,260 @@ def test_each_call_names_the_project_of_the_act_in_its_metadata(controller):
             {"limits": LIMITS, "label": ""},
         )
     ]
+
+
+def refused(act, name, request):
+    """The error the SDK raises for a call the Controller ended."""
+    with pytest.raises(Exception) as raised:
+        act.send(name, request)
+    assert act.config.address not in str(raised.value)
+    return raised.value
+
+
+STATE_PAGE = "A file set that is uploading takes no page"
+LIMIT_SAID = "The limit of the Project is reached: {}"
+BUSY_SAID = "Another file set is being checked; try again later."
+ON_THE_WIRE = [
+    (db.FileSetNotFoundError(NOT_FOUND), FileSetNotFoundError, "NOT_FOUND", "not_found", NOT_FOUND),
+    (
+        db.FileSetStateError(STATE_PAGE),
+        FileSetStateError,
+        "FAILED_PRECONDITION",
+        "state",
+        STATE_PAGE,
+    ),
+    (
+        db.FileSetLimitError("limit"),
+        FileSetLimitError,
+        "FAILED_PRECONDITION",
+        "limit",
+        LIMIT_SAID.format("limit"),
+    ),
+    (
+        db.FileSetLimitError("sets"),
+        FileSetLimitError,
+        "FAILED_PRECONDITION",
+        "sets",
+        LIMIT_SAID.format("sets"),
+    ),
+    (
+        db.FileSetHashError(HASH),
+        FileSetHashError,
+        "FAILED_PRECONDITION",
+        "manifest_hash",
+        HASH,
+    ),
+    (file_objects.FileSetBusyError(), FileSetBusyError, "UNAVAILABLE", "busy", BUSY_SAID),
+    (
+        file_objects.FileSetStoreUnavailableError("no answer"),
+        FileSetUnavailableError,
+        "UNAVAILABLE",
+        "file_store",
+        LATER,
+    ),
+    (
+        DatabaseError("The database does not answer"),
+        DatabaseUnavailableError,
+        "UNAVAILABLE",
+        "database_unavailable",
+        DATABASE_MESSAGE,
+    ),
+]
+
+
+@pytest.mark.parametrize(("sent", "cls", "status", "kind", "message"), ON_THE_WIRE)
+def test_a_call_the_controller_ends_raises_the_error_of_its_row(
+    controller, sent, cls, status, kind, message
+):
+    controller.service.raises["get"] = sent
+
+    with _Act() as act:
+        error = refused(act, "GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+
+    assert type(error) is cls
+    if cls is not DatabaseUnavailableError:
+        assert (error.reason, error.status) == (kind, status)
+    assert str(error) == message
+    assert error.__cause__ is not None
+    for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
+        assert word not in str(error).lower(), word
+    for name in WIRE_NAMES:
+        assert name not in str(error), name
+
+
+@pytest.fixture
+def older():
+    """A Controller that predates the calls on file sets."""
+    yield from _serve(execution_pb2_grpc.ExecutionServiceServicer())
+
+
+@pytest.fixture
+def store_off():
+    """A Controller that has the file store off."""
+    yield from _serve(FileSetServicer(objects=None))
+
+
+def sealed():
+    return execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        file_objects.FileSetFilesError("missing", (9, 0, 4), count=3),
+        file_objects.FileSetFilesError("size", (2,), count=1, start_again=True),
+        file_objects.FileSetFilesError("page", (2,)),
+        file_objects.FileSetFilesError("place", count=1),
+        file_objects.FileSetFilesError("unknown", (5,), start_again=True),
+    ],
+    ids=["missing", "size", "page", "place", "unknown"],
+)
+def test_a_file_fault_comes_to_the_sdk_with_its_three_trailers(controller, fault):
+    controller.service.raises["seal"] = fault
+
+    with _Act() as act:
+        error = refused(act, "SealFileSet", sealed())
+
+    assert type(error) is FileSetFilesError
+    assert (error.reason, error.status) == (fault.reason, "FAILED_PRECONDITION")
+    assert (error.count, error.places, error.start_again) == (
+        fault.count,
+        fault.places,
+        fault.start_again,
+    )
+    assert str(error) == str(fault)
+
+
+class Ended(grpc.RpcError):
+    """A call that ended, as the SDK gets it from gRPC: a status, a message, trailers."""
+
+    def __init__(self, status, details="", trailers=()):
+        self._status, self._details, self._trailers = status, details, trailers
+
+    def code(self):
+        return self._status
+
+    def details(self):
+        return self._details
+
+    def trailing_metadata(self):
+        return self._trailers
+
+
+KIND = (ERROR_KIND_METADATA, "missing")
+COUNT_TRAILER = ("nest-file-set-count", "3")
+PLACES_TRAILER = ("nest-file-set-places", "1,2,4")
+
+
+def the_fault(*trailers):
+    """The error of the SDK for a file fault whose wire answer holds `trailers`."""
+    with _Act() as act:
+        return _failed(
+            Ended(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                MISSING,
+                (KIND, *trailers),
+            ),
+            act,
+            900.0,
+        )
+
+
+def test_the_names_of_the_three_trailers_are_those_of_the_controller():
+    assert (file_set_calls._COUNT, file_set_calls._PLACES, file_set_calls._START_AGAIN) == (
+        COUNT_METADATA,
+        PLACES_METADATA,
+        START_AGAIN_METADATA,
+    )
+
+
+def test_a_file_fault_whose_trailers_are_absent_holds_nothing():
+    error = the_fault()
+
+    assert (error.count, error.places, error.start_again) == (0, (), False)
+    assert str(error) == MISSING
+
+
+@pytest.mark.parametrize(
+    ("trailers", "held"),
+    [
+        (
+            (COUNT_TRAILER, PLACES_TRAILER, ("nest-file-set-start-again", "true")),
+            (3, (1, 2, 4), True),
+        ),
+        ((("nest-file-set-count", "three"),), (0, (), False)),
+        ((("nest-file-set-count", "-1"), ("nest-file-set-start-again", "false")), (0, (), False)),
+        ((("nest-file-set-places", "1,x"),), (0, (), False)),
+        ((("nest-file-set-places", "1,,4"),), (0, (), False)),
+        ((("nest-file-set-start-again", "yes"),), (0, (), False)),
+        ((("nest-file-set-places", ""), ("nest-file-set-count", "1")), (1, (), False)),
+    ],
+)
+def test_a_trailer_that_holds_another_text_counts_as_absent(trailers, held):
+    error = the_fault(*trailers)
+
+    assert (error.count, error.places, error.start_again) == held
+
+
+def test_a_controller_with_the_file_store_off_says_to_ask_the_operator(store_off):
+    with _Act() as act:
+        error = refused(act, "CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"))
+
+    assert type(error) is FileSetUnavailableError
+    assert (error.reason, error.status) == ("file_store_off", "UNAVAILABLE")
+    assert str(error) == STORE_OFF_MESSAGE
+    assert store_off.service.calls == []
+
+
+def test_a_controller_that_predates_the_calls_is_named_as_one_to_update(older):
+    with _Act() as act:
+        error = refused(act, "GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+
+    assert type(error) is UnsupportedFeatureError
+    assert error.features == ("file_sets",)
+    assert str(error) == NO_FILE_SETS
+
+
+@pytest.mark.parametrize("kind", ["role", "scope", "browser_only"])
+def test_one_who_may_not_do_the_act_sees_the_message_of_the_controller(controller, kind):
+    controller.service.raises["get"] = AccessDeniedError("file_set.keep", Decision(False, kind))
+
+    with _Act() as act:
+        error = refused(act, "GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+
+    assert type(error) is RemoteAccessDeniedError
+    assert str(error) == f"Not allowed to file_set.keep: {kind} [{kind}]"
+
+
+def test_a_field_over_its_bound_is_a_refusal_of_the_client_with_no_kind(controller):
+    with _Act() as act:
+        error = refused(act, "GetFileSet", execution_pb2.GetFileSetRequest(file_set_id="no ID"))
+
+    assert type(error) is ControllerRefusalError
+    assert (error.status, error.reason) == ("INVALID_ARGUMENT", None)
+    assert error.message == "file_set_id is not a valid UUID"
+
+
+def test_one_who_must_sign_in_gets_the_error_the_sdk_has_today(controller):
+    with _Act() as act:
+        error = _failed(Ended(grpc.StatusCode.UNAUTHENTICATED), act, 900.0)
+
+    assert type(error) is AuthenticationRequiredError
+    assert "nest login" in str(error)
+
+
+def test_a_call_that_lost_its_connection_is_told_as_the_sdk_tells_it_today(controller):
+    lost = Ended(grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses")
+
+    with _Act() as act:
+        error = _failed(lost, act, 900.0)
+
+    assert isinstance(error, ConnectionError)
+    assert not isinstance(error, FileSetError)
+
+
+def test_a_call_that_no_row_and_no_rule_of_the_client_names_is_raised_as_it_came(controller):
+    inside = Ended(grpc.StatusCode.INTERNAL, "inside")
+
+    with _Act() as act:
+        assert _failed(inside, act, 900.0) is None
