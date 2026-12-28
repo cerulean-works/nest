@@ -70,6 +70,19 @@ jobs:
       NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Evergreen sets TMPDIR=/home/runner/_work/.tmp on an emptyDir with fsGroup
+      # (setgid 02000). A dot-prefixed temp root fails wheel_store path checks and
+      # inherited setgid turns 0700/0750 directories into 2700/2750. A plain directory
+      # on _work with g-s keeps DinD bind mounts and ext4 hardlinks working cleanly.
+      - name: Use a clean temporary directory on Evergreen
+        if: needs.route.outputs.self-hosted == 'true'
+        run: |
+          dir="/home/runner/_work/tmp"
+          mkdir -p "$dir"
+          chmod 0755 "$dir"
+          chmod g-s "$dir"
+          stat -c '%a %n' "$dir"
+          echo "TMPDIR=$dir" >> "$GITHUB_ENV"
       - name: Install the latest version of uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:

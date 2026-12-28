@@ -393,13 +393,30 @@ class CaptureTests(unittest.TestCase):
             archiver()._capture(_Cluster(b"data", identity=None).read, 4 * EXCERPT_BYTES)
 
     def test_the_identity_holds_nanoseconds_so_a_same_second_rewrite_shows(self):
+        import shutil
         import subprocess
 
-        root = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        def make_ns_dir() -> str:
+            for base in (None, "/dev/shm"):
+                if base is not None and not os.path.isdir(base):
+                    continue
+                candidate = tempfile.mkdtemp(dir=base)
+                self.addCleanup(shutil.rmtree, candidate, ignore_errors=True)
+                probe = os.path.join(candidate, "probe")
+                with open(probe, "wb") as f:
+                    f.write(b"x")
+                sec = os.stat(probe).st_mtime_ns // 1_000_000_000
+                os.utime(probe, ns=(sec * 1_000_000_000, sec * 1_000_000_000 + 123_456_789))
+                if os.stat(probe).st_mtime_ns % 1_000_000_000 != 0:
+                    os.unlink(probe)
+                    return candidate
+            raise unittest.SkipTest("no filesystem with sub-second mtime granularity available")
+
+        root = make_ns_dir()
         path = os.path.join(root, "worker-1.out")
         with open(path, "wb") as f:
             f.write(b"first line\n")
+        before_ns = os.stat(path).st_mtime_ns
         backend = object.__new__(SlurmBackend)
         backend._ssh_bounded = lambda command, limit: subprocess.run(
             ["sh", "-c", command], capture_output=True, check=False
@@ -407,6 +424,11 @@ class CaptureTests(unittest.TestCase):
         before = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
         with open(path, "r+b") as f:  # Same inode, same size, within the second.
             f.write(b"FIRST")
+        if os.stat(path).st_mtime_ns == before_ns:
+            sec = before_ns // 1_000_000_000
+            sub = (before_ns % 1_000_000_000 + 100_000_000) % 1_000_000_000
+            new_ns = sec * 1_000_000_000 + sub
+            os.utime(path, ns=(new_ns, new_ns))
         after = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
         assert before is not None and after is not None
         self.assertEqual((before.size, after.size), (11, 11))

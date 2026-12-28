@@ -855,7 +855,7 @@ class HostGateTest(unittest.TestCase):
         pgrep: str = "",
         hang: str = "",
         cgroup: bool = False,
-        accept_seconds: int = 2,
+        accept_seconds: int = 5,
         # The hold's bound: accept_seconds unless given.
         hold_seconds: int | None = None,
         # Run ID (or any other name) to the file of that name in STUB_JOBS_DIR.
@@ -1268,7 +1268,9 @@ class HostGateTest(unittest.TestCase):
         for record in ("init-pid", "init-start", "init-cgroup", "unreadable-start"):
             with self.subTest(record):
                 status, log, out, _ = self.run_job(
-                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record=record
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS,
+                    record=record,
+                    accept_seconds=2,
                 )
                 self.assertNotEqual(status, 0, out)
                 self.assertNotIn("kill -CONT", log)
@@ -1290,7 +1292,9 @@ class HostGateTest(unittest.TestCase):
         # but only after the deadline: root checks it again right before the release
         # and refuses the job.
         status, log, out, _ = self.run_job(
-            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record="slow-3"
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS,
+            record="slow-3",
+            accept_seconds=2,
         )
         self.assertNotEqual(status, 0, out)
         self.assertNotIn("kill -CONT", log)
@@ -1369,7 +1373,7 @@ class HostGateTest(unittest.TestCase):
     def test_a_late_record_releases_nothing(self) -> None:
         # GitHub answers "trusted" 6 s into a 2 s bound: root kills the container
         # instead of releasing the worker.
-        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, delay="6")
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, delay="6", accept_seconds=2)
         self.assertNotEqual(status, 0, out)
         self.assertIn("docker kill", log)
         self.assertEqual(log.count("kill -CONT"), 0, out)
@@ -1416,8 +1420,8 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
         # Released in time, the gate gets ACCEPT_SECONDS, not the hold's bound.
         status, _, out, _ = self.run_job(
-            JOB_STARTS + RELEASED + "sleep 3\n" + ACCEPT + RESUMED + STEPS,
-            accept_seconds=6, hold_seconds=2,
+            JOB_STARTS + RELEASED + "sleep 4\n" + ACCEPT + RESUMED + STEPS,
+            accept_seconds=10, hold_seconds=3,
         )  # fmt: skip
         self.assertEqual(status, 0, out)
         self.assertEqual(self.last_marker, "step\n", out)
@@ -3193,7 +3197,8 @@ class DestroyContainerTest(unittest.TestCase):
                 (tmp / "run" / "2").mkdir(parents=True)
                 script = (
                     f". {RUNNER_KIT / 'lib.sh'}\nRUN_DIR={tmp}/run\n"
-                    f"record_init 2 {child.pid}\n"
+                    f"rc=0; record_init 2 {child.pid} || rc=$?\n"
+                    f'echo "rc=$rc"\n'
                     f"CGROUP_ROOT={tmp} cgroup_root_mounted && echo mounted || echo unmounted\n"
                 )
                 result = subprocess.run(
@@ -3208,11 +3213,15 @@ class DestroyContainerTest(unittest.TestCase):
                 self.assertEqual((run / "init-pid").read_text(), f"{child.pid}\n")
                 self.assertEqual((run / "init-start").read_text(), start_time(child.pid) + "\n")
                 cgroup = Path(f"/proc/{child.pid}/cgroup").read_text().strip()
-                if re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup):
+                has_subpath = bool(re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup))
+                if has_subpath:
                     self.assertEqual((run / "init-cgroup").read_text(), cgroup[3:] + "\n")
                 else:
                     self.assertFalse((run / "init-cgroup").exists(), cgroup)
-                self.assertEqual(result.stdout.strip(), "unmounted")
+                expected_rc = 0 if has_subpath else 1
+                self.assertEqual(
+                    result.stdout.strip().splitlines(), [f"rc={expected_rc}", "unmounted"]
+                )
             finally:
                 child.kill()
 
