@@ -69,12 +69,6 @@ _NO_PROJECT = "No Project with that ID that is not deleted"
 _LOCK_PROJECT = "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE"
 
 
-class _LeftTheProject(Exception):
-    """Raised inside the transaction of a page: the caller stopped being a
-    member of the Project while the store waited for its locks, so the page
-    written in that transaction is rolled back and is not accepted."""
-
-
 _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
@@ -378,50 +372,32 @@ class FileSetService:
         A file set of artifacts takes no page from a caller: its pages are the
         Controller's own act for a run.
 
-        The store waits for the locks of its own rows after the role was read.
-        The role is read once more after the page is written, in the same
-        transaction: a caller who is not a member of the Project by then gets
-        the answer of a file set that does not exist, and the page is not accepted.
+        The role is read after the lock of the Project, and that lock is enough,
+        as the ruling says: a caller is the member they were when the lock of the
+        Project became theirs.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: The file set is of artifacts, or as
             `FileSetStore.accept_page`.
         Raises [`db.FileSetStateError`], [`db.FileSetLimitError`]: As `FileSetStore.accept_page`.
         """
-        left = False
-        try:
-            with self._allowed(
-                principal,
-                as_uuid(file_set_id, "file_set_id"),
-                Action.FILE_SET_PAGE_PUT,
-                "accept a page",
-            ) as grant:
-                if grant.found.kind == "artifacts":
-                    raise FileSetStateError(_RUN_OWN_SET)
-                found = self.store.accept_page(
-                    grant.found.id,
-                    number,
-                    sha256,
-                    files=files,
-                    bytes=bytes,
-                    size=size,
-                    limits=limits,
-                    conn=grant.conn,
-                )
-                # The store has waited for the locks of its rows since the role was read
-                # in `_allowed`: a support grant may have ended in that wait.
-                if self._role_in(grant.cursor, found.project_id, principal.user_id) is None:
-                    raise _LeftTheProject
-        except _LeftTheProject:
-            left = True
-        if left:
-            # The transaction has been rolled back, so the page is not accepted. The
-            # refusal is recorded once it has ended, as the other refusals are.
-            self._refuse(
-                principal,
-                Action.FILE_SET_PAGE_PUT,
-                Decision(False, "not_a_member"),
-                grant.found.project_id,
+        with self._allowed(
+            principal,
+            as_uuid(file_set_id, "file_set_id"),
+            Action.FILE_SET_PAGE_PUT,
+            "accept a page",
+        ) as grant:
+            if grant.found.kind == "artifacts":
+                raise FileSetStateError(_RUN_OWN_SET)
+            found = self.store.accept_page(
+                grant.found.id,
+                number,
+                sha256,
+                files=files,
+                bytes=bytes,
+                size=size,
+                limits=limits,
+                conn=grant.conn,
             )
         return FileSetView.of(found, names=True)
 

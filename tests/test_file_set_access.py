@@ -659,13 +659,20 @@ class ExpiryTests(_Waiting):
             time.sleep(0.05)
         self.fail("the support grant did not end in 30 seconds")
 
-    def refused_after_the_wait(self, hold: Callable[[Any, uuid.UUID], None]) -> None:
+    def refused_after_the_wait(
+        self,
+        hold: Callable[[Any, uuid.UUID], None],
+        *,
+        act: str = "delete",
+        maker: uuid.UUID | None = None,
+    ) -> None:
         """`hold` keeps a lock from a connection that is not committed. A support
-        Admin whose grant ends meanwhile asks for the deletion of a file set that
-        another member made: they are refused as one who is not a member, and
-        nothing changes. The waiting backend is the thread's, as in `RaceTests`.
+        Admin whose grant ends meanwhile asks through the service for the act
+        `act` on a file set made by `maker` (another member by default): they are
+        answered as one who is not a member, and nothing changes. The waiting
+        backend is the thread's, as in `RaceTests`.
         """
-        ident = self.prepared("delete", self.users["creator"])
+        ident = self.prepared(act, maker or self.users["creator"])
         before = self.store.get(ident)
         outcomes: list[str] = []
         actor = self.caller("support")
@@ -674,7 +681,7 @@ class ExpiryTests(_Waiting):
 
         def ask(actor=actor, ident=ident, outcomes=outcomes) -> None:
             try:
-                self.service.request_deletion(actor, ident)
+                self.act(act, actor, ident)
                 outcomes.append("allowed")
             except FileSetNotFoundError:
                 outcomes.append("not_found")
@@ -696,8 +703,10 @@ class ExpiryTests(_Waiting):
                 changer.join(timeout=120)
         self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
         self.assertEqual(self.store.get(ident), before)
+        if act == "page.put":
+            self.assertEqual(self.store.pages(ident), [])
         self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), rows)
-        [refused, *more] = self.events("file_set.delete")
+        [refused, *more] = self.events(f"file_set.{act}")
         self.assertEqual(
             (more, refused[1], refused[3], refused[8]),
             ([], "denied", self.users["support"], "not_a_member"),
@@ -726,24 +735,34 @@ class ExpiryTests(_Waiting):
             ).fetchall()
         )
 
-    def test_a_grant_that_ends_while_a_page_waits_for_the_row_of_the_file_set(self):
-        """A page is the one act whose row the store locks and reads itself, after
-        the role was read. `held` keeps the row of the file set, not committed, and
-        the support grant of the maker ends while the page waits for it. The page
-        is then refused as one who is not a member and is not accepted: with a
-        role read only before the store, the page would be accepted.
-        """
+    def test_a_grant_that_ends_while_a_page_waits_for_the_project(self):
+        """A page takes the lock of the Project, which `held` keeps, and the role
+        is read after that lock: that is enough for a page, as the ruling says.
+        The grant of the maker ends while the page waits; the page is then
+        answered as for one who is not a member and is not accepted."""
         self.support_admin()
-        who = self.caller("support")
-        ident = self.store.create(self.lab, self.users["support"], "inputs", limits=self.limits).id
-        before = self.store.get(ident)
-        outcomes: list[str] = []
+        self.refused_after_the_wait(
+            lambda held, ident: held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall(),
+            act="page.put",
+            maker=self.users["support"],
+        )
 
-        def send(who=who, ident=ident, outcomes=outcomes) -> None:
+    def test_a_grant_that_ends_while_a_set_is_made(self):
+        """Making a file set takes the lock of the Project only. `held` keeps it
+        while the grant of the support Admin ends; no set is made and the
+        refusal is recorded as for one who is not a member."""
+        self.support_admin()
+        outcomes: list[str] = []
+        actor = self.caller("support")
+        sets = "SELECT id, state, kept, label, bytes FROM file_sets ORDER BY id"
+        rows = self.conn.execute(sets).fetchall()
+
+        def make(actor=actor, outcomes=outcomes) -> None:
             try:
-                self.service.put_page(
-                    who, ident, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
-                )
+                self.service.create(actor, self.lab, "inputs", limits=self.limits)
                 outcomes.append("allowed")
             except FileSetNotFoundError:
                 outcomes.append("not_found")
@@ -752,21 +771,23 @@ class ExpiryTests(_Waiting):
 
         with connect(self.url) as held:
             held.autocommit = False
-            held.execute("SELECT 1 FROM file_sets WHERE id = %s FOR UPDATE", (ident,)).fetchall()
-            changer = threading.Thread(target=send)
+            held.execute(
+                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR NO KEY UPDATE",
+                (self.lab,),
+            ).fetchall()
+            changer = threading.Thread(target=make)
             changer.start()
             try:
                 self.see_waiting(held, changer, outcomes)
                 self.wait_for_the_end()
                 held.commit()
             finally:
-                # A lock left open would keep the page waiting after a failed check.
+                # A lock left open would keep the act waiting after a failed check.
                 held.rollback()
                 changer.join(timeout=120)
         self.assertEqual(self.outcome_in(changer, outcomes), "not_found")
-        self.assertEqual(self.store.get(ident), before)
-        self.assertEqual(self.store.pages(ident), [])
-        [refused, *more] = self.events("file_set.page.put")
+        self.assertEqual(self.conn.execute(sets).fetchall(), rows)
+        [refused, *more] = self.events("file_set.create")
         self.assertEqual(
             (more, refused[1], refused[3], refused[8]),
             ([], "denied", self.users["support"], "not_a_member"),
