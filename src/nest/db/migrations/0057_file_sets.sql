@@ -9,6 +9,8 @@
 -- of a user's files (the pages of the manifest hold the paths).
 --
 -- Nothing calls the functions that write these tables before part 3b is merged.
+-- The tables of later parts are not made here: each comes with the part that
+-- uses it (uploads, cluster copies, the inputs of an attempt).
 -- The foreign keys all refuse the removal of a row they point to: a Project and
 -- a User are never removed, only marked deleted, so the deletion of a Project
 -- works as before. The file sets of a deleted Project count as expired, and the
@@ -80,8 +82,8 @@ CREATE TABLE file_sets (
     -- When the names were removed: the label here, and the pages of the manifest
     -- in the store (the sweep removes them). Only with or after a deletion.
     names_removed_at      timestamptz,
-    -- The last page accepted or the last upload links issued. A set that is
-    -- uploading is deleted 7 days after it, when it was never sealed.
+    -- The last page accepted. A set that is uploading is deleted 7 days after
+    -- it, when it was never sealed. Later parts name other acts that count.
     last_activity_at       timestamptz NOT NULL DEFAULT now(),
     created_at            timestamptz NOT NULL DEFAULT now(),
     updated_at            timestamptz NOT NULL DEFAULT now(),
@@ -232,7 +234,7 @@ CREATE TRIGGER file_sets_new BEFORE INSERT ON file_sets
     FOR EACH ROW EXECUTE FUNCTION nest_file_set_new();
 
 -- A row is never removed, for any writer: a set is marked `deleted`. Its row
--- and its pages say what was uploaded, and what a run used.
+-- and its pages say what was uploaded.
 CREATE FUNCTION nest_file_set_rows_stay() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -311,130 +313,3 @@ CREATE TRIGGER file_set_pages_immutable BEFORE UPDATE OR DELETE ON file_set_page
     FOR EACH ROW EXECUTE FUNCTION nest_forbid_change();
 CREATE TRIGGER file_set_pages_no_truncate BEFORE TRUNCATE ON file_set_pages
     FOR EACH STATEMENT EXECUTE FUNCTION nest_forbid_change();
-
--- A multipart upload that is open in the store, for a file of the set. Empty
--- until the PR that sends files in parts: a row goes when the upload ends or
--- when it has expired.
-CREATE TABLE file_set_uploads (
-    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    file_set_id  uuid NOT NULL REFERENCES file_sets (id) ON DELETE RESTRICT,
-    place        integer NOT NULL CHECK (place BETWEEN 0 AND 99999),
-    -- The identifier the store gave the upload.
-    upload_id    text NOT NULL CHECK (length(upload_id) BETWEEN 1 AND 200),
-    part_size    bigint NOT NULL CHECK (part_size > 0),
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    expires_at    timestamptz NOT NULL,
-    UNIQUE (file_set_id, place),
-    CHECK (expires_at > created_at)
-);
-
-CREATE INDEX file_set_uploads_expiring ON file_set_uploads (expires_at);
-
--- An open upload is made only for a set that is uploading or collecting; the
--- links issued for it are an activity of the set.
-CREATE FUNCTION nest_file_set_upload_open() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE
-    set_state text;
-BEGIN
-    SELECT state INTO set_state FROM file_sets WHERE id = NEW.file_set_id FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'no file set for an upload'
-            USING ERRCODE = 'foreign_key_violation', CONSTRAINT = 'file_set_uploads_set';
-    END IF;
-    IF set_state NOT IN ('uploading', 'collecting') THEN
-        RAISE EXCEPTION 'an upload is opened only while the file set uploads or collects'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_set_uploads_state';
-    END IF;
-    UPDATE file_sets
-       SET last_activity_at = now(), updated_at = now()
-     WHERE id = NEW.file_set_id;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER file_set_uploads_open BEFORE INSERT ON file_set_uploads
-    FOR EACH ROW EXECUTE FUNCTION nest_file_set_upload_open();
-
--- The file sets a run uses as its inputs: one row for each attempt and each
--- set, written in the transaction that records the attempt. A row can be added
--- only for a set that is ready, so a set whose deletion was asked refuses new
--- runs at once. An attempt that is not final keeps its set in use; the rows
--- never change.
-CREATE TABLE attempt_file_set_inputs (
-    attempt_id    bigint NOT NULL REFERENCES execution_attempts (id) ON DELETE RESTRICT,
-    place         integer NOT NULL CHECK (place >= 0),
-    file_set_id   uuid NOT NULL REFERENCES file_sets (id) ON DELETE RESTRICT,
-    -- The name of the folder the run sees, as the caller gave it in the request.
-    name          text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 1024),
-    linked_at     timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (attempt_id, place),
-    UNIQUE (attempt_id, file_set_id)
-);
-
-CREATE INDEX attempt_file_set_inputs_set ON attempt_file_set_inputs (file_set_id);
-
-CREATE FUNCTION nest_attempt_file_set_input_ready() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    -- A share lock on the row of the set: a deletion that is asked after this
-    -- waits for the transaction of the attempt.
-    PERFORM 1 FROM file_sets WHERE id = NEW.file_set_id AND state = 'ready' FOR SHARE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'a run uses only a file set that is ready'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'attempt_file_set_inputs_ready';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER attempt_file_set_inputs_ready BEFORE INSERT ON attempt_file_set_inputs
-    FOR EACH ROW EXECUTE FUNCTION nest_attempt_file_set_input_ready();
-CREATE TRIGGER attempt_file_set_inputs_immutable BEFORE UPDATE OR DELETE ON attempt_file_set_inputs
-    FOR EACH ROW EXECUTE FUNCTION nest_forbid_change();
-CREATE TRIGGER attempt_file_set_inputs_no_truncate BEFORE TRUNCATE ON attempt_file_set_inputs
-    FOR EACH STATEMENT EXECUTE FUNCTION nest_forbid_change();
-
--- The copy of a ready file set on the cluster of a Platform, shared by the runs
--- of that Platform. Empty until the PR that copies to the cluster.
-CREATE TABLE file_set_cluster_copies (
-    file_set_id  uuid NOT NULL REFERENCES file_sets (id) ON DELETE RESTRICT,
-    platform_id  uuid NOT NULL REFERENCES hpc_platforms (id) ON DELETE RESTRICT,
-    state        text NOT NULL CHECK (state IN ('copying', 'present', 'removing', 'removed')),
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    updated_at   timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (file_set_id, platform_id)
-);
-
-CREATE FUNCTION nest_file_set_cluster_copy_ready() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM file_sets WHERE id = NEW.file_set_id AND state = 'ready' FOR SHARE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'a copy is made only of a file set that is ready'
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_set_cluster_copies_ready';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE FUNCTION nest_file_set_cluster_copy_transition() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF (OLD.state = 'removed' AND NEW.state <> 'removed')
-        OR (NEW.state <> OLD.state AND NOT (
-            (OLD.state = 'copying' AND NEW.state IN ('present', 'removing'))
-            OR (OLD.state = 'present' AND NEW.state = 'removing')
-            OR (OLD.state = 'removing' AND NEW.state = 'removed')
-        )) THEN
-        RAISE EXCEPTION 'a copy of a file set cannot go from % to %', OLD.state, NEW.state
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'file_set_cluster_copies_move';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER file_set_cluster_copies_ready BEFORE INSERT ON file_set_cluster_copies
-    FOR EACH ROW EXECUTE FUNCTION nest_file_set_cluster_copy_ready();
-CREATE TRIGGER file_set_cluster_copies_transition BEFORE UPDATE ON file_set_cluster_copies
-    FOR EACH ROW EXECUTE FUNCTION nest_file_set_cluster_copy_transition();

@@ -18,9 +18,6 @@ TABLES = (
     "project_file_settings",
     "file_sets",
     "file_set_pages",
-    "file_set_uploads",
-    "attempt_file_set_inputs",
-    "file_set_cluster_copies",
 )
 STATES = ("uploading", "collecting", "ready", "pending", "failed", "deleting", "deleted")
 # The moves the trigger allows. Every state but `deleted` goes to `deleting` as well.
@@ -472,26 +469,6 @@ class SchemaTests(_Base):
                 ).fetchone()
                 assert row is not None
                 self.assertEqual((row[0], row[1] is None), ("", False))
-
-    def test_a_run_input_and_a_cluster_copy_need_a_ready_set(self):
-        """The trigger refuses first; with a ready set the foreign key refuses next,
-        as no attempt and no Platform exist in this database."""
-        uploading = self.make_set()
-        ready = self.in_state("ready")
-        statement = (
-            "INSERT INTO attempt_file_set_inputs (attempt_id, place, file_set_id, name) "
-            "VALUES (1, 0, %s, 'data')"
-        )
-        self.assert_refused("attempt_file_set_inputs_ready", statement, (uploading,))
-        self.assert_refused("attempt_file_set_inputs_attempt_id_fkey", statement, (ready,))
-        statement = (
-            "INSERT INTO file_set_cluster_copies (file_set_id, platform_id, state) "
-            "VALUES (%s, %s, 'copying')"
-        )
-        self.assert_refused("file_set_cluster_copies_ready", statement, (uploading, uuid.uuid4()))
-        self.assert_refused(
-            "file_set_cluster_copies_platform_id_fkey", statement, (ready, uuid.uuid4())
-        )
 
     def test_the_settings_of_a_project_hold_its_days_from_1_to_90(self):
         insert = "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, %s)"

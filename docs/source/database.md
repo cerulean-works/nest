@@ -491,7 +491,7 @@ and a database upgraded release by release end with the same schema.
 | 0054 | `slurm_observers` | **Batched observation of live attempts (#462):** `slurm_observers`, one row per Platform holding when a Controller last asked Slurm for the state of its live attempts and which pass is running (its token and last renewal), the lease that lets every replica of a Platform share one pass per `NEST_OBSERVE_INTERVAL` (off by default) and run one pass at a time, as `accounting_collectors` does for the accounting collector's `sacct`. Additive: empty while the setting is off |
 | 0055 | `ended_session_cleanup` | **Sessions of ended logins (#508):** `user_last_active`, each User's last sign-in or session refresh kept current by a trigger on `user_sessions` and filled from existing sessions; indexes for session families, Users and references; with `NEST_AUTH_SESSION_CLEANUP_INTERVAL` set, the Controller deletes a login's sessions once every one is revoked or expired. Additive: no existing row changes or is deleted by the upgrade |
 | 0056 | `attempt_interconnect` | **Interconnect preflight results per attempt:** `execution_attempts.interconnect_report` (the bounded, sanitized normalized preflight report: node numbers and `NCCL_*` variable names only, never hostnames, image paths, interface names, topology lines or `NCCL_*` values; at most 512 KiB from the Controller, JSONB text capped at 2 MiB), `interconnect_status` (`PASS`, `WARN`, `UNSUPPORTED`, `INCONCLUSIVE` or `SKIPPED`), `interconnect_reason` (one constant API-safe phrase, or NULL), `interconnect_node_count` (nodes checked; 0 when SKIPPED) and `interconnect_recorded_at` (the Controller's collection time, not the worker's clock). All five are set together once per final attempt, including fail-mode refusals and failed runs, and never changed afterwards (trigger `execution_attempt_interconnect`); a partial index on `(platform_id, interconnect_recorded_at DESC, id DESC)` serves the Platform's recent-results API. Additive: earlier attempts keep NULL and are never backfilled |
-| 0057 | `file_sets` | **File sets of #527, part 3a:** `project_file_settings` (the days of retention a Project sets for itself, from 1 to 90), `file_sets` (each batch of files: its Project, inputs or artifacts, its state, the User who made it, a label, the totals, the hash of the manifest, when it expires and when it was last active), `file_set_pages` (each accepted page of a manifest: number, hash, files, bytes and size; append-only), and `file_set_uploads`, `attempt_file_set_inputs` and `file_set_cluster_copies`, empty until later parts. Triggers hold the moves of a state and refuse a change of a sealed set. Additive: no existing table and no existing row changes. |
+| 0057 | `file_sets` | **File sets of #527, part 3a:** `project_file_settings` (the days of retention a Project sets for itself, from 1 to 90), `file_sets` (each batch of files: its Project, inputs or artifacts, its state, the User who made it, a label, the totals, the hash of the manifest, when it expires and when it was last active), `file_set_pages` (each accepted page of a manifest: number, hash, files, bytes and size; append-only). Triggers hold the moves of a state and refuse a change of a sealed set. Additive: no existing table and no existing row changes. |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -503,11 +503,12 @@ revoking a Project's grant removes its account links and default Platform.
 
 #### 0057: File sets
 
-**Upgrade.** `nest-db upgrade` adds six tables: `project_file_settings`,
-`file_sets`, `file_set_pages`, `file_set_uploads`,
-`attempt_file_set_inputs` and `file_set_cluster_copies`, with their checks,
-indexes, triggers and trigger functions. No existing table and no existing row
-changes, and no table is rewritten.
+**Upgrade.** `nest-db upgrade` adds three tables: `project_file_settings`,
+`file_sets` and `file_set_pages`, with their checks, indexes, triggers and
+trigger functions. No existing table and no existing row changes, and no table
+is rewritten. The tables of later parts are not made here: multipart uploads
+come with part 5, copies on the cluster of a Platform with part 6, and the file
+sets an attempt uses as its inputs with part 7, each in a migration of its own.
 
 **What is stored.** A file set is a batch of files in the file store: the inputs
 of runs, or the artifacts of one run. PostgreSQL holds what a run and what the
