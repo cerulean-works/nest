@@ -21,7 +21,7 @@ import stat
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -437,3 +437,33 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
                 f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
             )
     return link.size, link.sha256
+
+
+def compare_pages(pages: Sequence[bytes], accepted: Iterable[str]) -> None:
+    """Say whether the first pages of a folder, as it is now, are the pages the
+    Controller accepted for a file set. A page agrees when the SHA-256 of its
+    bytes is the hash the Controller accepted for it. The comparison makes no
+    call: the hashes accepted are those `GetFileSetPages` answered. Pages the
+    Controller did not accept yet are not compared: they are sent after.
+
+    Raises [`errors.FileChangedError`]: The folder has fewer pages than were
+        accepted, or a page differs; the error then names the first file of
+        the first page that differs, as the folder holds it now. Nothing of
+        the folder is sent to the file set then: send it as a new one.
+    """
+    made = [manifest.page_hash(data) for data in pages]
+    taken = tuple(accepted)
+    again = "Send the folder again as a new file set."
+    if len(made) < len(taken):
+        raise FileChangedError(
+            "The folder has changed since its first pages were sent: it has fewer "
+            f"pages now than the file set accepted. {again}"
+        )
+    for number, (was, is_now) in enumerate(zip(taken, made)):
+        if was != is_now:
+            [first, *_] = manifest.check_page(pages[number])
+            raise FileChangedError(
+                "The folder has changed since its first pages were sent: "
+                f"{first.path} stands in page {number}, which is not the page the "
+                f"file set accepted. {again}"
+            )

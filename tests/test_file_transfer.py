@@ -430,3 +430,75 @@ def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
         "nest: sending 2,401 files (4.1 GiB). 9 of them have a name, or are in a folder,"
         " that starts with a dot; exclude= leaves them out.\n"
     )
+
+
+def hashes_of(walked):
+    """The hashes of the pages of a walk, as the Controller accepts them."""
+    return [manifest.page_hash(data) for data in walked.pages]
+
+
+def folder_of_many(tmp_path, count):
+    """A folder with `count` files, named by their number."""
+    return tree(tmp_path / "folder", *(f"f{number:03}" for number in range(count)))
+
+
+def test_pages_that_are_those_accepted_raise_nothing(tmp_path):
+    walked = file_transfer.walk(folder_of_many(tmp_path, 2 * manifest.PAGE_FILES))
+
+    file_transfer.compare_pages(walked.pages, hashes_of(walked))
+    # The pages the Controller did not accept yet are not compared.
+    file_transfer.compare_pages(walked.pages, hashes_of(walked)[:1])
+    file_transfer.compare_pages(walked.pages, ())
+
+
+def test_a_page_that_is_not_the_one_accepted_names_its_first_file(tmp_path):
+    root = folder_of_many(tmp_path, 3 * manifest.PAGE_FILES)
+    accepted = hashes_of(file_transfer.walk(root))
+    pages = file_transfer.walk(root).pages
+    first = manifest.check_page(pages[2])[0].path
+    (root / first).write_bytes(b"other bytes")
+
+    with pytest.raises(errors.FileChangedError) as changed:
+        file_transfer.compare_pages(file_transfer.walk(root).pages, accepted)
+
+    assert str(changed.value) == (
+        "The folder has changed since its first pages were sent: "
+        f"{first} stands in page 2, which is not the page the file set accepted. "
+        "Send the folder again as a new file set."
+    )
+
+
+def test_a_folder_with_fewer_pages_than_were_accepted_names_no_file(tmp_path):
+    root = folder_of_many(tmp_path, 3 * manifest.PAGE_FILES)
+    accepted = hashes_of(file_transfer.walk(root))
+    kept = manifest.check_page(file_transfer.walk(root).pages[0])
+    for entry in manifest.check_manifest(file_transfer.walk(root).pages)[len(kept) :]:
+        (root / entry.path).unlink()
+    walked = file_transfer.walk(root)
+
+    assert len(walked.pages) < len(accepted)
+    with pytest.raises(errors.FileChangedError) as changed:
+        file_transfer.compare_pages(walked.pages, accepted)
+
+    assert str(changed.value) == (
+        "The folder has changed since its first pages were sent: it has fewer pages "
+        "now than the file set accepted. Send the folder again as a new file set."
+    )
+
+
+def test_the_first_page_that_differs_is_the_one_named(tmp_path):
+    root = folder_of_many(tmp_path, 3 * manifest.PAGE_FILES)
+    accepted = hashes_of(file_transfer.walk(root))
+    pages = file_transfer.walk(root).pages
+    for number in (2, 1):
+        (root / manifest.check_page(pages[number])[0].path).write_bytes(b"other bytes")
+    first = manifest.check_page(pages[1])[0].path
+
+    with pytest.raises(errors.FileChangedError) as changed:
+        file_transfer.compare_pages(file_transfer.walk(root).pages, accepted)
+
+    assert str(changed.value) == (
+        "The folder has changed since its first pages were sent: "
+        f"{first} stands in page 1, which is not the page the file set accepted. "
+        "Send the folder again as a new file set."
+    )
