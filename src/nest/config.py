@@ -2315,6 +2315,15 @@ _FILES_BACKENDS = ("none", "s3")
 """The values `NEST_FILES_BACKEND` takes: `none` and `s3`. The one list of the backends of
 file transfer."""
 
+DEFAULT_FILES_PROJECT_BYTES = 500 * 10**9
+"""The most bytes the file sets of a Project hold together (`NEST_FILES_PROJECT_BYTES`):
+the files and the pages of their manifests. 500 GB is 500 × 10^9 bytes."""
+MIN_FILES_PROJECT_BYTES = 1
+DEFAULT_FILES_RETENTION_DAYS = 30
+"""Days a sealed file set that is not kept stays (`NEST_FILES_RETENTION_DAYS`)."""
+MIN_FILES_RETENTION_DAYS = 1
+MAX_FILES_RETENTION_DAYS = 90
+
 
 @dataclass(frozen=True)
 class ArchiveS3Config:
@@ -2446,6 +2455,10 @@ class ControllerConfig:
             is refused until file transfer is complete (#527).
         files_link_seconds (`int`): `NEST_FILES_LINK_SECONDS`, how long a file transfer
             link works.
+        files_project_bytes (`int`): `NEST_FILES_PROJECT_BYTES`, the most bytes the
+            file sets of a Project hold together.
+        files_retention_days (`int`): `NEST_FILES_RETENTION_DAYS`, the days a sealed
+            file set that is not kept stays when its Project sets none.
         archive_interval (`float`), archive_batch (`int`): `NEST_ARCHIVE_INTERVAL`
             and `NEST_ARCHIVE_BATCH` (see [`archive.RunArchiver`]).
         archive_sweep (`bool`): `NEST_ARCHIVE_SWEEP`: delete verified cluster
@@ -2520,6 +2533,8 @@ class ControllerConfig:
     archive_local_dir: str | None = None
     archive_s3: ArchiveS3Config | None = None
     files_link_seconds: int = DEFAULT_FILES_LINK_SECONDS
+    files_project_bytes: int = DEFAULT_FILES_PROJECT_BYTES
+    files_retention_days: int = DEFAULT_FILES_RETENTION_DAYS
     archive_interval: float = DEFAULT_ARCHIVE_INTERVAL
     archive_batch: int = DEFAULT_ARCHIVE_BATCH
     archive_sweep: bool = False
@@ -2611,6 +2626,8 @@ class ControllerConfig:
             "admission_abandon_after": self.admission_abandon_after,
             "files_backend": self.files_backend,
             "files_link_seconds": self.files_link_seconds,
+            "files_project_bytes": self.files_project_bytes,
+            "files_retention_days": self.files_retention_days,
             "archive_backend": self.archive_backend,
             "archive_local_dir": self.archive_local_dir,
             "archive_s3": self.archive_s3.as_dict() if self.archive_s3 else None,
@@ -5145,9 +5162,14 @@ _FILES_S3_SETTINGS = (*_FILES_S3_NAMES.values(), "NEST_FILES_S3_ENCRYPTION_AT_RE
 def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
     """
     Reads the file transfer's settings (#527): `NEST_FILES_BACKEND` (`none`, the
-    default, or `s3`), `NEST_FILES_LINK_SECONDS` and the S3 store's
-    `NEST_FILES_S3_*`. The store must not be the run archive's: another bucket
-    name, whatever the endpoint, and another access key ID.
+    default, or `s3`), `NEST_FILES_LINK_SECONDS`, the limit of a Project and its
+    days of retention, and the S3 store's `NEST_FILES_S3_*`. The store must not be
+    the run archive's: another bucket, whatever the endpoint, and another access
+    key ID.
+
+    `NEST_FILES_PROJECT_BYTES` and `NEST_FILES_RETENTION_DAYS` are read with
+    either backend: they limit what the Controller's database holds about the
+    files of a Project.
 
     With `s3` the Controller refuses to start until the feature is complete,
     and there is no setting that turns the refusal off: merged code turns nothing
@@ -5162,11 +5184,22 @@ def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
         reader.fail(
             f"NEST_FILES_LINK_SECONDS must be at most {MAX_FILES_LINK_SECONDS}, got {seconds}"
         )
+    project_bytes = reader.integer(
+        "NEST_FILES_PROJECT_BYTES", DEFAULT_FILES_PROJECT_BYTES, MIN_FILES_PROJECT_BYTES
+    )
+    days = reader.integer(
+        "NEST_FILES_RETENTION_DAYS", DEFAULT_FILES_RETENTION_DAYS, MIN_FILES_RETENTION_DAYS
+    )
+    if days > MAX_FILES_RETENTION_DAYS:
+        reader.fail(
+            f"NEST_FILES_RETENTION_DAYS must be at most {MAX_FILES_RETENTION_DAYS}, got {days}"
+        )
+    limits = {"files_project_bytes": project_bytes, "files_retention_days": days}
     if backend != "s3":
         for name in _FILES_S3_SETTINGS:
             if reader.get(name) is not None:
                 reader.fail(f"{name} needs NEST_FILES_BACKEND=s3")
-        return {"files_backend": backend, "files_link_seconds": seconds}
+        return limits | {"files_backend": backend, "files_link_seconds": seconds}
     if not reader.boolean("NEST_FILES_S3_ENCRYPTION_AT_REST"):
         reader.fail(
             "NEST_FILES_BACKEND=s3 needs NEST_FILES_S3_ENCRYPTION_AT_REST=true: the "
@@ -5189,7 +5222,7 @@ def _files(reader: _Reader, archive: dict[str, Any]) -> dict[str, Any]:
                 "credentials of their own"
             )
     reader.fail("NEST_FILES_BACKEND=s3 is refused until file transfer is complete (PR 9 of #527)")
-    return {"files_backend": backend, "files_link_seconds": seconds}
+    return limits | {"files_backend": backend, "files_link_seconds": seconds}
 
 
 def _merge_platforms_env(reader: _Reader) -> None:

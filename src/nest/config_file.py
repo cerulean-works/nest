@@ -205,6 +205,8 @@ SETTINGS: tuple[FileKey, ...] = (
         "files",
         ("backend", "NEST_FILES_BACKEND"),
         ("link_seconds", "NEST_FILES_LINK_SECONDS", "integer"),
+        ("project_bytes", "NEST_FILES_PROJECT_BYTES", "integer"),
+        ("retention_days", "NEST_FILES_RETENTION_DAYS", "integer"),
     ),
     *_keys(
         "files.s3",
