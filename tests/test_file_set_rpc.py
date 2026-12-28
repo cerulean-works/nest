@@ -32,9 +32,15 @@ from nest.db import (
     FileLimits,
     FileSetLimitError,
     FileSetNotFoundError,
+    FileSetStateError,
 )
 from nest.errors import ERROR_KIND_METADATA
-from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE, FileSetRpc
+from nest.file_objects import (
+    FileSetStoreUnavailableError,
+    FileSetTooLargeError,
+)
+from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE, MANIFEST_MESSAGE, FileSetRpc
+from nest.manifest import InvalidManifest
 from nest.proto import execution_pb2
 
 USER = UUID("00000000-0000-4000-8000-000000000001")
@@ -356,3 +362,93 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
     assert (answer is not None, context.status) == (True, None)
     assert kept.records, "the call writes lines of the log"
     assert [record.getMessage() for record in kept.records if MARKER in record.getMessage()] == []
+
+
+# PutFileSetPage ---------------------------------------------------------------------------
+
+PAGE = b"page of the test"
+PAGE_MESSAGE = "A page of the manifest is over 1048576 bytes."
+
+
+def test_put_page_hands_the_page_and_the_limits_to_the_service():
+    service = FileSetServiceStandIn()
+    service.answers["put_page"] = view()
+    request = execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=PAGE)
+
+    answer, context, service = call("PutFileSetPage", request, service=service)
+
+    assert context.status is None
+    assert service.calls == [("put_page", (PRINCIPAL, SET, PAGE), {"limits": LIMITS})]
+    assert (answer.file_set_id, answer.state, answer.pages) == (str(SET), "uploading", 0)
+    assert answer.label == "faces of the test"
+
+
+def test_a_page_over_one_mib_is_refused_before_the_service_is_asked():
+    service = FileSetServiceStandIn()
+    request = execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=b"x" * 2**20 + b"x")
+
+    answer, context, service = call("PutFileSetPage", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        PAGE_MESSAGE,
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, "manifest"),)
+    assert service.calls == []
+
+
+def test_an_id_that_is_not_a_uuid_ends_put_page_before_the_service_is_asked():
+    service = FileSetServiceStandIn()
+    service.answers["put_page"] = view()
+    request = execution_pb2.PutFileSetPageRequest(file_set_id="not an ID", data=PAGE)
+
+    answer, context, service = call("PutFileSetPage", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStateError("A file set that is ready takes no page"),
+            "FAILED_PRECONDITION",
+            "state",
+            None,
+        ),
+        (FileSetLimitError("limit"), "FAILED_PRECONDITION", "limit", None),
+        (
+            InvalidManifest(f"The size of the file {MARKER} is not a number of bytes."),
+            "INVALID_ARGUMENT",
+            "manifest",
+            MANIFEST_MESSAGE,
+        ),
+        (FileSetTooLargeError(), "INVALID_ARGUMENT", "file_too_large", None),
+        (
+            FileSetStoreUnavailableError(f"HTTP 503 {MARKER}"),
+            "UNAVAILABLE",
+            "file_store",
+            "unavailable, try again",
+        ),
+    ],
+)
+def test_put_page_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    error, status, kind, text
+):
+    """The text is the one of the service, or a fixed one where that of the service names
+    a file, a bucket or a link."""
+    service = FileSetServiceStandIn()
+    service.raises["put_page"] = error
+    request = execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=PAGE)
+
+    answer, context, _ = call("PutFileSetPage", request, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert MARKER not in context.details()
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)

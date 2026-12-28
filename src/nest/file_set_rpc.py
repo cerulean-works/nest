@@ -11,6 +11,7 @@ lines here name a call and its status only.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, NoReturn
 from uuid import UUID
 
@@ -20,9 +21,22 @@ import psycopg
 from ._logging import get_logger
 from .authz import AccessDeniedError, FileSetView, Principal
 from .authz.execution import ExecutionAccess, ProjectRequiredError
-from .db import DatabaseError, FileLimits, FileSetLimitError, FileSetNotFoundError
+from .db import (
+    DatabaseError,
+    FileLimits,
+    FileSetHashError,
+    FileSetLimitError,
+    FileSetNotFoundError,
+    FileSetStateError,
+)
 from .errors import ERROR_KIND_METADATA
-from .file_objects import FileSetStoreUnavailableError
+from .file_objects import (
+    FileSetBusyError,
+    FileSetFilesError,
+    FileSetStoreUnavailableError,
+    FileSetTooLargeError,
+)
+from .manifest import PAGE_BYTES, SET_PAGES, InvalidManifest
 from .proto import execution_pb2
 
 if TYPE_CHECKING:
@@ -32,6 +46,24 @@ logger = get_logger("nest.file_sets")
 
 LABEL_CHARACTERS = 200
 """The most characters a label of a file set holds (`db.FileSetStore.create`)."""
+
+ANSWER_BYTES = 3 * 1024 * 1024
+"""The most a list of links answers, measured as gRPC encodes it. The rest is answered to a
+second call with `after`. The gateway allows 4 MiB by message."""
+
+_HEX = re.compile("[0-9a-f]{64}")
+
+PAGE_MESSAGE = f"A page of the manifest is over {PAGE_BYTES} bytes."
+NUMBER_MESSAGE = f"The number of a page is a whole number from 0 to {SET_PAGES - 1}."
+HASH_MESSAGE = "The hash of a manifest is 64 lowercase hex letters."
+AFTER_MESSAGE = "after is the place of a file in the file set, from 0."
+
+MANIFEST_MESSAGE = (
+    "The page sent is not one the Controller takes: it is not in the exact form of a page "
+    "of the manifest, or it names a file that is refused."
+)
+"""What a caller is told of a page that is refused. The text of the service names the file
+of the page that is refused, and no file name reaches a log: the status is logged."""
 
 FILE_STORE = "file_store"
 """The kind of an answer for a file store that is off on this Controller or did not
@@ -44,6 +76,14 @@ DATABASE_MESSAGE = (
 NOT_FOUND = "not_found"
 """The kind of an answer that there is no such file set for the caller."""
 
+STATE = "state"
+MANIFEST_HASH = "manifest_hash"
+MANIFEST = "manifest"
+FILE_TOO_LARGE = "file_too_large"
+BUSY = "busy"
+"""The kinds of the refusals of a page or of a seal, as the table of the errors of the plan
+of #527 names them."""
+
 _UNAVAILABLE = "unavailable, try again"
 """The ruled words for a failure of the file store."""
 
@@ -54,6 +94,12 @@ _ENDED = (
     FileSetNotFoundError,
     AccessDeniedError,
     FileSetLimitError,
+    FileSetStateError,
+    FileSetHashError,
+    FileSetFilesError,
+    FileSetBusyError,
+    FileSetTooLargeError,
+    InvalidManifest,
 )
 """What a call ends on by itself; any other exception leaves it as it is."""
 
@@ -66,6 +112,15 @@ def _refused(
         context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
     context.abort(status, message)
     raise AssertionError("context.abort raises")
+
+
+def _set_id(context: grpc.ServicerContext, text: str) -> UUID:
+    """The ID of the file set of a request, checked before the service is asked."""
+    try:
+        return UUID(text)
+    except ValueError:
+        _refused(context, grpc.StatusCode.INVALID_ARGUMENT, "file_set_id is not a valid UUID")
+        raise AssertionError("context.abort raises") from None
 
 
 def _answer(view: FileSetView) -> execution_pb2.FileSet:
@@ -108,6 +163,11 @@ class FileSetRpc:
             _refused(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
 
+    def _page_number(self, context: grpc.ServicerContext, number: int) -> None:
+        """The number of a page that a request names, checked before the service is asked."""
+        if not 0 <= number < SET_PAGES:
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, NUMBER_MESSAGE)
+
     @staticmethod
     def _failed(context: grpc.ServicerContext, exc: Exception) -> NoReturn:
         """Ends a call that the service refused or could not finish. The text of the
@@ -123,6 +183,19 @@ class FileSetRpc:
             _refused(context, grpc.StatusCode.PERMISSION_DENIED, str(exc), exc.reason)
         elif isinstance(exc, FileSetLimitError):
             _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), exc.reason)
+        elif isinstance(exc, FileSetStateError):
+            _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), STATE)
+        elif isinstance(exc, FileSetHashError):
+            _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), MANIFEST_HASH)
+        elif isinstance(exc, FileSetFilesError):
+            _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), exc.reason)
+        elif isinstance(exc, InvalidManifest):
+            # The text of the service names a file of the page; the status is logged.
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, MANIFEST_MESSAGE, MANIFEST)
+        elif isinstance(exc, FileSetTooLargeError):
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc), FILE_TOO_LARGE)
+        elif isinstance(exc, FileSetBusyError):
+            _refused(context, grpc.StatusCode.UNAVAILABLE, str(exc), BUSY)
         raise exc
 
     def create(
@@ -160,14 +233,26 @@ class FileSetRpc:
         )
         return _answer(made)
 
+    def put_page(
+        self, principal: Principal, request: execution_pb2.PutFileSetPageRequest, context
+    ) -> execution_pb2.FileSet:
+        """`PutFileSetPage`: the next page of the manifest of a file set. The file set is
+        answered as it stands after the page was accepted."""
+        if len(request.data) > PAGE_BYTES:
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, PAGE_MESSAGE, MANIFEST)
+        ident = _set_id(context, request.file_set_id)
+        try:
+            found = self.service.put_page(principal, ident, request.data, limits=self.limits)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        logger.info("Page accepted file_set_id=%s pages=%d", ident, found.pages)
+        return _answer(found)
+
     def get(
         self, principal: Principal, request: execution_pb2.GetFileSetRequest, context
     ) -> execution_pb2.FileSet:
         """`GetFileSet`: a file set as its caller may see it."""
-        try:
-            UUID(request.file_set_id)
-        except ValueError:
-            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, "file_set_id is not a valid UUID")
+        _set_id(context, request.file_set_id)
         try:
             found = self.service.get(principal, request.file_set_id)
         except _ENDED as exc:
