@@ -3979,8 +3979,9 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
     `accounting` record that reconciled every submitted job against `sacct` within
     the approved budget, a proof from every rank of every job that it ran the
     approved image in the approved environment, records that come from that runtime
-    and match those jobs; otherwise every variant that would be `ok` is
-    `unreconciled`. The proof and how each value was obtained are in `proof`.
+    and match those jobs, and no variant with a failed step; otherwise every variant
+    that would be `ok` is `unreconciled`. The proof and how each value was obtained
+    are in `proof`.
     """
     records = []
     for path in sorted(results.rglob("*.json")):
@@ -4027,7 +4028,6 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
         problems.append("the jobs that left results do not match the plan's job indexes")
     if None in result_jobs:
         problems.append("records without a Slurm job ID")
-    verdict = "ok" if not problems else "unreconciled" if accounting is None else "failed"
     steps: dict[tuple, list] = {}
     for record in records:
         key = (
@@ -4124,6 +4124,12 @@ def build_report(plan: dict, results: Path, accounting: dict | None = None) -> d
                     entries[item["variant"]]["steps"]["missing"] += 1
     for variant, names in unavailable.items():
         entries[variant]["unavailable_workloads"] = sorted(names)
+    # A job can end well while one of its steps failed, or after a record of it was
+    # edited: the accounting does not show it, so the variants' failed steps do.
+    for name, entry in sorted(entries.items()):
+        if entry["steps"]["failed"]:
+            problems.append(f"variant {name}: {entry['steps']['failed']} of its steps failed")
+    verdict = "ok" if not problems else "unreconciled" if accounting is None else "failed"
 
     for (variant, workload, metric_name), slot in sorted(pooled.items()):
         entries[variant]["metrics"][f"{workload}/{metric_name}"] = {

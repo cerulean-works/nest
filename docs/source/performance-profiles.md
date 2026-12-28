@@ -328,12 +328,15 @@ Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
 - every completed job left results;
 - every rank of every job proved the approved image file and environment lock,
   and the proof in the results is the one the accounting record holds;
-- every record comes from the runtime its job proved.
+- every record comes from the runtime its job proved;
+- no variant has a failed step.
 
-Without `--accounting` the verdict is `unreconciled`, and with a failed
-reconciliation it is `failed`. In both cases every variant that would otherwise
-be `ok` is `unreconciled`, so no comparison is made, and `report` exits with
-status 1 after writing the report.
+Without `--accounting` the verdict is `unreconciled`, whatever else the report
+holds. With an accounting record it is `failed` when the reconciliation failed or
+a variant has a failed step. In each of these cases every variant that would
+otherwise be `ok` is `unreconciled`, so no comparison is made, `problems` names
+each variant with a failed step, and `report` exits with status 1 after writing
+the report.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
@@ -387,7 +390,8 @@ larger than both the matrix's threshold (default 3 %) and twice the larger
 coefficient of variation; otherwise it is `inconclusive`, and fewer than three
 samples are `insufficient-samples`. A variant's status is, in order of
 precedence: `failed` (a failed step, or a rank layout or GPU visibility that breaks
-the rank contract), `unreconciled` (the jobs do not match the plan, below),
+the rank contract), `unreconciled` (the report's verdict is not `ok`: the jobs
+or their proofs do not reconcile, below, or another variant has a failed step),
 `unavailable` (any of its workloads could not run there; listed under
 `unavailable_workloads`), `incomplete` (planned steps missing),
 `binding-not-effective` (ranks bound to cores still share CPUs: Slurm did not
@@ -866,10 +870,9 @@ placeholders: `/path/to/...` for paths, `<platform-id>` for the Platform.
    [Runtime proof](#runtime-proof)): `proof.jobs[<job>].matches` must be `true`
    with `ranks` equal to the job's task count, and `proof.approved` must name the
    image file and lock the request named. A report whose jobs proved another
-   runtime is not evidence, whatever its measurements say. `verdict: ok` does not
-   cover a workload record whose attestation was edited after the run, so read
-   the `status` of each variant on its own too: a variant that is `failed` is not
-   evidence, whatever the verdict says.
+   runtime is not evidence, whatever its measurements say. A variant with a
+   failed step, as after a record's attestation was edited, makes the verdict not
+   `ok` too; the report's `problems` name the variant.
 
    The full report, with host names, node lists, job IDs, `AllocTRES` and paths,
    stays operator-only. Post a sanitized summary on the issue: report, plan and

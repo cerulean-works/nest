@@ -2746,7 +2746,6 @@ def test_report_classifies_variants_against_baseline(tmp_path):
     write_records(plan, tmp_path, "faster", 110.0, spread=0.005)
     write_records(plan, tmp_path, "slower", 90.0, spread=0.005)
     write_records(plan, tmp_path, "noisy", 104.0, spread=0.2)
-    write_records(plan, tmp_path, "broken", 100.0, gpus=["0"])  # a rank lost a GPU
     nccl = tmp_path / "nccl"
     nccl.mkdir()
     (nccl / "faster.nccl-allreduce.0.hgpn01.1.log").write_text(
@@ -2762,11 +2761,72 @@ def test_report_classifies_variants_against_baseline(tmp_path):
     assert variants["faster"]["summary"] == "improvement"
     assert variants["slower"]["summary"] == "regression"
     assert variants["noisy"]["summary"] == "inconclusive"
-    assert variants["broken"]["status"] == "failed"
-    assert any("expected all 2" in v for v in variants["broken"]["violations"])
     assert variants["faster"]["nccl_transport"]["socket_fallback"] is True
     assert report["rdma_devices_visible"] == ["mlx5_0"]
     assert report["digest"].startswith("sha256:")
+
+
+def test_a_failed_variant_fails_the_report_and_its_other_variants_are_unreconciled(tmp_path):
+    # A rank lost a GPU in one variant and a step failed in another: the jobs ended
+    # well, so the accounting shows nothing. The variants' failed steps fail the
+    # report, and no variant of it reads `ok` or is compared with the baseline.
+    plan = two_rank_plan()
+    write_records(plan, tmp_path, "native", 100.0)
+    write_records(plan, tmp_path, "faster", 110.0)
+    write_records(plan, tmp_path, "noisy", 104.0, status="failed")
+    write_records(plan, tmp_path, "broken", 100.0, gpus=["0"])
+    report = bench.build_report(plan, tmp_path, accounted(plan))
+    assert report["verdict"] == "failed"
+    assert report["problems"] == [
+        "variant broken: 2 of its steps failed",
+        "variant noisy: 2 of its steps failed",
+    ]
+    variants = report["variants"]
+    assert variants["broken"]["status"] == "failed"
+    assert any("expected all 2" in v for v in variants["broken"]["violations"])
+    assert variants["noisy"]["status"] == "failed"
+    assert variants["faster"]["status"] == "unreconciled"
+    assert variants["faster"]["summary"] == "not-comparable"
+
+
+def test_one_failed_variant_that_is_not_the_baseline_fails_the_report(tmp_path):
+    # The baseline and the first variant in the plan ran well; one variant in the
+    # middle of the plan failed. The report is not `ok`, the problem names that
+    # variant alone, and no variant reads `ok`.
+    plan = two_rank_plan()
+    write_records(plan, tmp_path, "native", 100.0)
+    write_records(plan, tmp_path, "faster", 110.0)
+    write_records(plan, tmp_path, "slower", 98.0, status="failed")
+    report = bench.build_report(plan, tmp_path, accounted(plan))
+    assert report["verdict"] == "failed"
+    assert report["problems"] == ["variant slower: 2 of its steps failed"]
+    variants = report["variants"]
+    assert [name for name, entry in variants.items() if entry["status"] == "failed"] == ["slower"]
+    assert not any(entry["status"] == "ok" for entry in variants.values())
+    assert variants["slower"]["summary"] == "not-comparable"
+
+
+def test_a_step_whose_ranks_say_failed_and_unavailable_counts_as_failed(tmp_path):
+    # `write_records` gives both ranks of a step one answer, so the record of
+    # rank 1 in the first round is written again with the other answer: rank 0
+    # says the step failed and rank 1 says the workload was unavailable. A step
+    # with a failed rank is a failed step, with an accounting record and without.
+    plan = two_rank_plan()
+    write_records(plan, tmp_path, "native", 100.0)
+    write_records(plan, tmp_path, "slower", 100.0, status="failed")
+    rank1 = tmp_path / "7.slower.gpu-matmul.0.rank1.json"
+    record = json.loads(rank1.read_text())
+    record["status"] = "unavailable"
+    rank1.write_text(json.dumps(record))
+    for accounting, verdict in ((accounted(plan), "failed"), (None, "unreconciled")):
+        report = bench.build_report(plan, tmp_path, accounting)
+        assert report["verdict"] == verdict
+        assert "variant slower: 2 of its steps failed" in report["problems"]
+        slower = report["variants"]["slower"]
+        assert slower["status"] == "failed"
+        assert slower["steps"] == {"complete": 0, "failed": 2, "unavailable": 0, "missing": 0}
+        assert slower["summary"] == "not-comparable"
+        assert not any(entry["status"] == "ok" for entry in report["variants"].values())
 
 
 def test_report_flags_ineffective_binding_and_missing_steps(tmp_path):
@@ -2774,13 +2834,11 @@ def test_report_flags_ineffective_binding_and_missing_steps(tmp_path):
     write_records(plan, tmp_path, "native", 100.0)
     write_records(plan, tmp_path, "faster", 100.0, cpus=[[0, 1], [0, 1]])
     write_records(plan, tmp_path, "slower", 100.0, rounds=(0,))
-    write_records(plan, tmp_path, "noisy", 100.0, status="failed")
     write_records(plan, tmp_path, "broken", 100.0, status="unavailable")
     variants = bench.build_report(plan, tmp_path, accounted(plan))["variants"]
     assert variants["faster"]["status"] == "binding-not-effective"
     assert variants["slower"]["status"] == "incomplete"
     assert variants["slower"]["steps"]["missing"] == 1
-    assert variants["noisy"]["status"] == "failed"
     assert variants["broken"]["status"] == "unavailable"
 
 
