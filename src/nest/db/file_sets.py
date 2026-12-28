@@ -329,12 +329,22 @@ class FileSetStore:
         assert row is not None
         return int(row["held"])
 
-    def get(self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None) -> FileSet:
+    def get(
+        self,
+        file_set_id: UUID | str,
+        *,
+        conn: psycopg.Connection | None = None,
+        lock: bool = False,
+    ) -> FileSet:
         """
-        The file set with that ID.
+        The file set with that ID, as it is when the statement runs.
 
         Args:
             file_set_id: Its ID.
+            lock (`bool`, *optional*): Locks its row for the transaction, and so waits
+                for a transaction that holds it: the file set is then read as that
+                transaction made it. Take the lock of the Project, and that of its
+                file settings, before this one.
             conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises:
@@ -342,7 +352,7 @@ class FileSetStore:
         """
         ident = as_uuid(file_set_id, "file_set_id")
         with transaction(self.database, conn, "read a file set") as cursor:
-            return _file_set(self._read(cursor, ident))
+            return _file_set(self._read(cursor, ident, lock=lock))
 
     def pages(self, file_set_id: UUID | str) -> list[Page]:
         """

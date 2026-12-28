@@ -41,7 +41,7 @@ ALLOWED = {
     "seal": {"creator", "late_viewer"},
     "keep": {"creator", "owner", "admin"},
     "delete": {"creator", "owner", "admin", "late_viewer"},
-    "names.remove": {"creator", "owner", "admin"},
+    "names.remove": {"creator", "owner", "admin", "late_viewer"},
 }
 EVENTS = {
     "create": "file_set.created",
@@ -164,9 +164,6 @@ class RightsTests(_Base):
         for kind in ("browser", "cli"):
             for act, allowed in ALLOWED.items():
                 for name in CALLERS:
-                    if (act, name) == ("names.remove", "late_viewer"):
-                        # Waits for the Commander's answer on #527.
-                        continue
                     with self.subTest(act=act, caller=name, session=kind):
                         who = self.caller(name, kind)
                         ident = self.prepared(act, self.maker(name))
@@ -189,6 +186,28 @@ class RightsTests(_Base):
                 )
         own = self.prepared("keep", self.users["late_viewer"])
         self.assertEqual(self.outcome("keep", self.caller("late_viewer"), own), "denied: role")
+        # Their own data, as long as they are a member: the names of their own set
+        # go with a deletion they ask for, and alone after it.
+        with_names = self.prepared("names.remove", self.users["late_viewer"])
+        self.assertEqual(
+            self.service.request_deletion(
+                self.caller("late_viewer"), with_names, remove_names=True
+            ).state,
+            "deleting",
+        )
+        self.assertEqual(self.events("file_set.names_removed")[0][1], "succeeded")
+
+    def test_one_who_made_a_set_and_left_the_project_gets_nothing_of_it(self):
+        """A former member may not remove the names of the set they made."""
+        made_before_leaving = self.store.create(
+            self.lab, self.users["former"], "inputs", limits=self.limits, label=LABEL
+        ).id
+        self.store.request_deletion(made_before_leaving)
+        self.assertEqual(
+            self.outcome("names.remove", self.caller("former"), made_before_leaving),
+            "not_found",
+        )
+        self.assertIsNone(self.store.get(made_before_leaving).names_removed_at)
 
     def test_a_cli_session_needs_the_scope_of_the_act(self):
         """`jobs:run` for the acts and the file list, `projects:read` to see a file set."""
@@ -388,20 +407,45 @@ class TextTests(_Base):
 
 
 class RaceTests(_Base):
+    ASKING = (
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+        "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND pid <> %s"
+    )
+
+    def outcome_in(self, changer: threading.Thread, outcomes: list[str]) -> str:
+        """What the thread got; its fault is the result when it had one."""
+        self.assertFalse(changer.is_alive(), "the change did not end")
+        self.assertEqual(len(outcomes), 1, outcomes)
+        return outcomes[0]
+
+    def wait_for_lock(self, held, changer: threading.Thread, outcomes: list[str]) -> None:
+        """Waits until the thread is seen waiting for a lock, and commits `held`.
+
+        The waiting backend is the one the thread runs. No other statement waits
+        for a lock in this database other than the connection of `held` and the
+        one the test asks with.
+        """
+        try:
+            deadline = time.monotonic() + 30
+            seen = False
+            while time.monotonic() < deadline and not seen:
+                seen = bool(self.conn.execute(self.ASKING, (held.info.backend_pid,)).fetchone()[0])
+                if not seen and not changer.is_alive():
+                    self.fail(f"the change ended without being seen waiting: {outcomes}")
+                time.sleep(0.05)
+            self.assertTrue(seen, "the change was not seen waiting for a lock in 30 seconds")
+            held.commit()
+        finally:
+            # A lock left open would keep the change waiting after a failed check.
+            held.rollback()
+            changer.join(timeout=120)
+
     def test_the_role_read_after_the_lock_is_the_one_that_decides(self):
         """The test is certain: a removal or a demotion holds the lock of the Project
         and is not committed; the change of that member is then seen waiting for a
         lock, and is refused after the other change commits.
-
-        The waiting backend is the one that runs the change of the member. No other
-        statement waits for a lock in this database other than the connection that
-        holds the Project and the one the test asks with.
         """
         kept = self.prepared("keep", self.users["creator"])
-        asking = (
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-            "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND pid <> %s"
-        )
         for name, act, ident, change, got in (
             ("member", "create", self.lab, "remove_member", "not_found"),
             ("creator", "keep", kept, "set_role", "denied: role"),
@@ -430,24 +474,57 @@ class RaceTests(_Base):
                 before = self.conn.execute(sets, (self.lab,)).fetchall()
                 changer = threading.Thread(target=change_file_set)
                 changer.start()
-                try:
-                    deadline = time.monotonic() + 30
-                    seen = False
-                    while time.monotonic() < deadline and not seen:
-                        seen = bool(
-                            self.conn.execute(asking, (held.info.backend_pid,)).fetchone()[0]
-                        )
-                        if not seen and not changer.is_alive():
-                            self.fail(f"the change ended without being seen waiting: {outcomes}")
-                        time.sleep(0.05)
-                    self.assertTrue(
-                        seen, "the change was not seen waiting for a lock in 30 seconds"
-                    )
-                    held.commit()
-                finally:
-                    # A lock left open would keep the change waiting after a failed check.
-                    held.rollback()
-                    changer.join(timeout=120)
-                self.assertFalse(changer.is_alive(), "the change did not end")
-                self.assertEqual(outcomes, [got])
+                self.wait_for_lock(held, changer, outcomes)
+                self.assertEqual(self.outcome_in(changer, outcomes), got)
                 self.assertEqual(self.conn.execute(sets, (self.lab,)).fetchall(), before)
+
+    def test_an_act_is_recorded_from_the_file_set_as_it_is_after_the_lock(self):
+        """The test is certain: a first deletion is asked, with the names, and is not
+        committed. It holds the row of the file set. The deletion asked by another
+        caller through the service reads the file set, takes the lock of the Project,
+        and is then seen waiting for a lock on the row of the file set. After the
+        first commits, its event names the state of the set by then, and the
+        removal of the names is not recorded a second time.
+
+        With the code that reads the row only before the lock of the Project, the
+        event would say `uploading` and a second row of `file_set.names_removed`
+        would be written.
+        """
+        ident = self.prepared("names.remove", self.users["creator"])
+        outcomes: list[str] = []
+
+        def ask_again(outcomes: list[str] = outcomes) -> None:
+            try:
+                self.service.request_deletion(self.caller("admin"), ident, remove_names=True)
+                outcomes.append("allowed")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            first = self.store.request_deletion(ident, remove_names=True, conn=held)
+            self.assertEqual((first.state, first.names_removed_at is None), ("deleting", False))
+            changer = threading.Thread(target=ask_again)
+            changer.start()
+            self.wait_for_lock(held, changer, outcomes)
+        self.assertEqual(self.outcome_in(changer, outcomes), "allowed")
+        [asked, *more] = self.events("file_set.delete_requested")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            (asked[1], asked[9]["from_state"], asked[9]["remove_names"]),
+            (
+                "succeeded",
+                "deleting",
+                True,
+            ),
+        )
+        self.assertEqual(self.events("file_set.names_removed"), [])
+        after = self.store.get(ident)
+        self.assertEqual(
+            (after.state, after.label, after.names_removed_at is None),
+            (
+                "deleting",
+                "",
+                False,
+            ),
+        )

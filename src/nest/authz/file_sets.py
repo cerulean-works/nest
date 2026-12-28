@@ -7,14 +7,20 @@ the session it checked. The User who made a file set is read from its row and is
 never taken from the caller.
 
 Each change locks the row of the Project, then reads the role of the caller and
-makes the change. A removal or a demotion of the caller so either waits for the
-act, or comes first and makes the act be refused. The locks come in this order: the
-Project, its row of file settings, the file set.
+the row of the file set again, locked, and makes the change from what it read. A
+removal or a demotion of the caller, or another act on the same file set, so
+either waits for the act or comes first: the act is then refused, or is made as
+the file set is by then. The locks come in this order: the Project, its row of
+file settings, the file set. A page is the one case where the service locks no
+row of a file set: the store locks the settings of the Project and then the row
+of the set itself, and answers the file set as it is then.
 
 A caller who is not a member of the Project now gets the answer of a file set that
 does not exist: a member who left, a support grant that expired, a User who is not
 active, and one who never was a member. A member without the right gets
-[`authz.AccessDeniedError`]. Each refusal is recorded in the security audit log.
+[`authz.AccessDeniedError`]. Each refusal is recorded in the security audit log,
+after the transaction of the act has ended, so the record is kept although the
+act is not.
 
 An allowed act is recorded in the transaction of the act itself, so the event and
 the act are committed together or not at all. The details hold counts, sizes, states
@@ -42,7 +48,7 @@ from ..db.file_sets import (
     FileSetStore,
     Page,
 )
-from .policy import Action, Decision, Principal, Target, decide
+from .policy import ALLOW, Action, Decision, Principal, Target, decide
 from .service import HIDDEN_REASONS, AccessDeniedError, Authorizer
 
 if TYPE_CHECKING:
@@ -189,18 +195,29 @@ class FileSetService:
     ) -> Generator[_Grant]:
         """Runs the block in one transaction only if the caller may do `action` now.
 
-        The row of the Project is locked first; the role of the caller is read after
-        the lock, so a removal or a demotion of the caller cannot come between the
-        check and the change.
+        The row of the Project is locked first; the role of the caller and the row
+        of the file set are read after the lock, so a removal or a demotion of the
+        caller, or another act on the file set, cannot come between the check and
+        the change.
         """
         refused: tuple[Action, Decision, UUID] | None = None
         with (
             self.database.connection() as conn,
             transaction(self.database, conn, what) as cursor,
         ):
-            found = self.store.get(file_set_id, conn=conn)
-            cursor.execute(_LOCK_PROJECT, (found.project_id,))
-            role = Authorizer.role_in(cursor, found.project_id, principal.user_id)
+            seen = self.store.get(file_set_id, conn=conn)
+            cursor.execute(_LOCK_PROJECT, (seen.project_id,))
+            role = Authorizer.role_in(cursor, seen.project_id, principal.user_id)
+            # Another act on the file set may have committed while this one waited
+            # for the Project: the row is read again, locked, for the decision, the
+            # block and the events. A page is the exception: the store locks the
+            # settings of the Project before the row of the set, reads that row
+            # itself and answers it as it is then.
+            found = (
+                seen
+                if action == Action.FILE_SET_PAGE_PUT
+                else self.store.get(file_set_id, conn=conn, lock=True)
+            )
             decision = decide(principal, role, action, self._target(found))
             if decision:
                 yield _Grant(cursor, found, role)
@@ -222,10 +239,11 @@ class FileSetService:
         """
         with self._reading(principal, file_set_id, "read a file set") as (found, role):
             seen = decide(principal, role, Action.FILE_SET_SEE)
-            if not seen:
-                self._refuse(principal, Action.FILE_SET_SEE, seen, found.project_id)
             names = decide(principal, role, Action.FILE_SET_READ, self._target(found))
-            return FileSetView.of(found, names=bool(names))
+            view = FileSetView.of(found, names=bool(names))
+        if not seen:
+            self._refuse(principal, Action.FILE_SET_SEE, seen, found.project_id)
+        return view
 
     @contextmanager
     def _reading(
@@ -249,8 +267,8 @@ class FileSetService:
         """
         with self._reading(principal, file_set_id, "read the pages of a manifest") as (found, role):
             allowed = decide(principal, role, Action.FILE_SET_READ, self._target(found))
-            if not allowed:
-                self._refuse(principal, Action.FILE_SET_READ, allowed, found.project_id)
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_READ, allowed, found.project_id)
         return self.store.pages(found.id)
 
     # Changes -----------------------------------------------------------------
@@ -357,32 +375,32 @@ class FileSetService:
         with self._allowed(
             principal, as_uuid(file_set_id, "file_set_id"), Action.FILE_SET_SEAL, "seal a file set"
         ) as grant:
-            if kept and not decide(
-                principal, grant.role, Action.FILE_SET_KEEP, self._target(grant.found)
-            ):
-                self._refuse(
-                    principal, Action.FILE_SET_KEEP, Decision(False, "role"), grant.found.project_id
+            # The refusal is recorded once the transaction has ended, so the record
+            # of it is kept although nothing else is.
+            second = (
+                decide(principal, grant.role, Action.FILE_SET_KEEP, self._target(grant.found))
+                if kept
+                else ALLOW
+            )
+            if second:
+                days = self._days(grant, limits)
+                found = self.store.seal(
+                    grant.found.id,
+                    manifest_sha256,
+                    retention_days=days,
+                    kept=kept,
+                    conn=grant.conn,
                 )
-            days = self._days(grant, limits)
-            found = self.store.seal(
-                grant.found.id,
-                manifest_sha256,
-                retention_days=days,
-                kept=kept,
-                conn=grant.conn,
-            )
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.sealed",
-                found.project_id,
-                {
-                    "kept": found.kept,
-                    "retention_days": days,
-                    **_totals(found),
-                },
-                resource_id=str(found.id),
-            )
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.sealed",
+                    found.project_id,
+                    {"kept": found.kept, "retention_days": days, **_totals(found)},
+                    resource_id=str(found.id),
+                )
+        if not second:
+            self._refuse(principal, Action.FILE_SET_KEEP, second, grant.found.project_id)
         self.audit.seal()
         return FileSetView.of(found, names=True)
 
@@ -428,8 +446,7 @@ class FileSetService:
     ) -> FileSetView:
         """
         Asks for the deletion of a file set, with or without its names. The User who made
-        the file set, and the Owners and Admins. To remove the names the caller must
-        have that right too: it is the same one.
+        the file set, whoever their role is now, and the Owners and Admins.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `FileSetStore.request_deletion`.
@@ -437,18 +454,11 @@ class FileSetService:
         with self._allowed(
             principal,
             as_uuid(file_set_id, "file_set_id"),
-            Action.FILE_SET_DELETE,
+            # The two rights have the same callers, and are checked as one: the
+            # one asked for when the names go with the deletion.
+            Action.FILE_SET_NAMES_REMOVE if remove_names else Action.FILE_SET_DELETE,
             "ask for the deletion of a file set",
         ) as grant:
-            if remove_names and not decide(
-                principal, grant.role, Action.FILE_SET_NAMES_REMOVE, self._target(grant.found)
-            ):
-                self._refuse(
-                    principal,
-                    Action.FILE_SET_NAMES_REMOVE,
-                    Decision(False, "role"),
-                    grant.found.project_id,
-                )
             found = self.store.request_deletion(
                 grant.found.id, remove_names=remove_names, conn=grant.conn
             )
@@ -510,6 +520,7 @@ class FileSetService:
         ):
             role = Authorizer.role_in(cursor, pid, principal.user_id)
             seen = decide(principal, role, Action.FILE_SET_SEE)
-            if not seen:
-                self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
-            return self.store.held_bytes(pid)
+            held = self.store.held_bytes(pid)
+        if not seen:
+            self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
+        return held

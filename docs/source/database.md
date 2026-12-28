@@ -563,10 +563,13 @@ caller on each act and records it in the security audit log (see
 the User and of the Project as the service has checked them, and a caller that
 writes with the store alone is trusted as an operator is. Each act of the
 service runs in one transaction that takes its locks in this order: the row of
-the Project, which the store then takes again with the row of the Project's
-settings when a page is accepted, and the row of the file set. The service reads
-the role of the caller after it holds the Project, so a Member removed while
-their change waits for that lock is refused, and nothing changes. A caller who
+the Project, then the row of the Project's file settings and the row of the
+file set, each where the change needs it. The service reads the role of the
+caller and the row of the file set after it holds the Project, so a Member
+removed while their change waits for that lock is refused and nothing changes,
+and an act that waits there records the file set as it is by then. A page is
+the one change whose row the store locks and reads itself, after the row of the
+file settings. A caller who
 is not a member of the Project gets the answer of a file set that does not exist.
 The service records the event of each allowed act in the same transaction, so
 the event is written if and only if the act is. The store itself writes no
