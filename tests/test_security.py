@@ -21,7 +21,7 @@ import uuid
 from concurrent import futures
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import cloudpickle
 import grpc
@@ -212,6 +212,137 @@ class RedactionTests(unittest.TestCase):
             log.record("Not An Event", "denied")
         with self.assertRaises(ValueError):
             log.record("run.submit", "maybe")
+
+
+class _Connection:
+    """A stand-in of a pooled connection: what it did with its transaction."""
+
+    autocommit = False
+    info = types.SimpleNamespace(transaction_status=1)
+
+    def __init__(self):
+        self.done: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, trace):
+        self.done.append("committed" if kind is None else "rolled back")
+
+
+class _Cursor:
+    """A stand-in of a cursor: it keeps each statement and its values."""
+
+    def __init__(self, conn):
+        self.connection = conn
+        self.run: list[tuple[str, dict]] = []
+
+    def execute(self, statement, values):
+        self.run.append((statement, values))
+
+
+class _Pool:
+    """A stand-in of the pool: it lends one connection, as the pool commits or
+    rolls back when the block ends."""
+
+    def __init__(self):
+        self.conn = _Connection()
+
+    @contextmanager
+    def connection(self):
+        with self.conn:
+            yield self.conn
+
+
+class RecordOnCursorTests(unittest.TestCase):
+    """[`audit.AuditLog.record_on`], with stand-ins in place of the pool."""
+
+    def setUp(self):
+        config = load_database_config({"NEST_DATABASE_URL": "postgresql://nest@127.0.0.1:1/nest"})
+        self.db = Database(config)
+        self.pool = _Pool()
+        self.enterContext(unittest.mock.patch.object(self.db, "_pool", self.pool))
+        self.log = AuditLog(None)
+        self.who, self.lab, self.session = (uuid.uuid4() for _ in range(3))
+        self.where: dict[str, Any] = {
+            "actor_user_id": self.who,
+            "session_id": self.session,
+            "project_id": self.lab,
+            "resource_type": "file_set",
+            "resource_id": str(self.lab),
+        }
+
+    def record(self, cursor: _Cursor, event: str, outcome: str = "succeeded", **where: Any) -> None:
+        """Records one event on the stand-in of a cursor."""
+        self.log.record_on(cast(psycopg.Cursor[Any], cursor), event, outcome, **where)
+
+    def test_a_row_on_a_cursor_is_logged_after_the_commit_of_its_transaction(self):
+        """The row goes on the cursor; its line on `nest.audit` waits for the commit."""
+        with (
+            self.assertLogs("nest.audit", logging.INFO) as logs,
+            self.db.connection() as conn,
+        ):
+            cursor = _Cursor(conn)
+            with self.assertNoLogs("nest.audit", logging.INFO):
+                self.record(cursor, "file_set.created", details={"kind": "inputs"}, **self.where)
+            self.assertEqual(self.pool.conn.done, [])
+        self.assertEqual(self.pool.conn.done, ["committed"])
+        [line] = logs.records
+        [statement] = cursor.run
+        record = json.loads(line.getMessage().removeprefix("Audit "))
+        self.assertEqual(record["interface"], "controller")
+        # The line and the row are the same event.
+        for column, value in statement[1].items():
+            if column != "details":
+                expected = str(value) if isinstance(value, uuid.UUID) else value
+                self.assertEqual(record.get(column), expected, column)
+        self.assertEqual(
+            (statement[1]["details"].obj, record["details"]), ({"kind": "inputs"},) * 2
+        )
+
+    def test_a_row_whose_transaction_rolls_back_is_not_logged(self):
+        with (
+            self.assertNoLogs("nest.audit", logging.INFO),
+            self.assertRaises(RuntimeError),
+            self.db.connection() as conn,
+        ):
+            self.record(_Cursor(conn), "file_set.created", **self.where)
+            raise RuntimeError("the act failed after its row was written")
+        self.assertEqual(self.pool.conn.done, ["rolled back"])
+
+    def test_a_row_on_a_connection_in_autocommit_mode_is_logged_at_once(self):
+        conn = _Connection()
+        conn.autocommit = True
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.record(_Cursor(conn), "file_set.sealed", **self.where)
+        [line] = logs.records
+        record = json.loads(line.getMessage().removeprefix("Audit "))
+        self.assertEqual(record["event"], "file_set.sealed")
+
+    def test_a_row_on_a_cursor_says_where_the_call_came_from_and_checks_its_name(self):
+        """Over gRPC the row has the interface, the request and the client, as a refusal does."""
+        request = uuid.uuid4().hex
+        with (
+            self.assertLogs("nest.audit", logging.INFO) as logs,
+            audit_interface("grpc"),
+            _logging.request_context(request),
+            _logging.client_context("192.0.2.5"),
+            self.db.connection() as conn,
+        ):
+            cursor = _Cursor(conn)
+            self.record(cursor, "file_set.links.issued", details={"page": 0}, **self.where)
+        [line] = logs.records
+        record = json.loads(line.getMessage().removeprefix("Audit "))
+        self.assertEqual(
+            (record["interface"], record["request_id"], record["details"]),
+            ("grpc", request, {"page": 0, "client_address": "192.0.2.5"}),
+        )
+        # A name, an outcome or an interface that is not valid writes nothing.
+        for event, outcome in (("Not An Event", "succeeded"), ("file_set.created", "maybe")):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                cursor = _Cursor(_Connection())
+                self.record(cursor, event, outcome, **self.where)
+            self.assertEqual(cursor.run, [])
 
 
 class ClientMetadataTests(unittest.TestCase):

@@ -6,11 +6,12 @@ import ipaddress
 import logging
 import math
 import re
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Self
 from urllib.parse import parse_qsl, urlsplit
+from weakref import WeakKeyDictionary
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -85,6 +86,21 @@ class _ScrubFilter(logging.Filter):
         record.msg = self.scrub(record.getMessage())
         record.args = None
         return True
+
+
+_after_commit: WeakKeyDictionary[psycopg.Connection, list[Callable[[], None]]] = WeakKeyDictionary()
+
+
+def after_commit(conn: psycopg.Connection, call: Callable[[], None]) -> None:
+    """
+    Runs `call` after the transaction of `conn` commits.
+
+    The call runs when the block of [`db.Database.connection`] that lent `conn`
+    ends without an error, which is after the pool committed the transaction. It
+    is dropped when the transaction rolls back or when the commit itself fails,
+    so nothing is done for a change that did not happen.
+    """
+    _after_commit.setdefault(conn, []).append(call)
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -376,7 +392,8 @@ class Database:
         Borrows a pooled connection for one transaction.
 
         The transaction commits when the block exits normally and rolls back when
-        it raises.
+        it raises. What was given to [`db.after_commit`] for the connection runs
+        after the commit; nothing of it runs after a rollback or a failed commit.
 
         Raises:
             [`db.DatabaseError`]: If the pool is closed or no connection is free
@@ -384,11 +401,21 @@ class Database:
         """
         if self._pool is None:
             raise DatabaseError("The database pool is not open")
+        conn: psycopg.Connection | None = None
+        committed = False
         try:
-            with self._pool.connection() as conn:
+            with self._pool.connection() as borrowed:
+                conn = borrowed
                 yield conn
+            committed = True
         except PoolTimeout as exc:
             raise self._error("get a pooled connection to", exc) from None
+        finally:
+            # After the commit, what waited for it is done. After a rollback, or
+            # a commit that failed, nothing of it is done.
+            calls = _after_commit.pop(conn, None) if conn is not None else None
+            for call in (calls or ()) if committed else ():
+                call()
 
     def __enter__(self) -> Self:
         self.open()

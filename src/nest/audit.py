@@ -7,7 +7,8 @@ decisions on the gRPC execution service and the Projects API, and the
 Controller's start. Identity, session, CLI sign-in, invitation, Invite Link and
 Provider Profile changes are recorded by database triggers into the same table,
 whoever makes them. Every event is also logged as one JSON line on the
-`nest.audit` logger.
+`nest.audit` logger: one written in the transaction of the caller
+([`audit.AuditLog.record_on`]) once that transaction has committed.
 
 Records never hold secrets. Details are reduced to short scalar values by
 [`audit.redact_details`], which masks anything that looks like a token, key,
@@ -28,6 +29,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -37,7 +39,7 @@ from psycopg.types.json import Jsonb
 
 from . import _logging
 from ._logging import current_client, current_request_id, get_logger
-from .db.connection import Database, DatabaseError
+from .db.connection import Database, DatabaseError, after_commit
 from .errors import DatabaseUnavailableError
 
 logger = get_logger("nest.audit")
@@ -201,6 +203,77 @@ def _clean(value: str | None, pattern: re.Pattern[str]) -> str | None:
     return value if value is not None and pattern.fullmatch(value) else None
 
 
+_INSERT = (
+    "INSERT INTO security_audit_events (event, outcome, interface, "
+    "actor_user_id, session_id, project_id, target_user_id, resource_type, "
+    "resource_id, request_id, reason, details) VALUES (%(event)s, %(outcome)s, "
+    "%(interface)s, %(actor_user_id)s, %(session_id)s, %(project_id)s, "
+    "%(target_user_id)s, %(resource_type)s, %(resource_id)s, %(request_id)s, "
+    "%(reason)s, %(details)s) RETURNING id"
+)
+
+
+def _interface_of(
+    interface: str | None, details: Mapping[str, object] | None
+) -> tuple[str, Mapping[str, object] | None]:
+    """The interface of the call, and its details with the address of the client
+    over gRPC."""
+    interface = interface or _interface.get() or "controller"
+    if interface not in INTERFACES:
+        raise ValueError(f"Unknown audit interface {interface!r}")
+    client = current_client()
+    if interface == "grpc" and client != "-" and "client_address" not in (details or {}):
+        details = {"client_address": client, **(details or {})}
+    return interface, details
+
+
+def _event_row(
+    event: str,
+    outcome: str,
+    interface: str | None,
+    *,
+    actor_user_id: UUID | None,
+    session_id: UUID | None,
+    project_id: UUID | None,
+    target_user_id: UUID | None,
+    resource_type: str | None,
+    resource_id: str | None,
+    reason: str | None,
+    details: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """The checked row of one event: where the call came from, its request and safe details."""
+    if not _EVENT.fullmatch(event):
+        raise ValueError(f"Invalid audit event name {event!r}")
+    if outcome not in OUTCOMES:
+        raise ValueError(f"Invalid audit outcome {outcome!r}")
+    interface, details = _interface_of(interface, details)
+    return {
+        "event": event,
+        "outcome": outcome,
+        "interface": interface,
+        "actor_user_id": actor_user_id,
+        "session_id": session_id,
+        "project_id": project_id,
+        "target_user_id": target_user_id,
+        "resource_type": _clean(resource_type, _RESOURCE_TYPE),
+        "resource_id": _clean(resource_id, _RESOURCE_ID),
+        "request_id": _clean(current_request_id(), _REQUEST_ID),
+        "reason": _clean(reason, _CODE),
+        "details": redact_details(details),
+    }
+
+
+def _log_row(row: dict[str, object]) -> None:
+    """Writes the row of one event as one JSON line on `nest.audit`."""
+    logger.info(
+        "Audit %s",
+        json.dumps(
+            {k: str(v) if isinstance(v, UUID) else v for k, v in row.items() if v is not None},
+            sort_keys=True,
+        ),
+    )
+
+
 class AuditLog:
     """
     Writes and reads the security audit log.
@@ -255,48 +328,26 @@ class AuditLog:
             [`errors.DatabaseUnavailableError`]: If `required` and the row cannot
                 be written or sealed.
         """
-        if not _EVENT.fullmatch(event):
-            raise ValueError(f"Invalid audit event name {event!r}")
-        if outcome not in OUTCOMES:
-            raise ValueError(f"Invalid audit outcome {outcome!r}")
-        interface = interface or _interface.get() or "controller"
-        if interface not in INTERFACES:
-            raise ValueError(f"Unknown audit interface {interface!r}")
-        client = current_client()
-        if interface == "grpc" and client != "-" and "client_address" not in (details or {}):
-            details = {"client_address": client, **(details or {})}
-        row = {
-            "event": event,
-            "outcome": outcome,
-            "interface": interface,
-            "actor_user_id": actor_user_id,
-            "session_id": session_id,
-            "project_id": project_id,
-            "target_user_id": target_user_id,
-            "resource_type": _clean(resource_type, _RESOURCE_TYPE),
-            "resource_id": _clean(resource_id, _RESOURCE_ID),
-            "request_id": _clean(current_request_id(), _REQUEST_ID),
-            "reason": _clean(reason, _CODE),
-            "details": redact_details(details),
-        }
-        logger.info(
-            "Audit %s",
-            json.dumps(
-                {k: str(v) if isinstance(v, UUID) else v for k, v in row.items() if v is not None},
-                sort_keys=True,
-            ),
+        row = _event_row(
+            event,
+            outcome,
+            interface,
+            actor_user_id=actor_user_id,
+            session_id=session_id,
+            project_id=project_id,
+            target_user_id=target_user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            reason=reason,
+            details=details,
         )
+        _log_row(row)
         if self.database is None:
             return None
         try:
             with self.database.connection() as conn:
                 found = conn.execute(
-                    "INSERT INTO security_audit_events (event, outcome, interface, "
-                    "actor_user_id, session_id, project_id, target_user_id, resource_type, "
-                    "resource_id, request_id, reason, details) VALUES (%(event)s, %(outcome)s, "
-                    "%(interface)s, %(actor_user_id)s, %(session_id)s, %(project_id)s, "
-                    "%(target_user_id)s, %(resource_type)s, %(resource_id)s, %(request_id)s, "
-                    "%(reason)s, %(details)s) RETURNING id",
+                    _INSERT,
                     {**row, "details": Jsonb(row["details"])},
                 ).fetchone()
         except (psycopg.Error, DatabaseError) as exc:
@@ -337,6 +388,70 @@ class AuditLog:
                 "was not run. Nothing was submitted; retry later."
             )
         return row_id
+
+    def record_on(
+        self,
+        cursor: psycopg.Cursor[Any],
+        event: str,
+        outcome: str = "succeeded",
+        *,
+        actor_user_id: UUID | None = None,
+        session_id: UUID | None = None,
+        project_id: UUID | None = None,
+        target_user_id: UUID | None = None,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+        reason: str | None = None,
+        details: Mapping[str, object] | None = None,
+        interface: str | None = None,
+    ) -> None:
+        """
+        Records one event on `cursor`, in the transaction of the caller.
+
+        The row and the checks are those of [`audit.AuditLog.record`]: the
+        interface of the call, the ID of its request, the address of the client
+        over gRPC and details made safe by [`audit.redact_details`]. The JSON
+        line on `nest.audit` is written after the transaction of the caller
+        commits, never when it rolls back.
+
+        Raises:
+            `psycopg.Error`: If the row cannot be written. It is never swallowed:
+                the transaction of the caller rolls back, as after a failed
+                statement of its own.
+            `ValueError`: For an invalid event name, outcome or interface; nothing
+                is written.
+        """
+        row = _event_row(
+            event,
+            outcome,
+            interface,
+            actor_user_id=actor_user_id,
+            session_id=session_id,
+            project_id=project_id,
+            target_user_id=target_user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            reason=reason,
+            details=details,
+        )
+        self._insert_on(cursor, row)
+
+    def _insert_on(self, cursor: psycopg.Cursor[Any], row: dict[str, object]) -> None:
+        """Inserts the row of one event on `cursor`, in the transaction of the caller.
+
+        The JSON line on `nest.audit` waits for the commit of that transaction and
+        is not written when the transaction rolls back. The connection must be
+        lent by [`db.Database.connection`], which writes the lines after its
+        commit, or be in autocommit mode, which has committed the row when the
+        statement ends: its line is written at once.
+        """
+        values = {**row, "details": Jsonb(row["details"])}
+        conn = cursor.connection
+        cursor.execute(_INSERT, values)
+        if conn.autocommit:
+            _log_row(row)
+            return
+        after_commit(conn, partial(_log_row, row))
 
     def seal(self) -> int:
         """
