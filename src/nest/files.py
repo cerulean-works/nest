@@ -154,8 +154,15 @@ class FileBucketClient:
         client: Any = None,
     ):
         import botocore.exceptions
+        import botocore.parsers
 
-        self._errors = (botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError)
+        self._errors = (
+            botocore.exceptions.BotoCoreError,
+            botocore.exceptions.ClientError,
+            # A body the SDK cannot read raises this one, which is neither of the
+            # two above. Its text holds bytes of the answer, so it is never shown.
+            botocore.parsers.ResponseParserError,
+        )
         self._client_error = botocore.exceptions.ClientError
         if client is None:
             import boto3

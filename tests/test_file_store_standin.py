@@ -18,6 +18,7 @@ import boto3
 import botocore.exceptions
 import pytest
 from botocore.exceptions import ClientError
+from botocore.parsers import ResponseParserError, RestXMLParser
 from file_store_standin import FileStore
 
 from nest import files
@@ -525,4 +526,55 @@ def test_a_probe_file_that_is_still_in_the_store_after_the_removal_is_refused(st
         store.versioning = state
         assert product._check_links() == (PASSED, ""), state
         assert store.versions == [], state
+    assert store.failures == []
+
+
+def test_a_body_the_sdk_cannot_read_is_refused_by_its_type_alone(store):
+    # The SDK's own error for a body it cannot read, made by its parser for bytes
+    # that are not XML. Its text holds the bytes of the answer, so it is never shown.
+    product = client(store)
+    body = b"these bytes are not an answer in XML"
+    with pytest.raises(ResponseParserError) as caught:
+        RestXMLParser()._parse_xml_string_to_dom(body)
+    raised = caught.value
+    assert body.decode() in str(raised)
+    reads = ("get_object_lock_configuration", "get_bucket_versioning", "get_bucket_encryption")
+    for call in reads:
+        with mock.patch.object(product._client, call, side_effect=raised):
+            assert product.check_store() == (
+                REFUSED,
+                "The file store is refused: ResponseParserError",
+            ), call
+    for call in ("list_object_versions", "list_objects_v2"):
+        with mock.patch.object(product._client, call, side_effect=raised):
+            assert product.check_store() == (
+                REFUSED,
+                "The file store is refused: the files the check wrote could not be removed (ResponseParserError)",
+            ), call
+    assert store.failures == []
+
+
+def test_a_body_that_is_not_xml_on_the_wire(store):
+    # A 200 answer whose body is not XML, sent by the store for each read and for
+    # the listing in the removal. The SDK does not let its parser error out here: it
+    # answers 500 after its retries, so the outcome is the one of that status.
+    product = client(store)
+    real_read = store.bucket_answer
+    for read in ("object-lock", "versioning", "encryption"):
+
+        def body_that_is_not_xml(name, query, read=read):
+            if name == read:
+                return 200, "these bytes are not an answer in XML"
+            return real_read(name, query)
+
+        with mock.patch.object(store, "bucket_answer", body_that_is_not_xml):
+            assert product.check_store() == (
+                UNREACHABLE,
+                "The file store could not be checked: HTTP 500",
+            ), read
+    with mock.patch.object(store, "versions_xml", lambda prefix: "these bytes are not XML"):
+        assert product.check_store() == (
+            UNREACHABLE,
+            "The file store could not be checked: the files the check wrote could not be removed (HTTP 500)",
+        )
     assert store.failures == []
