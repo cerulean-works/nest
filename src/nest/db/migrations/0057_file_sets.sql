@@ -137,7 +137,7 @@ BEGIN
         final.label := NEW.label;
         final.names_removed_at := NEW.names_removed_at;
         final.updated_at := NEW.updated_at;
-        IF NEW IS DISTINCT FROM final THEN
+        IF NEW.* IS DISTINCT FROM final.* THEN
             RAISE EXCEPTION 'a deleted file set never changes; only its names can still be removed'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'file_sets_final';
         END IF;
