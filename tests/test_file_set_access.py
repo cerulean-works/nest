@@ -117,6 +117,17 @@ class _Base(PostgresTestCase):
             self.store.request_deletion(ident)
         return ident
 
+    def empty_open_sets(self) -> int:
+        """Asks for the deletion of the sets of the Project that are in `uploading`,
+        and answers how many there were."""
+        opened = self.conn.execute(
+            "SELECT id FROM file_sets WHERE project_id = %s AND state = 'uploading'",
+            (self.lab,),
+        ).fetchall()
+        for [ident] in opened:
+            self.store.request_deletion(ident)
+        return len(opened)
+
     def act(self, act: str, who: Principal, ident: uuid.UUID) -> FileSetView | list[Page]:
         """Does `act` as `who` on the file set `ident` and answers what the service did."""
         service, limits = self.service, self.limits
@@ -161,6 +172,7 @@ class _Base(PostgresTestCase):
 class RightsTests(_Base):
     def test_every_act_for_every_caller_in_both_kinds_of_session(self):
         """One table: each act against each caller, through a browser and a CLI session."""
+        most = 0
         for kind in ("browser", "cli"):
             for act, allowed in ALLOWED.items():
                 for name in CALLERS:
@@ -169,6 +181,11 @@ class RightsTests(_Base):
                         ident = self.prepared(act, self.maker(name))
                         expected = "allowed" if name in allowed else self.refused(name)
                         self.assertEqual(self.outcome(act, who, ident), expected)
+                        # The database allows 100 sets in `uploading` at a time in a
+                        # Project. The sets of the cells are asked for their deletion
+                        # after each cell, so the table does not come near that limit.
+                        most = max(most, self.empty_open_sets())
+        self.assertLess(most, 100, "sets in `uploading` in one Project at any point of the table")
 
     @staticmethod
     def refused(name: str) -> str:
