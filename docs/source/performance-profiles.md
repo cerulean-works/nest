@@ -331,10 +331,12 @@ Rerun `reconcile` if `sacct` lags behind; it rewrites `accounting.json`.
 - every record comes from the runtime its job proved;
 - no variant has a failed step.
 
-Without `--accounting` the verdict is `unreconciled`, and with a failed
-reconciliation or a failed variant it is `failed`. In each of these cases every
-variant that would otherwise be `ok` is `unreconciled`, so no comparison is made,
-and `report` exits with status 1 after writing the report.
+Without `--accounting` the verdict is `unreconciled`, whatever else the report
+holds. With an accounting record it is `failed` when the reconciliation failed or
+a variant has a failed step. In each of these cases every variant that would
+otherwise be `ok` is `unreconciled`, so no comparison is made, `problems` names
+each variant with a failed step, and `report` exits with status 1 after writing
+the report.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
@@ -388,7 +390,8 @@ larger than both the matrix's threshold (default 3 %) and twice the larger
 coefficient of variation; otherwise it is `inconclusive`, and fewer than three
 samples are `insufficient-samples`. A variant's status is, in order of
 precedence: `failed` (a failed step, or a rank layout or GPU visibility that breaks
-the rank contract), `unreconciled` (the jobs do not match the plan, below),
+the rank contract), `unreconciled` (the report's verdict is not `ok`: the jobs
+or their proofs do not reconcile, below, or another variant has a failed step),
 `unavailable` (any of its workloads could not run there; listed under
 `unavailable_workloads`), `incomplete` (planned steps missing),
 `binding-not-effective` (ranks bound to cores still share CPUs: Slurm did not
