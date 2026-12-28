@@ -360,8 +360,10 @@ class FileSetStore:
 
         Raises:
             [`db.FileSetNotFoundError`]: No Project with that ID that is not deleted.
-            [`db.FileSetLimitError`]: The Project has its file sets in `uploading`
-                already; `reason` is `sets`.
+            [`db.FileSetLimitError`]: The Project has as many file sets in
+                `uploading` as `limits.open_sets` allows and this one would be the
+                next; `reason` is `sets`. A set of artifacts is `pending` and is
+                not refused.
         """
         pid = as_uuid(project_id, "project_id")
         uid = as_uuid(user_id, "user_id")
@@ -378,7 +380,9 @@ class FileSetStore:
                 (pid,),
             ).fetchone()
             assert open_sets is not None
-            if int(open_sets["sets"]) >= limits.open_sets:
+            # A set of artifacts starts as `pending`, so it is never one of the
+            # sets in `uploading` that the limit counts.
+            if kind == "inputs" and int(open_sets["sets"]) >= limits.open_sets:
                 raise FileSetLimitError("sets")
             cursor.execute(
                 "INSERT INTO file_sets (id, project_id, kind, state, created_by_user_id, label) "
