@@ -3150,6 +3150,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.file_sets.upload_links(principal, request, context)
 
     @_logged_rpc
+    def GetFileSetMissingFiles(self, request, context):
+        """Names the files of a page of a file set of inputs that are not in the
+        file store, through [`file_set_rpc.FileSetRpc.missing`] (#527). A service
+        principal is refused."""
+        principal = self._authenticate_user(context, "GetFileSetMissingFiles")
+        assert self.file_sets is not None and principal is not None
+        return self.file_sets.missing(principal, request, context)
+
+    @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
         Reports the limits admission enforces for the `x-nest-project-id` Project

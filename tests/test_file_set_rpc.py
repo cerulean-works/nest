@@ -20,6 +20,7 @@ from file_set_service_standin import FileSetServiceStandIn
 from nest import file_set_rpc
 from nest.authz import FileSetService, FileSetView, Principal
 from nest.authz.execution import ExecutionAccess, ServicePrincipalCall, UnauthenticatedError
+from nest.authz.file_sets import MissingFile
 from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
 from nest.authz.workload import (
@@ -603,3 +604,73 @@ def test_a_link_is_given_even_when_it_is_alone_over_the_bound(monkeypatch):
 
     assert (context.status, [link.place for link in answer.links]) == (None, [0])
     assert not answer.HasField("next_after")
+
+
+# GetFileSetMissingFiles ---------------------------------------------------------------------
+
+
+def test_missing_hands_the_set_and_the_page_to_the_service_and_answers_the_files():
+    service = FileSetServiceStandIn()
+    service.answers["missing"] = [
+        MissingFile(0, f"folder/{MARKER}", 10, "1" * 64),
+        MissingFile(3, "b", 0, "2" * 64),
+    ]
+    request = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=str(SET), number=7)
+
+    answer, context, service = call("GetFileSetMissingFiles", request, service=service)
+
+    assert context.status is None
+    assert service.calls == [("missing", (PRINCIPAL, SET, 7), {})]
+    assert [(file.place, file.path, file.size, file.sha256) for file in answer.files] == [
+        (0, f"folder/{MARKER}", 10, "1" * 64),
+        (3, "b", 0, "2" * 64),
+    ]
+
+
+def test_missing_answers_no_file_when_the_store_holds_every_file_of_the_page():
+    service = FileSetServiceStandIn()
+    service.answers["missing"] = []
+    request = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetMissingFiles", request, service=service)
+
+    assert (context.status, len(answer.files)) == (None, 0)
+
+
+@pytest.mark.parametrize("number", [-1, 1000])
+def test_a_number_of_a_page_outside_its_range_ends_missing_before_the_service_is_asked(number):
+    service = FileSetServiceStandIn()
+    request = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=str(SET), number=number)
+
+    answer, context, service = call("GetFileSetMissingFiles", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found"),
+        (REFUSED, "PERMISSION_DENIED", "scope"),
+        (
+            FileSetStateError("A file set that is ready lists no missing file"),
+            "FAILED_PRECONDITION",
+            "state",
+        ),
+        (
+            FileSetStoreUnavailableError("no file store is set for this Controller"),
+            "UNAVAILABLE",
+            "file_store",
+        ),
+    ],
+)
+def test_missing_ends_on_an_error_of_the_service_with_its_status_and_kind(error, status, kind):
+    service = FileSetServiceStandIn()
+    service.raises["missing"] = error
+    request = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetMissingFiles", request, service=service)
+
+    assert (answer, context.status) == (None, getattr(grpc.StatusCode, status))
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
