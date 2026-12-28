@@ -697,3 +697,24 @@ def test_a_page_with_no_record_is_allowed_only_as_the_only_page():
         manifest.check_manifest([manifest.page([entry("a")], 0), manifest.page([], 1)])
     with pytest.raises(manifest.InvalidManifest, match="only as the only page"):
         manifest.check_manifest([empty, manifest.page([], 1)])
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b'{"files":[],"page":0,"version":1}',
+        b'{"files":[],"page":0,"version":1}'.decode(),
+        None,
+        bytearray(b"page"),
+        memoryview(b"page"),
+        7,
+    ],
+    ids=["bytes", "str", "None", "bytearray", "memoryview", "int"],
+)
+def test_a_page_that_is_not_bytes_is_refused(data):
+    for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
+        if type(data) is bytes:
+            assert read(data) == []
+        else:
+            with pytest.raises(manifest.InvalidManifest, match="bytes and nothing else"):
+                read(data)

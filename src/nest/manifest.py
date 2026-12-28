@@ -36,6 +36,7 @@ NAME_BYTES = 255
 MiB = 1024 * 1024
 
 _CHUNK = MiB
+_NOT_BYTES = "A page of the manifest is bytes and nothing else."
 _PAGE_KEYS = frozenset({"files", "page", "version"})
 _RECORD_KEYS = frozenset({"path", "sha256", "size"})
 _PART_KEYS = frozenset({"part_size", "parts"})
@@ -373,6 +374,8 @@ def _read_page(data: bytes) -> tuple[list[Entry], int]:
     escape and a number that is not plain are refused. A key given twice, an
     unknown or missing key and another `version` are refused by name.
     """
+    if type(data) is not bytes:
+        raise InvalidManifest(_NOT_BYTES)
     if len(data) > PAGE_BYTES:
         raise InvalidManifest(f"A page of the manifest is over {PAGE_BYTES} bytes.")
     try:
@@ -431,6 +434,8 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
     for seen, data in enumerate(pages, 1):
         if seen > SET_PAGES:
             raise InvalidManifest(f"The manifest has more than {SET_PAGES} pages.")
+        if type(data) is not bytes:
+            raise InvalidManifest(_NOT_BYTES)
         if total + len(data) > SET_MANIFEST_BYTES:
             raise InvalidManifest(
                 f"The pages of the manifest are over {SET_MANIFEST_BYTES} bytes together."
