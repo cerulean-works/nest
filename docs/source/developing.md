@@ -143,9 +143,10 @@ checks that every copy is the same. Set the repository variable `NEST_CI_EVERGRE
 - **Controller container** (`smoke (controller)`): Compose file validation, the
   in-image unittest suite, wheel selection with the image's own uv, and
   `smoke_compose.sh`. It skips pull requests that change only `docs/` or `console/`.
-- **Deployment smokes**: nine smoke tests of the Compose and Dokploy deployments, side
-  by side in one job on one Controller image (`tests/run_deployment_smoke.sh` lists
-  them). Pull requests run them when they change a deployment file, the database, the
+- **Deployment smokes**: nine smoke tests of the Compose and Dokploy deployments, in one
+  job on one Controller image (`tests/run_deployment_smoke.sh` lists them): first
+  `two-environments`, whose doctor checks look at the whole host, then the others side
+  by side. Pull requests run them when they change a deployment file, the database, the
   configuration or how the Controller serves gRPC (the workflow's `paths`). A failed
   one never stops the others, and each has its own log group. They share a Docker
   daemon, so each needs its own names (`tests/smoke_isolation.sh`) and fixed subnets.

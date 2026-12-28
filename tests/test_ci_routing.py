@@ -295,16 +295,17 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(cleanup["if"], "always()")
 
     def test_every_deployment_smoke_runs_and_shares_no_fixed_subnet(self) -> None:
-        """They run side by side on one Docker daemon."""
+        """All but one run side by side on one Docker daemon."""
         runner = (ROOT / "tests" / "run_deployment_smoke.sh").read_text()
         scripts = dict(re.findall(r"^([a-z-]+)\) script=(\S+\.sh) ;;", runner, re.MULTILINE))
-        [step] = [
-            s
+        steps = [
+            s["run"].split("run_deployment_smoke.sh", 1)[1].split()
             for s in load("deployment-smokes.yml")["jobs"]["smoke"]["steps"]
             if "run_deployment_smoke.sh" in s.get("run", "")
         ]
-        groups = step["run"].split("run_deployment_smoke.sh", 1)[1].split()
-        self.assertEqual(sorted(groups), sorted(scripts))
+        self.assertEqual(sorted(sum(steps, [])), sorted(scripts))
+        # The doctor it runs reports on every stack of the host.
+        self.assertIn(["two-environments"], steps)
         self.assertEqual(
             {path.name for path in (ROOT / "tests").glob("smoke_*.sh")},
             {

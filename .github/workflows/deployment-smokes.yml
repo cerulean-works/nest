@@ -1,7 +1,6 @@
 name: Deployment smokes
 
-# The Compose and Dokploy deployment smoke tests, side by side in one job on one
-# Controller image. Pull requests run them when they change a deployment file, the
+# The Compose and Dokploy deployment smoke tests, in one job on one Controller image. Pull requests run them when they change a deployment file, the
 # database, the configuration, or how the Controller serves gRPC and reaches the login
 # node; pushes to dev and main always do.
 on:
@@ -62,12 +61,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the Controller image with Compose
+        id: image
         run: docker compose build --pull controller
-      # One smoke per vCPU at a time. The longest start first.
-      - name: Run every deployment smoke test
+      # Alone: it checks what the deployment doctor says about every stack on the host,
+      # so any other smoke's stack would be part of the answer.
+      - name: Test Main and Release side by side
+        run: scripts/run-parallel.sh tests/run_deployment_smoke.sh two-environments
+      # One smoke per vCPU at a time, the longest first, even if the one above failed.
+      - name: Run the other deployment smokes
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: >-
           scripts/run-parallel.sh --jobs "$(nproc)" tests/run_deployment_smoke.sh
-          two-environments public-grpc-networks postgres-tls postgres-upgrade postgres
+          public-grpc-networks postgres-tls postgres-upgrade postgres
           postgres-internal-ca env-only redeploy-reclone tailnet-ssh
       # The scripts remove their own Compose projects; this removes the image tag.
       - name: Remove this job's image
