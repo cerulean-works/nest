@@ -633,6 +633,23 @@ class ListTests(_Base):
         self.assertEqual(said, ["No file set with that ID"] * 2)
         self.assertEqual([row.id for row in self.store.list(other, after=foreign.id)], [])
 
+    def test_sets_made_at_the_same_time_come_by_id_and_page_once(self):
+        """Seven sets with one `created_at`, as a transaction that makes many
+        writes them: the pages hold each once, and the ID tells them apart."""
+        made = [self.set() for _ in range(7)]
+        self.conn.execute(
+            "UPDATE file_sets SET created_at = %s WHERE project_id = %s",
+            (self.row(made[0].id)["created_at"], self.lab),
+        )
+        with mock.patch.object(file_sets, "LIST_ROWS", 3):
+            first = self.store.list(self.lab)
+            second = self.store.list(self.lab, after=first[-1].id)
+            third = self.store.list(self.lab, after=second[-1].id)
+        ids = [row.id for row in (*first, *second, *third)]
+        self.assertEqual(len(set(ids)), 7)
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(self.store.list(self.lab, after=third[-1].id), [])
+
     def test_upload_links_mark_activity_on_a_set_that_is_uploading(self):
         made = self.set()
         before = self.row(made.id)
