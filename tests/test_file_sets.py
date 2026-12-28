@@ -9,6 +9,7 @@ import time
 import unittest
 import uuid
 from datetime import timedelta
+from unittest import mock
 
 from postgres_fixture import PostgresTestCase, connect
 from psycopg.rows import dict_row
@@ -31,6 +32,7 @@ from nest.db import (
     FileSetStore,
     IdentityStore,
     ProjectStore,
+    file_sets,
     upgrade,
 )
 from nest.db.file_sets import _manifest_hash
@@ -532,3 +534,83 @@ class ProjectTests(_Base):
         self.assertEqual(self.store.retention_days(self.lab), 7)
         with self.assertRaises(FileSetNotFoundError):
             self.set()
+
+
+class ListTests(_Base):
+    """The list of the sets of a Project and the mark of activity, of PR 4a."""
+
+    def ready(self, label: str = ""):
+        made = self.set(label=label)
+        self.page(made.id)
+        return self.store.seal(made.id, whole(0), retention_days=30)
+
+    def test_the_sets_of_a_project_come_newest_first_in_pages(self):
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        first = [self.ready(label=f"kept {number}") for number in range(3)]
+        uploading = self.set("current")
+        self.set(project=other)
+        with mock.patch.object(file_sets, "LIST_ROWS", 2):
+            page = self.store.list(self.lab)
+            self.assertEqual(
+                [(row.id, row.label) for row in page],
+                [(uploading.id, "current"), (first[2].id, "kept 2")],
+            )
+            second = self.store.list(self.lab, after=page[-1].id)
+            self.assertEqual([row.id for row in second], [first[1].id, first[0].id])
+            self.assertEqual(self.store.list(self.lab, after=second[-1].id), [])
+            self.assertEqual(
+                self.store.list(self.lab, after=str(uploading.id)),
+                [row.id for row in (first[2], first[1], first[0])],
+            )
+        self.assertEqual(len(self.store.list(self.lab)), 4)
+
+    def test_the_page_holds_100_sets(self):
+        """A Project has at most 100 sets uploading, so the rest are sealed."""
+        made = [self.ready() for _ in range(100)]
+        made += [self.set() for _ in range(100)]
+        page = self.store.list(self.lab)
+        self.assertEqual(len(page), 100)
+        self.assertEqual(page[0].id, made[-1].id)
+        rest = self.store.list(self.lab, after=page[-1].id)
+        self.assertEqual(len(rest), 100)
+        self.assertEqual(rest[-1].id, made[0].id)
+        self.assertEqual(self.store.list(self.lab, after=rest[-1].id), [])
+
+    def test_a_set_that_is_deleted_is_not_listed(self):
+        gone = self.ready("gone")
+        kept = self.set("kept")
+        self.store.request_deletion(gone.id)
+        self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id, gone.id])
+        self.store.mark_deleted(gone.id)
+        self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id])
+
+    def test_a_page_is_asked_after_a_set_of_this_project_only(self):
+        other = self.projects.create_project("other", created_by_user_id=self.owner).id
+        foreign = self.set(project=other)
+        self.set()
+        for after in (foreign.id, uuid.uuid4()):
+            with self.subTest(after=after), self.assertRaises(FileSetNotFoundError):
+                self.store.list(self.lab, after=after)
+            self.assertEqual(len(self.store.list(self.lab)), 1)
+        self.assertEqual([row.id for row in self.store.list(other, after=foreign.id)], [])
+
+    def test_upload_links_mark_activity_on_a_set_that_is_uploading(self):
+        made = self.set()
+        before = self.row(made.id)
+        time.sleep(0.002)
+        touched = self.store.touched(made.id)
+        after = self.row(made.id)
+        self.assertGreater(touched.last_activity_at, before["last_activity_at"])
+        self.assertGreaterEqual(touched.updated_at, touched.last_activity_at)
+        for column in ("state", "files", "bytes", "pages", "manifest_bytes", "label"):
+            self.assertEqual(after[column], before[column], column)
+        self.assertEqual(self.store.get(made.id), touched)
+
+    def test_no_activity_is_marked_on_a_set_that_is_not_uploading(self):
+        ready = self.ready()
+        before = self.row(ready.id)
+        with self.assertRaises(FileSetStateError):
+            self.store.touched(ready.id)
+        self.assertEqual(self.row(ready.id), before)
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.touched(uuid.uuid4())

@@ -30,6 +30,7 @@ and the recorded submitter) come with PR 7.
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -101,6 +102,9 @@ FILE_SET_PAGE_BYTES = 1024 * 1024
 OPEN_FILE_SETS = 100
 """The most file sets in `uploading` one Project has at a time."""
 
+LIST_ROWS = 100
+"""The rows one call of `FileSetStore.list` answers, at the most."""
+
 UPLOADING_IDLE_DAYS = 7
 """Days after its last activity that a file set still in `uploading` is deleted,
 as it was never sealed. The sweep of a later PR reads the time."""
@@ -119,8 +123,11 @@ _WRITES = {
 """How `_change` writes each column it may change with a value. The columns come
 from this table alone, never from a caller."""
 
-_NOW_WRITES = {"names_removed_at": sql.SQL("names_removed_at = now()")}
-"""The one column `_change` writes with the time of the database."""
+_NOW_WRITES = {
+    "names_removed_at": sql.SQL("names_removed_at = now()"),
+    "last_activity_at": sql.SQL("last_activity_at = now()"),
+}
+"""The columns `_change` writes with the time of the database."""
 
 _NOW = object()
 """A value for `_change` that writes the time of the database."""
@@ -241,6 +248,11 @@ _COLUMNS = (
 """The columns of `file_sets`, in the order of the fields of `FileSet`."""
 
 
+_FileSets = list[FileSet]
+"""A list of file sets. The class has a method named `list`, so its own
+annotations use this name."""
+
+
 def _file_set(row: dict[str, Any]) -> FileSet:
     return FileSet(**{name: row[name] for name in FileSet.__dataclass_fields__})
 
@@ -356,7 +368,7 @@ class FileSetStore:
 
     def pages(
         self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None
-    ) -> list[Page]:
+    ) -> builtins.list[Page]:
         """
         The pages of the manifest the Controller accepted, by number.
 
@@ -375,6 +387,44 @@ class FileSetStore:
                 (ident,),
             ).fetchall()
         return [Page(**row) for row in rows]
+
+    def list(
+        self,
+        project_id: UUID | str,
+        *,
+        after: UUID | str | None = None,
+        conn: psycopg.Connection | None = None,
+    ) -> _FileSets:
+        """
+        The file sets of a Project, those `deleted` left out, newest first, in
+        pages of `LIST_ROWS`. A page ends with the oldest row it holds; `after`, the ID
+        of that row, asks for the next page. A caller that asks for one page after
+        the other, each time with the last ID it had, sees every set once.
+
+        Args:
+            project_id: The Project.
+            after (`UUID` | `str`, *optional*): No page before this one: the page
+                starts at the newest set when unset.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
+
+        Raises:
+            [`db.FileSetNotFoundError`]: `after` is not the ID of a file set of
+                this Project.
+        """
+        pid = as_uuid(project_id, "project_id")
+        cursor_id = as_uuid(after, "after") if after else None
+        with transaction(self.database, conn, "list the file sets of a Project") as cursor:
+            if cursor_id is not None and self._read(cursor, cursor_id)["project_id"] != pid:
+                raise FileSetNotFoundError("No file set with that ID in this Project")
+            rows = cursor.execute(
+                f"SELECT {_COLUMNS} FROM file_sets WHERE project_id = %s "
+                "AND state <> 'deleted' "
+                "AND (%s::uuid IS NULL OR (created_at, id) < "
+                "(SELECT created_at, id FROM file_sets WHERE id = %s)) "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                (pid, cursor_id, cursor_id, LIST_ROWS),
+            ).fetchall()
+        return [_file_set(row) for row in rows]
 
     def held_bytes(self, project_id: UUID | str) -> int:
         """
@@ -558,6 +608,29 @@ class FileSetStore:
             (*args, ident),
         )
         return self._read(cursor, ident)
+
+    def touched(
+        self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> FileSet:
+        """
+        Marks activity on a file set that is `uploading`: its time of last
+        activity becomes that of the database. The sweep of a later part reads
+        the time to delete a set that was never sealed, so every act that gives
+        an upload link calls this.
+
+        Raises:
+            [`db.FileSetStateError`]: The file set is not `uploading`.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        with transaction(self.database, conn, "mark activity on a file set") as cursor:
+            row = self._change(
+                cursor,
+                ident,
+                ("uploading",),
+                "is not one that takes upload links",
+                last_activity_at=_NOW,
+            )
+        return _file_set(row)
 
     def start_collection(
         self, file_set_id: UUID | str, *, conn: psycopg.Connection | None = None
