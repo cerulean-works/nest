@@ -15,6 +15,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
+import botocore.exceptions
 import pytest
 from botocore.exceptions import ClientError
 from file_store_standin import FileStore
@@ -399,13 +400,129 @@ def test_a_link_is_never_logged_or_shown_in_an_error(store):
     assert store.failures == []
 
 
-def test_probe_files_that_cannot_be_removed_are_refused_whatever_the_error(store):
-    # The store's answers to the uploads are right, and reading the versioning for
-    # the removal fails: 503, an answer that alone would be "not reachable".
-    product = client(store)
-    store.versioning = "error"
-    assert product._check_links() == (
-        REFUSED,
-        "the files the check wrote could not be removed (HTTP 503)",
+def check_after_uploads(product, change):
+    """The outcome of the link checks when the uploads pass and `change` is made
+    right after them, so that the removal and the listing after it meet it."""
+    uploads = product._upload_probes
+
+    def then(*arguments):
+        result = uploads(*arguments)
+        change()
+        return result
+
+    with mock.patch.object(product, "_upload_probes", then):
+        return product._check_links()
+
+
+def error(status):
+    """An error the SDK raises for an answer of that status, with text the store chose."""
+    return ClientError(
+        {
+            "Error": {"Code": "Whatever", "Message": "text the store chose"},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },
+        "AnOperation",
     )
+
+
+NOT_REMOVED = "the files the check wrote could not be removed"
+LEFT = "the files the check wrote are still in the store after their removal"
+
+
+def probe_bodies(store):
+    """The bodies of what the store holds, when they are probe files only."""
+    assert all(v["key"].startswith(f"{files.PROBE_PREFIX}/") for v in store.versions)
+    return [v["body"] for v in store.versions]
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ("lost", (UNREACHABLE, f"{NOT_REMOVED} (EndpointConnectionError)")),
+        ("error", (UNREACHABLE, f"{NOT_REMOVED} (HTTP 503)")),
+        ("refused", (REFUSED, f"{NOT_REMOVED} (HTTP 403)")),
+        ("unsupported", (REFUSED, f"{NOT_REMOVED} (HTTP 501)")),
+    ],
+)
+def test_a_removal_that_fails_after_the_uploads_gives_the_outcome_of_its_error(
+    store, answer, expected
+):
+    # The uploads pass, and the removal then meets `answer` from the store. The rule
+    # is the one of every other call: a connection error and a 5xx answer other than
+    # 501 are "not reachable"; a 403 and a 501 are refused.
+    product = client(store)
+    before = store.versioning, store.auth_error
+
+    def change():
+        if answer == "lost":
+            store.stop()
+        elif answer == "refused":
+            # Every request after the uploads is taken as not signed right.
+            store.auth_error = lambda *arguments: "AccessDenied"
+        else:
+            store.versioning = answer
+
+    try:
+        outcome = check_after_uploads(product, change)
+    finally:
+        if answer == "lost":
+            store.start()
+        store.versioning, store.auth_error = before
+    assert outcome == expected
+    assert store.failures == []
+    # The file the check wrote stays in the store, under the one prefix: a small file. The
+    # second probe is refused by the store, as the check needs, so it is not there.
+    assert probe_bodies(store) == [bytes(1024)]
+
+
+@pytest.mark.parametrize(
+    "listing, answer, expected",
+    [
+        ("list_object_versions", 501, (REFUSED, f"{NOT_REMOVED} (HTTP 501)")),
+        ("list_objects_v2", 403, (REFUSED, f"{NOT_REMOVED} (HTTP 403)")),
+        ("list_objects_v2", 503, (UNREACHABLE, f"{NOT_REMOVED} (HTTP 503)")),
+        ("list_objects_v2", "lost", (UNREACHABLE, f"{NOT_REMOVED} (EndpointConnectionError)")),
+    ],
+)
+def test_a_listing_after_the_removal_that_fails_gives_the_outcome_of_its_error(
+    store, listing, answer, expected
+):
+    # The removal is made, and the listing after it fails.
+    product = client(store)
+    failure = (
+        botocore.exceptions.EndpointConnectionError(endpoint_url="http://127.0.0.1:1")
+        if answer == "lost"
+        else error(answer)
+    )
+    with mock.patch.object(product._client, listing, side_effect=failure):
+        assert product._check_links() == expected
+    assert store.failures == []
+
+
+def test_a_probe_file_that_is_still_in_the_store_after_the_removal_is_refused(store):
+    product = client(store)
+
+    def says_it_deletes(key, version_id):
+        """Answers the removal and removes nothing."""
+
+    def leaves_a_marker(key, version_id):
+        """Answers the removal of a version and leaves a delete marker in its place."""
+        kept = [v if v["key"] != key else {**v, "body": None} for v in store.versions]
+        store.versions[:] = kept
+
+    for state, delete, body in (
+        ("off", says_it_deletes, bytes(1024)),
+        ("Suspended", says_it_deletes, bytes(1024)),
+        ("Enabled", says_it_deletes, bytes(1024)),
+        ("Enabled", leaves_a_marker, None),
+    ):
+        with mock.patch.object(store, "_delete", delete):
+            assert product._check_links() == (REFUSED, LEFT), state
+        assert probe_bodies(store) in ([body], [body, body]), state
+        store.versions.clear()
+    # With the store's own removal, nothing is left with versioning on, off or suspended.
+    for state in ("off", "Enabled", "Suspended"):
+        store.versioning = state
+        assert product._check_links() == (PASSED, ""), state
+        assert store.versions == [], state
     assert store.failures == []

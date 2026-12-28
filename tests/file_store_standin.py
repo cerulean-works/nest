@@ -270,6 +270,22 @@ class FileStore:
             "</ObjectLockConfiguration>"
         )
 
+    def objects_xml(self, prefix: str) -> str:
+        """The answer to the listing of objects: the newest version of each key
+        that is not a delete marker."""
+        latest: dict[str, Any] = {}
+        for v in self.versions:
+            latest[v["key"]] = v
+        out = [
+            f"<Contents><Key>{escape(key)}</Key><Size>{len(v['body'])}</Size></Contents>"
+            for key, v in latest.items()
+            if key.startswith(prefix) and v["body"] is not None
+        ]
+        return (
+            f"{XML_HEAD}<ListBucketResult>{''.join(out)}"
+            "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        )
+
     def versions_xml(self, prefix: str) -> str:
         latest: dict[str, Any] = {}
         for v in self.versions:
@@ -368,6 +384,9 @@ class _Handler(BaseHTTPRequestHandler):
                     status, text = store.bucket_answer(name, query)
                     self._send(status, text)
                     return
+            if query.get("list-type") == "2":
+                self._send(200, store.objects_xml(query.get("prefix", "")))
+                return
             if "versions" in query:
                 self._send(200, store.versions_xml(query.get("prefix", "")))
                 return

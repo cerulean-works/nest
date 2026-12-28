@@ -250,6 +250,47 @@ class MotoTests(unittest.TestCase):
             ("/nest-files-test/dir/file", ["900"]),
         )
 
+    def test_a_version_or_an_object_left_after_the_removal_is_refused(self):
+        # A store that says it deletes and does not. Each state of versioning is shown
+        # with the store's own removal first: nothing is left in either listing.
+        left = "the files the check wrote are still in the store after their removal"
+        probe = "nest-check/made-by-the-test/probe"
+
+        def says_it_deletes(**call):
+            """Answers the removal and removes nothing."""
+
+        for state, setting in (
+            ("off", None),
+            ("on", "Enabled"),
+            ("suspended", "Suspended"),
+        ):
+            with self.subTest(state=state):
+                bucket = f"nest-files-{state}"
+                self.s3.create_bucket(Bucket=bucket)
+                if setting:
+                    self.s3.put_bucket_versioning(
+                        Bucket=bucket, VersioningConfiguration={"Status": setting}
+                    )
+                product = self.client(bucket)
+                self.s3.put_object(Bucket=bucket, Key=probe, Body=b"probe")
+                self.assertIsNone(product._removed([probe]))
+                listing = self.s3.list_object_versions(Bucket=bucket, Prefix=probe)
+                self.assertEqual(
+                    (listing.get("Versions", []), listing.get("DeleteMarkers", [])), ([], [])
+                )
+                self.s3.put_object(Bucket=bucket, Key=probe, Body=b"probe")
+                with mock.patch.object(product._client, "delete_object", says_it_deletes):
+                    self.assertEqual(product._removed([probe]), (REFUSED, left))
+                # What is left is the version of the object, which a bucket without
+                # versioning on holds with the version ID `null`; no delete marker is.
+                listing = self.s3.list_object_versions(Bucket=bucket, Prefix=probe)
+                self.assertEqual(len(listing["Versions"]), 1)
+                self.assertEqual(listing.get("DeleteMarkers", []), [])
+                objects = self.s3.list_objects_v2(Bucket=bucket, Prefix=probe)
+                self.assertEqual([entry["Key"] for entry in objects["Contents"]], [probe])
+                product.remove([probe])
+                self.assertIsNone(product._removed([probe]))
+
 
 class OutcomeTests(unittest.TestCase):
     """The three outcomes on statuses and errors alone, with no store."""

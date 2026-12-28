@@ -337,10 +337,10 @@ class FileBucketClient:
         signed is taken, the same file again through a second link is refused, and
         an upload whose signed header was left out is refused. The last is what a
         store that does not check signatures lets through. The objects the checks
-        write are removed afterwards, with all their versions. When they cannot be
-        removed, the outcome is `refused` whatever the error was: the store keeps
-        files the check made. An outcome the uploads gave before is kept, as the
-        first failure names the store's problem."""
+        write are removed afterwards, with all their versions, and the store is
+        read again after that: a store that says it deletes and does not cannot
+        hold user files. An outcome the uploads gave before is kept, as the first
+        failure names the store's problem."""
         good = bytes(1024)
         probes = [f"{PROBE_PREFIX}/{uuid4().hex}/probe" for _ in range(2)]
         result: tuple[str, str] = (UNREACHABLE, "the uploads through a link were not made")
@@ -353,15 +353,40 @@ class FileBucketClient:
         return result
 
     def _removed(self, probes: list[str]) -> tuple[str, str] | None:
-        """`None` when the probe files are gone with all their versions. Otherwise
-        `refused`, whatever the error was: a connection error too, as the store
-        then keeps files the check made. The message names the status or the type
-        of the error, and no link and no text the store sent."""
+        """`None` when the probe files are gone with all their versions and the
+        store's listings after the removal show none of them. Otherwise the
+        outcome every other call gives its error (see [`files._why`]): a
+        connection error, a timeout or a 5xx answer other than 501 is `not
+        reachable`, as the check then does not know whether the store keeps the
+        files, and anything else is `refused`. So is a store that still holds a
+        version, a delete marker or an object of the probe files after the
+        removal. The message names the status or the type of the error, and no
+        link and no text the store sent."""
         try:
             self.remove(probes)
+            left = self._left(probes)
         except (OSError, KeyError, *self._errors) as exc:
-            return REFUSED, f"the files the check wrote could not be removed ({_describe(exc)})"
+            return _why(exc), f"the files the check wrote could not be removed ({_describe(exc)})"
+        if left:
+            return REFUSED, "the files the check wrote are still in the store after their removal"
         return None
+
+    def _left(self, probes: list[str]) -> bool:
+        """Whether the store still holds a version, a delete marker or an object
+        of any of the keys. Both listings are read: `list_object_versions` holds the
+        versions and the delete markers, `list_objects_v2` the objects."""
+        for key in probes:
+            full = check_key(key)
+            listings = ("list_object_versions", "list_objects_v2")
+            for listing in listings:
+                pages = self._client.get_paginator(listing).paginate(
+                    Bucket=self.bucket, Prefix=full
+                )
+                for page in pages:
+                    for name in ("Versions", "DeleteMarkers", "Contents"):
+                        if any(entry["Key"] == full for entry in page.get(name, ())):
+                            return True
+        return False
 
     def _upload_probes(self, probes: list[str], good: bytes, other: bytes) -> tuple[str, str]:
         def put(key: str, body: bytes, *, condition: bool = True) -> int | None:
