@@ -690,6 +690,15 @@ class BuildTests(_CleanupBase):
         said, done = self.records()
         self.assertEqual((said[0], done[:2]), ("wheel_store.collecting", (done[0], "failed")))
 
+    def test_a_lost_answer_about_other_files_that_go_back_is_not_recorded(self):
+        """Then nothing can have been deleted."""
+        self.lists(self.joined())
+        self.assertEqual(self.store.set_aside(self.files(), "7" * 32), (True,))
+        self.store.after["settle"] = self.lose
+        with self.assertLogs("nest", "ERROR"):
+            self.cleaner().clean(room=True)
+        self.assertEqual(self.records(), [])
+
     def test_a_replaced_directory_is_recorded_when_another_one_stays_aside(self):
         self.build()
         self.build(8)
@@ -784,7 +793,8 @@ class BuildTests(_CleanupBase):
             [line] = [line for line in logs.output if "moved by mistake" in line]
             self.assertTrue(line.endswith(" directories=1"), line)
             self.assertNotIn("builds", line)
-            self.cleaner().clean(room=True)
+            with self.assertNoLogs("nest.store_cleanup", "WARNING"):  # Only once a day.
+                self.cleaner().clean(room=True)
             self.assertEqual(self.moved(), ["moved.whl"])
         with self.subTest("no answer"):
             self.slurm.queued = set()
@@ -809,6 +819,14 @@ class BuildTests(_CleanupBase):
         self.cleaner().clean(room=True)
         self.assertEqual([p.name for p in path.iterdir()], ["moved.whl"])
         self.assertEqual((self.files("aside"), self.records()), ([], []))
+
+    def test_a_failed_way_back_of_a_directory_moved_by_mistake_is_said(self):
+        shutil.rmtree(self.mistake())
+        [aside] = self.files("aside")
+        tool = self.tool("mv", "exit 1")
+        self.assertEqual(self.store.settle([(aside.path, False)]), ("aside",))
+        tool.unlink()
+        self.assertEqual(self.store.settle([(aside.path, False)]), ("back",))
 
     def test_a_directory_whose_second_move_fails_goes_back(self):
         path = self.build()

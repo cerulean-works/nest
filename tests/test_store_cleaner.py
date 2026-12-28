@@ -816,10 +816,10 @@ def test_nothing_goes_when_the_only_run_is_cancelled_meanwhile(world, caplog):
     assert (world.records, outcomes, world.steps.count("take")) == ([], [], 1)
 
 
-def _waiting(world: World, short: int) -> _Request:
+def _waiting(world: World, short: int, needed: int | None = None) -> _Request:
     """A run that waits for room. To cancel it, take it out of `_requests`."""
     freed = world.cleaner._freed
-    request = _Request(object(), short, freed + short, freed)
+    request = _Request(object(), needed or short, freed + short, freed)
     world.cleaner._requests.append(request)
     return request
 
@@ -1327,6 +1327,30 @@ def test_without_slurm_only_the_room_of_the_cancelled_run_is_there_for_others(
     assert world.space._promised == promised
     for request in (helped, other):
         world.space.end(request.run)
+
+
+def test_without_slurm_a_run_that_has_its_room_comes_before_a_smaller_one(world, monkeypatch):
+    """The smaller one didn't fit beside the one that is cancelled."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    world.wheel(9, 5 * GB)
+    cancelled = _waiting(world, GB, 3 * GB)
+    smaller, helped = _waiting(world, 3 * GB), _waiting(world, 2 * GB, 4 * GB)
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (helped.answer, smaller.answer) == ("freed", "unsure")
+    assert world.space._promised == {helped.run: 4 * GB}
+    world.space.end(helped.run)
+
+
+def test_with_slurm_a_run_looks_again_when_another_one_was_cancelled(world, monkeypatch):
+    world.wheel(9, 2 * GB)
+    cancelled, helped, other = (_waiting(world, GB) for _ in range(3))
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (helped.answer, other.answer) == ("freed", "freed")
+    assert world.space._promised == {helped.run: GB}
+    world.space.end(helped.run)
 
 
 def test_without_slurm_a_run_is_not_left_out_for_one_that_got_no_room(world):

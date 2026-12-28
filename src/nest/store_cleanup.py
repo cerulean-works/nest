@@ -269,8 +269,8 @@ class UnsettledError(Exception):
         collected ([`store_cleanup.Collected`] | None): What became of the others, or
             `None` when nobody knows.
         aside (`int`): How many are, or may be.
-        builds (`bool`): Whether nobody knows what became of build directories that should
-            go back. One that has been replaced is deleted then.
+        builds (`bool`): Whether nobody knows what became of build directories. Also one
+            that should go back may be deleted: see `Collected.replaced`.
     """
 
     def __init__(self, aside: int, collected: Collected | None = None, *, builds: bool = False):
@@ -456,10 +456,7 @@ def _settle(
         ends = steps.run(step)
     except InfrastructureError as failure:
         logger.error("Files of the wheel store may still be set aside files=%s", len(asides))
-        builds = any(
-            file.kind == "builds" and not delete
-            for file, (_, delete) in zip(files, asides, strict=True)
-        )
+        builds = any(file.kind == "builds" for file in files)
         raise UnsettledError(len(asides), builds=builds) from (error or failure)
     replaced = _ended(files, ends, "replaced")
     if replaced:
