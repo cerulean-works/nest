@@ -17,13 +17,14 @@ import urllib.request
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest import mock
 
 import grpc
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
-from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of
+from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of, page_of
 
-from nest import manifest
+from nest import file_set_rpc, manifest
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService
 from nest.config import load_database_config
 from nest.controller import ExecutionService
@@ -100,9 +101,11 @@ class _Base(PostgresTestCase):
             )
         )
         self.limits = FileLimits(1_000_000, 30)
+        # The service the calls reach is kept: a test stands in for one of its acts.
+        self.service = FileSetService(self.db, objects=self.objects)
         controller = ExecutionService(
             access=ExecutionAccess(self.db, AllowedProjects([str(self.lab)])),
-            file_sets=FileSetRpc(FileSetService(self.db, objects=self.objects), self.limits),
+            file_sets=FileSetRpc(self.service, self.limits),
         )
         server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=4), interceptors=[RpcGuard(RpcPolicy())]
@@ -503,3 +506,127 @@ class CallsTests(_Base):
         )
         for hidden in (FILE, "http", "Amz", "secret", "Signature"):
             self.assertNotIn(hidden, text)
+
+
+class SevenCallsTests(_Base):
+    """The seven calls of part 4b-1b: `ListFileSets`, `GetFileSetPages`,
+    `GetFileSetFiles`, `GetFileSetDownloadLinks`, `SetFileSetKept`,
+    `GetProjectFileDays` and `DeleteFileSet`."""
+
+    def sealed(self, *paths_of_pages: tuple[str, ...]) -> str:
+        """A file set of inputs with a label, made by the maker through the calls: one
+        page of the manifest for each tuple of paths, each file in the store, sealed
+        and not kept. Answers the ID of the set."""
+        ident = self.create().file_set_id
+        pages = [page_of(number, *paths) for number, paths in enumerate(paths_of_pages)]
+        place = 0
+        for data in pages:
+            self.call(
+                "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+            )
+            for entry in manifest.read_page(data)[0]:
+                self.bucket.put(manifest.object_key(ident, place), body_of(entry.path))
+                place += 1
+        whole = manifest.manifest_hash(manifest.page_hash(data) for data in pages)
+        self.call(
+            "SealFileSet",
+            execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=whole),
+        )
+        return ident
+
+    def test_list_answers_the_sets_newest_first_with_the_label_for_one_who_may_read_it(self):
+        older = self.sealed((FILE,))
+        newer = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        answer = self.call("ListFileSets", execution_pb2.ListFileSetsRequest())
+        self.assertEqual([found.file_set_id for found in answer.file_sets], [newer, older])
+        for found in answer.file_sets:
+            stored = self.store.get(found.file_set_id)
+            self.assertEqual(
+                (found.project_id, found.kind, found.state, found.label),
+                (str(self.lab), "inputs", "ready", LABEL),
+            )
+            self.assertEqual(
+                (
+                    found.files,
+                    found.bytes,
+                    found.pages,
+                    found.manifest_bytes,
+                    found.created_at,
+                ),
+                (
+                    stored.files,
+                    stored.bytes,
+                    stored.pages,
+                    stored.manifest_bytes,
+                    stored.created_at.isoformat(),
+                ),
+            )
+        # A listing of the sets shows no file name and writes no row.
+        self.assertEqual(len(self.events()), before)
+        # A viewer who is not the maker lists the same sets, without their labels.
+        self.projects.set_role(self.lab, self.member, "viewer")
+        seen = self.call(
+            "ListFileSets", execution_pb2.ListFileSetsRequest(), token=self.token(self.member)
+        )
+        self.assertEqual([found.file_set_id for found in seen.file_sets], [newer, older])
+        self.assertFalse(any(found.HasField("label") for found in seen.file_sets))
+        self.assertEqual(len(self.events()), before)
+
+    def test_list_names_the_set_to_start_from_only_when_the_page_is_full(self):
+        """The page is made small here, so that a page holds two sets: the constant
+        apart, a page holds `LIST_ROWS` sets. A page that is not full is the last."""
+        made = [self.create().file_set_id for _ in range(5)]
+        self.assertEqual(file_set_rpc.LIST_ROWS, 100)
+        pages, after = [], ""
+        with mock.patch.object(file_set_rpc, "LIST_ROWS", 2):
+            while True:
+                page = self.call("ListFileSets", execution_pb2.ListFileSetsRequest(after=after))
+                pages.append(page)
+                if not page.HasField("next_after"):
+                    break
+                after = page.next_after
+        self.assertEqual(
+            [[found.file_set_id for found in page.file_sets] for page in pages],
+            [made[4:2:-1], made[2:0:-1], made[0]],
+        )
+        self.assertEqual([page.next_after for page in pages[:2]], [made[3], made[1]])
+        self.assertEqual(len({found.file_set_id for page in pages for found in page.file_sets}), 5)
+
+    def test_list_answers_what_the_project_holds_with_its_first_page_only(self):
+        self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        # The files and the pages of the manifest of every set that is not deleted.
+        files = sum(len(body_of(path)) for path in ("a.txt", "b.txt", "c.txt"))
+        held = files + len(page_of(0, "a.txt", "b.txt")) + len(page_of(1, "c.txt"))
+        first = self.call("ListFileSets", execution_pb2.ListFileSetsRequest())
+        self.assertEqual((first.held_bytes, len(first.file_sets)), (held, 1))
+        rest = self.call(
+            "ListFileSets", execution_pb2.ListFileSetsRequest(after=first.file_sets[0].file_set_id)
+        )
+        self.assertEqual((len(rest.file_sets), rest.HasField("held_bytes")), (0, False))
+
+    def test_list_answers_no_set_for_one_who_is_not_a_member_and_records_the_refusal(self):
+        self.sealed((FILE,))
+        error = self.refused(
+            "ListFileSets", execution_pb2.ListFileSetsRequest(), token=self.token(self.stranger)
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "not_found"})
+        # The refusal is recorded under the right to see a file set; it names no
+        # resource, so the caller learns that there is no such Project.
+        [row, *more] = self.events("file_set.see")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.see",
+                "denied",
+                "grpc",
+                self.stranger,
+                self.session_ids[self.stranger],
+                self.lab,
+                None,
+                None,
+                "not_a_member",
+            ),
+        )
