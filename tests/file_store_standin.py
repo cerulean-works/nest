@@ -99,6 +99,12 @@ class FileStore:
         of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
         answer 400."""
         self.versions: list[dict[str, Any]] = []
+        self.places: dict[tuple[str, str], int] = {}
+        """Where every version and delete marker was made, by key and by version
+        ID, counting from 0. A place stays after its version is removed, so a
+        listing goes on after the markers of its request even then."""
+        self.made = 0
+        """How many versions and delete markers were made."""
         self.parts: dict[tuple[str, str, int], bytes] = {}
         self.failures: list[str] = []
         self.now = _now
@@ -146,11 +152,20 @@ class FileStore:
 
     def _store(self, key: str, body: bytes) -> None:
         if self.versioning == "Enabled":
-            self.versions.append({"key": key, "id": _new_id(), "body": body})
+            self._add(key, _new_id(), body)
             return
         kept = [v for v in self.versions if not (v["key"] == key and v["id"] == "null")]
-        kept.append({"key": key, "id": "null", "body": body})
+        kept.append(self._add(key, "null", body))
         self.versions[:] = kept
+
+    def _add(self, key: str, version_id: str, body: bytes | None) -> dict[str, Any]:
+        """Puts a version, or a delete marker for `body` `None`, in the store with
+        its place in the order of the store."""
+        self.made += 1
+        version = {"key": key, "id": version_id, "body": body}
+        self.versions.append(version)
+        self.places[(key, version_id)] = self.made - 1
+        return version
 
     def _delete(self, key: str, version_id: str | None) -> None:
         if version_id is not None:
@@ -165,7 +180,7 @@ class FileStore:
                 v for v in self.versions if not (v["key"] == key and v["id"] == "null")
             ]
         if self.versioning in ("Enabled", "Suspended"):
-            self.versions.append({"key": key, "id": _new_id(), "body": None})
+            self._add(key, _new_id(), None)
 
     # The signature.
 
@@ -312,16 +327,21 @@ class FileStore:
     def versions_xml(self, prefix: str, key_marker: str = "", version_marker: str = "") -> str:
         """One page of the answer to the listing of versions: the entries that
         start with `prefix`, from the one after the key and the version ID named
-        as the markers of the request, as many as `page_size` when it is set. The markers of the
-        next page are named when there is one."""
-        entries = [v for v in self.versions if v["key"].startswith(prefix)]
-        after = [
-            number
-            for number, v in enumerate(entries)
-            if v["key"] == key_marker and v["id"] == version_marker
-        ]
-        if after:
-            entries = entries[after[0] + 1 :]
+        as the markers of the request, as many as `page_size` when it is set.
+        The markers of the next page are named when there is one.
+
+        The order is the one of the service: by key, and inside a key the last
+        made first. A listing goes on after the place of the markers even when
+        that version is gone, as a removal during the listing makes happen."""
+
+        def order(version: dict[str, Any]) -> tuple[str, int]:
+            return (version["key"], -self.places[(version["key"], version["id"])])
+
+        entries = sorted((v for v in self.versions if v["key"].startswith(prefix)), key=order)
+        marker = (key_marker, version_marker)
+        if marker in self.places:
+            place = (key_marker, -self.places[marker])
+            entries = [v for v in entries if order(v) > place]
         page = entries if self.page_size is None else entries[: self.page_size]
         latest: dict[str, Any] = {}
         for v in self.versions:

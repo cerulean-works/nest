@@ -200,8 +200,18 @@ def test_the_listing_of_versions_is_in_pages():
                 page.split("<NextKeyMarker>")[1].split("</NextKeyMarker>")[0],
                 page.split("<NextVersionIdMarker>")[1].split("</NextVersionIdMarker>")[0],
             )
-        assert seen == [v["id"] for v in store.versions[:5]]
+        # The version made last comes first, as the service orders the versions of a key.
+        assert seen == [v["id"] for v in store.versions[4::-1]]
         assert "other/file" not in store.versions_xml("dir/file")
+        # The first page is removed, as a removal during the listing does. The
+        # listing goes on after the place of its markers although that version
+        # is gone; it does not start again from the beginning.
+        for version_id in seen[:2]:
+            store._delete("dir/file", version_id)
+        store.page_size = None
+        page = store.versions_xml("dir/file", "dir/file", seen[1])
+        assert re.findall(r"<VersionId>([^<]+)</VersionId>", page) == seen[2:]
+        assert "<IsTruncated>false</IsTruncated>" in page
 
 
 @pytest.mark.parametrize("state", ["Enabled", "Suspended", "off"])
