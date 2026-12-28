@@ -882,6 +882,38 @@ class FileSetNotFoundError(FileSetError):
     """
 
 
+class FileSetStateError(FileSetError):
+    """
+    The state of the file set refuses what was asked: a page, an upload link,
+    a question about its files or a seal in a state that takes none, a page
+    that was not accepted, or a deletion asked again on a set that is deleted.
+    The message names the state and what it refuses.
+
+    The kind is `state`.
+    """
+
+
+class FileSetLimitError(FileSetError):
+    """
+    A limit of the Project refuses the call. Nothing was changed.
+
+    Attributes:
+        reason (`str`): `limit` when a page or a new file set takes the Project
+            over its bytes; `sets` when a new file set takes it over its count
+            of file sets in `uploading`.
+    """
+
+
+class FileSetHashError(FileSetError):
+    """
+    The hash the sender expects is not the hash of the pages the Controller
+    accepted. The file set is not sealed and stays open.
+
+    The kind is `manifest_hash`. The sender asks for the deletion of the set
+    and makes a new one.
+    """
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
 
