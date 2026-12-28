@@ -279,6 +279,14 @@ def _manifest_hash(page_hashes: Iterable[str]) -> str:
     return whole.hexdigest()
 
 
+def _page_totals(files: int, bytes: int, size: int) -> None:
+    """Checks the totals of a page that need no row: its counts and its size."""
+    if files < 0 or bytes < 0 or size < 1:
+        raise ValueError("A page lists a count from 0 and has a size from 1 byte")
+    if files > FILE_SET_PAGE_FILES or size > FILE_SET_PAGE_BYTES:
+        raise FileSetStateError("A page lists at most 1,000 files and is at most 1 MiB")
+
+
 class FileSetStore:
     """
     Writes and reads the file sets of the Projects, with the limit of a Project.
@@ -493,6 +501,61 @@ class FileSetStore:
             row = self._read(cursor, ident)
         return _file_set(row)
 
+    def check_page(
+        self,
+        file_set_id: UUID | str,
+        number: int,
+        *,
+        files: int,
+        bytes: int,
+        size: int,
+        limits: FileLimits,
+        conn: psycopg.Connection | None = None,
+    ) -> None:
+        """
+        Checks that page `number` could be accepted now, as `accept_page` checks it,
+        and writes nothing. It locks no row, so the answer says what the file set
+        is when the statement runs. The service checks a page here before its
+        bytes are written to the bucket: a page that is refused reaches neither
+        the bucket nor the database.
+
+        Raises: As `accept_page`, and [`db.FileSetLimitError`] also for a file
+            set of artifacts, which here fails nothing.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        _page_totals(files, bytes, size)
+        with transaction(self.database, conn, "check a page of a manifest") as cursor:
+            row = self._read(cursor, ident)
+            if self._check_page(cursor, ident, row, number, files, bytes, size, limits):
+                raise FileSetLimitError("limit")
+
+    def _check_page(
+        self,
+        cursor: psycopg.Cursor[Any],
+        ident: UUID,
+        row: dict[str, Any],
+        number: int,
+        files: int,
+        bytes: int,
+        size: int,
+        limits: FileLimits,
+    ) -> bool:
+        """Checks a page against the row of its file set, read without a lock or
+        with one. Answers whether it takes the Project over its limit."""
+        if row["state"] not in _OPEN_STATES:
+            raise FileSetStateError(f"A file set that is {row['state']} takes no page")
+        if number != row["pages"]:
+            raise FileSetStateError(
+                f"Page {number} of the manifest comes where page {row['pages']} is due"
+            )
+        if row["pages"] >= FILE_SET_PAGES:
+            raise FileSetStateError(f"A manifest holds at most {FILE_SET_PAGES} pages")
+        if row["files"] + files > FILE_SET_FILES:
+            raise FileSetStateError(f"A file set holds at most {FILE_SET_FILES} files")
+        if row["manifest_bytes"] + size > FILE_SET_BYTES:
+            raise FileSetStateError(f"A manifest holds at most {FILE_SET_BYTES} bytes of pages")
+        return self._held(cursor, row["project_id"]) + bytes + size > limits.project_bytes
+
     def accept_page(
         self,
         file_set_id: UUID | str,
@@ -540,27 +603,11 @@ class FileSetStore:
         """
         ident = as_uuid(file_set_id, "file_set_id")
         digest = _digest(sha256, "sha256")
-        if files < 0 or bytes < 0 or size < 1:
-            raise ValueError("A page lists a count from 0 and has a size from 1 byte")
-        if files > FILE_SET_PAGE_FILES or size > FILE_SET_PAGE_BYTES:
-            raise FileSetStateError("A page lists at most 1,000 files and is at most 1 MiB")
+        _page_totals(files, bytes, size)
         with transaction(self.database, conn, "accept a page of a manifest") as cursor:
-            held = self._read(cursor, ident)
-            self._lock_project(cursor, held["project_id"])
+            self._lock_project(cursor, self._read(cursor, ident)["project_id"])
             row = self._read(cursor, ident, lock=True)
-            if row["state"] not in _OPEN_STATES:
-                raise FileSetStateError(f"A file set that is {row['state']} takes no page")
-            if number != row["pages"]:
-                raise FileSetStateError(
-                    f"Page {number} of the manifest comes where page {row['pages']} is due"
-                )
-            if row["pages"] >= FILE_SET_PAGES:
-                raise FileSetStateError(f"A manifest holds at most {FILE_SET_PAGES} pages")
-            if row["files"] + files > FILE_SET_FILES:
-                raise FileSetStateError(f"A file set holds at most {FILE_SET_FILES} files")
-            if row["manifest_bytes"] + size > FILE_SET_BYTES:
-                raise FileSetStateError(f"A manifest holds at most {FILE_SET_BYTES} bytes of pages")
-            over = self._held(cursor, row["project_id"]) + bytes + size > limits.project_bytes
+            over = self._check_page(cursor, ident, row, number, files, bytes, size, limits)
             if over and row["kind"] == "inputs":
                 raise FileSetLimitError("limit")
             if over:

@@ -235,6 +235,38 @@ class StoreTests(_Base):
         self.assertEqual(self.store.get(made.id).pages, 3, "no page was added over the limit")
         self.assertEqual(self.store.held_bytes(self.lab), 1_000)
 
+    def test_a_page_is_checked_before_it_is_accepted_and_nothing_is_written(self):
+        """The service checks a page here before its bytes go to the bucket."""
+        made = self.set()
+        before = self.row(made.id)
+        for number, files, bytes, size, error in (
+            (0, 1, 10, 16, None),
+            (1, 1, 10, 16, FileSetStateError),
+            (0, 0, 0, 0, ValueError),
+            (0, 1_001, 0, 16, FileSetStateError),
+            (0, 1, 1_000_000, 16, FileSetLimitError),
+        ):
+            with self.subTest(number=number, files=files, bytes=bytes):
+                if error is None:
+                    self.store.check_page(
+                        made.id, number, files=files, bytes=bytes, size=size, limits=self.limits
+                    )
+                else:
+                    with self.assertRaises(error):
+                        self.store.check_page(
+                            made.id, number, files=files, bytes=bytes, size=size, limits=self.limits
+                        )
+        self.assertEqual(self.row(made.id), before)
+        self.assertEqual(self.store.pages(made.id), [])
+        sealed = self.set()
+        self.page(sealed.id)
+        kept = self.store.seal(sealed.id, whole(0), retention_days=30)
+        with self.assertRaises(FileSetStateError):
+            self.store.check_page(kept.id, 1, files=1, bytes=10, size=16, limits=self.limits)
+        self.assertEqual(self.store.get(kept.id), kept)
+        with self.assertRaises(FileSetNotFoundError):
+            self.store.check_page(uuid.uuid4(), 0, files=1, bytes=10, size=16, limits=self.limits)
+
     def test_a_collection_that_does_not_fit_fails_with_the_reason_limit(self):
         limits = FileLimits(1_000, 30)
         collecting = self.store.start_collection(self.set("artifacts").id)
