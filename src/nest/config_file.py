@@ -202,6 +202,26 @@ SETTINGS: tuple[FileKey, ...] = (
         "archive.s3.secret_access_key_file",
     ),
     *_keys(
+        "files",
+        ("backend", "NEST_FILES_BACKEND"),
+        ("link_seconds", "NEST_FILES_LINK_SECONDS", "integer"),
+    ),
+    *_keys(
+        "files.s3",
+        ("bucket", "NEST_FILES_S3_BUCKET"),
+        ("region", "NEST_FILES_S3_REGION"),
+        ("endpoint", "NEST_FILES_S3_ENDPOINT"),
+        ("path_style", "NEST_FILES_S3_PATH_STYLE", "boolean"),
+        ("access_key_id", "NEST_FILES_S3_ACCESS_KEY_ID"),
+        ("secret_access_key_file", "NEST_FILES_S3_SECRET_ACCESS_KEY_FILE"),
+        ("encryption_at_rest", "NEST_FILES_S3_ENCRYPTION_AT_REST", "boolean"),
+    ),
+    _secret(
+        "files.s3.secret_access_key",
+        "NEST_FILES_S3_SECRET_ACCESS_KEY",
+        "files.s3.secret_access_key_file",
+    ),
+    *_keys(
         "tls",
         ("cert_file", "NEST_TLS_CERT_FILE"),
         ("key_file", "NEST_TLS_KEY_FILE"),
