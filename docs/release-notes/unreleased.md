@@ -608,7 +608,7 @@
   keeps the rights of its maker when their role changes; see *File sets* on the page of
   Projects. A User who is not a member of the Project gets the answer of a file set that
   does not exist. No migration: the rules of migration `0057_file_sets` are as before.
-- **File transfer, part 4a (#527).** Nothing changes for users yet: no command and no
+- **File transfer, part 4a-1 (#527).** Nothing changes for users yet: no command and no
   call of the SDK reaches a file set before the calls of the protocol come. The Controller
   now reads the bytes of a page: `nest.authz.FileSetService` takes a page as the page
   itself, writes it to the file store and then accepts it, gives upload links for a page
