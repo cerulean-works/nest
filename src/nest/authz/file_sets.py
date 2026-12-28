@@ -437,6 +437,50 @@ class FileSetService:
         self.audit.seal()
         return records
 
+    def download_links(self, principal: Principal, file_set_id: UUID | str, number: int):
+        """
+        One link to download a file for each record of page `number` of the
+        manifest of a file set that is ready, each signed for its file in the
+        bucket only. The creator of the file set, and the Owners and Admins of its
+        Project, ask for them. A caller finds a path in the file list
+        ([`FileSetService.manifest_page`]) and asks for the page that holds it.
+
+        Asking for download links is no activity on the file set. The event
+        `file_set.links.issued` is written with the direction `download`, the
+        number of the page and counts; no link or path is recorded.
+
+        Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
+        Raises [`db.FileSetStateError`]: As `manifest_page`. No row is written.
+        Raises [`file_objects.FileSetStoreUnavailableError`]: As `manifest_page`.
+        """
+        ident = as_uuid(file_set_id, "file_set_id")
+        allowed = Decision(False, "not_a_member")
+        links: builtins.list[Link] = []
+        with self._reading(principal, ident, "read a page before download links") as read:
+            allowed = decide(principal, read.role, Action.FILE_SET_READ, self._target(read.found))
+            if allowed:
+                if read.found.state != "ready":
+                    raise FileSetStateError(f"A file set that is {read.found.state} {_NO_READY}")
+                placed = self._placed_page(read.found, number, read.conn)
+                links = self._objects().download_links(str(read.found.id), placed)
+                self._record(
+                    read.cursor,
+                    principal,
+                    "file_set.links.issued",
+                    read.found.project_id,
+                    {
+                        "direction": "download",
+                        "page": number,
+                        "links": len(links),
+                        "bytes": sum(entry.size for _, entry in placed),
+                    },
+                    resource_id=str(read.found.id),
+                )
+        if not allowed:
+            self._refuse(principal, Action.FILE_SET_READ, allowed, read.found.project_id)
+        self.audit.seal()
+        return links
+
     def list(
         self, principal: Principal, project_id: UUID | str, *, after: UUID | str | None = None
     ) -> builtins.list[FileSetView]:

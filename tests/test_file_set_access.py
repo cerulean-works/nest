@@ -71,9 +71,11 @@ ALLOWED = {
     "links": {"creator", "late_viewer"},
     "missing": {"creator", "late_viewer"},
     "listed": {"creator", "owner", "admin", "late_viewer"},
+    "download": {"creator", "owner", "admin", "late_viewer"},
 }
 EVENTS = {
     "listed": "file_set.listed",
+    "download": "file_set.links.issued",
     "create": "file_set.created",
     "seal": "file_set.sealed",
     "keep": "file_set.keep_changed",
@@ -189,7 +191,7 @@ class _Base(PostgresTestCase):
             self.store.seal(ident, whole(0), retention_days=30)
         if act == "names.remove":
             self.store.request_deletion(ident)
-        if act in ("links", "missing", "listed"):
+        if act in ("links", "missing", "listed", "download"):
             # A page the store accepted, with its bytes in the bucket.
             self.objects.put_page(str(ident), 0, PAGE)
             self.store.accept_page(
@@ -201,7 +203,7 @@ class _Base(PostgresTestCase):
                 size=len(PAGE),
                 limits=self.limits,
             )
-        if act == "listed":
+        if act in ("listed", "download"):
             self.store.seal(ident, SEALED, retention_days=30)
         return ident
 
@@ -235,6 +237,8 @@ class _Base(PostgresTestCase):
             return service.missing(who, ident, 0)
         elif act == "listed":
             return service.manifest_page(who, ident, 0)
+        elif act == "download":
+            return service.download_links(who, ident, 0)
         elif act == "seal":
             return service.seal(who, ident, whole(0), limits=limits)
         elif act == "keep":
@@ -526,6 +530,12 @@ class EventTests(_Base):
                         "seal": {"kept": False, "retention_days": 30},
                         "keep": {"kept": True},
                         "listed": {"page": 0, "files": 1},
+                        "download": {
+                            "direction": "download",
+                            "page": 0,
+                            "links": 1,
+                            "bytes": len(body_of()),
+                        },
                         "delete": {"from_state": "uploading", "remove_names": False},
                     }[act],
                 )
@@ -1132,7 +1142,8 @@ class ListTests(_Base):
 
 
 class FileListTests(_Base):
-    """The file list of a file set that is ready (`FileSetService.manifest_page`)."""
+    """The file list and the download links of a file set that is ready
+    (`FileSetService.manifest_page` and `FileSetService.download_links`)."""
 
     def sealed(self, *pages: bytes) -> uuid.UUID:
         """A file set made through the service, whose pages are in the bucket and
@@ -1189,6 +1200,67 @@ class FileListTests(_Base):
             self.assertEqual(row[9], {"page": page, "files": 2 if page == 0 else 1})
             for hidden in ("a.txt", "c.txt", LABEL, "sets/"):
                 self.assertNotIn(hidden, json.dumps(row[9]))
+
+    def test_download_links_are_signed_for_each_file_of_a_page_and_mark_no_activity(self):
+        """One link by record, which downloads the file. Asking for links moves no
+        time of activity, and the event holds counts and no link."""
+        who = self.caller("creator")
+        ident = self.sealed(page_of(0, "a.txt", "b.txt"), page_of(1, "c.txt"))
+        for place, path in enumerate(("a.txt", "b.txt", "c.txt")):
+            self.bucket.put(f"sets/{ident}/files/{place}", body_of(path))
+        before = self.store.get(ident)
+        time.sleep(0.002)
+        links = self.service.download_links(who, ident, 0) + self.service.download_links(
+            who, ident, 1
+        )
+        self.assertEqual(self.store.get(ident), before, "asking for links is not activity")
+        self.assertEqual(
+            [(link.place, link.path, link.size, link.sha256) for link in links],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate(
+                    (entry_of("a.txt"), entry_of("b.txt"), entry_of("c.txt"))
+                )
+            ],
+        )
+        self.assertTrue(all(link.headers == {} for link in links))
+        for link in links:
+            with urllib.request.urlopen(link.url, timeout=30) as answer:
+                self.assertEqual(answer.read(), body_of(link.path))
+        first, second, *more = self.events("file_set.links.issued")
+        self.assertEqual(more, [])
+        for row, page, count in ((first, 0, 2), (second, 1, 1)):
+            self.assertEqual(
+                (row[1], row[3], row[4], row[6], row[7], row[8]),
+                ("succeeded", self.users["creator"], who.session_id, "file_set", str(ident), None),
+            )
+            self.assertEqual(
+                row[9],
+                {
+                    "direction": "download",
+                    "page": page,
+                    "links": count,
+                    "bytes": count * len(body_of()),
+                },
+            )
+            for hidden in ("a.txt", LABEL, "X-Amz", "http://"):
+                self.assertNotIn(hidden, json.dumps(row[9]))
+
+    def test_no_download_links_for_a_set_that_is_not_ready(self):
+        """Nothing is read from the bucket and no row is written: the bucket refuses
+        every call in this test."""
+        who = self.caller("creator")
+        uploading = self.service.create(who, self.lab, "inputs", limits=self.limits).id
+        deleting = self.sealed(PAGE)
+        self.store.request_deletion(deleting)
+        rows = self.audit_rows()
+        self.bucket.refusal = 503
+        for ident in (uploading, deleting):
+            with self.assertRaisesRegex(
+                FileSetStateError, "gives no file list and no download link"
+            ):
+                self.service.download_links(who, ident, 0)
+        self.assertEqual(self.audit_rows(), rows)
 
     def test_a_page_with_no_record_is_answered_as_an_empty_list(self):
         ident = self.sealed(manifest.page([], 0))
