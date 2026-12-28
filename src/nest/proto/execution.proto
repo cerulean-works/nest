@@ -111,6 +111,14 @@ service ExecutionService {
     // Project. One who is not a member gets NOT_FOUND. A service principal is
     // refused.
     rpc GetFileSetPages(GetFileSetPagesRequest) returns (FileSetPages);
+
+    // Returns the records of page `number` of the manifest of a file set that is
+    // ready, each with its place in the file set, for the maker of the file set,
+    // an Owner or an Admin of the Project. `next_number` is the number of the
+    // page after, and is absent when this page is the last; it costs one more
+    // read of the pages, which records nothing. One who is not a member gets
+    // NOT_FOUND. A service principal is refused.
+    rpc GetFileSetFiles(GetFileSetFilesRequest) returns (FileSetFilesPage);
 }
 
 message CapabilitiesRequest {}
@@ -1070,4 +1078,17 @@ message FileSetPages {
 
 message GetFileSetPagesRequest {
     string file_set_id = 1;
+}
+
+message GetFileSetFilesRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+}
+
+// The records of one page of the manifest, with the number of the page after it
+// when there is one.
+message FileSetFilesPage {
+    repeated FileRecord files = 1;
+    optional int32 next_number = 2;
 }

@@ -52,6 +52,9 @@ class FileSetServiceStandIn:
     def pages(self, principal: Any, file_set_id: Any) -> Any:
         return self._asked("pages", principal, file_set_id)
 
+    def manifest_page(self, principal: Any, file_set_id: Any, number: Any) -> Any:
+        return self._asked("manifest_page", principal, file_set_id, number)
+
     def list(self, principal: Any, project_id: Any, *, after: Any = None) -> Any:
         return self._asked("list", principal, project_id, after=after)
 

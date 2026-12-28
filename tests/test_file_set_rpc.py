@@ -20,7 +20,7 @@ from file_set_service_standin import FileSetServiceStandIn
 from nest import file_set_rpc
 from nest.authz import FileSetService, FileSetView, Principal
 from nest.authz.execution import ExecutionAccess, ServicePrincipalCall, UnauthenticatedError
-from nest.authz.file_sets import MissingFile
+from nest.authz.file_sets import FileRecord, MissingFile
 from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
 from nest.authz.workload import (
@@ -52,11 +52,12 @@ from nest.file_set_rpc import (
     DATABASE_MESSAGE,
     FILE_STORE,
     MANIFEST_MESSAGE,
+    NUMBER_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
     FileSetRpc,
 )
-from nest.manifest import SET_PAGES, InvalidManifest
+from nest.manifest import PAGE_FILES, SET_PAGES, InvalidManifest
 from nest.proto import execution_pb2
 
 USER = UUID("00000000-0000-4000-8000-000000000001")
@@ -350,13 +351,14 @@ CALLS = [
     ("GetFileSetMissingFiles", "missing", lambda: _missing_request(str(SET))),
     ("ListFileSets", "list", lambda: _list_request()),
     ("GetFileSetPages", "pages", lambda: _pages_request()),
+    ("GetFileSetFiles", "manifest_page", lambda: _files_request()),
     (
         "SealFileSet",
         "seal",
         lambda: execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64),
     ),
 ]
-"""The eight calls of a sender: the name of the call, the act of the service it runs and a
+"""The nine calls of a sender: the name of the call, the act of the service it runs and a
 request of it that reaches the service."""
 
 
@@ -406,6 +408,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
         "seal": view(label=MARKER),
         "list": [view(label=MARKER)],
         "pages": [page(MARKER)],
+        "manifest_page": [FileRecord(0, MARKER, 1, "0" * 64)],
     }
     # The page refused is the case to watch: the text of the service names the file.
     failures = {
@@ -421,6 +424,7 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
                 service = FileSetServiceStandIn()
                 service.answers[act] = answers[act]
                 service.answers["held_bytes"] = 0
+                service.answers["pages"] = [page()]
                 answered, _, _ = call(name, make(), service=service)
                 service.raises[act] = failures.get(
                     act, FileSetStoreUnavailableError(f"HTTP 503 of {MARKER}")
@@ -1022,6 +1026,130 @@ def test_pages_ends_on_an_error_of_the_service_with_its_status_and_kind(error, s
     service.raises["pages"] = error
 
     answer, context, _ = call("GetFileSetPages", _pages_request(), service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+def _files_request(ident=str(SET), number=0):
+    return execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=number)
+
+
+def record(place):
+    """The record of a file of a page of the manifest."""
+    return FileRecord(place, "faces/of/the/test", 1, f"{place:064x}")
+
+
+def test_files_hands_the_set_and_the_page_to_the_service_and_names_the_page_after():
+    """The records come from manifest_page; the number of the page after comes from
+    one more read of the pages."""
+    service = FileSetServiceStandIn()
+    service.answers["manifest_page"] = [record(3), record(4)]
+    service.answers["pages"] = [page(), page(), page()]
+
+    answer, context, service = call("GetFileSetFiles", _files_request(number=1), service=service)
+
+    assert context.status is None
+    assert service.calls == [
+        ("manifest_page", (PRINCIPAL, SET, 1), {}),
+        ("pages", (PRINCIPAL, SET), {}),
+    ]
+    assert [(found.place, found.path, found.sha256) for found in answer.files] == [
+        (3, "faces/of/the/test", f"{3:064x}"),
+        (4, "faces/of/the/test", f"{4:064x}"),
+    ]
+    assert answer.next_number == 2
+
+
+def test_the_last_page_is_answered_with_no_number_after():
+    service = FileSetServiceStandIn()
+    service.answers["manifest_page"] = [record(2)]
+    service.answers["pages"] = [page(), page(), page()]
+
+    answer, context, _ = call("GetFileSetFiles", _files_request(number=2), service=service)
+
+    assert (context.status, [found.place for found in answer.files]) == (None, [2])
+    assert answer.HasField("next_number") is False
+
+
+@pytest.mark.parametrize(
+    "ident, number, text",
+    [
+        (MARKER, 0, "file_set_id is not a valid UUID"),
+        (str(SET), -1, NUMBER_MESSAGE),
+        (str(SET), SET_PAGES, NUMBER_MESSAGE),
+    ],
+)
+def test_a_request_outside_its_limits_ends_files_before_the_service_is_asked(ident, number, text):
+    answer, context, service = call("GetFileSetFiles", _files_request(ident, number))
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        text,
+    )
+    assert (context.trailers, service.calls) == ((), [])
+
+
+def test_no_more_than_page_files_are_answered_and_the_largest_answer_stays_under_the_bound():
+    """1,000 records: under the 1 MiB of the page they come from."""
+    service = FileSetServiceStandIn()
+    service.answers["manifest_page"] = [record(number) for number in range(PAGE_FILES + 1)]
+    service.answers["pages"] = [page()]
+
+    answer, context, _ = call("GetFileSetFiles", _files_request(), service=service)
+
+    assert context.status is None
+    assert len(answer.files) == PAGE_FILES
+    assert answer.ByteSize() < DEFAULT_GRPC_MAX_MESSAGE_BYTES
+
+
+FILE_ERRORS = [
+    (
+        "manifest_page",
+        FileSetNotFoundError("No file set with that ID"),
+        "NOT_FOUND",
+        "not_found",
+        None,
+    ),
+    ("manifest_page", REFUSED, "PERMISSION_DENIED", "scope", None),
+    (
+        "manifest_page",
+        FileSetStateError("A file set that is uploading is not ready"),
+        "FAILED_PRECONDITION",
+        "state",
+        None,
+    ),
+    (
+        "manifest_page",
+        FileSetStoreUnavailableError("HTTP 503"),
+        "UNAVAILABLE",
+        "file_store",
+        "unavailable, try again",
+    ),
+    (
+        "pages",
+        DatabaseError("SELECT " + MARKER),
+        "UNAVAILABLE",
+        "database_unavailable",
+        DATABASE_MESSAGE,
+    ),
+]
+
+
+@pytest.mark.parametrize("act, error, status, kind, text", FILE_ERRORS)
+def test_files_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    act, error, status, kind, text
+):
+    """An error of either read ends the call; no record is answered."""
+    service = FileSetServiceStandIn()
+    service.answers["manifest_page"] = [record(0)]
+    service.answers["pages"] = [page()]
+    service.raises[act] = error
+
+    answer, context, _ = call("GetFileSetFiles", _files_request(), service=service)
 
     assert answer is None
     assert context.status == getattr(grpc.StatusCode, status)

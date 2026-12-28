@@ -160,6 +160,11 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetPages.FromString,
                 _registered_method=True)
+        self.GetFileSetFiles = channel.unary_unary(
+                '/nest.ExecutionService/GetFileSetFiles',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetFilesPage.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -378,6 +383,18 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetFileSetFiles(self, request, context):
+        """Returns the records of page `number` of the manifest of a file set that is
+        ready, each with its place in the file set, for the maker of the file set,
+        an Owner or an Admin of the Project. `next_number` is the number of the
+        page after, and is absent when this page is the last; it costs one more
+        read of the pages, which records nothing. One who is not a member gets
+        NOT_FOUND. A service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -505,6 +522,11 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.GetFileSetPages,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.FileSetPages.SerializeToString,
+            ),
+            'GetFileSetFiles': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetFileSetFiles,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSetFilesPage.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1183,6 +1205,33 @@ class ExecutionService:
             '/nest.ExecutionService/GetFileSetPages',
             nest_dot_proto_dot_execution__pb2.GetFileSetPagesRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.FileSetPages.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetFileSetFiles(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetFileSetFiles',
+            nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSetFilesPage.FromString,
             options,
             channel_credentials,
             insecure,

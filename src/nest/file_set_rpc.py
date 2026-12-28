@@ -21,6 +21,7 @@ import psycopg
 from ._logging import get_logger
 from .authz import AccessDeniedError, FileSetView, Principal
 from .authz.execution import ExecutionAccess, ProjectRequiredError
+from .authz.file_sets import FileRecord, MissingFile
 from .db import (
     DatabaseError,
     FileLimits,
@@ -38,7 +39,7 @@ from .file_objects import (
     FileSetTooLargeError,
     Link,
 )
-from .manifest import PAGE_BYTES, SET_PAGES, InvalidManifest
+from .manifest import PAGE_BYTES, PAGE_FILES, SET_PAGES, InvalidManifest
 from .proto import execution_pb2
 
 if TYPE_CHECKING:
@@ -198,6 +199,17 @@ def _fill(made: execution_pb2.FileSet, view: FileSetView) -> execution_pb2.FileS
     if view.label is not None:
         made.label = view.label
     return made
+
+
+def _record(made: execution_pb2.FileRecord, record: FileRecord | MissingFile) -> None:
+    """One file as the protocol carries it: its place in the file set, its path, its
+    size and its SHA-256."""
+    made.place, made.path, made.size, made.sha256 = (
+        record.place,
+        record.path,
+        record.size,
+        record.sha256,
+    )
 
 
 class FileSetRpc:
@@ -360,13 +372,7 @@ class FileSetRpc:
             self._failed(context, exc)
         answer = execution_pb2.FileSetFiles()
         for record in absent:
-            made = answer.files.add()
-            made.place, made.path, made.size, made.sha256 = (
-                record.place,
-                record.path,
-                record.size,
-                record.sha256,
-            )
+            _record(answer.files.add(), record)
         logger.info(
             "Files missing file_set_id=%s page=%d files=%d",
             ident,
@@ -448,4 +454,28 @@ class FileSetRpc:
         for page in found[:SET_PAGES]:
             answer.page_sha256.append(page.sha256)
         logger.info("File set pages read file_set_id=%s pages=%d", ident, len(found))
+        return answer
+
+    def files(
+        self, principal: Principal, request: execution_pb2.GetFileSetFilesRequest, context
+    ) -> execution_pb2.FileSetFilesPage:
+        """`GetFileSetFiles`: the records of page `number` of the manifest of a file
+        set that is ready, each with the place of its file in the set. The number of
+        the page after comes from one more read of the pages, under the same right;
+        that read writes no event. The number is absent when this page is the last."""
+        ident = _set_id(context, request.file_set_id)
+        self._page_number(context, request.number)
+        try:
+            found = self.service.manifest_page(principal, ident, request.number)
+            pages = self.service.pages(principal, ident)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetFilesPage()
+        for record in found[:PAGE_FILES]:
+            _record(answer.files.add(), record)
+        if request.number + 1 < len(pages):
+            answer.next_number = request.number + 1
+        logger.info(
+            "Files listed file_set_id=%s page=%d files=%d", ident, request.number, len(found)
+        )
         return answer

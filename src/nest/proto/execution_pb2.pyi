@@ -911,3 +911,19 @@ class GetFileSetPagesRequest(_message.Message):
     FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
     file_set_id: str
     def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
+
+class GetFileSetFilesRequest(_message.Message):
+    __slots__ = ("file_set_id", "number")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ...) -> None: ...
+
+class FileSetFilesPage(_message.Message):
+    __slots__ = ("files", "next_number")
+    FILES_FIELD_NUMBER: _ClassVar[int]
+    NEXT_NUMBER_FIELD_NUMBER: _ClassVar[int]
+    files: _containers.RepeatedCompositeFieldContainer[FileRecord]
+    next_number: int
+    def __init__(self, files: _Optional[_Iterable[_Union[FileRecord, _Mapping]]] = ..., next_number: _Optional[int] = ...) -> None: ...
