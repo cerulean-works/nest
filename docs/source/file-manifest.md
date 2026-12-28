@@ -70,9 +70,13 @@ decided separately.
 
 A path may not repeat in a file set, and two paths may not be the same text
 after Unicode normalization. A path may not be both a file and a directory: `a`
-and `a/b` cannot be in one file set. These rules hold over the whole manifest,
-not page by page, as two paths that break a rule need not sit next to each other
-or on the same page.
+and `a/b` cannot be in one file set. The last rule holds for paths that are the
+same after normalization as well, however each of the two is spelled. These
+rules hold over the whole manifest, not page by page, as two paths that break a
+rule need not sit next to each other or on the same page.
+
+The SDK checks the paths of all pages before it sends the first one, so the
+whole file set is refused before any page is sent.
 
 Files are listed in the order of their paths as UTF-8 bytes.
 
@@ -97,7 +101,8 @@ interpreter, for example `bash run.sh`.
 A page is JSON in UTF-8 with no space outside strings. Keys come in the order
 of their names, letters are written as they are and numbers are plain whole
 numbers. Every page holds `"version":1` as its last key, as the keys are in the
-order of their names.
+order of their names. A manifest has at least one page. A page with no
+record is allowed only as the only page of its manifest.
 
 This page holds one small file and one file of two parts (hashes shortened):
 
@@ -113,6 +118,8 @@ The Controller reads a page again after parsing it and refuses what is not in
 this exact form: a space outside strings, a key out of order, a letter written
 as an escape, a key given twice, a key that is missing or not allowed, a number
 that is not a plain whole number such as `1.0` or `1e3`, or another `version`.
+It also refuses a record with `part_size` or `parts` for a file of one part,
+and a page nested more deeply than its reader reads.
 
 ### Limits of a file set
 
@@ -170,4 +177,5 @@ sets/<ID>/pages/<number>    a page of the manifest
 
 The place of a file counts through the whole file set and starts at 0, and so
 does the number of a page. The order of the entries in the manifest is the order
-of these places.
+of these places. A file set has at most 100,000 files and 1,000 pages, so no
+place is 100,000 or over for a file, or 1,000 or over for a page.
