@@ -1329,6 +1329,72 @@ def test_without_slurm_only_the_room_of_the_cancelled_run_is_there_for_others(
         world.space.end(request.run)
 
 
+def _three_downloads(world: World, monkeypatch) -> list[Any]:
+    """Runs of 1, 1 and 2 GB wait, and Slurm is silent. The first one is cancelled when 2 GB
+    were deleted. Each of the unused wheels has 1 GB."""
+    world.put("builds/7", LIMIT - world.used)
+    cancelled = threading.Event()
+    real, requests = world.cleaner._answer, world.cleaner._requests
+
+    def answer(possible):
+        if not cancelled.is_set():
+            [first] = [r for r in requests if cast(Any, r.run).wheels == [_new(1, GB)]]
+            cancelled.set()
+            deadline = time.monotonic() + 30
+            while first in requests and time.monotonic() < deadline:
+                with world.cleaner._changed:
+                    world.cleaner._changed.notify_all()
+                time.sleep(0.001)
+        real(possible)
+
+    monkeypatch.setattr(world.cleaner, "_answer", answer)
+    return _together(
+        lambda: world.download(_new(1, GB), wanted=lambda age: not cancelled.is_set()),
+        lambda: world.download(_new(2, GB)),
+        lambda: world.download(_new(3, 2 * GB)),
+        world=world,
+    )
+
+
+def test_without_slurm_the_next_pass_makes_room_for_a_run_that_looks_again(world, monkeypatch):
+    world.cleaner.jobs = cast(Any, _Silent())
+    wheels = [world.wheel(number, GB) for number in (11, 10, 9)]
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, None]
+    assert world.deleted == wheels and world.passes == 2
+    assert {f"wheels/{_new(number).sha256}" for number in (2, 3)} < set(world.files)
+    assert world.used == LIMIT
+
+
+def test_without_slurm_a_run_looks_again_only_once_for_the_same_files(world, monkeypatch):
+    """Another run needs the last wheel by then."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    last = [world.wheel(number, GB) for number in (11, 10, 9)][-1]
+
+    def on(step: str) -> None:
+        if step == "take" and world.passes == 2:
+            world.uses[_sha(9)] = StoreUse(True, timedelta())
+
+    world.on = on
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, "store_busy"]
+    assert last in world.files and len(world.deleted) == 2
+    assert (world.passes, world.steps.count("take")) == (2, 2)
+
+
+@pytest.mark.parametrize("looked", ["silent", "ended"])
+def test_without_slurm_a_build_is_no_room_to_look_again_for(world, monkeypatch, looked):
+    """It has far more than the run needs, but nobody knows whether it can go."""
+    world.cleaner.jobs = jobs = cast(Any, _Silent())
+    if looked == "ended":  # Silent only once its directory is aside.
+        jobs.look = lambda builds: dict.fromkeys(builds, "ended")
+    for number in (11, 10):
+        world.wheel(number, GB)
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, "store_busy"]
+    assert "builds/7" in world.files and world.passes == 1
+
+
 def test_without_slurm_a_run_that_has_its_room_comes_before_a_smaller_one(world, monkeypatch):
     """The smaller one didn't fit beside the one that is cancelled."""
     world.cleaner.jobs = cast(Any, _Silent())
