@@ -469,7 +469,9 @@ class _Run:
     def _keep_room(self, wheel: Wheel) -> None:
         """For a wheel of unknown size, after each slice. Nobody could know before how much
         it needs, so it asks for a fixed amount, or for what is missing when there isn't
-        that much. All that it asked for may not pass the size of the largest wheel."""
+        that much. Once all that it asked for is more than the largest wheel, it asks no
+        more: others take the room each time. The last request may pass that size, because
+        it can also hold what others took. A wheel that is too large is refused by `fetch`."""
         while short := self.owner.space.exceeded(self):
             logger.warning("Wheel store went over its limit with a wheel of unknown size")
             asked = self.asked.get(wheel.sha256, 0)

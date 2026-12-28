@@ -80,6 +80,10 @@ between."""
 NOTHING_SECONDS = 120.0
 """How long "nothing" counts for later runs too, unless a run ends meanwhile."""
 
+PUT_BACKS = 3
+"""How often files may go back in a pass because the runs they were for are cancelled. Then
+it ends, so that the daily pass gets its turn. Runs that wait get the next one."""
+
 
 @dataclass(frozen=True)
 class _Nothing:
@@ -300,6 +304,10 @@ class _Closed(Exception):
     """The Controller stops. Ends a pass between two groups of files."""
 
 
+class _NobodyWaits(Exception):
+    """The runs that files were chosen for are cancelled. The files went back."""
+
+
 class _Failed(Exception):
     """A pass can't go on. The log says why already."""
 
@@ -371,6 +379,8 @@ class StoreCleaner(Steps):
         self._freed = 0
         self._helped: list[_Request] = []
         """Those that the pass has made room for."""
+        self._chosen: list[_Request] = []
+        """Those that the next files are for."""
         self._nothing: _Nothing | None = None
         # Only the thread that runs the pass has these.
         self._began = 0.0
@@ -610,6 +620,7 @@ class StoreCleaner(Steps):
     def _make_room(self) -> int:
         """Deletes unused files until there is room for as many of the runs that wait as can
         get it: the partial ones first. Returns how many bytes of unused files are left."""
+        put_backs = 0
         files = self._unused("partial") + self._unused("wheels")
         left = sum(file.disk for file in files)
         while (missing := self._missing(left)) > 0:
@@ -619,9 +630,23 @@ class StoreCleaner(Steps):
                     break
                 group.append(files.pop(0))
                 missing -= group[-1].disk
-            left -= sum(file.disk for file in group)
-            self._collect(group, "space")
+            try:
+                self._collect(group, "space", self._check_wanted)
+            except _NobodyWaits:
+                files[:0] = group
+                put_backs += 1
+                if put_backs == PUT_BACKS:
+                    break
+            else:
+                left -= sum(file.disk for file in group)
         return left
+
+    def _check_wanted(self) -> None:
+        """Another run that waits doesn't count: it may need fewer files, or be beyond
+        help."""
+        with self._changed:
+            if not any(request in self._requests for request in self._chosen):
+                raise _NobodyWaits
 
     def _missing(self, left: int) -> int:
         """
@@ -643,22 +668,34 @@ class StoreCleaner(Steps):
                     needed, spare = needed + request.needed, least
                     goal = needed - spare
                     helped.append(request)
+            self._chosen = helped
             self._helped = helped if goal <= self._freed else []
             return goal - self._freed
 
-    def _collect(self, files: Sequence[StoreFile], reason: str) -> None:
+    def _collect(
+        self,
+        files: Sequence[StoreFile],
+        reason: str,
+        check: Callable[[], None] = lambda: None,
+    ) -> None:
+        """`check` is called right before anything is deleted, and may raise."""
         self._check_open()
-        self._settled(
-            lambda before: collect(
+
+        def work(before: Callable[[Sequence[StoreFile]], None]) -> Collected:
+            def checked(doomed: Sequence[StoreFile]) -> None:
+                check()
+                before(doomed)
+
+            return collect(
                 self.store,
                 self.registry,
                 self.platform_id,
                 files,
-                before_delete=before,
+                before_delete=checked,
                 steps=self,
-            ),
-            reason,
-        )
+            )
+
+        self._settled(work, reason)
 
     def _settled(
         self,

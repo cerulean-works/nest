@@ -29,6 +29,7 @@ from nest.store_cleanup import (
     Collected,
     StoreCleaner,
     UnsettledError,
+    _Request,
     collect,
     settle_leftovers,
 )
@@ -290,6 +291,25 @@ class CleanerTests(_CleanupBase):
             "WHERE event LIKE 'wheel_store.%' ORDER BY id"
         ).fetchall()
         return [(row[0].partition(".")[2], row[1], row[2]) for row in rows]
+
+    def test_what_went_back_for_want_of_a_run_can_go_for_the_next_one(self):
+        self.known()
+        path = self.put()
+        requests = self.cleaner._requests
+
+        def waits() -> None:
+            requests[:] = [_Request(object(), 1, 1, 0)]
+            self.store.after["take"] = waits
+
+        waits()
+        self.cleaner.clean(room=True)
+        # It was set aside and put back each time.
+        self.assertEqual(self.store.steps.count("take"), 3)
+        self.assertTrue(path.exists() and requests)
+        self.assertEqual((self.records(), self.files("aside")), ([], []))
+        self.store.after.clear()
+        self.cleaner.clean(room=True)
+        self.assertEqual((path.exists(), requests), (False, []))
 
     def test_a_run_gets_the_room_of_a_wheel_that_nobody_uses(self):
         self.known(wheels=("a" * 64,))

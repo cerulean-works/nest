@@ -29,7 +29,7 @@ from nest.package_download import (
     Space,
     Turns,
 )
-from nest.store_cleanup import StoreCleaner
+from nest.store_cleanup import StoreCleaner, _Request
 from nest.wheel_selection import Wheel
 from nest.wheel_store import (
     FetchResult,
@@ -772,6 +772,96 @@ def test_a_cancelled_run_waits_for_no_pass(world, first):
     assert world.cleaner._requests == []
 
 
+def test_nothing_goes_when_the_only_run_is_cancelled_meanwhile(world, caplog):
+    """The files are aside already. They go back, and that is no fault."""
+    partial, wheel = world.partial(_sha(7)), world.wheel(9)
+    gone, over = threading.Event(), threading.Event()
+    answer = world.cleaner._answer
+
+    def on(step: str) -> None:
+        if step == "take":
+            gone.set()
+            world.requests_end()
+
+    def answered(possible: int | None) -> None:
+        answer(possible)
+        over.set()
+
+    world.on, world.cleaner._answer = on, answered
+    with _signals(caplog) as outcomes:
+        [result] = _together(lambda: world.ask(3 * GB, lambda age: not gone.is_set()), world=world)
+        assert isinstance(result, DownloadStopped) and over.wait(20)
+    assert world.deleted == [] and set(world.files) == {partial, wheel}
+    assert (world.records, outcomes, world.steps.count("take")) == ([], [], 1)
+
+
+def _waiting(world: World, short: int) -> _Request:
+    """A run that waits for room. To cancel it, take it out of `_requests`."""
+    freed = world.cleaner._freed
+    request = _Request(object(), short, freed + short, freed)
+    world.cleaner._requests.append(request)
+    return request
+
+
+@pytest.mark.parametrize("other", ["came later", "waits for the same", "cannot be helped"])
+def test_files_go_only_for_a_run_that_they_were_chosen_for(world, other):
+    first, second = world.wheel(9), world.wheel(8)
+    requests = world.cleaner._requests
+    cancelled = _waiting(world, 3 * GB if other == "waits for the same" else 6 * GB)
+    late: list[_Request] = []
+    if other == "came later":
+        world.wheel(7)  # Used more recently: not its turn yet.
+    else:
+        late.append(_waiting(world, 3 * GB if other == "waits for the same" else 7 * GB))
+
+    def on(step: str) -> None:
+        if step == "take" and cancelled in requests:
+            requests.remove(cancelled)
+            if other == "came later":
+                late.append(_waiting(world, 3 * GB))
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    [request] = late
+    world.space.end(request.run)
+    assert requests == []
+    if other == "waits for the same":
+        # What was chosen for both goes for the one that is left.
+        assert (request.answer, world.deleted) == ("freed", [first, second])
+    elif other == "came later":
+        # The two went back. It needs only one of them, the older one.
+        assert (request.answer, world.deleted) == ("freed", [first])
+        assert world.steps.count("take") == 2
+    else:
+        assert (request.answer, world.deleted) == ("nothing", [])
+        # What went back is still possible room for the next run.
+        world.cleaner.start()
+        assert world.ask(6 * GB) == "freed" and world.passes == 2
+
+
+def test_a_pass_ends_when_its_files_go_back_every_time(world):
+    """Each run is cancelled while the next one comes. The daily pass must get its turn."""
+    world.wheel(9)
+    requests = world.cleaner._requests
+    _waiting(world, 3 * GB)
+
+    def on(step: str) -> None:
+        if step == "take":
+            requests.clear()
+            _waiting(world, 3 * GB)
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    assert world.steps.count("take") == store_cleanup.PUT_BACKS and world.deleted == []
+    # The last one still waits, and the next pass is for it.
+    [request] = requests
+    assert request.answer is None and world.cleaner._nothing is None
+    world.on = lambda step: None
+    world.cleaner.clean(room=True)
+    world.space.end(request.run)
+    assert request.answer == "freed" and len(world.deleted) == 1
+
+
 def test_a_run_waits_no_longer_when_the_controller_stops(world):
     world.on = lambda step: world.cleaner.close()
     world.wheel(2)
@@ -864,6 +954,19 @@ def test_small_wheels_are_enough_for_one_of_unknown_size(world):
     assert world.download(_new(1, None)) is None
     # As many as it needed: 450 MB, less the byte that was free.
     assert len(world.deleted) == 5
+
+
+def test_the_last_request_may_pass_the_size_of_the_largest_wheel(world):
+    """A wheel that is allowed gets its room: `too_large` is for `fetch` to say."""
+    step = package_download.ROOM_STEP
+    world.max_wheel_bytes = 5 * step // 2
+    for number in range(2, 5):
+        world.wheel(number, step)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [2, step + 2, 2 * step + 2, 12 * step // 5])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None
+    assert len(world.deleted) == 3
 
 
 def test_small_asks_count_too(world):
