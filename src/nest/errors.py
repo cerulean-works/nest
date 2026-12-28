@@ -985,6 +985,29 @@ class FileSetUnknownError(FileSetError):
     """
 
 
+class InvalidManifestError(ValueError):
+    """
+    A folder on the machine of the user cannot be made into a manifest: a file or
+    a folder that cannot be read, a symbolic link inside the folder, a file that
+    is not a regular file, a file over the limit of a file set, a path the
+    manifest does not take, or a file that changed while it was hashed.
+
+    The message names the file or the folder by its path in the folder that was
+    given. No call was made to the Controller when this error is raised.
+    """
+
+
+class FileChangedError(ValueError):
+    """
+    A file of the folder changed while the folder was hashed or sent, or the
+    folder is no longer the one the file set was made from, when a send takes the
+    set up again.
+
+    The message names the file or the page that changed. Nothing was sealed:
+    send the folder again.
+    """
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
 
