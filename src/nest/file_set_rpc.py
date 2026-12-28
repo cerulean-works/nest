@@ -178,6 +178,22 @@ def _link_added(answer: execution_pb2.FileSetLinks, link: Link) -> int:
     return one.ByteSize()
 
 
+def _cut(answer: execution_pb2.FileSetLinks, links: list[Link], after: int) -> None:
+    """Puts into `answer` the links from the place `after` on, as many as answer under
+    `ANSWER_BYTES`, and names the place of the first link of the rest in `next_after`.
+    The sizes of the single links are added up: the answer is never measured as a
+    whole while it grows."""
+    used = 0
+    for link in links:
+        if link.place < after:
+            continue
+        used += _link_added(answer, link)
+        if used > ANSWER_BYTES and len(answer.links) > 1:
+            answer.links.pop()
+            answer.next_after = link.place
+            break
+
+
 def _answer(view: FileSetView) -> execution_pb2.FileSet:
     """A file set as the protocol carries it."""
     return _fill(execution_pb2.FileSet(), view)
@@ -342,15 +358,7 @@ class FileSetRpc:
         except _ENDED as exc:
             self._failed(context, exc)
         answer = execution_pb2.FileSetLinks()
-        used = 0
-        for link in links:
-            if link.place < request.after:
-                continue
-            used += _link_added(answer, link)
-            if used > ANSWER_BYTES and len(answer.links) > 1:
-                answer.links.pop()
-                answer.next_after = link.place
-                break
+        _cut(answer, links, request.after)
         logger.info(
             "Links given file_set_id=%s page=%d links=%d",
             ident,
@@ -484,4 +492,59 @@ class FileSetRpc:
         logger.info(
             "Files listed file_set_id=%s page=%d files=%d", ident, request.number, len(found)
         )
+        return answer
+
+    def download_links(
+        self, principal: Principal, request: execution_pb2.GetFileSetDownloadLinksRequest, context
+    ) -> execution_pb2.FileSetLinks:
+        """`GetFileSetDownloadLinks`: one link to download a file for each record of
+        page `number` of a file set that is ready, from the place `after` on, as many
+        as answer under `ANSWER_BYTES`. The links are counted in the line of the log
+        and are written nowhere."""
+        ident = _set_id(context, request.file_set_id)
+        self._page_number(context, request.number)
+        if request.after < 0:
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, AFTER_MESSAGE)
+        try:
+            links = self.service.download_links(principal, ident, request.number)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.FileSetLinks()
+        _cut(answer, links, request.after)
+        logger.info(
+            "Links to download given file_set_id=%s page=%d links=%d",
+            ident,
+            request.number,
+            len(answer.links),
+        )
+        return answer
+
+    def set_kept(
+        self, principal: Principal, request: execution_pb2.SetFileSetKeptRequest, context
+    ) -> execution_pb2.FileSet:
+        """`SetFileSetKept`: marks a file set that is ready kept, so that it does not
+        expire, or not kept. Answers the file set as it stands after."""
+        ident = _set_id(context, request.file_set_id)
+        try:
+            found = self.service.set_kept(principal, ident, request.kept, limits=self.limits)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        logger.info("File set kept changed file_set_id=%s kept=%s", ident, request.kept)
+        return _answer(found)
+
+    def days(
+        self, principal: Principal, request: execution_pb2.GetProjectFileDaysRequest, context
+    ) -> execution_pb2.ProjectFileDays:
+        """`GetProjectFileDays`: the days that apply to a file set of the Project
+        that is not kept: those the Project set, or else those of the deployment."""
+        project_id = self._project_of(context)
+        try:
+            own = self.service.days(principal, project_id)
+        except _ENDED as exc:
+            self._failed(context, exc)
+        answer = execution_pb2.ProjectFileDays(
+            retention_days=self.limits.retention_days if own is None else own,
+            own=own is not None,
+        )
+        logger.info("File days read project_id=%s", project_id)
         return answer

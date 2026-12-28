@@ -1199,3 +1199,28 @@ class FileSetService:
         if not seen:
             self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
         return held
+
+    def days(self, principal: Principal, project_id: UUID | str) -> int | None:
+        """
+        The days the Project set for its file sets, or `None` when the days of
+        the deployment apply to it. Every member reads them, viewers too.
+        Nothing is recorded: a read of the days is no change.
+
+        Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not
+            deleted, or the caller is not a member of it.
+        Raises [`authz.AccessDeniedError`]: The session of the caller may not
+            read the Project.
+        """
+        pid = as_uuid(project_id, "project_id")
+        days: int | None = None
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "read the days of a Project") as cursor,
+        ):
+            role = self._role_in(cursor, pid, principal.user_id)
+            seen = decide(principal, role, Action.PROJECT_READ)
+            if seen:
+                days = self.store.retention_days(pid, conn=cursor.connection)
+        if not seen:
+            self._refuse(principal, Action.PROJECT_READ, seen, pid, hidden=_NO_PROJECT)
+        return days

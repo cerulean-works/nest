@@ -912,6 +912,36 @@ class GetFileSetPagesRequest(_message.Message):
     file_set_id: str
     def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
 
+class GetFileSetDownloadLinksRequest(_message.Message):
+    __slots__ = ("file_set_id", "number", "after")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    after: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ..., after: _Optional[int] = ...) -> None: ...
+
+class SetFileSetKeptRequest(_message.Message):
+    __slots__ = ("file_set_id", "kept")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    KEPT_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    kept: bool
+    def __init__(self, file_set_id: _Optional[str] = ..., kept: _Optional[bool] = ...) -> None: ...
+
+class GetProjectFileDaysRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ProjectFileDays(_message.Message):
+    __slots__ = ("retention_days", "own")
+    RETENTION_DAYS_FIELD_NUMBER: _ClassVar[int]
+    OWN_FIELD_NUMBER: _ClassVar[int]
+    retention_days: int
+    own: bool
+    def __init__(self, retention_days: _Optional[int] = ..., own: _Optional[bool] = ...) -> None: ...
+
 class GetFileSetFilesRequest(_message.Message):
     __slots__ = ("file_set_id", "number")
     FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]

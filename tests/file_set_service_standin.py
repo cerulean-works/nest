@@ -61,6 +61,9 @@ class FileSetServiceStandIn:
     def held_bytes(self, principal: Any, project_id: Any) -> Any:
         return self._asked("held_bytes", principal, project_id)
 
+    def days(self, principal: Any, project_id: Any) -> Any:
+        return self._asked("days", principal, project_id)
+
     def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
         return self._asked("put_page", principal, file_set_id, data, limits=limits)
 
@@ -69,6 +72,12 @@ class FileSetServiceStandIn:
 
     def missing(self, principal: Any, file_set_id: Any, number: int) -> Any:
         return self._asked("missing", principal, file_set_id, number)
+
+    def download_links(self, principal: Any, file_set_id: Any, number: Any) -> Any:
+        return self._asked("download_links", principal, file_set_id, number)
+
+    def set_kept(self, principal: Any, file_set_id: Any, kept: Any, *, limits: Any) -> Any:
+        return self._asked("set_kept", principal, file_set_id, kept, limits=limits)
 
     def seal(
         self,

@@ -48,6 +48,7 @@ from nest.file_objects import (
     Link,
 )
 from nest.file_set_rpc import (
+    AFTER_MESSAGE,
     COUNT_METADATA,
     DATABASE_MESSAGE,
     FILE_STORE,
@@ -352,13 +353,16 @@ CALLS = [
     ("ListFileSets", "list", lambda: _list_request()),
     ("GetFileSetPages", "pages", lambda: _pages_request()),
     ("GetFileSetFiles", "manifest_page", lambda: _files_request()),
+    ("GetFileSetDownloadLinks", "download_links", lambda: _download_request()),
+    ("SetFileSetKept", "set_kept", lambda: _kept_request(True)),
+    ("GetProjectFileDays", "days", lambda: execution_pb2.GetProjectFileDaysRequest()),
     (
         "SealFileSet",
         "seal",
         lambda: execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64),
     ),
 ]
-"""The nine calls of a sender: the name of the call, the act of the service it runs and a
+"""The twelve calls of a sender: the name of the call, the act of the service it runs and a
 request of it that reaches the service."""
 
 
@@ -409,6 +413,9 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
         "list": [view(label=MARKER)],
         "pages": [page(MARKER)],
         "manifest_page": [FileRecord(0, MARKER, 1, "0" * 64)],
+        "download_links": links(2),
+        "set_kept": view(label=MARKER),
+        "days": 7,
     }
     # The page refused is the case to watch: the text of the service names the file.
     failures = {
@@ -1171,6 +1178,215 @@ def test_no_event_of_a_read_stands_when_the_read_of_the_pages_fails():
 
     assert (answer, context.status) == (None, grpc.StatusCode.UNAVAILABLE)
     assert service.calls == [("pages", (PRINCIPAL, SET), {})]
+
+
+def _download_request(number=0, after=0):
+    return execution_pb2.GetFileSetDownloadLinksRequest(
+        file_set_id=str(SET), number=number, after=after
+    )
+
+
+def _kept_request(kept):
+    return execution_pb2.SetFileSetKeptRequest(file_set_id=str(SET), kept=kept)
+
+
+def test_download_links_hands_the_set_and_the_page_to_the_service_and_answers_from_after():
+    service = FileSetServiceStandIn()
+    service.answers["download_links"] = links(4)
+
+    answer, context, service = call(
+        "GetFileSetDownloadLinks", _download_request(1, 2), service=service
+    )
+
+    assert context.status is None
+    assert service.calls == [("download_links", (PRINCIPAL, SET, 1), {})]
+    assert [(link.place, link.url, link.headers["x-amz-tag"]) for link in answer.links] == [
+        (2, URL, MARKER),
+        (3, URL, MARKER),
+    ]
+    assert answer.HasField("next_after") is False
+
+
+def test_the_links_of_a_download_are_answered_in_pieces_that_stay_under_the_bound(monkeypatch):
+    """The bound is made small here, so that a piece holds two links, as for the links of
+    an upload."""
+    monkeypatch.setattr(file_set_rpc, "ANSWER_BYTES", _size(2) + 1)
+    service = FileSetServiceStandIn()
+    service.answers["download_links"] = links(5)
+    pieces, after = [], 0
+
+    while after is not None:
+        answer, context, _ = call(
+            "GetFileSetDownloadLinks", _download_request(0, after), service=service
+        )
+        assert context.status is None
+        pieces.append([link.place for link in answer.links])
+        after = answer.next_after if answer.HasField("next_after") else None
+
+    assert pieces == [[0, 1], [2, 3], [4]]
+
+
+@pytest.mark.parametrize(
+    "number, after, text",
+    [(-1, 0, NUMBER_MESSAGE), (SET_PAGES, 0, NUMBER_MESSAGE), (0, -1, AFTER_MESSAGE)],
+)
+def test_a_request_outside_its_limits_ends_download_links_before_the_service_is_asked(
+    number, after, text
+):
+    answer, context, service = call("GetFileSetDownloadLinks", _download_request(number, after))
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        text,
+    )
+    assert (context.trailers, service.calls) == ((), [])
+
+
+DOWNLOAD_ERRORS = [
+    (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+    (REFUSED, "PERMISSION_DENIED", "scope", None),
+    (
+        FileSetStateError("A file set that is uploading is not ready"),
+        "FAILED_PRECONDITION",
+        "state",
+        None,
+    ),
+    (
+        FileSetStoreUnavailableError("HTTP 503"),
+        "UNAVAILABLE",
+        "file_store",
+        "unavailable, try again",
+    ),
+    (
+        DatabaseError("SELECT " + MARKER),
+        "UNAVAILABLE",
+        "database_unavailable",
+        DATABASE_MESSAGE,
+    ),
+]
+
+
+@pytest.mark.parametrize("error, status, kind, text", DOWNLOAD_ERRORS)
+def test_download_links_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    error, status, kind, text
+):
+    service = FileSetServiceStandIn()
+    service.raises["download_links"] = error
+
+    answer, context, _ = call("GetFileSetDownloadLinks", _download_request(), service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_set_kept_hands_the_set_and_the_mark_to_the_service_and_answers_the_set(kept):
+    service = FileSetServiceStandIn()
+    service.answers["set_kept"] = view(label=MARKER)
+
+    answer, context, service = call("SetFileSetKept", _kept_request(kept), service=service)
+
+    assert context.status is None
+    assert service.calls == [("set_kept", (PRINCIPAL, SET, kept), {"limits": LIMITS})]
+    assert (answer.file_set_id, answer.label) == (str(SET), MARKER)
+
+
+def test_an_id_that_is_not_a_uuid_ends_set_kept_before_the_service_is_asked():
+    request = execution_pb2.SetFileSetKeptRequest(file_set_id=MARKER, kept=True)
+
+    answer, context, service = call("SetFileSetKept", request)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        "file_set_id is not a valid UUID",
+    )
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            FileSetStateError("A file set that is uploading is not ready"),
+            "FAILED_PRECONDITION",
+            "state",
+            None,
+        ),
+        (
+            DatabaseError("SELECT " + MARKER),
+            "UNAVAILABLE",
+            "database_unavailable",
+            DATABASE_MESSAGE,
+        ),
+    ],
+)
+def test_set_kept_ends_on_an_error_of_the_service_with_its_status_and_kind(
+    error, status, kind, text
+):
+    service = FileSetServiceStandIn()
+    service.raises["set_kept"] = error
+
+    answer, context, _ = call("SetFileSetKept", _kept_request(True), service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
+
+
+_DAYS_REQUEST = execution_pb2.GetProjectFileDaysRequest()
+
+
+@pytest.mark.parametrize("own, answer", [(None, (LIMITS.retention_days, False)), (7, (7, True))])
+def test_days_hands_the_project_to_the_service_and_answers_the_days_that_apply(own, answer):
+    """A Project that set no days of its own gets the days of the deployment."""
+    service = FileSetServiceStandIn()
+    service.answers["days"] = own
+
+    found, context, service = call("GetProjectFileDays", _DAYS_REQUEST, service=service)
+
+    assert context.status is None
+    assert service.calls == [("days", (PRINCIPAL, PROJECT), {})]
+    assert (found.retention_days, found.own) == answer
+
+
+@pytest.mark.parametrize("metadata", [(), PROJECT_METADATA * 2])
+def test_the_project_is_named_once_in_the_metadata_before_the_days_are_read(metadata):
+    answer, context, service = call("GetProjectFileDays", _DAYS_REQUEST, metadata=metadata)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert service.calls == []
+
+
+@pytest.mark.parametrize(
+    "error, status, kind, text",
+    [
+        (FileSetNotFoundError("No Project with that ID"), "NOT_FOUND", "not_found", None),
+        (REFUSED, "PERMISSION_DENIED", "scope", None),
+        (
+            DatabaseError("SELECT " + MARKER),
+            "UNAVAILABLE",
+            "database_unavailable",
+            DATABASE_MESSAGE,
+        ),
+    ],
+)
+def test_days_ends_on_an_error_of_the_service_with_its_status_and_kind(error, status, kind, text):
+    service = FileSetServiceStandIn()
+    service.raises["days"] = error
+
+    answer, context, _ = call("GetProjectFileDays", _DAYS_REQUEST, service=service)
+
+    assert answer is None
+    assert context.status == getattr(grpc.StatusCode, status)
+    assert context.details() == (str(error) if text is None else text)
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
 
 
 # SealFileSet --------------------------------------------------------------------------------

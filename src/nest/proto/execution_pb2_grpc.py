@@ -165,6 +165,21 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetFilesPage.FromString,
                 _registered_method=True)
+        self.GetFileSetDownloadLinks = channel.unary_unary(
+                '/nest.ExecutionService/GetFileSetDownloadLinks',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetFileSetDownloadLinksRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSetLinks.FromString,
+                _registered_method=True)
+        self.SetFileSetKept = channel.unary_unary(
+                '/nest.ExecutionService/SetFileSetKept',
+                request_serializer=nest_dot_proto_dot_execution__pb2.SetFileSetKeptRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+                _registered_method=True)
+        self.GetProjectFileDays = channel.unary_unary(
+                '/nest.ExecutionService/GetProjectFileDays',
+                request_serializer=nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ProjectFileDays.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -395,6 +410,39 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetFileSetDownloadLinks(self, request, context):
+        """Returns one link to download a file for each record of page `number` of
+        the manifest of a file set that is ready, for the maker of the file set,
+        an Owner or an Admin of the Project, from the place `after` on, as many
+        as fit in a message. `next_after` is the place of the first link of the
+        rest, and is absent when every link was given. Each call is recorded by
+        counts. One who is not a member gets NOT_FOUND. A service principal is
+        refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetFileSetKept(self, request, context):
+        """Marks a file set that is ready kept, so that it does not expire, or not
+        kept, and answers it as it stands after. Only the User who made the file
+        set, an Owner or an Admin of the Project may. One who is not a member
+        gets NOT_FOUND. A service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetProjectFileDays(self, request, context):
+        """Returns how many days a file set of the x-nest-project-id Project that is
+        not kept stays: the days the Project set, or else those of the
+        deployment (`own` is false then). Every member reads them. One who is
+        not a member gets NOT_FOUND. A service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -527,6 +575,21 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.GetFileSetFiles,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.FileSetFilesPage.SerializeToString,
+            ),
+            'GetFileSetDownloadLinks': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetFileSetDownloadLinks,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetFileSetDownloadLinksRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSetLinks.SerializeToString,
+            ),
+            'SetFileSetKept': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetFileSetKept,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.SetFileSetKeptRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.FileSet.SerializeToString,
+            ),
+            'GetProjectFileDays': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetProjectFileDays,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ProjectFileDays.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1232,6 +1295,87 @@ class ExecutionService:
             '/nest.ExecutionService/GetFileSetFiles',
             nest_dot_proto_dot_execution__pb2.GetFileSetFilesRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.FileSetFilesPage.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetFileSetDownloadLinks(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetFileSetDownloadLinks',
+            nest_dot_proto_dot_execution__pb2.GetFileSetDownloadLinksRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSetLinks.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetFileSetKept(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/SetFileSetKept',
+            nest_dot_proto_dot_execution__pb2.SetFileSetKeptRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.FileSet.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetProjectFileDays(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetProjectFileDays',
+            nest_dot_proto_dot_execution__pb2.GetProjectFileDaysRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ProjectFileDays.FromString,
             options,
             channel_credentials,
             insecure,
