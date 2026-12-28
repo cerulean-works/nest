@@ -85,6 +85,30 @@ EVENTS = {
     "keep": "file_set.keep_changed",
     "delete": "file_set.delete_requested",
 }
+# The state of the set an act needs (`_Base.prepared`), named by one act of it.
+STATE_OF = {
+    "see": "see",
+    "read": "see",
+    "delete": "see",
+    "page.put": "see",
+    "links": "links",
+    "missing": "links",
+    "seal": "seal",
+    "keep": "keep",
+    "listed": "listed",
+    "download": "listed",
+    "names.remove": "names.remove",
+}
+# The acts that read a set and leave no mark on it: no page, no time of
+# activity and no row of the audit.
+READS = ("see", "read", "missing")
+# The groups of acts of the table of the rights: one state of the set by group.
+GROUPS = {
+    "open": ("create", "see", "read"),
+    "pages": ("page.put", "links", "missing"),
+    "ended": ("seal", "keep", "delete"),
+    "ready": ("names.remove", "listed", "download"),
+}
 LABEL = "run 4"
 
 
@@ -232,6 +256,27 @@ class _Base(PostgresTestCase):
             self.store.request_deletion(ident)
         return len(opened)
 
+    def set_for(
+        self, act: str, name: str, maker: uuid.UUID, shared: dict[tuple[str, uuid.UUID], uuid.UUID]
+    ) -> uuid.UUID:
+        """The file set of one cell of a table, the act `act` by the caller `name`
+        on a set that `maker` made.
+
+        A cell whose act changes its set makes a set of its own: an allowed act
+        but a read. A read, and any act of a caller who is refused, leaves the
+        set as it was; those cells share one set for each state and maker.
+        `shared` holds them, and is to be new for each table. The act `create`
+        makes its own set and needs none.
+        """
+        if act == "create":
+            return uuid.uuid4()
+        if name in ALLOWED[act] and act not in READS:
+            return self.prepared(act, maker)
+        state = STATE_OF[act]
+        if (state, maker) not in shared:
+            shared[state, maker] = self.prepared(state, maker)
+        return shared[state, maker]
+
     def act(
         self, act: str, who: Principal, ident: uuid.UUID
     ) -> FileSetView | list[Page] | list[Link] | list[MissingFile]:
@@ -298,22 +343,47 @@ class _Base(PostgresTestCase):
 
 
 class RightsTests(_Base):
-    def test_every_act_for_every_caller_in_both_kinds_of_session(self):
-        """One table: each act against each caller, through a browser and a CLI session."""
-        most = 0
+    """Every act against every caller, through a browser and a CLI session. The
+    table is cut into four tests by group of acts, so that the shards of a run
+    share it; each test keeps every cell of its group (`GROUPS`)."""
+
+    def table(self, acts: tuple[str, ...]) -> None:
+        """Each act of `acts` against each caller, in both kinds of session."""
+        shared: dict[tuple[str, uuid.UUID], uuid.UUID] = {}
+        cells = 0
         for kind in ("browser", "cli"):
-            for act, allowed in ALLOWED.items():
+            for act in acts:
                 for name in CALLERS:
                     with self.subTest(act=act, caller=name, session=kind):
                         who = self.caller(name, kind)
-                        ident = self.prepared(act, self.maker(name))
-                        expected = "allowed" if name in allowed else self.refused(name)
+                        ident = self.set_for(act, name, self.maker(name), shared)
+                        expected = "allowed" if name in ALLOWED[act] else self.refused(name)
+                        cells += 1
                         self.assertEqual(self.outcome(act, who, ident), expected)
-                        # The database allows 100 sets in `uploading` at a time in a
-                        # Project. The sets of the cells are asked for their deletion
-                        # after each cell, so the table does not come near that limit.
-                        most = max(most, self.empty_open_sets())
-        self.assertLess(most, 100, "sets in `uploading` in one Project at any point of the table")
+        # Every cell of the group was run: acts, callers and two kinds of session.
+        self.assertEqual(cells, len(acts) * len(CALLERS) * 2)
+        # The store allows `limits.open_sets` sets in `uploading` at a time in a
+        # Project (100 by default). A group makes fewer than that, and asks for
+        # the deletion of those it left at its end.
+        self.assertLess(
+            self.empty_open_sets(), 100, "sets in `uploading` in one Project at the end of a group"
+        )
+
+    def test_acts_on_an_open_set_for_every_caller_in_both_kinds_of_session(self):
+        """The acts on a set in `uploading` that has no page."""
+        self.table(GROUPS["open"])
+
+    def test_acts_on_a_page_for_every_caller_in_both_kinds_of_session(self):
+        """The acts that send a page, give links for it and ask which files miss."""
+        self.table(GROUPS["pages"])
+
+    def test_acts_that_end_a_set_for_every_caller_in_both_kinds_of_session(self):
+        """The seal, the mark of keeping and the deletion asked."""
+        self.table(GROUPS["ended"])
+
+    def test_acts_on_a_ready_set_for_every_caller_in_both_kinds_of_session(self):
+        """The names removed, the file list and the download links."""
+        self.table(GROUPS["ready"])
 
     @staticmethod
     def refused(name: str) -> str:
