@@ -303,7 +303,7 @@ class WorkflowRoutingTest(unittest.TestCase):
             for s in load("deployment-smokes.yml")["jobs"]["smoke"]["steps"]
             if "run_deployment_smoke.sh" in s.get("run", "")
         ]
-        self.assertEqual(sorted(sum(steps, [])), sorted(scripts))
+        self.assertEqual(sorted(itertools.chain(*steps)), sorted(scripts))
         # The doctor it runs reports on every stack of the host.
         self.assertIn(["two-environments"], steps)
         self.assertEqual(
