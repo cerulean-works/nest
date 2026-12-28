@@ -161,15 +161,15 @@ class FilesSettingsTests(unittest.TestCase):
         self.assertEqual(self.problems(settings), [REFUSAL])
 
     def test_the_store_must_not_be_the_run_archive_s(self):
-        # The same bucket on the same endpoint, and the same access key ID.
+        # The same bucket name and the same access key ID.
         same = {**store(), **archive(NEST_ARCHIVE_S3_BUCKET=BUCKET)}
         same["NEST_ARCHIVE_S3_ACCESS_KEY_ID"] = "testing"
         self.assertEqual(
             self.problems(same),
             [
                 (
-                    "NEST_FILES_S3_BUCKET names the run archive's bucket on the same endpoint: "
-                    "user files need a bucket of their own"
+                    "NEST_FILES_S3_BUCKET must differ from NEST_ARCHIVE_S3_BUCKET: the file "
+                    "store needs a bucket name of its own, whatever the endpoint"
                 ),
                 (
                     "NEST_FILES_S3_ACCESS_KEY_ID is the run archive's: user files need credentials "
@@ -179,25 +179,62 @@ class FilesSettingsTests(unittest.TestCase):
             ],
         )
 
-    def test_another_bucket_or_another_key_makes_no_conflict(self):
+    def test_the_same_bucket_name_is_refused_whatever_the_endpoints_are(self):
+        # The endpoints are not read by this check (ruling on #546): the same name
+        # can be one store written another way.
+        same_name = (
+            ("https://files.example.test", "https://files.example.test"),
+            ("https://files.example.test", "https://archive.example.test"),
+            ("https://archive.example.test", "https://files.example.test"),
+            (None, None),
+            (None, "https://files.example.test"),
+            ("https://files.example.test", None),
+        )
+        for files_endpoint, archive_endpoint in same_name:
+            with self.subTest(files_endpoint=files_endpoint, archive_endpoint=archive_endpoint):
+                settings = {
+                    **store(),
+                    **archive(NEST_ARCHIVE_S3_BUCKET=BUCKET),
+                    "NEST_ARCHIVE_S3_ACCESS_KEY_ID": "archive-key",
+                }
+                for name, endpoint in (
+                    ("NEST_FILES_S3_ENDPOINT", files_endpoint),
+                    ("NEST_ARCHIVE_S3_ENDPOINT", archive_endpoint),
+                ):
+                    if endpoint is None:
+                        del settings[name]
+                    else:
+                        settings[name] = endpoint
+                self.assertEqual(
+                    self.problems(settings),
+                    [
+                        (
+                            "NEST_FILES_S3_BUCKET must differ from NEST_ARCHIVE_S3_BUCKET: "
+                            "the file store needs a bucket name of its own, whatever the endpoint"
+                        ),
+                        REFUSAL,
+                    ],
+                )
+
+    def test_another_bucket_name_or_another_key_makes_no_conflict(self):
         self.assertEqual(self.problems({**store(), **archive()}), [REFUSAL])
-        # The same bucket on another endpoint is another store.
+        # Another bucket name on the same endpoint passes this check.
         self.assertEqual(
             self.problems(
                 {
                     **store(),
                     **archive(
-                        NEST_ARCHIVE_S3_BUCKET=BUCKET,
-                        NEST_ARCHIVE_S3_ENDPOINT="https://archive.example.test",
+                        NEST_ARCHIVE_S3_BUCKET="another-archive-bucket",
+                        NEST_ARCHIVE_S3_ENDPOINT="https://files.example.test",
                     ),
                 }
             ),
             [REFUSAL],
         )
+        # The access key ID check refuses by itself.
         only_key = {
             **store(),
-            **archive(NEST_ARCHIVE_S3_BUCKET=BUCKET, NEST_ARCHIVE_S3_ACCESS_KEY_ID="testing"),
-            "NEST_FILES_S3_BUCKET": "another-files-bucket",
+            **archive(NEST_ARCHIVE_S3_ACCESS_KEY_ID="testing"),
         }
         self.assertEqual(
             self.problems(only_key),
