@@ -299,7 +299,12 @@ class FilesSettingsTests(unittest.TestCase):
             "{} must be an https:// URL with no path, user or query (http:// only to a "
             "loopback address), and must name a port from 1 to 65535"
         )
-        for host, refused in (("[::1", True), ("[::1]:443", False), ("[::1]:99999", True)):
+        for host, refused in (
+            ("[::1", True),
+            ("[::1]:443", False),
+            ("[::1]:99999", True),
+            ("[files.example.test]:443", True),
+        ):
             with self.subTest(host=host):
                 endpoint = f"https://{host}"
                 try:
