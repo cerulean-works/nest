@@ -260,11 +260,12 @@ class CallsTests(_Base):
 
     def test_get_answers_a_file_set_as_its_caller_may_see_it_and_records_nothing(self):
         made = self.create()
+        token = self.token(self.member)
         before = len(self.events())
         request = execution_pb2.GetFileSetRequest(file_set_id=made.file_set_id)
         self.assertEqual(self.call("GetFileSet", request), made)
         # A member who is not the maker sees the same file set, without its label.
-        answer = self.call("GetFileSet", request, token=self.token(self.member))
+        answer = self.call("GetFileSet", request, token=token)
         unlabeled = execution_pb2.FileSet()
         unlabeled.CopyFrom(made)
         unlabeled.ClearField("label")
