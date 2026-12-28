@@ -22,17 +22,27 @@ from unittest import mock
 import grpc
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
-from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of, page_of
+from test_file_set_access import (
+    FILE,
+    LABEL,
+    PAGE,
+    SEALED,
+    body_of,
+    digest,
+    entry_of,
+    page_of,
+)
 
 from nest import file_set_rpc, manifest
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService
-from nest.config import load_database_config
+from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
 from nest.controller import ExecutionService
 from nest.db import (
     Database,
     FileLimits,
     FileSetStore,
     IdentityStore,
+    Page,
     ProjectStore,
     SessionStore,
     hash_token,
@@ -630,3 +640,53 @@ class SevenCallsTests(_Base):
                 "not_a_member",
             ),
         )
+
+    def test_pages_answers_the_hash_of_each_page_and_writes_no_row(self):
+        """The answer holds the hash of each page in the order of its number: its place
+        in the answer is its number, and no total is sent. The pages of a manifest show
+        no name, so the call writes no row."""
+        ident = self.sealed((FILE,), ("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        request = execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+        answer = self.call("GetFileSetPages", request)
+        pages = (page_of(0, FILE), page_of(1, "a.txt", "b.txt"), page_of(2, "c.txt"))
+        self.assertEqual(list(answer.page_sha256), [manifest.page_hash(data) for data in pages])
+        self.assertEqual(len(self.events()), before)
+        # A member who is not the maker may not read the names: the refusal is recorded.
+        self.projects.set_role(self.lab, self.member, "viewer")
+        error = self.refused("GetFileSetPages", request, token=self.token(self.member))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.read",
+                "denied",
+                "grpc",
+                self.member,
+                self.session_ids[self.member],
+                self.lab,
+                None,
+                None,
+                "role",
+            ),
+        )
+
+    def test_pages_answers_no_more_than_set_pages_under_the_bound_of_a_message(self):
+        """The store is made to answer one page more than a manifest holds: the answer
+        is cut at `SET_PAGES`. The call has no trailer, and none is read."""
+        ident = self.sealed((FILE,))
+        more = [
+            Page(number, digest(number), 1, len(body_of()), 1, datetime(2026, 12, 1, tzinfo=UTC))
+            for number in range(manifest.SET_PAGES + 1)
+        ]
+        with mock.patch.object(self.service.store, "pages", return_value=more):
+            answer = self.call(
+                "GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+            )
+        self.assertEqual(
+            list(answer.page_sha256), [digest(number) for number in range(manifest.SET_PAGES)]
+        )
+        self.assertLess(answer.ByteSize(), DEFAULT_GRPC_MAX_MESSAGE_BYTES)
