@@ -316,3 +316,24 @@ def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_
 
     # The store got all but the last block: neither the file nor what it became.
     assert len(keeping.kept) < len(body) and keeping.kept not in (body, other)
+
+
+def test_what_send_file_answers_when_the_store_refuses_before_it_reads_the_body(store, tmp_path):
+    """A store that answers the refusal of a link at once and closes, with the
+    body of 40 MiB not read: the SDK still reads its answer."""
+    body = body_of(40)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.refuse_unread = 1
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_transfer.send_file(link, where)
+
+    assert str(refused.value) == (
+        "The link of the file a.bin (place 0) was refused once by the file store; ask again later."
+    )
+    for part in parts_of(link):
+        assert part not in repr(vars(refused.value)) + str(refused.value) + repr(refused.value)
+    assert (store.refuse_unread, store.made) == (0, 0)
+    assert versions_at(store, link) == []

@@ -136,6 +136,10 @@ class FileStore:
         were read and before the rest, with the key of the object: a test
         changes a file in the middle of its sending. The body of any other
         request is read at once."""
+        self.refuse_unread = 0
+        """How many requests through a link are refused next before their body
+        is read, each with the 403 a store answers to a link that ran out. The
+        connection is closed then, with its body unread."""
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -456,6 +460,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def answer(self) -> None:
         store = cast(_Server, self.server).store
+        if store.refuse_unread and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            store.refuse_unread -= 1
+            self._send(403, _error("AccessDenied", "Access Denied."))
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if store.during_put is None or self.command != "PUT":
