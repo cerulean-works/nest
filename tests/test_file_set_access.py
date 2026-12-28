@@ -500,6 +500,7 @@ class EventTests(_Base):
         transaction: nothing is read after the transaction that checked the
         right has ended."""
         seen: list[psycopg.Connection] = []
+        status: list[pq.TransactionStatus] = []
         # The service has a store of its own, not the one the test made: the
         # method is wrapped on the store the service calls.
         read = self.service.store.pages
@@ -507,6 +508,9 @@ class EventTests(_Base):
         def pages(ident, *, conn=None):
             assert conn is not None, "the pages are read with the connection of the role"
             seen.append(conn)
+            # The status is taken at the read: after the call of the service has
+            # returned, its transaction has ended and the status says IDLE.
+            status.append(conn.info.transaction_status)
             return read(ident, conn=conn)
 
         ident = self.prepared("seal", self.users["creator"])
@@ -514,10 +518,10 @@ class EventTests(_Base):
             self.assertEqual(len(self.service.pages(self.caller("creator"), ident)), 1)
         [conn] = seen
         self.assertIsNotNone(conn)
-        self.assertEqual(conn.info.transaction_status, pq.TransactionStatus.INTRANS)
+        self.assertEqual(status, [pq.TransactionStatus.INTRANS])
         with mock.patch.object(self.service.store, "pages", pages):
             self.assertEqual(self.outcome("read", self.caller("viewer"), ident), "denied: role")
-        self.assertEqual(seen, [conn])
+        self.assertEqual((seen, status), ([conn], [pq.TransactionStatus.INTRANS]))
 
 
 class TextTests(_Base):
