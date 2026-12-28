@@ -10,10 +10,11 @@ from uuid import UUID
 import grpc
 import pytest
 from file_set_servicer import FileSetServicer
-from test_file_set_rpc import LIMITS, PRINCIPAL, SET, view
+from test_file_set_rpc import LIMITS, PRINCIPAL, SET, page, record, sets, view
 from test_project_limits_rpc import _serve
 
 from nest import client, db, file_objects, file_set_calls
+from nest.authz.file_sets import MissingFile
 from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
 from nest.db import DatabaseError
@@ -38,6 +39,7 @@ from nest.file_set_calls import PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
 from nest.file_set_rpc import (
     COUNT_METADATA,
     DATABASE_MESSAGE,
+    LIST_AFTER_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
     STORE_OFF_MESSAGE,
@@ -831,3 +833,163 @@ def test_a_field_over_its_bound_is_refused_with_a_value_error(check, given, said
 )
 def test_a_field_within_its_bounds_is_given_to_the_call_as_it_is(check, given, answer):
     assert getattr(file_set_calls, check)(given) == answer
+
+
+def a_set(ident=SET, label="faces of the test"):
+    """A file set of the Project of the test, as the SDK answers it."""
+    return file_set_calls.FileSet(
+        str(ident), str(PROJECT_ID), "inputs", "uploading", 0, 0, 0, 0, MADE, label
+    )
+
+
+def a_record(place, path, size=100):
+    return file_set_calls.FileRecord(place, path, size, f"{place:064x}")
+
+
+def test_get_sends_the_set_and_answers_it_as_the_sdk_gives_it(refusing):
+    refusing.service.answers["get"] = view()
+
+    with _Act() as act:
+        found = file_set_calls.get(act, str(SET))
+
+    assert found == a_set()
+    assert refusing.requests == [
+        ("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+    ]
+
+
+def test_pages_sends_the_set_and_answers_the_hash_of_each_page(refusing):
+    refusing.service.answers["pages"] = [page("a" * 64), page("b" * 64)]
+
+    with _Act() as act:
+        found = file_set_calls.pages(act, str(SET))
+
+    assert found == ("a" * 64, "b" * 64)
+    assert refusing.requests == [
+        ("GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=str(SET)))
+    ]
+
+
+def test_missing_sends_the_set_and_the_page_and_answers_the_records(refusing):
+    refusing.service.answers["missing"] = [
+        MissingFile(0, "folder/one", 100, f"{0:064x}"),
+        MissingFile(3, "b", 103, f"{3:064x}"),
+    ]
+
+    with _Act() as act:
+        found = file_set_calls.missing(act, str(SET), 7)
+
+    assert found == (a_record(0, "folder/one", 100), a_record(3, "b", 103))
+    assert refusing.requests == [
+        (
+            "GetFileSetMissingFiles",
+            execution_pb2.GetFileSetMissingFilesRequest(file_set_id=str(SET), number=7),
+        )
+    ]
+
+
+def test_files_sends_the_set_and_the_page_and_answers_the_records_and_the_page_after(
+    refusing,
+):
+    refusing.service.answers["manifest_page"] = [record(3), record(4)]
+    refusing.service.answers["pages"] = [page(), page(), page()]
+
+    with _Act() as act:
+        found, after = file_set_calls.files(act, str(SET), 1)
+
+    assert found == (a_record(3, "faces/of/the/test", 1), a_record(4, "faces/of/the/test", 1))
+    assert after == 2
+    assert refusing.requests == [
+        ("GetFileSetFiles", execution_pb2.GetFileSetFilesRequest(file_set_id=str(SET), number=1))
+    ]
+
+
+def test_the_last_page_of_the_files_answers_no_page_after(refusing):
+    refusing.service.answers["manifest_page"] = [record(0)]
+    refusing.service.answers["pages"] = [page(), page()]
+
+    with _Act() as act:
+        _, after = file_set_calls.files(act, str(SET), 1)
+
+    assert after is None
+
+
+def test_list_sends_nothing_and_answers_a_page_with_the_bytes_held(refusing):
+    refusing.service.answers["list"] = sets(2, label="names of a test")
+    refusing.service.answers["held_bytes"] = 4096
+    later = UUID(int=SET.int + 1)
+
+    with _Act() as act:
+        found = file_set_calls.list(act)
+
+    assert found.file_sets == (a_set(label="names of a test"), a_set(later, "names of a test"))
+    assert (found.next_after, found.held_bytes) == (None, 4096)
+    assert refusing.requests == [("ListFileSets", execution_pb2.ListFileSetsRequest())]
+    project = UUID(os.environ["NEST_PROJECT_ID"])
+    assert refusing.service.calls == [
+        ("list", (PRINCIPAL, project), {"after": None}),
+        ("held_bytes", (PRINCIPAL, project), {}),
+    ]
+
+
+def test_list_sends_the_last_set_of_the_page_before_and_reads_the_bytes_no_more(refusing):
+    refusing.service.answers["list"] = []
+    later = UUID(int=SET.int + 1)
+
+    with _Act() as act:
+        found = file_set_calls.list(act, after=str(later))
+
+    assert (found.file_sets, found.next_after, found.held_bytes) == ((), None, None)
+    assert refusing.requests == [
+        ("ListFileSets", execution_pb2.ListFileSetsRequest(after=str(later)))
+    ]
+    project = UUID(os.environ["NEST_PROJECT_ID"])
+    assert refusing.service.calls == [("list", (PRINCIPAL, project), {"after": later})]
+
+
+@pytest.mark.parametrize("own, answer", [(None, (LIMITS.retention_days, False)), (7, (7, True))])
+def test_days_sends_an_empty_request_and_answers_the_days_that_apply(refusing, own, answer):
+    """A Project that set no days of its own gets the days of the deployment."""
+    refusing.service.answers["days"] = own
+
+    with _Act() as act:
+        found = file_set_calls.days(act)
+
+    assert found == file_set_calls.ProjectFileDays(*answer)
+    assert refusing.requests == [("GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest())]
+
+
+NOT_SENT = [
+    (file_set_calls.get, ("no ID",), {}, "file_set_id is not a valid UUID"),
+    (file_set_calls.pages, (None,), {}, "file_set_id is not a valid UUID"),
+    (
+        file_set_calls.missing,
+        (str(SET), 1_000),
+        {},
+        "The number of a page is a whole number from 0 to 999.",
+    ),
+    (
+        file_set_calls.files,
+        (str(SET), True),
+        {},
+        "The number of a page is a whole number from 0 to 999.",
+    ),
+    (
+        file_set_calls.files,
+        (str(SET), -1),
+        {},
+        "The number of a page is a whole number from 0 to 999.",
+    ),
+    (file_set_calls.list, (), {"after": "no ID"}, LIST_AFTER_MESSAGE),
+]
+
+
+@pytest.mark.parametrize(("call", "args", "kwargs", "said"), NOT_SENT)
+def test_a_field_of_a_call_that_reads_over_its_bound_sends_nothing(
+    refusing, call, args, kwargs, said
+):
+    with _Act() as act, pytest.raises(ValueError) as raised:
+        call(act, *args, **kwargs)
+
+    assert str(raised.value) == said
+    assert (refusing.requests, refusing.service.calls) == ([], [])

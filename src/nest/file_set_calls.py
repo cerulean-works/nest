@@ -39,7 +39,7 @@ from .errors import (
 from .manifest import PAGE_BYTES, SET_PAGES
 from .polling import Pacer, is_rate_limited
 from .project_selection import is_interactive
-from .proto import execution_pb2_grpc
+from .proto import execution_pb2, execution_pb2_grpc
 
 if TYPE_CHECKING:
     from .config import ClientConfig
@@ -221,6 +221,10 @@ class ProjectFileDays:
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
+    @classmethod
+    def _read(cls, answer: Any) -> ProjectFileDays:
+        return cls(retention_days=answer.retention_days, own=answer.own)
+
 
 @dataclass(frozen=True)
 class FileSetPage:
@@ -240,6 +244,14 @@ class FileSetPage:
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+    @classmethod
+    def _read(cls, answer: Any) -> FileSetPage:
+        return cls(
+            file_sets=tuple(FileSet._read(found) for found in answer.file_sets),
+            next_after=answer.next_after if answer.HasField("next_after") else None,
+            held_bytes=answer.held_bytes if answer.HasField("held_bytes") else None,
+        )
 
 
 def _id(text: str) -> str:
@@ -424,3 +436,70 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
         tls=act.config.tls,
         submits=False,
     )
+
+
+_LIST_AFTER = "after is the file_set_id of the last file set of the page before."
+"""What the Controller answers to an `after` that is no ID of a file set."""
+
+
+def _list_after(after: str) -> str:
+    """`after` as the ID of the last file set of the page before, or `ValueError`."""
+    try:
+        UUID(after)
+    except TypeError, ValueError, AttributeError:
+        raise ValueError(_LIST_AFTER) from None
+    return after
+
+
+def get(act: _Act, file_set_id: str) -> FileSet:
+    """The file set `file_set_id` as its caller may see it. Nothing is sent when
+    `file_set_id` is no UUID (`ValueError`)."""
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(_id(file_set_id)))
+    return FileSet._read(act.send("GetFileSet", asked))
+
+
+def pages(act: _Act, file_set_id: str) -> tuple[str, ...]:
+    """The hash of each page of the manifest the Controller accepted, by number of
+    page. Nothing is sent when a field is over its bound (`ValueError`)."""
+    asked = execution_pb2.GetFileSetPagesRequest(file_set_id=str(_id(file_set_id)))
+    return tuple(act.send("GetFileSetPages", asked).page_sha256)
+
+
+def missing(act: _Act, file_set_id: str, number: int) -> tuple[FileRecord, ...]:
+    """The records of the files of the page `number` that are not in the file store
+    with the size of their record. Nothing is sent when a field is over its bound
+    (`ValueError`)."""
+    asked = execution_pb2.GetFileSetMissingFilesRequest(
+        file_set_id=str(_id(file_set_id)), number=_number(number)
+    )
+    answer = act.send("GetFileSetMissingFiles", asked)
+    return tuple(FileRecord._read(record) for record in answer.files)
+
+
+def list(act: _Act, *, after: str | None = None) -> FileSetPage:
+    """The file sets of the Project, newest first, at most 100 at a time: a full page
+    names its last file set in `next_after`. Nothing is sent when `after` is no ID
+    (`ValueError`)."""
+    asked = execution_pb2.ListFileSetsRequest()
+    if after is not None:
+        asked.after = str(_list_after(after))
+    return FileSetPage._read(act.send("ListFileSets", asked))
+
+
+def days(act: _Act) -> ProjectFileDays:
+    """The days a file set of the Project that is not kept is kept."""
+    return ProjectFileDays._read(
+        act.send("GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest())
+    )
+
+
+def files(act: _Act, file_set_id: str, number: int) -> tuple[tuple[FileRecord, ...], int | None]:
+    """The records of the page `number` of the manifest of a set that is ready, and
+    the number of the page after it, or `None` when this page is the last. Nothing
+    is sent when a field is over its bound (`ValueError`)."""
+    asked = execution_pb2.GetFileSetFilesRequest(
+        file_set_id=str(_id(file_set_id)), number=_number(number)
+    )
+    answer = act.send("GetFileSetFiles", asked)
+    after = answer.next_number if answer.HasField("next_number") else None
+    return tuple(FileRecord._read(record) for record in answer.files), after
