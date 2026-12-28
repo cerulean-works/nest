@@ -25,7 +25,6 @@ from unittest import mock
 from test_detached import payload
 from test_execution_logs import _LogBase
 
-from nest import signals
 from nest.audit import AuditLog
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
@@ -870,12 +869,12 @@ class EnvironmentGcRaceTests(_Shell):
         )
         with (
             mock.patch("nest.scratch.MAX_GC_CHUNK", group),
-            mock.patch("nest.scratch.signals.emit", wraps=signals.emit) as emit,
-            self.assertNoLogs("nest.signals", logging.WARNING),
+            self.assertLogs("nest.signal", logging.INFO) as logs,
         ):
             self.collect(steps, run=maintainer.run_once)
         records = [(c.args[1], c.kwargs["details"]) for c in audit.record.call_args_list]
-        return records, [c.kwargs["outcome"] for c in emit.call_args_list], maintainer
+        lines = [record.getMessage() for record in logs.records]
+        return records, [v.removeprefix("signal env_gc outcome=") for v in lines], maintainer
 
     # Whole environments
 
