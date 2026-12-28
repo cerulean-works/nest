@@ -597,17 +597,21 @@ class ListTests(_Base):
             )
         self.assertEqual(len(self.store.list(self.lab)), 4)
 
-    def test_the_page_holds_100_sets(self):
-        """A Project has at most 100 sets uploading, so the rest are sealed."""
-        made = [self.ready() for _ in range(100)]
-        made += [self.set() for _ in range(100)]
-        page = self.store.list(self.lab)
-        self.assertEqual(len(page), 100)
-        self.assertEqual(page[0].id, made[-1].id)
-        rest = self.store.list(self.lab, after=page[-1].id)
-        self.assertEqual(len(rest), 100)
-        self.assertEqual(rest[-1].id, made[0].id)
-        self.assertEqual(self.store.list(self.lab, after=rest[-1].id), [])
+    def test_the_pages_hold_each_set_once_in_order_and_the_last_is_empty(self):
+        """Several pages hold each set once, the newest first, and the page after
+        the last is empty. The size of a page is made small for this test, so
+        that few sets are made; it is checked apart."""
+        self.assertEqual(file_sets.LIST_ROWS, 100)
+        made = [self.ready() for _ in range(3)]
+        made += [self.set() for _ in range(3)]
+        with mock.patch.object(file_sets, "LIST_ROWS", 4):
+            page = self.store.list(self.lab)
+            self.assertEqual(len(page), 4)
+            self.assertEqual(page[0].id, made[-1].id)
+            rest = self.store.list(self.lab, after=page[-1].id)
+            self.assertEqual(len(rest), 2)
+            self.assertEqual(rest[-1].id, made[0].id)
+            self.assertEqual(self.store.list(self.lab, after=rest[-1].id), [])
 
     def test_a_set_that_is_deleted_is_not_listed(self):
         gone = self.ready("gone")
@@ -635,12 +639,23 @@ class ListTests(_Base):
 
     def test_sets_made_at_the_same_time_come_by_id_and_page_once(self):
         """Seven sets with one `created_at`, as a transaction that makes many
-        writes them: the pages hold each once, and the ID tells them apart."""
-        made = [self.set() for _ in range(7)]
-        self.conn.execute(
-            "UPDATE file_sets SET created_at = %s WHERE project_id = %s",
-            (self.row(made[0].id)["created_at"], self.lab),
-        )
+        writes them: the pages hold each once, and the ID tells them apart.
+
+        The sets are made through one connection: its first statement begins
+        one transaction, so `now()` is the same for the seven rows, and the
+        transaction is committed when they are made. The trigger that keeps
+        the time of creation of a set is on, as for any other change."""
+        with connect(self.url) as conn:
+            # The connection of the fixture answers at once (autocommit); out of
+            # it, the first statement begins the transaction of the caller.
+            conn.autocommit = False
+            made = [
+                self.store.create(self.lab, self.owner, "inputs", limits=self.limits, conn=conn)
+                for _ in range(7)
+            ]
+            conn.commit()
+        times = {self.row(ident.id)["created_at"] for ident in made}
+        self.assertEqual(len(times), 1, "the seven sets were not made in one transaction")
         with mock.patch.object(file_sets, "LIST_ROWS", 3):
             first = self.store.list(self.lab)
             second = self.store.list(self.lab, after=first[-1].id)
