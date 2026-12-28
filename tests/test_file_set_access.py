@@ -22,6 +22,7 @@ from nest.db import (
     FileSetNotFoundError,
     FileSetStore,
     IdentityStore,
+    Page,
     ProjectStore,
     upgrade,
 )
@@ -116,7 +117,7 @@ class _Base(PostgresTestCase):
             self.store.request_deletion(ident)
         return ident
 
-    def act(self, act: str, who: Principal, ident: uuid.UUID) -> FileSetView:
+    def act(self, act: str, who: Principal, ident: uuid.UUID) -> FileSetView | list[Page]:
         """Does `act` as `who` on the file set `ident` and answers what the service did."""
         service, limits = self.service, self.limits
         if act == "create":
@@ -249,7 +250,7 @@ class EventTests(_Base):
             with self.subTest(act=act):
                 made = self.prepared(act, self.users["creator"])
                 view = self.act(act, who, made)
-                ident = view.id
+                ident = view.id if isinstance(view, FileSetView) else made
                 [row, *more] = self.events(event)
                 self.assertEqual(more, [])
                 self.assertEqual(
