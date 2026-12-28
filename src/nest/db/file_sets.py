@@ -606,7 +606,8 @@ class FileSetStore:
         """
         Asks for the deletion of a file set that is not `deleted`: it becomes
         `deleting`, and no new run can use it. The files are removed from the
-        store when nothing uses the file set.
+        store when nothing uses the file set. A set that is `failed` loses its
+        reason here: the reason is kept while the state is `failed` only.
 
         With `remove_names`, the label is removed here and the sweep removes the
         pages of the manifest from the store. The totals, the hash and the audit
@@ -619,7 +620,7 @@ class FileSetStore:
             row = self._read(cursor, ident, lock=True)
             if row["state"] == "deleted":
                 raise FileSetStateError("A file set that is deleted is not deleted again")
-            changes: dict[str, object] = {"state": "deleting"}
+            changes: dict[str, object] = {"state": "deleting", "failure": None}
             if remove_names and row["names_removed_at"] is None:
                 changes.update(label="", names_removed_at=_NOW)
             found = self._change(cursor, ident, _ALL_BUT_DELETED, "is not deleted again", **changes)
@@ -639,7 +640,8 @@ class FileSetStore:
 
         The names go with a deletion or after it. A file set that is not
         `deleting` or `deleted` is refused, unless `delete` is set: the deletion
-        is asked in the same call then.
+        is asked in the same call then, and a set that is `failed` loses its
+        reason as `request_deletion` clears it.
 
         Raises [`db.FileSetStateError`]: The file set is not `deleting` or `deleted`,
             and `delete` is not set.
@@ -656,7 +658,8 @@ class FileSetStore:
                         f"this one is {row['state']}"
                     )
                 cursor.execute(
-                    "UPDATE file_sets SET state = 'deleting', updated_at = now() WHERE id = %s",
+                    "UPDATE file_sets SET state = 'deleting', failure = NULL, updated_at = now() "
+                    "WHERE id = %s",
                     (ident,),
                 )
             found = self._change(

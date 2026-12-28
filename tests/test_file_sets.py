@@ -227,6 +227,27 @@ class StoreTests(_Base):
         self.assertEqual((again.state, again.failure), ("collecting", None))
         self.assertEqual(self.page(again.id, 1, bytes=80, size=1).pages, 2)
 
+    def test_a_set_that_failed_for_the_limit_can_be_deleted(self):
+        """The database holds a reason only while the state is `failed`, so the
+        deletion of such a set writes the state and clears the reason together."""
+        limits = FileLimits(1_000, 30)
+
+        def failed() -> uuid.UUID:
+            collecting = self.store.start_collection(self.set("artifacts").id)
+            self.page(collecting.id, 0, bytes=900, size=50, limits=limits)
+            with self.assertRaises(FileSetLimitError):
+                self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
+            return collecting.id
+
+        asked = self.store.request_deletion(failed())
+        self.assertEqual((asked.state, asked.failure), ("deleting", None))
+        named = self.store.remove_names(failed(), delete=True)
+        self.assertEqual(
+            (named.state, named.failure, named.label, named.names_removed_at is None),
+            ("deleting", None, "", False),
+        )
+        self.assertEqual(self.store.mark_deleted(asked.id).state, "deleted")
+
     def test_two_transactions_that_accept_a_page_at_the_limit_pass_one(self):
         limits = FileLimits(1_001, 30)
         first, second = self.set(), self.set()
