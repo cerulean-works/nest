@@ -636,8 +636,10 @@
   its record. A check that fails changes nothing, and its error says how many files
   are wrong and the first of them by their place. If a page in the file store is not
   the page the Controller accepted, or the file store holds an object the manifest
-  does not list, the error says to delete the file set and to start a new one, and
-  the Controller logs a warning with the ID of the set. One check runs in a
+  does not list, or a file is there with another size than its record, the error
+  says to delete the file set and to start a new one, and the Controller logs a
+  warning with the ID of the set. A file of another size is named before the
+  files that are missing. One check runs in a
   Controller at a time, on the thread that serves the call: a second caller gets
   "try again later" at once, and a seal of a large set can hold one thread of the
   server for a while. A seal asked again with the same hash and the same mark of

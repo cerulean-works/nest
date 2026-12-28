@@ -66,13 +66,16 @@ class FileSetFilesError(ValueError):
     which: `page` (a page read is not the page that was accepted), `missing` (a
     file is not in the store), `size` (a file has another size than its record),
     `unknown` (an object is at a place the manifest does not list) or `place`
-    (an object is not at a place at all).
+    (an object is not at a place at all). With files missing and a file of
+    another size, the error is for the size: a link of upload cannot replace the
+    file, so the set cannot be sealed.
 
     The error says how many files it concerns (`count`) and the first of them by
     their place (`places`, at most [`FIRST_PLACES`]; `place` is the first, and for
     `page` the number of the page). It never holds the whole list, a key or a
-    bucket name. `start_again` is true when sending again cannot help: the set
-    is to be deleted and a new one started."""
+    bucket name. `start_again` is true when sending again cannot help, which is
+    for every reason but `missing` and `place`: the set is to be deleted and a
+    new one started."""
 
     def __init__(
         self,
@@ -355,9 +358,11 @@ class FileSetObjects:
         Raises:
             `FileSetBusyError`: Another check runs in this Controller.
             `FileSetFilesError`: A page or the files are not those of the pages.
-                It says how many files are wrong and the first of them; for a page
-                that is not the page accepted and for an object the manifest does
-                not list, it says to delete the set and to start a new one.
+                It says how many files are wrong and the first of them. For a page
+                that is not the page accepted, for a file of another size than its
+                record and for an object the manifest does not list, it says to
+                delete the set and to start a new one; a file of another size is
+                named before the files that are missing.
             `FileSetStoreUnavailableError`: The store did not answer.
             `manifest.InvalidManifest`: As `manifest.check_manifest`.
         """
@@ -368,12 +373,18 @@ class FileSetObjects:
             # one check holds at most one parsed manifest while it runs.
             del pages
             found = self.listed(set_id)
+            # A file of another size is named before the files that are missing: the
+            # set cannot be sealed, so nobody is told to send a file to it.
+            sized = [
+                place
+                for place, entry in enumerate(entries)
+                if place in found and found[place] != entry.size
+            ]
+            if sized:
+                raise self._start_again(FileSetFilesError("size", sized, start_again=True), set_id)
             missing = [place for place in range(len(entries)) if place not in found]
             if missing:
                 raise FileSetFilesError("missing", missing)
-            sized = [place for place, entry in enumerate(entries) if found.get(place) != entry.size]
-            if sized:
-                raise FileSetFilesError("size", sized)
             unknown = [place for place in sorted(found) if place >= len(entries)]
             if unknown:
                 raise self._start_again(

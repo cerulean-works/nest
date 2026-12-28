@@ -253,8 +253,8 @@ START_AGAIN = " Sending again does not help: delete the file set and start a new
             "size",
             (2,),
             1,
-            "1 file in the file store has another size than its record: at place 2.",
-            False,
+            "1 file in the file store has another size than its record: at place 2." + START_AGAIN,
+            True,
         ),
         (
             _unknown,
@@ -325,13 +325,14 @@ def test_the_error_says_how_many_files_are_wrong_and_the_first_places_only(store
     assert caplog.records == []
 
 
-@pytest.mark.parametrize("change", [_unknown, _page])
+@pytest.mark.parametrize("change", [_size, _unknown, _page])
 def test_one_warning_with_the_id_of_the_set_is_logged_when_sending_again_cannot_help(
     full, store, change, caplog
 ):
-    """A page that is not the page accepted or an object the manifest does not
-    have: one warning of the Controller, with the ID of the set and nothing
-    else. No warning for a file that is missing or of another size."""
+    """A page that is not the page accepted, a file of another size than its
+    record or an object the manifest does not have: one warning of the
+    Controller, with the ID of the set and nothing else. No warning for a file
+    that is missing."""
     made, _pages, hashes = full
     change(store, made, hashes)
     with (
@@ -364,6 +365,33 @@ def test_a_key_that_is_not_a_place_is_refused_and_is_no_reason_to_start_again(fu
     assert (refused.value.reason, refused.value.count) == ("place", 1)
     assert not refused.value.start_again
     assert caplog.records == []
+
+
+def test_a_file_of_another_size_is_named_before_the_files_that_are_missing(full, store):
+    """A link of upload never replaces an object, so a file of another size
+    cannot be sent again: the set cannot be sealed. With files missing as well,
+    the error is for the size and says nothing about sending a file again."""
+    made, _pages, hashes = full
+    store._delete(f"sets/{SET}/files/0", "null")
+    store._store(f"sets/{SET}/files/2", b"short")
+    with pytest.raises(FileSetFilesError) as refused:
+        made.check(SET, hashes)
+    error = refused.value
+    assert (error.reason, error.count, error.places, error.start_again) == (
+        "size",
+        1,
+        (2,),
+        True,
+    )
+    assert str(error) == (
+        "1 file in the file store has another size than its record: at place 2." + START_AGAIN
+    )
+    assert "ask for the seal again" not in str(error)
+    # The file that was missing is sent: the seal still cannot pass.
+    store.put(f"sets/{SET}/files/0", body_of("a.txt"))
+    with pytest.raises(FileSetFilesError) as refused:
+        made.check(SET, hashes)
+    assert refused.value.reason == "size"
 
 
 def test_the_pages_and_the_parsed_manifest_are_freed_before_the_check_answers(full, monkeypatch):

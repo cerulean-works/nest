@@ -209,10 +209,12 @@ role in the Project changes afterwards.
   file against the manifest: each page read from the file store must hash to the
   page it accepted, and each file must be in the file store with the size of its
   record. A file that is missing is sent again, and the seal is asked again.
-  If a page in the file store is not the page the
-  Controller accepted, or the file store holds a file the manifest does not
-  list, sending again does not help: the error says to delete the file set and
-  to start a new one. One check runs in a Controller at a time, on the thread
+  If a file is in the file store with another size than its record, a page in
+  the file store is not the page the Controller accepted, or the file store
+  holds a file the manifest does not list, sending again does not help: the
+  error says to delete the file set and to start a new one. A file of another
+  size is named before the files that are missing. One check runs in a
+  Controller at a time, on the thread
   that serves the call: a second caller gets "try again later" at once, and a
   seal of a large set can hold one thread of the server for a while. A seal
   asked again with the same hash and the same mark of keeping, on a file set

@@ -1479,13 +1479,14 @@ class SealTests(_Base):
         # The pages and the totals are those of the sealed set.
         self.assertEqual(self.store.get(ident).manifest_sha256, self.expected("a.txt", "b.txt"))
 
-    def test_a_file_that_is_missing_or_of_another_size_refuses_the_seal(self):
+    def test_a_file_that_is_missing_refuses_the_seal(self):
         """The set stays `uploading` and no row is written. The error says how many
-        files are wrong and at which place; `missing` gives the rest."""
+        files are wrong and at which place; `missing` gives the rest. The file
+        that is missing can be sent again, and the seal is asked again."""
         who = self.caller("creator")
         ident = self.open_with("a.txt", "b.txt", "c.txt")
         self.put_file(ident, 1, "b.txt")
-        self.put_file(ident, 2, "c.txt", b"short")
+        self.put_file(ident, 2, "c.txt")
         before = self.store.get(ident)
         rows = self.audit_rows()
         with self.assertRaises(FileSetFilesError) as caught:
@@ -1497,32 +1498,68 @@ class SealTests(_Base):
             (error.reason, error.count, error.places, error.start_again),
             ("missing", 1, (0,), False),
         )
-        self.assertIn("1 file of the manifest is not in the file store: at place 0.", str(error))
+        self.assertEqual(
+            str(error),
+            "1 file of the manifest is not in the file store: at place 0. Send it and ask "
+            "for the seal again; the list of the files missing gives the rest.",
+        )
         self.assertEqual(
             self.service.missing(who, ident, 0),
-            [
-                MissingFile(0, "a.txt", len(body_of("a.txt")), entry_of("a.txt").sha256),
-                MissingFile(2, "c.txt", len(body_of("c.txt")), entry_of("c.txt").sha256),
-            ],
-        )
-        self.put_file(ident, 0, "a.txt")
-        with self.assertRaises(FileSetFilesError) as caught:
-            self.service.seal(
-                who, ident, self.expected("a.txt", "b.txt", "c.txt"), limits=self.limits
-            )
-        self.assertEqual(
-            (caught.exception.reason, caught.exception.count, caught.exception.places),
-            ("size", 1, (2,)),
+            [MissingFile(0, "a.txt", len(body_of("a.txt")), entry_of("a.txt").sha256)],
         )
         self.assertEqual(self.store.get(ident), before)
         self.assertEqual(self.audit_rows(), rows)
-        self.put_file(ident, 2, "c.txt")
+        self.put_file(ident, 0, "a.txt")
         self.assertEqual(
             self.service.seal(
                 who, ident, self.expected("a.txt", "b.txt", "c.txt"), limits=self.limits
             ).state,
             "ready",
         )
+
+    def test_a_file_of_another_size_says_to_start_a_new_set_and_is_named_before_the_missing(
+        self,
+    ):
+        """A file of another size than its record cannot be sent again over a
+        link, so the set cannot be sealed. The error is as for the two other
+        cases in which sending again cannot help: it says to delete the set and
+        to start a new one, and the Controller logs one warning with the ID of
+        the set. With a file missing as well, the error is for the size, so
+        that nobody sends a file to a set that cannot be sealed."""
+        who = self.caller("creator")
+        ident = self.open_with("a.txt", "b.txt")
+        self.put_file(ident, 1, "b.txt", b"short")
+        before = self.store.get(ident)
+        rows = self.audit_rows()
+        said = (
+            "1 file in the file store has another size than its record: at place 1. "
+            "Sending again does not help: delete the file set and start a new one."
+        )
+        for sent in (False, True):
+            with self.subTest(file_missing_sent=sent):
+                if sent:
+                    self.put_file(ident, 0, "a.txt")
+                with (
+                    self.assertLogs("nest.file_objects", level="WARNING") as logged,
+                    self.assertRaises(FileSetFilesError) as caught,
+                ):
+                    self.service.seal(
+                        who, ident, self.expected("a.txt", "b.txt"), limits=self.limits
+                    )
+                error = caught.exception
+                self.assertEqual(
+                    (error.reason, error.count, error.places, error.start_again),
+                    ("size", 1, (1,), True),
+                )
+                self.assertEqual(str(error), said)
+                [line] = logged.records
+                self.assertEqual(
+                    line.getMessage(),
+                    f"File set {ident}: the file store does not hold the manifest of the set; "
+                    "the set is to be deleted and a new one started",
+                )
+                self.assertEqual(self.store.get(ident), before)
+                self.assertEqual(self.audit_rows(), rows)
 
     def test_an_object_the_manifest_does_not_list_or_another_page_says_to_start_a_new_set(self):
         """Sending again cannot help in either case: the error says to delete the
