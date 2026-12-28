@@ -107,7 +107,7 @@ class _Base(PostgresTestCase):
     def prepared(self, act: str, maker: uuid.UUID) -> uuid.UUID:
         """A file set with a label, made by `maker`, in the state the act needs."""
         ident = self.store.create(self.lab, maker, "inputs", limits=self.limits, label=LABEL).id
-        if act in ("seal", "keep"):
+        if act in ("seal", "keep"):  # a page sent by the act itself is `page.put`
             self.store.accept_page(
                 ident, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
             )
@@ -209,6 +209,39 @@ class RightsTests(_Base):
         )
         self.assertIsNone(self.store.get(made_before_leaving).names_removed_at)
 
+    def test_sealing_a_set_kept_needs_the_right_to_mark_it_kept(self):
+        """A seal that keeps the set is refused to one who may not mark it kept, and
+        the refusal is recorded although the transaction of the seal has ended."""
+        own = self.prepared("seal", self.users["late_viewer"])
+        before = self.store.get(own)
+        late = self.caller("late_viewer")
+        with self.assertRaises(AccessDeniedError) as caught:
+            self.service.seal(late, own, whole(0), limits=self.limits, kept=True)
+        self.assertEqual(caught.exception.reason, "role")
+        self.assertEqual(self.events("file_set.sealed"), [])
+        [row, *more] = [
+            row for row in self.events("file_set.keep") if row[3] == self.users["late_viewer"]
+        ]
+        self.assertEqual(more, [])
+        self.assertEqual((row[1], row[8]), ("denied", "role"))
+        after = self.store.get(own)
+        self.assertEqual(
+            (after.state, after.kept, after.sealed_at, after.names_removed_at, after.label),
+            (before.state, False, None, None, LABEL),
+        )
+        # An Owner seals a set that another member made, and keeps it.
+        theirs = self.prepared("seal", self.users["creator"])
+        owner = self.caller("owner")
+        self.assertEqual(
+            self.service.seal(owner, theirs, whole(0), limits=self.limits, kept=True).state, "ready"
+        )
+        self.assertTrue(self.store.get(theirs).kept)
+        [kept, *more] = self.events("file_set.sealed")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            (kept[3], kept[7], kept[9]["kept"]), (self.users["owner"], str(theirs), True)
+        )
+
     def test_a_cli_session_needs_the_scope_of_the_act(self):
         """`jobs:run` for the acts and the file list, `projects:read` to see a file set."""
         ident = self.prepared("seal", self.users["creator"])
@@ -294,7 +327,9 @@ class EventTests(_Base):
                         {key: getattr(view, key) for key in self.TOTALS},
                     )
                 self.assertEqual(
-                    {key: value for key, value in details.items() if key not in self.TOTALS},
+                    details
+                    if act == "create"
+                    else {key: value for key, value in details.items() if key not in self.TOTALS},
                     {
                         "create": {"kind": "inputs"},
                         "seal": {"kept": False, "retention_days": 30},
@@ -307,7 +342,7 @@ class EventTests(_Base):
 
     def test_the_names_go_with_the_deletion_in_two_rows_of_one_act(self):
         """To ask for a deletion with the names writes both events, in one transaction."""
-        ident = self.prepared("names.remove", self.users["creator"])
+        ident = self.prepared("see", self.users["creator"])
         asked = self.caller("owner")
         view = self.service.request_deletion(asked, ident, remove_names=True)
         [first, *more] = self.events("file_set.delete_requested")
@@ -351,7 +386,9 @@ class EventTests(_Base):
             with self.subTest(caller=name):
                 actor = self.caller(name)
                 self.assertEqual(self.outcome("seal", actor, ident), got)
-                [row, *more] = self.events("file_set.seal")
+                [row, *more] = [
+                    row for row in self.events("file_set.seal") if row[3] == self.users[name]
+                ]
                 self.assertEqual(more, [])
                 self.assertEqual(
                     (row[0], row[1], row[3], row[4], row[5], row[6], row[7], row[8]),
