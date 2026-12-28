@@ -31,7 +31,7 @@ from nest.errors import (
     RemoteAccessDeniedError,
     UnsupportedFeatureError,
 )
-from nest.file_set_calls import _Act, _failed
+from nest.file_set_calls import PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
 from nest.file_set_rpc import (
     COUNT_METADATA,
     DATABASE_MESSAGE,
@@ -489,3 +489,59 @@ def test_a_call_that_no_row_and_no_rule_of_the_client_names_is_raised_as_it_came
 
     with _Act() as act:
         assert _failed(inside, act, 900.0) is None
+
+
+class Clock:
+    """The clock of the pacing as a test moves it: a wait moves the clock and takes no
+    real second. It keeps when each call was sent."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.waits = []
+        self.sent_at = []
+
+    def read(self):
+        return self.now
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def test_a_hundred_calls_are_paced_after_the_first_twenty(controller, monkeypatch):
+    controller.service.answers["get"] = view()
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    with _Act() as act:
+        for _ in range(100):
+            act.send("GetFileSet", asked)
+            clock.sent_at.append(clock.now)
+
+    assert len(controller.service.calls) == 100
+    # Twenty calls at once, then twenty by five seconds: four waits in all, and the
+    # hundredth call is sent twenty seconds after the first.
+    assert clock.waits == [5.0, 5.0, 5.0, 5.0]
+    assert clock.now == 20.0
+    assert all(later - earlier >= 5.0 for earlier, later in zip(clock.sent_at, clock.sent_at[20:]))
+
+
+def test_the_first_twenty_calls_wait_for_nothing_with_the_clock_of_the_machine(
+    controller, monkeypatch
+):
+    controller.service.answers["get"] = view()
+    waits = []
+    monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    with _Act() as act:
+        for _ in range(20):
+            act.send("GetFileSet", asked)
+
+        assert waits == []
+        act.send("GetFileSet", asked)
+
+    assert len(waits) == 1
+    assert 0 < waits[0] <= PACE_BURST / PACE_CALLS_A_SECOND

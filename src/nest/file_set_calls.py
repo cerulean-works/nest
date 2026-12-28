@@ -11,6 +11,8 @@ Nothing of a request or of an answer reaches a logger or the text of an error.
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import grpc
@@ -63,6 +65,16 @@ _ACCESS_KINDS = frozenset({"role", "scope", "browser_only"})
 _FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown"})
 """The kinds of a file fault, which answers `FileSetFilesError` with its trailers."""
 
+PACE_BURST = 20
+"""How many calls an act sends before its calls are paced."""
+
+PACE_CALLS_A_SECOND = 4
+"""How many calls an act makes in a second after the first `PACE_BURST`."""
+
+_now = time.monotonic
+_sleep = time.sleep
+"""The clock and the wait of the pacing, by one name each, so that a test moves them."""
+
 
 class _Act:
     """One channel and one session for a whole act on the file sets of a Project."""
@@ -71,6 +83,17 @@ class _Act:
         from .config import load_client_config
 
         self.config = config if config is not None else load_client_config()
+        self._sent: deque[float] = deque(maxlen=PACE_BURST)
+        """When the last `PACE_BURST` calls were sent, oldest first."""
+
+    def _pace(self) -> None:
+        """Waits before a call when the act sent `PACE_BURST` calls in less time than
+        they take at `PACE_CALLS_A_SECOND`; then notes the call."""
+        if self._sent.maxlen == len(self._sent):
+            wait = self._sent[0] + PACE_BURST / PACE_CALLS_A_SECOND - _now()
+            if wait > 0:
+                _sleep(wait)
+        self._sent.append(_now())
 
     def __enter__(self) -> Self:
         self.metadata = client.session_metadata(self.config, interactive=is_interactive())
@@ -86,6 +109,7 @@ class _Act:
         """One call of the protocol `name`, with the session as it stands when it is
         sent. The answer is the message of the protocol as it came."""
         deadline = self.config.rpc_timeout if timeout is None else timeout
+        self._pace()
         metadata = client.poll_metadata(self.config, self.metadata, self.session)
         with rpc_context(f"the file set call ({name})", deadline):
             try:
