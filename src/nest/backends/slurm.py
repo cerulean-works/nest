@@ -5546,8 +5546,9 @@ class SlurmBackend:
         output = self._ssh_bounded(command, sum(MAX_ENVIRONMENT_FILES) + 64)
         head, _, content = output.partition(b"\n")
         found = re.fullmatch(rb"nest-files ([0-9]{1,9}) ([0-9]{1,9})", head)
-        if found is None or len(content) != int(found[1]) + int(found[2]):
+        if found is None:
             return None
+        # The ID also shows a part that is missing.
         files = content[: int(found[1])], content[int(found[1]) :]
         return files if environment_id(*files) == env_id else None
 

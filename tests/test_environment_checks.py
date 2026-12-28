@@ -180,6 +180,9 @@ def test_environments_without_a_run_are_checked_one_after_the_other(make):
     assert read == [key(2).environment_id, key(1).environment_id]
     assert selector.calls == [(*FILES, "x86_64", "background")] * 2
     assert (registry.results, registry.links) == ({1: (), 2: ()}, {})
+    checks.review(PLATFORM, [Review(key(3).environment_id, "aarch64")], lambda env: FILES)
+    until(lambda: quiet(checks) and len(registry.results) == 3)
+    assert selector.calls.pop() == (*FILES, "aarch64", "background")
     # Decided already: its files aren't read again.
     checks.review(PLATFORM, reviews(1), lambda env: 1 / 0)
     until(lambda: quiet(checks))

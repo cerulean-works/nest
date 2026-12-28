@@ -1338,18 +1338,34 @@ class EnvironmentFilesTests(_Shell):
 
     def test_what_is_no_plain_file_is_never_opened(self):
         lock = self.directory / "uv.lock"
+        near = "n" * len(LOCK)  # So that the link is as large as the file.
         for change in (
             lambda: None,
             lambda: lock.mkdir(),
             lambda: os.mkfifo(lock),
             lambda: lock.symlink_to("/dev/zero"),
             lambda: lock.symlink_to(self.root / "same"),
+            lambda: lock.symlink_to(near),
         ):
             (self.root / "same").write_bytes(LOCK)
+            (self.directory / near).write_bytes(LOCK)
             shutil.rmtree(lock) if lock.is_dir() else lock.unlink()
             change()
             self.assertIsNone(self.read())
             lock.write_bytes(b"") if not os.path.lexists(lock) else None
+
+    def command(self) -> str:
+        with mock.patch.object(self.backend, "_ssh_bounded", return_value=b"") as run:
+            self.read()
+        return run.call_args.args[0]
+
+    def test_an_answer_that_is_cut_is_none(self):
+        real = self.backend._ssh_bounded
+        for cut in (1, len(LOCK), len(LOCK) + len(PYPROJECT)):
+            with self.subTest(cut):
+                answer = real(self.command(), 10**6)[:-cut]
+                with mock.patch.object(self.backend, "_ssh_bounded", return_value=answer):
+                    self.assertIsNone(self.read())
 
     def test_a_directory_that_is_a_link_or_gone_is_none(self):
         moved = self.directory.rename(self.root / "elsewhere")
