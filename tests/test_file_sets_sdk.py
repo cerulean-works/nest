@@ -31,6 +31,7 @@ from nest.errors import (
     FileSetStateError,
     FileSetUnavailableError,
     RemoteAccessDeniedError,
+    RpcTimeoutError,
     UnsupportedFeatureError,
 )
 from nest.file_set_calls import PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
@@ -189,6 +190,58 @@ def test_a_controller_without_the_file_sets_is_named_by_the_error_of_a_missing_f
 def controller():
     """A stand-in Controller with the file store on, served as in `test_file_set_servicer.py`."""
     yield from _serve(FileSetServicer())
+
+
+CALLS = (
+    "CreateFileSet",
+    "GetFileSet",
+    "PutFileSetPage",
+    "GetFileSetUploadLinks",
+    "GetFileSetMissingFiles",
+    "SealFileSet",
+    "ListFileSets",
+    "GetFileSetPages",
+    "GetFileSetFiles",
+    "GetFileSetDownloadLinks",
+    "SetFileSetKept",
+    "GetProjectFileDays",
+    "DeleteFileSet",
+)
+
+
+class Refusing(FileSetServicer):
+    """A stand-in Controller that ends the calls of a test as the test says. `endings`
+    gives, by the name of a call of the protocol, how its first calls end, in order: a
+    status, a message and the trailers. A call with no ending left goes on to the
+    stand-in. `requests` holds every request that came, by the name of its call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.endings: dict[str, list[tuple]] = {}
+        self.requests: list[tuple[str, object]] = []
+
+    def __getattribute__(self, name):
+        if name not in CALLS:
+            return super().__getattribute__(name)
+
+        def served(request, context):
+            endings = object.__getattribute__(self, "endings").get(name, [])
+            object.__getattribute__(self, "requests").append((name, request))
+            done = sum(asked == name for asked, _ in object.__getattribute__(self, "requests"))
+            if done <= len(endings):
+                status, message, trailers = endings[done - 1]
+                if trailers:
+                    context.set_trailing_metadata(trailers)
+                context.abort(status, message)
+            return getattr(FileSetServicer, name)(self, request, context)
+
+        return served
+
+
+@pytest.fixture
+def refusing():
+    """A stand-in Controller that ends calls as a test says; it answers the rest."""
+    yield from _serve(Refusing())
 
 
 def test_an_act_opens_one_channel_and_reads_the_session_again_before_each_call(
@@ -548,6 +601,139 @@ def test_the_first_twenty_calls_wait_for_nothing_with_the_clock_of_the_machine(
 
     assert len(waits) == 1
     assert 0 < waits[0] <= PACE_BURST / PACE_CALLS_A_SECOND
+
+
+TOO_MANY = "Too many calls from your Nest account; nothing was run. Retry in 1 seconds."
+RATE_LIMITED = (
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+    TOO_MANY,
+    ((ERROR_KIND_METADATA, "rate_limited"), ("retry-after", "1")),
+)
+UNMARKED = (grpc.StatusCode.RESOURCE_EXHAUSTED, "too many requests", ())
+ASKED = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+
+def asked(refusing, name="GetFileSet"):
+    return [request for asked_name, request in refusing.requests if asked_name == name]
+
+
+def waits_of(monkeypatch):
+    waits = []
+    monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
+    return waits
+
+
+def test_a_refusal_by_the_rate_is_asked_again_after_the_time_it_names(refusing, monkeypatch):
+    refusing.endings["GetFileSet"] = [RATE_LIMITED]
+    refusing.service.answers["get"] = view()
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        answer = act.send("GetFileSet", ASKED)
+
+    assert answer.file_set_id == str(SET)
+    # One wait, of at least the second the Controller named and less than the first
+    # pause of the pollers doubled.
+    assert len(waits) == 1 and 1 <= waits[0] < 2
+
+
+def test_nine_refusals_by_the_rate_in_a_row_raise_the_refusal(refusing, monkeypatch):
+    refusing.endings["GetFileSet"] = [RATE_LIMITED] * 9
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        error = refused(act, "GetFileSet", ASKED)
+
+    assert type(error) is ControllerRefusalError
+    assert (error.status, error.message) == ("RESOURCE_EXHAUSTED", TOO_MANY)
+    assert len(asked(refusing)) == 9
+    # Eight waits: doubled each time from 2 seconds, at most 60, never less than
+    # the second the Controller named.
+    ceilings = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+    assert len(waits) == 8
+    assert all(1 <= wait <= ceiling for wait, ceiling in zip(waits, ceilings))
+
+
+def test_a_refusal_by_the_rate_over_what_a_poller_waits_is_not_asked_again(refusing, monkeypatch):
+    far = (
+        RATE_LIMITED[0],
+        TOO_MANY,
+        ((ERROR_KIND_METADATA, "rate_limited"), ("retry-after", "400")),
+    )
+    refusing.endings["GetFileSet"] = [far]
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        error = refused(act, "GetFileSet", ASKED)
+
+    assert type(error) is ControllerRefusalError
+    assert (len(asked(refusing)), waits) == (1, [])
+
+
+def test_a_refusal_with_no_kind_is_asked_again_after_two_four_and_eight_seconds(
+    refusing, monkeypatch
+):
+    refusing.endings["GetFileSet"] = [UNMARKED] * 3
+    refusing.service.answers["get"] = view()
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        answer = act.send("GetFileSet", ASKED)
+
+    assert answer.file_set_id == str(SET)
+    assert (len(asked(refusing)), waits) == (4, [2, 4, 8])
+
+
+def test_four_refusals_with_no_kind_in_a_row_raise_the_refusal(refusing, monkeypatch):
+    refusing.endings["GetFileSet"] = [UNMARKED] * 4
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        error = refused(act, "GetFileSet", ASKED)
+
+    assert type(error) is ControllerRefusalError
+    assert (error.status, error.message) == ("RESOURCE_EXHAUSTED", "too many requests")
+    assert (len(asked(refusing)), waits) == (4, [2, 4, 8])
+
+
+def test_an_answer_makes_the_count_of_the_refusals_in_a_row_start_again(refusing, monkeypatch):
+    refusing.endings["GetFileSet"] = [RATE_LIMITED, UNMARKED, UNMARKED, UNMARKED]
+    refusing.service.answers["get"] = view()
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        first = act.send("GetFileSet", ASKED)
+        second = act.send("GetFileSet", ASKED)
+
+    assert (first.file_set_id, second.file_set_id) == (str(SET), str(SET))
+    # One refusal by the rate, then a call answered, then three with no kind.
+    assert len(waits) == 4 and 1 <= waits[0] < 2
+    assert waits[1:] == [2, 4, 8]
+
+
+OTHER_ENDINGS = [
+    ((grpc.StatusCode.UNAVAILABLE, "overloaded", ()), ConnectionError),
+    ((grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ()), RpcTimeoutError),
+    (
+        (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"{STATE_PAGE} [state]",
+            ((ERROR_KIND_METADATA, "state"),),
+        ),
+        FileSetStateError,
+    ),
+]
+
+
+@pytest.mark.parametrize(("ending", "cls"), OTHER_ENDINGS)
+def test_a_call_that_ends_another_way_is_not_asked_again(refusing, monkeypatch, ending, cls):
+    refusing.endings["GetFileSet"] = [ending]
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act, pytest.raises(cls):
+        act.send("GetFileSet", ASKED)
+
+    assert (len(asked(refusing)), waits) == (1, [])
 
 
 MADE = datetime(2026, 12, 1, tzinfo=UTC)

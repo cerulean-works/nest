@@ -37,6 +37,7 @@ from .errors import (
     rpc_context,
 )
 from .manifest import PAGE_BYTES, SET_PAGES
+from .polling import Pacer, is_rate_limited
 from .project_selection import is_interactive
 from .proto import execution_pb2_grpc
 
@@ -81,6 +82,11 @@ PACE_BURST = 20
 
 PACE_CALLS_A_SECOND = 4
 """How many calls an act makes in a second after the first `PACE_BURST`."""
+
+UNMARKED_TRIES = 3
+"""How many times a call refused with `RESOURCE_EXHAUSTED` and no kind of the Controller
+is sent again. Such a refusal comes from the gateway or from gRPC, which name no time to
+wait: the SDK waits 2, 4 and 8 seconds."""
 
 _now = time.monotonic
 _sleep = time.sleep
@@ -292,6 +298,30 @@ class _Act:
         self.config = config if config is not None else load_client_config()
         self._sent: deque[float] = deque(maxlen=PACE_BURST)
         """When the last `PACE_BURST` calls were sent, oldest first."""
+        self._pacer = Pacer()
+        """Counts the refusals with the kind `rate_limited`, in a row."""
+        self._unmarked = 0
+        """The refusals with `RESOURCE_EXHAUSTED` and no kind, in a row."""
+
+    def _again(self, exc: grpc.RpcError) -> float | None:
+        """How long to wait before the same call is sent again, or `None` when it is not
+        sent again. A call refused with `RESOURCE_EXHAUSTED` did nothing: the limit of
+        the Controller, of its gateway or of gRPC refused it before the act. With the
+        kind `rate_limited` the SDK waits as the pollers do, for at most
+        [`polling.MAX_REFUSALS`] refusals in a row. With no kind it waits 2, 4 and 8
+        seconds, for at most [`UNMARKED_TRIES`]. A call that ended another way is not
+        sent again."""
+        if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+            return None
+        if is_rate_limited(exc):
+            return self._pacer.after_refusal(exc)
+        self._unmarked += 1
+        return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
+
+    def _answered(self) -> None:
+        """The Controller answered a call: the refusals in a row start again."""
+        self._pacer.refusals = 0
+        self._unmarked = 0
 
     def _pace(self) -> None:
         """Waits before a call when the act sent `PACE_BURST` calls in less time than
@@ -316,16 +346,23 @@ class _Act:
         """One call of the protocol `name`, with the session as it stands when it is
         sent. The answer is the message of the protocol as it came."""
         deadline = self.config.rpc_timeout if timeout is None else timeout
-        self._pace()
-        metadata = client.poll_metadata(self.config, self.metadata, self.session)
-        with rpc_context(f"the file set call ({name})", deadline):
-            try:
-                return getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
-            except grpc.RpcError as exc:
-                error = _failed(exc, self, deadline)
-                if error is None:
-                    raise
-                raise error from exc
+        while True:
+            self._pace()
+            metadata = client.poll_metadata(self.config, self.metadata, self.session)
+            with rpc_context(f"the file set call ({name})", deadline):
+                try:
+                    answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
+                except grpc.RpcError as exc:
+                    wait = self._again(exc)
+                    if wait is None:
+                        error = _failed(exc, self, deadline)
+                        if error is None:
+                            raise
+                        raise error from exc
+                    _sleep(wait)
+                    continue
+            self._answered()
+            return answer
 
 
 def _is_whole(text: str) -> bool:
