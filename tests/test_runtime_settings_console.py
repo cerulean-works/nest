@@ -30,7 +30,7 @@ from nest.auth.console import connection_profiles, missing_profile
 from nest.authz import AccessDeniedError, AdminService, Principal
 from nest.authz.admin import SettingsChange
 from nest.config import HOSTED_AUTH_URL, load_database_config
-from nest.db import Database, DatabaseError, upgrade
+from nest.db import Database, DatabaseError
 from nest.db.config_versions import ConfigVersionStore
 from nest.db.config_versions import append_version as real_append_version
 from nest.db.config_versions import current_version as real_current_version
@@ -1471,9 +1471,7 @@ class ConsoleSettingsHTTPTests(_ConsoleBase):
 class HotReloadTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(
             load_database_config(
                 {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "4"}

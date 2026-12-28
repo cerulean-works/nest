@@ -89,7 +89,9 @@ Failure injection, for timeout and ambiguity regressions:
   Slurm does, instead of recording it cancelled.
 """
 
+import atexit
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -99,6 +101,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import weakref
@@ -1252,14 +1255,37 @@ def _compile(directory: Path, name: str, source_text: str, purpose: str) -> Path
     return library
 
 
+@functools.cache
+def _shared() -> Path:
+    """This process's folder of files every fake cluster copies, removed when it exits."""
+    folder = tempfile.TemporaryDirectory(prefix="fake-hpc-")
+    atexit.register(folder.cleanup)
+    return Path(folder.name)
+
+
+@functools.cache
+def _shared_bundle() -> Path:
+    return build_worker_bundle(_shared() / "bundle")
+
+
+def _compile_once(directory: Path, name: str, source_text: str, purpose: str) -> Path:
+    """`_compile`, run once per process for the same source; `directory` gets its own copy."""
+    digest = hashlib.sha256(source_text.encode()).hexdigest()
+    built = _shared() / f"{name}-{digest[:16]}"
+    if not built.exists():
+        _compile(built, name, source_text, purpose)
+    shutil.copytree(built, directory, dirs_exist_ok=True)
+    return directory / f"{name}.so.1"
+
+
 def build_fake_libcuda(directory: Path) -> Path:
     """Compiles the fake NVIDIA driver library into `directory`/`libcuda.so.1`."""
-    return _compile(directory, "libcuda", _FAKE_LIBCUDA, "fake NVIDIA driver")
+    return _compile_once(directory, "libcuda", _FAKE_LIBCUDA, "fake NVIDIA driver")
 
 
 def build_fake_libibverbs(directory: Path) -> Path:
     """Compiles a fake `libibverbs.so.1` listing `FAKE_IBV_DEVICES` into `directory`."""
-    return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
+    return _compile_once(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
 def _runs_hung_command(pid: int, state: Path) -> bool:
@@ -1324,7 +1350,7 @@ class FakeHpc:
             (self.base / "project").mkdir()
             shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
         # The worker bundle `controller_settings` gives the Controller.
-        self.bundle = build_worker_bundle(root / "bundle")
+        self.bundle = Path(shutil.copytree(_shared_bundle(), root / "bundle"))
         self.legacy = False
 
         self.nvidia_libs = root / "nvidia"
