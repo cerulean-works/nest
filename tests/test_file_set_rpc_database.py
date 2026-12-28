@@ -27,6 +27,7 @@ from test_file_set_access import (
     LABEL,
     PAGE,
     SEALED,
+    _AskedBucket,
     body_of,
     digest,
     entry_of,
@@ -751,3 +752,88 @@ class SevenCallsTests(_Base):
             )
         self.assertEqual([found.path for found in answer.files], ["a.txt", "b.txt"])
         self.assertFalse(answer.HasField("next_number"))
+
+    def test_download_links_answers_one_link_by_file_and_records_the_links(self):
+        ident = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        answer = self.call(
+            "GetFileSetDownloadLinks",
+            execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+        )
+        self.assertEqual(
+            [(link.place, link.path, link.size, link.sha256) for link in answer.links],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        self.assertFalse(answer.HasField("next_after"))
+        # Each link is signed for its own file: it downloads the bytes of that file.
+        for link in answer.links:
+            with urllib.request.urlopen(link.url, timeout=30) as got:
+                self.assertEqual(got.read(), body_of(link.path))
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.links.issued",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+                None,
+            ),
+        )
+        # Counts only: no link, no key and no path is written.
+        self.assertEqual(
+            row[9],
+            {
+                "client_address": "127.0.0.1",
+                "direction": "download",
+                "page": 0,
+                "links": 2,
+                "bytes": 2 * len(body_of()),
+            },
+        )
+
+    def test_the_line_of_the_download_links_is_written_once_nothing_of_a_link_is_in_it(self):
+        ident = self.sealed(("a.txt", "b.txt"))
+        listener = _SeesTheRow(self.conn)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            logging.getLogger("nest.audit").addHandler(listener)
+            self.call(
+                "GetFileSetDownloadLinks",
+                execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+            )
+        [line] = logs.records
+        self.assertEqual(listener.rows_when_logged, [1])
+        text = line.getMessage()
+        [row] = self.events("file_set.links.issued")
+        self.assertEqual(json.loads(text.removeprefix("Audit "))["details"], row[9])
+        for hidden in ("a.txt", "b.txt", "http", "Amz", "secret", "Signature", "sets/"):
+            self.assertNotIn(hidden, text)
+
+    def test_download_links_refuses_a_set_that_is_not_ready_before_the_store_is_asked(self):
+        uploading = self.create().file_set_id
+        deleting = self.sealed((FILE,))
+        self.store.request_deletion(deleting)
+        before = len(self.events())
+        for ident in (uploading, deleting):
+            with (
+                self.subTest(ident=ident),
+                mock.patch.object(self.objects, "bucket", _AskedBucket()),
+            ):
+                error = self.refused(
+                    "GetFileSetDownloadLinks",
+                    execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+                )
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"})
+            self.assertIn("gives no file list and no download link", error.details())
+        # A refusal that comes before the store is read changes nothing and writes no row.
+        self.assertEqual(self.events()[before:], [])
+        self.assertEqual(self.store.get(uploading).state, "uploading")
