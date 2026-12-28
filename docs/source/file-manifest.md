@@ -172,11 +172,13 @@ Every file set has an ID. Its parts and its pages live under that ID:
 
 ```text
 sets/<ID>/files/<place>     a file, one object sent in its parts
-sets/<ID>/pages/<number>    a page of the manifest
+sets/<ID>/pages/<number>-<sha256>    a page of the manifest, with the SHA-256 of its bytes
 ```
 
 The place of a file counts through the whole file set and starts at 0, and so
-does the number of a page. The order of the entries in the manifest is the order
+does the number of a page. The key of a page holds the SHA-256 of its bytes, so
+that a page written to the store whose row was never accepted does not stand in
+the way of a page with other bytes and the same number. The order of the entries in the manifest is the order
 of these places. A file set has at most 100,000 files and 1,000 pages, so no
 place is 100,000 or over for a file, or 1,000 or over for a page.
 

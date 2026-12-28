@@ -488,9 +488,17 @@ def object_key(set_id: str, entry: int) -> str:
     return _key(set_id, "files", entry, SET_FILES)
 
 
-def page_key(set_id: str, number: int) -> str:
-    """The key of page `number` of the file set `set_id`."""
-    return _key(set_id, "pages", number, SET_PAGES)
+def page_key(set_id: str, number: int, sha256: str) -> str:
+    """The key of page `number` of the file set `set_id`, with the SHA-256 of
+    its bytes: a page written whose row was never accepted does not stand in
+    the way of a page with other bytes and the same number.
+
+    `ValueError` for a hash that is not 64 lowercase hex letters, and as
+    `_key` raises.
+    """
+    if not isinstance(sha256, str) or not _HEX.fullmatch(sha256):
+        raise ValueError("The hash of a page is 64 lowercase hex letters.")
+    return _key(set_id, "pages", number, SET_PAGES) + "-" + sha256
 
 
 def _key(set_id: str, kind: str, number: int, limit: int) -> str:

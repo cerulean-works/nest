@@ -492,14 +492,21 @@ def test_the_keys_of_a_file_set_pass_the_key_check():
     set_id = "00000000-0000-4000-8000-000000000000"
     assert manifest.object_key(set_id, 0) == f"sets/{set_id}/files/0"
     assert manifest.object_key(set_id, 99_999) == f"sets/{set_id}/files/99999"
-    assert manifest.page_key(set_id, 0) == f"sets/{set_id}/pages/0"
-    assert manifest.page_key(set_id, 999) == f"sets/{set_id}/pages/999"
+    assert manifest.page_key(set_id, 0, ZERO) == f"sets/{set_id}/pages/0-{ZERO}"
+    assert manifest.page_key(set_id, 999, ZERO) == f"sets/{set_id}/pages/999-{ZERO}"
     for key in (
         manifest.object_key(set_id, 0),
         manifest.object_key(set_id, 99_999),
-        manifest.page_key(set_id, 999),
+        manifest.page_key(set_id, 999, ZERO),
     ):
         assert archive.check_key(key) == key
+
+
+def test_the_key_of_a_page_holds_the_hash_of_64_lowercase_hex_letters_only():
+    set_id = "00000000-0000-4000-8000-000000000000"
+    for sha256 in ("A" * 64, "0" * 63, "0" * 65, "g" * 64, "", None):
+        with pytest.raises(ValueError, match="64 lowercase hex letters"):
+            manifest.page_key(set_id, 0, sha256)
 
 
 def test_a_key_with_another_id_or_a_negative_place_is_refused():
@@ -509,7 +516,7 @@ def test_a_key_with_another_id_or_a_negative_place_is_refused():
     # A number that is not a whole number reaches the check untyped.
     for number in (-1, True, cast(int, 1.0)):
         with pytest.raises(ValueError, match="whole number from 0"):
-            manifest.page_key("abc", number)
+            manifest.page_key("abc", number, ZERO)
         with pytest.raises(ValueError, match="whole number from 0"):
             manifest.object_key("abc", number)
 
@@ -750,10 +757,12 @@ def test_a_page_that_is_not_bytes_is_refused(data):
 def test_a_key_refuses_a_place_past_the_last_one_of_the_format():
     set_id = "00000000-0000-4000-8000-000000000000"
     assert manifest.object_key(set_id, manifest.SET_FILES - 1) == f"sets/{set_id}/files/99999"
-    assert manifest.page_key(set_id, manifest.SET_PAGES - 1) == f"sets/{set_id}/pages/999"
+    assert manifest.page_key(set_id, manifest.SET_PAGES - 1, ZERO) == (
+        f"sets/{set_id}/pages/999-{ZERO}"
+    )
     for make, last in (
         (manifest.object_key, manifest.SET_FILES),
-        (manifest.page_key, manifest.SET_PAGES),
+        (lambda ident, number: manifest.page_key(ident, number, ZERO), manifest.SET_PAGES),
     ):
         for number in (10**30, last, last + 1):
             with pytest.raises(ValueError, match="past the last one"):
