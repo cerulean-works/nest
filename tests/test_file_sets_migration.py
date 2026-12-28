@@ -303,6 +303,30 @@ class SchemaTests(_Base):
                 self.refused("UPDATE file_sets SET state = 'deleting' WHERE id = %s", (ident,))
             )
 
+    def test_every_state_but_deleted_goes_to_deleting(self):
+        """With the reason of a failure cleared in the same statement, as the
+        database holds a reason only while the state is `failed`."""
+        ask = "UPDATE file_sets SET state = 'deleting', failure = NULL WHERE id = %s"
+        for state in STATES[:-1]:
+            with self.subTest(state=state):
+                ident = self.in_state(state)
+                self.assertIsNone(self.refused(ask, (ident,)))
+                row = self.conn.execute(
+                    "SELECT state, failure FROM file_sets WHERE id = %s", (ident,)
+                ).fetchone()
+                assert row is not None
+                self.assertEqual(tuple(row), ("deleting", None))
+        with self.subTest(state="deleted"):
+            ident = self.in_state("failed")
+            for to in ("deleting", "deleted"):
+                self.assertIsNone(
+                    self.refused(
+                        "UPDATE file_sets SET state = %s, failure = NULL WHERE id = %s", (to, ident)
+                    )
+                )
+            self.assert_refused("file_sets_final", ask, (ident,))
+            self.assertEqual(self.state(ident), "deleted")
+
     def test_a_sealed_set_keeps_its_seal_its_totals_and_its_state(self):
         ident = self.in_state("ready")
         for constraint, change, params in (
