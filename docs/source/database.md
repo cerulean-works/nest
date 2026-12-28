@@ -568,11 +568,13 @@ file set, each where the change needs it. The service reads the row of the file
 set after it holds the Project, and the role of the caller after that, so a
 Member removed while their change waits for that lock is refused and nothing
 changes, and an act that waits there records the file set as it is by then. The
-role is read at the clock of the database as of that read, not as of the start
-of the transaction, so a support grant that ends while the caller waits for a
-lock is refused too. A page is
-the one change whose row the store locks and reads itself, after the row of the
-file settings. A caller who
+role is read against `db.projects.LIVE_MEMBERSHIP_AT_READ`: the clock of the
+database as of that read, and not the start of the transaction. The condition
+is written beside `LIVE_MEMBERSHIP`, which every other reader of a role keeps,
+so that the two cannot drift apart. A support grant that ends while the caller
+waits for a lock is refused too. A page is the one change whose row the store
+locks and reads itself, after the row of the file settings; for a page the lock
+of the Project is enough, and the role is read after that lock. A caller who
 is not a member of the Project gets the answer of a file set that does not exist.
 The service records the event of each allowed act in the same transaction, so
 the event is written if and only if the act is. The store itself writes no
