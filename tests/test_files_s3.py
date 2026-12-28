@@ -226,6 +226,29 @@ class MotoTests(unittest.TestCase):
             ([], []),
         )
 
+    def test_a_removal_reads_every_page_of_the_versions(self):
+        # The store answers two entries to a page of the listing of versions.
+        with mock.patch.dict(os.environ, {"MOTO_S3_DEFAULT_MAX_KEYS": "2"}):
+            product = self.client()
+            self.s3.put_bucket_versioning(
+                Bucket=BUCKET, VersioningConfiguration={"Status": "Enabled"}
+            )
+            for number in range(5):
+                self.s3.put_object(Bucket=BUCKET, Key="user/file", Body=f"v{number}".encode())
+            pages = [
+                page
+                for page in self.s3.get_paginator("list_object_versions").paginate(
+                    Bucket=BUCKET, Prefix="user/file"
+                )
+            ]
+            self.assertEqual([len(page["Versions"]) for page in pages], [2, 2, 1])
+            product.remove(["user/file"])
+        listing = self.s3.list_object_versions(Bucket=BUCKET, Prefix="user/file")
+        self.assertEqual(
+            (listing.get("Versions", []), listing.get("DeleteMarkers", [])),
+            ([], []),
+        )
+
     def test_a_link_is_signed_for_one_key_size_and_hash_and_no_overwrite(self):
         body = b"the bytes of a file"
         product = self.client()
@@ -263,7 +286,8 @@ class MotoTests(unittest.TestCase):
         probe = "nest-check/made-by-the-test/probe"
 
         def says_it_deletes(**call):
-            """Answers the removal and removes nothing."""
+            """Answers the removal, with no error named, and removes nothing."""
+            return {}
 
         for state, setting in (
             ("off", None),
@@ -285,7 +309,10 @@ class MotoTests(unittest.TestCase):
                     (listing.get("Versions", []), listing.get("DeleteMarkers", [])), ([], [])
                 )
                 self.s3.put_object(Bucket=bucket, Key=probe, Body=b"probe")
-                with mock.patch.object(product._client, "delete_object", says_it_deletes):
+                with (
+                    mock.patch.object(product._client, "delete_objects", says_it_deletes),
+                    mock.patch.object(product._client, "delete_object", says_it_deletes),
+                ):
                     self.assertEqual(product._removed([probe]), (REFUSED, left))
                 # What is left is the version of the object, which a bucket without
                 # versioning on holds with the version ID `null`; no delete marker is.

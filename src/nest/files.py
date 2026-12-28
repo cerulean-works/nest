@@ -64,6 +64,9 @@ NOT_SUPPORTED = 501
 """The status of an answer that says the call is not supported: a wrong answer, not a
 store that cannot be reached."""
 
+DELETE_BATCH = 1000
+"""The most versions one `DeleteObjects` call takes."""
+
 SEND_SECONDS = 30.0
 """Seconds a request sent through a link may take."""
 _LINKS = threading.Lock()
@@ -76,6 +79,11 @@ link made at the same time by another caller would write its request into it."""
 PROBE_PREFIX = "nest-check"
 """The checks write below this prefix, under a random name made for each start, so
 that two Controllers starting at the same time never touch each other's objects."""
+
+
+class NotAllRemoved(Exception):
+    """A store answered that it did not remove every version it was asked to. Its
+    text is empty: what the store said about each version is not shown."""
 
 
 class NotAnAnswer(Exception):
@@ -222,6 +230,7 @@ class FileBucketClient:
             # A body the SDK cannot read raises this one, which is neither of the
             # two above. Its text holds bytes of the answer, so it is never shown.
             botocore.parsers.ResponseParserError,
+            NotAllRemoved,
         )
         self._client_error = botocore.exceptions.ClientError
         if client is None:
@@ -309,9 +318,17 @@ class FileBucketClient:
 
     def remove(self, keys: list[str]) -> None:
         """Removes each key with all its versions and delete markers, and makes
-        no delete marker. The bucket's versioning is read at each call: a delete
-        without a version ID inserts a delete marker where versioning is on or
-        suspended, so it is made only where versioning is `off`."""
+        no delete marker. Every page of the store's listing of the versions is
+        read first, then the versions are deleted in batches of
+        `DELETE_BATCH`. Versions and delete markers made after the listing stay.
+        The bucket's versioning is read at each call: a delete without a version
+        ID inserts a delete marker where versioning is on or suspended, so it is
+        made only where versioning is `off`.
+
+        Raises:
+            `NotAllRemoved`: The store answered that it did not remove every
+                version of a batch.
+        """
         state = self._client.get_bucket_versioning(Bucket=self.bucket).get("Status") or "off"
         self.versioning = state
         for key in keys:
@@ -319,13 +336,26 @@ class FileBucketClient:
             pages = self._client.get_paginator("list_object_versions").paginate(
                 Bucket=self.bucket, Prefix=full
             )
-            for page in pages:
-                for name in ("Versions", "DeleteMarkers"):
-                    for entry in page.get(name, ()):
-                        if entry["Key"] == full:
-                            self._client.delete_object(
-                                Bucket=self.bucket, Key=full, VersionId=entry["VersionId"]
-                            )
+            listed = [
+                entry
+                for page in pages
+                for name in ("Versions", "DeleteMarkers")
+                for entry in page.get(name, ())
+                if entry["Key"] == full
+            ]
+            for start in range(0, len(listed), DELETE_BATCH):
+                answer = self._client.delete_objects(
+                    Bucket=self.bucket,
+                    Delete={
+                        "Objects": [
+                            {"Key": full, "VersionId": entry["VersionId"]}
+                            for entry in listed[start : start + DELETE_BATCH]
+                        ],
+                        "Quiet": True,
+                    },
+                )
+                if answer.get("Errors"):
+                    raise NotAllRemoved
             if state == "off":
                 self._client.delete_object(Bucket=self.bucket, Key=full)
 

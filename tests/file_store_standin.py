@@ -21,11 +21,13 @@ multipart upload, with the signature made again and the body's sha256 checked (`
 a check out);
 `GetBucketVersioning`, `GetBucketEncryption` and `GetObjectLockConfiguration`
 as a test sets them; the listing of versions; and `DeleteObject`, with or
-without a version ID. It knows path-style addressing, one bucket, the checksum
+without a version ID, in one call for up to a thousand of them; and one page of
+the listing of versions at a time when `page_size` is set. It knows path-style
+addressing, one bucket, the checksum
 header `x-amz-checksum-sha256` and "don't overwrite" as `*` only. It does not
 answer `Get Object`, the other calls of a multipart upload, a paginated
-listing, chunked uploads or security tokens; a request it does not know gets
-501. A delete follows the documentation of S3: by version ID, and a delete
+listing of objects, chunked uploads or security tokens; a request it does not
+know gets 501. A delete follows the documentation of S3: by version ID, and a delete
 without one inserts a delete marker where versioning is enabled or suspended.
 """
 
@@ -40,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self, cast
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 LOOPBACK = "127.0.0.1"
@@ -85,6 +88,12 @@ class FileStore:
         no request back for a signature that differs from the one it makes again,
         as a store that only looks for the signed headers does. The signed headers
         must still be there, and the checksum must still match."""
+        self.page_size: int | None = None
+        """The most versions and delete markers one page of the listing of the
+        versions holds; every entry is on one page when it is unset."""
+        self.undeletable: set[str] = set()
+        """The IDs of versions and delete markers the stand-in answers it did not
+        remove, when it is asked to remove several at a time."""
         self.uploads: dict[str, int] = {}
         """The status sent to an upload in place of its refusal, by the error code
         of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
@@ -300,14 +309,25 @@ class FileStore:
             "<IsTruncated>false</IsTruncated></ListBucketResult>"
         )
 
-    def versions_xml(self, prefix: str) -> str:
+    def versions_xml(self, prefix: str, key_marker: str = "", version_marker: str = "") -> str:
+        """One page of the answer to the listing of versions: the entries that
+        start with `prefix`, from the one after the key and the version ID named
+        as the markers of the request, as many as `page_size` when it is set. The markers of the
+        next page are named when there is one."""
+        entries = [v for v in self.versions if v["key"].startswith(prefix)]
+        after = [
+            number
+            for number, v in enumerate(entries)
+            if v["key"] == key_marker and v["id"] == version_marker
+        ]
+        if after:
+            entries = entries[after[0] + 1 :]
+        page = entries if self.page_size is None else entries[: self.page_size]
         latest: dict[str, Any] = {}
         for v in self.versions:
             latest[v["key"]] = v
         out = []
-        for v in self.versions:
-            if not v["key"].startswith(prefix):
-                continue
+        for v in page:
             tag = "Version" if v["body"] is not None else "DeleteMarker"
             out.append(
                 f"<{tag}><Key>{escape(v['key'])}</Key><VersionId>{escape(v['id'])}</VersionId>"
@@ -316,11 +336,15 @@ class FileStore:
             if v["body"] is not None:
                 out.append(f"<Size>{len(v['body'])}</Size>")
             out.append(f"</{tag}>")
-        return (
-            f"{XML_HEAD}<ListVersionsResult>"
-            + "".join(out)
-            + "<IsTruncated>false</IsTruncated></ListVersionsResult>"
+        more = len(page) < len(entries)
+        end = (
+            f"<IsTruncated>true</IsTruncated>"
+            f"<NextKeyMarker>{escape(page[-1]['key'])}</NextKeyMarker>"
+            f"<NextVersionIdMarker>{escape(page[-1]['id'])}</NextVersionIdMarker>"
+            if more
+            else "<IsTruncated>false</IsTruncated>"
         )
+        return f"{XML_HEAD}<ListVersionsResult>" + "".join(out) + end + "</ListVersionsResult>"
 
 
 def _now() -> datetime:
@@ -357,6 +381,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.answer()
 
     def do_DELETE(self) -> None:
+        self.answer()
+
+    def do_POST(self) -> None:
         self.answer()
 
     def answer(self) -> None:
@@ -406,8 +433,18 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, store.objects_xml(query.get("prefix", "")))
                 return
             if "versions" in query:
-                self._send(200, store.versions_xml(query.get("prefix", "")))
+                self._send(
+                    200,
+                    store.versions_xml(
+                        query.get("prefix", ""),
+                        query.get("key-marker", ""),
+                        query.get("version-id-marker", ""),
+                    ),
+                )
                 return
+        if self.command == "POST" and not key and "delete" in query:
+            self._delete_many(store, body)
+            return
         if self.command == "DELETE" and key:
             store._delete(key, query.get("versionId"))
             self._send(204)
@@ -417,6 +454,26 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(501, _error("NotImplemented", "A header you provided is not implemented."))
         return
+
+    def _delete_many(self, store: FileStore, body: bytes) -> None:
+        """`DeleteObjects`: every version named in the body is removed, except the
+        ones in `undeletable`, which are answered as errors."""
+        root = ElementTree.fromstring(body)
+        errors = []
+        for item in root.iter():
+            if item.tag.rpartition("}")[2] != "Object":
+                continue
+            fields = {child.tag.rpartition("}")[2]: child.text or "" for child in item}
+            key = fields.get("Key", "")
+            version_id = fields.get("VersionId")
+            if version_id in store.undeletable:
+                errors.append(
+                    f"<Error><Key>{escape(key)}</Key><VersionId>{escape(version_id or '')}</VersionId>"
+                    "<Code>AccessDenied</Code><Message>Access Denied.</Message></Error>"
+                )
+            else:
+                store._delete(key, version_id)
+        self._send(200, f"{XML_HEAD}<DeleteResult>{''.join(errors)}</DeleteResult>")
 
     def _put(self, store: FileStore, key: str, query: dict[str, str], body: bytes) -> None:
         signed = self.headers.get("x-amz-checksum-sha256")

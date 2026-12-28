@@ -6,6 +6,7 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import socket
 import threading
 import urllib.error
@@ -177,6 +178,79 @@ def test_the_versions_are_listed_and_each_is_deleted():
             ("b/two", False),
             ("a/one", True),
         ]
+
+
+def test_the_listing_of_versions_is_in_pages():
+    # Three pages of two entries and one, each naming the first entry of the next.
+    with FileStore(bucket=BUCKET, access_key_id=KEY_ID, secret_access_key=SECRET) as store:
+        store.versioning = "Enabled"
+        store.page_size = 2
+        for body in (b"1", b"2", b"3", b"4", b"5"):
+            store.put("dir/file", body)
+        store.put("other/file", b"other")
+        seen = []
+        marker: tuple[str, str] = ("", "")
+        for _page in range(5):
+            page = store.versions_xml("dir/file", *marker)
+            seen += re.findall(r"<VersionId>([^<]+)</VersionId>", page)
+            if "<IsTruncated>true" not in page:
+                break
+            marker = (
+                page.split("<NextKeyMarker>")[1].split("</NextKeyMarker>")[0],
+                page.split("<NextVersionIdMarker>")[1].split("</NextVersionIdMarker>")[0],
+            )
+        assert seen == [v["id"] for v in store.versions[:5]]
+        assert "other/file" not in store.versions_xml("dir/file")
+
+
+@pytest.mark.parametrize("state", ["Enabled", "Suspended", "off"])
+def test_a_removal_reads_every_page_and_deletes_in_batches(store, state):
+    # Ruling on #549: every page is read first, then the versions are deleted.
+    # The listing is read again from its start for each page otherwise, and the
+    # entries of the later pages are never reached.
+    store.versioning = state
+    store.page_size = 2
+    for body in (b"1", b"2", b"3", b"4", b"5"):
+        store.put("dir/file", body)
+    # Where versioning is off or suspended, a put replaces the one version of the
+    # key, so there is one page there.
+    assert len(store.versions) == (5 if state == "Enabled" else 1)
+    client(store).remove(["dir/file"])
+    assert store.versions == []
+
+
+def test_a_version_the_store_did_not_remove_in_a_batch_is_refused(store):
+    # The store answers with an error for the versions of the probes it was asked
+    # to remove: the outcome is `refused`, and the message names the type only.
+    product = client(store)
+    store.versioning = "Enabled"
+
+    def refusing():
+        store.undeletable.update(v["id"] for v in store.versions)
+
+    assert check_after_uploads(product, refusing) == (
+        REFUSED,
+        "the files the check wrote could not be removed (NotAllRemoved)",
+    )
+    assert len(store.versions) == 1
+    assert store.failures == []
+
+
+def test_versions_made_after_the_listing_stay(store):
+    # The pages are read before anything is deleted, so a version made after the
+    # listing, here while the first batch is deleted, is not in it and stays.
+    store.versioning = "Enabled"
+    product = client(store)
+    real = product._client.delete_objects
+
+    def adding(*arguments, **keywords):
+        store.put("nest-check/made/late", b"made after the listing")
+        return real(*arguments, **keywords)
+
+    with mock.patch.object(product._client, "delete_objects", adding):
+        outcome, _message = product.check_store()
+    assert outcome == PASSED
+    assert [v["key"] for v in store.versions] == ["nest-check/made/late"]
 
 
 def test_the_store_prints_nothing(store, capfd):
@@ -807,7 +881,9 @@ def test_a_body_that_is_not_xml_on_the_wire(store):
                 UNREACHABLE,
                 "The file store could not be checked: HTTP 500",
             ), read
-    with mock.patch.object(store, "versions_xml", lambda prefix: "these bytes are not XML"):
+    with mock.patch.object(
+        store, "versions_xml", lambda prefix, key_marker="", version_marker="": "not XML"
+    ):
         assert product.check_store() == (
             UNREACHABLE,
             "The file store could not be checked: the files the check wrote could not be removed (HTTP 500)",
