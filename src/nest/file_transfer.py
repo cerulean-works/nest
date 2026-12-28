@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -219,3 +220,46 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     except manifest.ManifestRefused as refused:
         raise InvalidManifestError(str(refused)) from None
     return Walked(tuple(entries), made, dotted)
+
+
+KIB = 1024
+"""How many bytes make one KiB, and each next unit 1024 of the one before."""
+
+UNITS = ("KiB", "MiB", "GiB", "TiB")
+"""The units a number of bytes is told in, over a byte."""
+
+
+def _size_text(size: int) -> str:
+    """A number of bytes as a whole number with the unit that fits, or with
+    one decimal under ten of a unit: `912 bytes`, `18 KiB`, `4.1 GiB`."""
+    number = float(size)
+    unit = "byte"
+    for name in UNITS:
+        # A number that would be told as 1024 of a unit is told in the next one.
+        if number < KIB - 0.5:
+            break
+        number /= KIB
+        unit = name
+    if unit == "byte":
+        return f"{size} byte" + ("s" if size != 1 else "")
+    shown = f"{number:.1f}".rstrip("0").rstrip(".") if number < 10 else f"{number:.0f}"
+    return f"{shown} {unit}"
+
+
+def tell(walked: Walked) -> None:
+    """Write the line told once before the first call of a send to `sys.stderr`:
+    how many files are sent and their bytes together, then, when some have a
+    name, or are in a folder, that starts with a dot, how many, and that
+    `exclude=` leaves them out. With no such file the second sentence is
+    left out."""
+    count = len(walked.entries)
+    second = (
+        f" {walked.dotted} of them have a name, or are in a folder, that starts"
+        " with a dot; exclude= leaves them out."
+        if walked.dotted
+        else ""
+    )
+    print(
+        f"nest: sending {count:,} file{'s' if count != 1 else ''} ({_size_text(walked.size)}).{second}",
+        file=sys.stderr,
+    )

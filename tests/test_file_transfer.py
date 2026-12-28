@@ -371,3 +371,62 @@ def test_a_pattern_that_is_not_text_is_refused(tmp_path, patterns):
 
     with pytest.raises(TypeError, match="Every pattern of exclude is text."):
         file_transfer.walk(root, exclude=patterns)
+
+
+@pytest.mark.parametrize(
+    ("size", "text"),
+    [
+        (0, "0 bytes"),
+        (1, "1 byte"),
+        (912, "912 bytes"),
+        (1024, "1 KiB"),
+        (18 * 1024, "18 KiB"),
+        (1536, "1.5 KiB"),
+        (10 * 1024, "10 KiB"),
+        (4 * 1024**3, "4 GiB"),
+        (int(4.1 * 1024**3), "4.1 GiB"),
+        (1024**4, "1 TiB"),
+    ],
+)
+def test_a_number_of_bytes_is_told_as_a_whole_number_with_its_unit(size, text):
+    assert file_transfer._size_text(size) == text
+
+
+def test_the_line_is_written_once_to_stderr_with_its_second_sentence(tmp_path, capfd):
+    root = tree(tmp_path / "folder", ".env", "a.txt", "docs/.hidden/y")
+    file_transfer.tell(file_transfer.walk(root))
+
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err == (
+        "nest: sending 3 files (23 bytes). 2 of them have a name, or are in a folder,"
+        " that starts with a dot; exclude= leaves them out.\n"
+    )
+
+
+def test_the_line_leaves_out_its_second_sentence_when_no_file_starts_with_a_dot(tmp_path, capfd):
+    root = tree(tmp_path / "folder", "a.txt", "docs/readme.md")
+
+    file_transfer.tell(file_transfer.walk(root, exclude=["docs"]))
+    file_transfer.tell(file_transfer.walk(root))
+
+    _, err = capfd.readouterr()
+    assert err == ("nest: sending 1 file (5 bytes).\nnest: sending 2 files (19 bytes).\n")
+
+
+def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
+    total = int(4.1 * 1024**3)
+    each = total // 2401
+    entries = (manifest.Entry("file-0", total - each * 2400, "0" * 64),) + tuple(
+        manifest.Entry(f"file-{n}", each, "0" * 64) for n in range(1, 2401)
+    )
+    walked = file_transfer.Walked(entries, (b"",), 9)
+
+    assert walked.size == total
+    file_transfer.tell(walked)
+
+    _, err = capfd.readouterr()
+    assert err == (
+        "nest: sending 2,401 files (4.1 GiB). 9 of them have a name, or are in a folder,"
+        " that starts with a dot; exclude= leaves them out.\n"
+    )
