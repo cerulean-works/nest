@@ -181,6 +181,9 @@ role in the Project changes afterwards.
   set learn that it exists and what it holds in total (how many files, bytes and
   pages), and neither its label nor the names of its files. No error tells them
   the label or who made the set.
+- **A file set of artifacts.** Its pages and its seal are the Controller's own act
+  for a run (part 7 of #527). No member sends a page of such a set or seals it,
+  not even the member who made it; the service refuses both.
 - **Who is not a member** gets the answer of a file set that does not exist, for
   a former Member as for a User who never was one.
 - **Sessions.** A CLI session needs `jobs:run` to make, change or read the list

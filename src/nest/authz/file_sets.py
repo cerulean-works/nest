@@ -17,6 +17,10 @@ file settings, the file set. A page is the one case where the service locks no
 row of a file set: the store locks the settings of the Project and then the row
 of the set itself, and answers the file set as it is then.
 
+The pages and the seal of a file set of artifacts are the Controller's own act for
+a run: `put_page` and `seal` refuse such a set from any caller, after the right is
+checked. The store still takes them, for that act, which comes with PR 7.
+
 A caller who is not a member of the Project now gets the answer of a file set that
 does not exist: a member who left, a support grant that expired, a User who is not
 active, and one who never was a member. A member without the right gets
@@ -47,6 +51,7 @@ from ..db.file_sets import (
     FileLimits,
     FileSet,
     FileSetNotFoundError,
+    FileSetStateError,
     FileSetStore,
     Page,
 )
@@ -72,6 +77,11 @@ _ROLE_QUERY = (
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
     "WHERE m.project_id = %s AND m.user_id = %s AND " + _ROLE_NOW
+)
+# What a caller gets who sends a page of a file set of artifacts, or seals one.
+_RUN_OWN_SET = (
+    "The pages of a file set of artifacts are the Controller's own act for a run: "
+    "no caller sends a page of it or seals it"
 )
 
 
@@ -311,7 +321,9 @@ class FileSetService:
     ) -> FileSetView:
         """
         Makes a file set of the Project, made by the caller: an Owner, an Admin or a
-        member. `kind` is `inputs` or `artifacts`.
+        member. `kind` is `inputs` or `artifacts`. A file set of artifacts made here
+        takes no page and no seal from a caller: they are the Controller's own act
+        for a run.
 
         Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not deleted,
             or the caller is not a member of it.
@@ -360,8 +372,12 @@ class FileSetService:
         """
         Accepts the next page of the manifest of a file set. Only the User who made the
         file set sends its pages. No page accepted is recorded: a sealed set is.
+        A file set of artifacts takes no page from a caller: its pages are the
+        Controller's own act for a run.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
+        Raises [`db.FileSetStateError`]: The file set is of artifacts, or as
+            `FileSetStore.accept_page`.
         Raises [`db.FileSetStateError`], [`db.FileSetLimitError`]: As `FileSetStore.accept_page`.
         """
         with self._allowed(
@@ -370,6 +386,8 @@ class FileSetService:
             Action.FILE_SET_PAGE_PUT,
             "accept a page",
         ) as grant:
+            if grant.found.kind == "artifacts":
+                raise FileSetStateError(_RUN_OWN_SET)
             found = self.store.accept_page(
                 grant.found.id,
                 number,
@@ -394,10 +412,13 @@ class FileSetService:
         """
         Seals a file set. Only the User who made it seals it. It expires as the Project
         says, or as the deployment does when the Project sets no days. To seal it kept,
-        the caller must also have the right to mark it kept.
+        the caller must also have the right to mark it kept. A file set of artifacts
+        is not sealed by a caller: its pages and its seal are the Controller's own
+        act for a run.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
-        Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: As `FileSetStore.seal`.
+        Raises [`db.FileSetStateError`], [`db.FileSetHashError`]: The file set is of
+            artifacts, or as `FileSetStore.seal`.
         """
         with self._allowed(
             principal, as_uuid(file_set_id, "file_set_id"), Action.FILE_SET_SEAL, "seal a file set"
@@ -410,6 +431,8 @@ class FileSetService:
                 else ALLOW
             )
             if second:
+                if grant.found.kind == "artifacts":
+                    raise FileSetStateError(_RUN_OWN_SET)
                 days = self._days(grant, limits)
                 found = self.store.seal(
                     grant.found.id,

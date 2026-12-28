@@ -564,10 +564,13 @@ the User and of the Project as the service has checked them, and a caller that
 writes with the store alone is trusted as an operator is. Each act of the
 service runs in one transaction that takes its locks in this order: the row of
 the Project, then the row of the Project's file settings and the row of the
-file set, each where the change needs it. The service reads the role of the
-caller and the row of the file set after it holds the Project, so a Member
-removed while their change waits for that lock is refused and nothing changes,
-and an act that waits there records the file set as it is by then. A page is
+file set, each where the change needs it. The service reads the row of the file
+set after it holds the Project, and the role of the caller after that, so a
+Member removed while their change waits for that lock is refused and nothing
+changes, and an act that waits there records the file set as it is by then. The
+role is read at the clock of the database as of that read, not as of the start
+of the transaction, so a support grant that ends while the caller waits for a
+lock is refused too. A page is
 the one change whose row the store locks and reads itself, after the row of the
 file settings. A caller who
 is not a member of the Project gets the answer of a file set that does not exist.

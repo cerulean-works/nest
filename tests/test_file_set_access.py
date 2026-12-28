@@ -22,6 +22,7 @@ from nest.db import (
     FileLimits,
     FileSetError,
     FileSetNotFoundError,
+    FileSetStateError,
     FileSetStore,
     IdentityStore,
     Page,
@@ -274,6 +275,37 @@ class RightsTests(_Base):
         self.assertEqual(self.outcome("seal", jobs, ident), "allowed")
         self.assertEqual(self.outcome("see", jobs, ident), "denied: scope")
         self.assertEqual(self.outcome("create", jobs, self.lab), "allowed")
+
+    def test_a_set_of_artifacts_takes_no_page_and_no_seal_from_a_caller(self):
+        """A member who made a file set of artifacts through the service, with no
+        run, sends it no page and seals it not, whether the set is `pending` or
+        `collecting`. With a service that checks only who made the set, the page
+        would be accepted for a set that is `collecting`, and the set sealed.
+        """
+        who = self.caller("member")
+        made = self.service.create(who, self.lab, "artifacts", limits=self.limits, label=LABEL)
+        self.assertEqual((made.kind, made.state), ("artifacts", "pending"))
+        for state in ("pending", "collecting"):
+            if state == "collecting":
+                self.store.start_collection(made.id)
+            before = self.store.get(made.id)
+            self.assertEqual(before.state, state)
+            with self.subTest(state=state):
+                with self.assertRaises(FileSetStateError) as page:
+                    self.service.put_page(
+                        who, made.id, 0, digest(0), files=1, bytes=10, size=16, limits=self.limits
+                    )
+                with self.assertRaises(FileSetStateError) as seal:
+                    self.service.seal(who, made.id, whole(0), limits=self.limits)
+                for refused in (page.exception, seal.exception):
+                    self.assertIn("artifacts", str(refused))
+                self.assertEqual(self.store.get(made.id), before)
+        self.assertEqual(self.events("file_set.sealed"), [])
+        # One who is not a member gets the answer of a file set that does not exist.
+        self.assertEqual(self.outcome("page.put", self.caller("stranger"), made.id), "not_found")
+        # The maker sees the set they made and may ask for its deletion.
+        self.assertEqual(self.service.get(who, made.id).label, LABEL)
+        self.assertEqual(self.service.request_deletion(who, made.id).state, "deleting")
 
 
 class ViewTests(_Base):
