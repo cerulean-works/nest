@@ -251,10 +251,12 @@ def hash_file(path: Path, relative: str) -> Entry:
         parts: list[str] = []
         in_part = total = 0
         for chunk in iter(lambda: source.read(_CHUNK), b""):
+            if total + len(chunk) > before.st_size:
+                # No byte past the size read first is hashed, and the reading stops here.
+                raise ManifestRefused(f"The file {relative} changed while it was read.")
             whole.update(chunk)
             while chunk:
-                # A file seen as empty has no part to fill: any byte read is a change.
-                take = len(chunk) if part_size == 0 else min(len(chunk), part_size - in_part)
+                take = min(len(chunk), part_size - in_part)
                 part.update(chunk[:take])
                 chunk, in_part, total = chunk[take:], in_part + take, total + take
                 if in_part == part_size:
@@ -263,8 +265,16 @@ def hash_file(path: Path, relative: str) -> Entry:
         if in_part or not parts:
             parts.append(part.hexdigest())
         after = os.fstat(source.fileno())
-    if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns) or (
-        total != before.st_size or len(parts) != count
+    # The change time moves with a rewrite that put the old modification time back.
+    if (
+        (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        != (
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        or total != before.st_size
+        or len(parts) != count
     ):
         raise ManifestRefused(f"The file {relative} changed while it was read.")
     if count == 1:

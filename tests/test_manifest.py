@@ -578,3 +578,94 @@ def test_a_file_of_one_part_with_a_list_of_parts_is_refused(size):
     for read in (manifest.check_page, lambda page: manifest.check_manifest([page])):
         with pytest.raises(manifest.InvalidManifest, match="one part and has a list of parts"):
             read(data)
+
+
+def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(tmp_path, monkeypatch):
+    # A stand-in for the reading of the file acts in the middle of the read, where
+    # the test itself cannot: after the first block of 1 MiB was read, it writes
+    # other bytes over the first MiB of the file and puts the old modification time
+    # back. Nothing else is replaced: the file, its size, the opening and the two
+    # looks at the file are the module's own.
+    path = tmp_path / "rewritten.bin"
+    path.write_bytes(bytes(2 * MIB + 5))
+    before = path.stat()
+    real_fdopen = os.fdopen
+
+    class Reading:
+        def __init__(self, handle):
+            self.handle = real_fdopen(handle, "rb")
+            self.reads = 0
+
+        def read(self, count):
+            data = self.handle.read(count)
+            self.reads += 1
+            if self.reads == 1:
+                with open(path, "r+b") as writer:
+                    writer.write(b"x" * MIB)
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return data
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+    reading = Reading(os.open(path, os.O_RDONLY))
+
+    def fdopen(handle, mode):
+        os.close(handle)
+        return reading
+
+    monkeypatch.setattr(manifest.os, "fdopen", fdopen)
+    assert path.read_bytes()[:MIB] == bytes(MIB)
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
+        manifest.hash_file(path, "rewritten.bin")
+    assert reading.reads == 4  # two blocks of 1 MiB, 5 bytes, then the end of the file
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert path.stat().st_ctime_ns != before.st_ctime_ns
+
+
+def test_hash_file_stops_reading_when_the_file_gives_more_bytes_than_it_named(
+    tmp_path, monkeypatch
+):
+    # The size read first is replaced by one that is a byte short of the file, and
+    # the reading by one that fails the test if it is asked for a second block: the
+    # module must stop at the block that goes past the size, not read to the end.
+    path = tmp_path / "growing.txt"
+    path.write_bytes(b"abc")
+    real_fstat, real_fdopen = os.fstat, os.fdopen
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        return os.stat_result(info[:6] + (2,) + info[7:])
+
+    class Once:
+        def __init__(self, handle):
+            self.handle = handle
+            self.reads = 0
+
+        def read(self, count):
+            self.reads += 1
+            if self.reads > 1:
+                raise AssertionError("the file was read past the size read first")
+            return self.handle.read(count)
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+    monkeypatch.setattr(manifest.os, "fstat", fstat)
+    monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Once(real_fdopen(handle, mode)))
+    with pytest.raises(manifest.ManifestRefused, match="changed"):
+        manifest.hash_file(path, "growing.txt")

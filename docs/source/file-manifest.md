@@ -139,8 +139,14 @@ name of an algorithm.
   hash, one after another, not over their hex text.
 
 The SDK computes the hash of the file and the hashes of its parts in one pass
-over the file, and refuses a file that changes while it is read. An empty file
-is a file, with the hash of no bytes.
+over the file, and refuses a file that changes while it is read. It stops reading
+as soon as it reads more bytes than the size it read first, and after the last
+byte it compares the size, the modification time and the change time of the file
+with what it read first, so a rewrite that puts the old modification time back is
+refused too. An empty file is a file, with the hash of no bytes.
+
+The change time was measured on Linux, where reading a file moves its access time
+and not its change time. It was not measured on macOS or on Windows.
 
 The Controller never computes the hash of a file. It checks a page against the
 form above and takes the hashes of the files from it. A part is sent with its
