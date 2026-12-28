@@ -118,18 +118,17 @@ def check_path(path: str) -> str:
 
 
 class _Order:
-    """The order of the paths of one file set and their spellings, held across its pages."""
+    """The order of the paths of one file set, held across its pages."""
 
     def __init__(self) -> None:
         self.last: str | None = None
         self.last_bytes = b""
-        self.spelled: dict[str, str] = {}
 
     def add(self, path: str) -> None:
-        """Take one more path; `ValueError` when the rules between paths do not hold.
+        """Take one more path; `ValueError` when it does not come after the last one.
 
-        The path must come after the last one in the order of UTF-8 bytes, and no
-        earlier path may be the same text after Unicode normalization.
+        A path comes after another in the order of UTF-8 bytes and is never the
+        same as the last one.
         """
         check_path(path)
         encoded = path.encode("utf-8")
@@ -138,27 +137,31 @@ class _Order:
                 raise ValueError(f"The path {path} is in the manifest twice.")
             if encoded < self.last_bytes:
                 raise ValueError(f"The path {path} comes before the path {self.last}.")
-        plain = unicodedata.normalize("NFC", path)
-        if self.spelled.get(plain, path) != path:
-            raise ValueError(
-                f"The paths {self.spelled[plain]} and {path} are the same after normalization."
-            )
-        self.spelled[plain] = path
         self.last, self.last_bytes = path, encoded
 
 
-def _no_file_is_a_folder(paths: Iterable[str]) -> None:
-    """The rule of a file and a folder for paths in any order among themselves.
+def _after_normalization(paths: Iterable[str]) -> None:
+    """The rules between paths that hold for their text after Unicode normalization.
 
-    With `/` replaced by U+0000, which no path holds, a file stands right before
-    everything inside a folder of the same name once the paths are sorted, so two
-    neighbours are enough. No folder is kept.
+    Two paths may not be the same text after normalization, and a path may not be
+    both a file and a folder, under either spelling. Every path is taken in its
+    NFC form with `/` replaced by U+0000, which no path holds, and the paths are
+    sorted: two that are then the same are neighbours, and a file stands directly
+    before anything inside a folder of the same name, so two neighbours are
+    enough. No set of folders is kept.
     """
-    keys = sorted(path.replace("/", "\0") for path in paths)
+    keys = sorted(unicodedata.normalize("NFC", path).replace("/", "\0") for path in paths)
     for first, second in itertools.pairwise(keys):
+        if first == second:
+            name = first.replace("\0", "/")
+            raise ValueError(
+                f"The path {name} is in the manifest twice after Unicode normalization."
+            )
         if second.startswith(first + "\0"):
             name = first.replace("\0", "/")
-            raise ValueError(f"The path {name} is a file and also a folder.")
+            raise ValueError(
+                f"The path {name} is a file and also a folder after Unicode normalization."
+            )
 
 
 def _text(value: object) -> str:
@@ -211,7 +214,7 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
         batch.append(entry)
         used += need
     try:
-        _no_file_is_a_folder(entry.path for entry in held)
+        _after_normalization(entry.path for entry in held)
     except ValueError as refused:
         raise ManifestRefused(str(refused)) from None
     made = [page(batch, number) for number, batch in enumerate(batches)]
@@ -403,7 +406,7 @@ def _read_page(data: bytes) -> tuple[list[Entry], int]:
         order = _Order()
         for entry in entries:
             order.add(entry.path)
-        _no_file_is_a_folder(entry.path for entry in entries)
+        _after_normalization(entry.path for entry in entries)
         if page(entries, doc["page"]) != data:
             raise InvalidManifest("A page of the manifest is not in the exact form.")
     except InvalidManifest:
@@ -466,7 +469,7 @@ def check_manifest(pages: Iterable[bytes]) -> list[Entry]:
             "A page of the manifest with no record is allowed only as the only page."
         )
     try:
-        _no_file_is_a_folder(entry.path for entry in entries)
+        _after_normalization(entry.path for entry in entries)
     except ValueError as refused:
         raise InvalidManifest(str(refused)) from None
     return entries

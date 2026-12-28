@@ -196,7 +196,7 @@ def test_pages_refuse_what_the_rules_between_paths_refuse():
         (["a", "a"], "twice"),
         (["b", "a"], "comes before"),
         (["a", "a-b", "a/b"], "file and also a folder"),
-        (["cafe\u0301", "caf\u00e9"], "same after normalization"),
+        (["cafe\u0301", "caf\u00e9"], "twice after Unicode normalization"),
     ]:
         with pytest.raises(manifest.ManifestRefused, match=words):
             list(manifest.pages(entry(path) for path in paths))
@@ -213,7 +213,7 @@ def test_the_checks_between_paths_hold_across_pages():
         manifest.check_manifest([manifest.page([entry("a")], 0), same])
     spelled = manifest.page([entry("cafe\u0301")], 0)
     plain = manifest.page([entry("caf\u00e9")], 1)
-    with pytest.raises(manifest.InvalidManifest, match="same after normalization"):
+    with pytest.raises(manifest.InvalidManifest, match="twice after Unicode normalization"):
         manifest.check_manifest([spelled, plain])
     back = manifest.page([entry("a")], 1)
     with pytest.raises(manifest.InvalidManifest, match="comes before"):
@@ -724,7 +724,48 @@ def test_a_key_refuses_a_place_past_the_last_one_of_the_format():
     set_id = "00000000-0000-4000-8000-000000000000"
     assert manifest.object_key(set_id, manifest.SET_FILES - 1) == f"sets/{set_id}/files/99999"
     assert manifest.page_key(set_id, manifest.SET_PAGES - 1) == f"sets/{set_id}/pages/999"
-    for make, last in ((manifest.object_key, manifest.SET_FILES), (manifest.page_key, manifest.SET_PAGES)):
+    for make, last in (
+        (manifest.object_key, manifest.SET_FILES),
+        (manifest.page_key, manifest.SET_PAGES),
+    ):
         for number in (10**30, last, last + 1):
             with pytest.raises(ValueError, match="past the last one"):
                 make(set_id, number)
+
+
+NFD = "cafe\u0301"
+NFC = "caf\u00e9"
+
+
+@pytest.mark.parametrize(("file", "folder"), [(NFD, NFC), (NFC, NFD), (NFD, NFD), (NFC, NFC)])
+def test_a_file_and_a_folder_with_one_name_in_two_spellings_are_refused(file, folder):
+    # Both orders are tried, in the order of bytes: the file before the folder's
+    # child, and the child before the file, as the decomposed name sorts before
+    # the composed one.
+    paths = sorted([entry(file), entry(f"{folder}/x")], key=lambda record: record.path.encode())
+    assert paths[0].path.encode() < paths[1].path.encode()
+    with pytest.raises(manifest.ManifestRefused, match="file and also a folder"):
+        list(manifest.pages(paths))
+    one = manifest.page(paths, 0)
+    for read in (manifest.check_page, lambda made: manifest.check_manifest([made])):
+        with pytest.raises(manifest.InvalidManifest, match="file and also a folder"):
+            read(one)
+    two = [manifest.page(paths[:1], 0), manifest.page(paths[1:], 1)]
+    with pytest.raises(manifest.InvalidManifest, match="file and also a folder"):
+        manifest.check_manifest(two)
+
+
+def test_two_paths_that_differ_only_after_normalization_are_refused_under_two_spellings():
+    # The folder's child spelled in the decomposed way comes first in the order
+    # of bytes, then the same child spelled in the composed way.
+    paths = [entry(f"{NFD}/x"), entry(f"{NFC}/x")]
+    assert paths[0].path.encode() < paths[1].path.encode()
+    with pytest.raises(manifest.ManifestRefused, match="twice after Unicode normalization"):
+        list(manifest.pages(paths))
+    one = manifest.page(paths, 0)
+    for read in (manifest.check_page, lambda made: manifest.check_manifest([made])):
+        with pytest.raises(manifest.InvalidManifest, match="twice after Unicode normalization"):
+            read(one)
+    two = [manifest.page(paths[:1], 0), manifest.page(paths[1:], 1)]
+    with pytest.raises(manifest.InvalidManifest, match="twice after Unicode normalization"):
+        manifest.check_manifest(two)
