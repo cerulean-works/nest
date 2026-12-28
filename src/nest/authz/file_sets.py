@@ -657,6 +657,63 @@ class FileSetService:
 
     # Changes -----------------------------------------------------------------
 
+    def set_days(self, principal: Principal, project_id: UUID | str, days: int | None) -> None:
+        """
+        Sets how many days the file sets of a Project stay, from 1 to 90, or
+        `None` for the days of the deployment. An Owner or an Admin of the
+        Project sets them, in a browser session.
+
+        The same days again change nothing: no row of the event and no change of
+        the time of the row. A change writes the event
+        `project.file_settings.updated` with the days after the change
+        (`retention_days`) and those before it (`was`); `None` stands for the
+        days of the deployment. The Commander ruled on the days of a Project
+        of #527: "The same days again: no event and no change." and "The event
+        holds both values".
+
+        A lower number does not move the time of a file set that is sealed.
+        The Commander ruled: "A lower number doesn't move the time of a sealed
+        set."
+
+        Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not
+            deleted, or the caller is not a member of it.
+        Raises [`authz.AccessDeniedError`].
+        Raises `ValueError`: `days` is not `None` and not a whole number from
+            1 to 90. The right is checked first, so a caller without it never
+            learns whether a number is valid.
+        """
+        pid = as_uuid(project_id, "project_id")
+        decision = Decision(False, "not_a_member")
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "set the days of a Project") as cursor,
+        ):
+            cursor.execute(_LOCK_PROJECT, (pid,))
+            role = self._role_in(cursor, pid, principal.user_id)
+            decision = decide(principal, role, Action.PROJECT_FILE_SETTINGS_UPDATE)
+            if decision:
+                # A `bool` is an `int` in Python and would pass the store.
+                if days is not None and type(days) is not int:
+                    raise ValueError("days must be a whole number from 1 to 90, or None")
+                # The value in place is read under the lock of the Project, so
+                # two calls that ask for other days do not both write an event.
+                was = self.store.retention_days(pid, conn=conn)
+                if was != days:
+                    self.store.set_retention_days(pid, days, conn=conn)
+                    self._record(
+                        cursor,
+                        principal,
+                        "project.file_settings.updated",
+                        pid,
+                        {"retention_days": days, "was": was},
+                        resource_type="project",
+                    )
+        if not decision:
+            self._refuse(
+                principal, Action.PROJECT_FILE_SETTINGS_UPDATE, decision, pid, hidden=_NO_PROJECT
+            )
+        self.audit.seal()
+
     def create(
         self,
         principal: Principal,

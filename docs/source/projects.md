@@ -226,9 +226,14 @@ role in the Project changes afterwards.
   of files of a file set and to ask for upload links or for the files that are
   missing, and `projects:read` to see one or to list the sets of a Project. A
   browser session needs nothing more.
-- **Days of a Project.** Only Owners and Admins, in a browser session, set or
-  clear how many days the file sets of their Project stay (`project.file_settings.update`).
-  No call of the SDK or command of the CLI does it yet.
+- **Days of a Project.** Only Owners and Admins, in a browser session, set how
+  many days the file sets of their Project stay, from 1 to 90, or clear the number
+  so that the days of the deployment apply (`project.file_settings.update`). Each
+  change is recorded in the audit of the Project; asking for the days the Project
+  already has changes nothing and is not recorded. A lower number does not move
+  the time of a file set that is sealed. A file set whose "kept" mark is taken
+  away later gets its time from the days that apply then, counted from its seal,
+  so it can expire at once. No call of the SDK or command of the CLI does it yet.
 
 ## Sessions and scopes
 

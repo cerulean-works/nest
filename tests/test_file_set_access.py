@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 import weakref
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest import mock
 
@@ -1105,6 +1105,243 @@ class ExpiryTests(_Waiting):
         self.assertEqual(
             (more, refused[1], refused[3], refused[8]),
             ([], "denied", self.users["support"], "not_a_member"),
+        )
+
+
+class DaysTests(_Waiting):
+    """The days of a Project, set through `FileSetService.set_days`."""
+
+    EVENT = "project.file_settings.updated"
+    ACTION = "project.file_settings.update"
+    ROW = "SELECT retention_days, updated_at FROM project_file_settings WHERE project_id = %s"
+
+    def settings_row(self) -> tuple | None:
+        """The row of the settings of the Project, or `None` when it has none."""
+        return self.conn.execute(self.ROW, (self.lab,)).fetchone()
+
+    def test_an_owner_and_an_admin_set_and_clear_the_days(self):
+        """The days of the Project are set and cleared. Each change is recorded
+        once: the actor, the session, the Project and the days after and before."""
+        self.assertIsNone(self.store.retention_days(self.lab))
+        callers = [self.caller("owner"), self.caller("admin")]
+        for who, days in zip(callers, (7, None), strict=True):
+            self.service.set_days(who, self.lab, days)
+            self.assertEqual(self.store.retention_days(self.lab), days)
+        [first, second, *more] = self.events(self.EVENT)
+        self.assertEqual(more, [])
+        for row, who, days, was in ((first, callers[0], 7, None), (second, callers[1], None, 7)):
+            self.assertEqual(
+                (row[1], row[3], row[4], row[5], row[6], row[7], row[9]),
+                (
+                    "succeeded",
+                    who.user_id,
+                    who.session_id,
+                    self.lab,
+                    "project",
+                    None,
+                    {"retention_days": days, "was": was},
+                ),
+            )
+
+    def test_a_member_does_not_change_the_days(self):
+        """Only an Owner or an Admin changes the days. A member who is not one,
+        a viewer, the maker of a file set and one who made a set as a member are
+        refused, each call is recorded, and the days in place stay."""
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        for name in ("member", "viewer", "creator", "late_viewer"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                with self.assertRaises(AccessDeniedError) as caught:
+                    self.service.set_days(who, self.lab, 3)
+                self.assertEqual(caught.exception.reason, "role")
+                [refused, *more] = self.events(self.ACTION)
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[8]),
+                    ([], "denied", who.user_id, "role"),
+                )
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+        self.assertEqual(self.events(self.EVENT), [])
+
+    def test_one_who_is_not_a_member_gets_no_project(self):
+        """A former member and a User who never was one get the answer that
+        there is no such Project. The refusal is recorded, and no row of the
+        settings is made."""
+        for name in ("former", "stranger"):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                with self.assertRaises(FileSetNotFoundError):
+                    self.service.set_days(who, self.lab, 7)
+                [refused, *more] = self.events(self.ACTION)
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[8]),
+                    ("denied", who.user_id, "not_a_member"),
+                )
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+
+    def test_the_days_are_changed_in_a_browser_session_only(self):
+        """An Owner or an Admin in a CLI session is refused, although the
+        session has both scopes; the days in place stay."""
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        for name in ("owner", "admin"):
+            with self.subTest(caller=name):
+                who = self.caller(name, "cli")
+                with self.assertRaises(AccessDeniedError) as caught:
+                    self.service.set_days(who, self.lab, 3)
+                self.assertEqual(caught.exception.reason, "browser_only")
+                [refused, *more] = self.events(self.ACTION)
+                self.assertEqual(
+                    (more, refused[1], refused[3], refused[8]),
+                    ("denied", who.user_id, "browser_only"),
+                )
+        self.assertEqual(self.store.retention_days(self.lab), 7)
+
+    def test_the_days_go_from_1_to_90(self):
+        """1 and 90 are set. A number outside them, a number that is not whole
+        and a `bool`, which is a whole number to the store, change nothing and
+        write no row."""
+        who = self.caller("owner")
+        for days in (1, 90):
+            self.service.set_days(who, self.lab, days)
+            self.assertEqual(self.store.retention_days(self.lab), days)
+        before, rows = self.settings_row(), self.audit_rows()
+        not_whole: Any = 7.0
+        for days in (0, 91, -1, True, not_whole):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                self.service.set_days(who, self.lab, days)
+        self.assertEqual((self.store.retention_days(self.lab), self.settings_row()), (90, before))
+        self.assertEqual(self.audit_rows(), rows)
+
+    def test_a_number_is_checked_after_the_right(self):
+        """A caller without the right is refused for the right and never learns
+        whether the number is valid. No row of the settings is made."""
+        for name, got in (("member", "denied"), ("stranger", "not_found")):
+            with self.subTest(caller=name):
+                who = self.caller(name)
+                with self.assertRaises(
+                    AccessDeniedError if got == "denied" else FileSetNotFoundError
+                ):
+                    self.service.set_days(who, self.lab, 0)
+                [refused, *more] = self.events(self.ACTION)
+                self.assertEqual(
+                    (more, refused[1], refused[8]),
+                    ([], "denied", "role" if got == "denied" else "not_a_member"),
+                )
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+
+    def test_a_set_sealed_after_the_change_keeps_the_new_days_and_one_sealed_before_its_time(
+        self,
+    ):
+        """A lower number does not move the time of a file set that is sealed.
+        A file set sealed after the change ends as many days after its seal as
+        the Project says then."""
+        who = self.caller("creator")
+        before = self.prepared("seal", self.users["creator"])
+        self.assertEqual(self.service.seal(who, before, SEALED, limits=self.limits).state, "ready")
+        sealed = self.store.get(before)
+        assert sealed.sealed_at is not None and sealed.expires_at is not None
+        self.assertEqual(
+            sealed.expires_at, sealed.sealed_at + timedelta(days=self.limits.retention_days)
+        )
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        self.assertEqual(self.store.get(before).expires_at, sealed.expires_at)
+        after = self.prepared("seal", self.users["creator"])
+        self.assertEqual(self.service.seal(who, after, SEALED, limits=self.limits).state, "ready")
+        later = self.store.get(after)
+        assert later.sealed_at is not None and later.expires_at is not None
+        self.assertEqual(later.expires_at, later.sealed_at + timedelta(days=7))
+        [first, second, *more] = self.events("file_set.sealed")
+        self.assertEqual(
+            (more, first[9]["retention_days"], second[9]["retention_days"]), ([], 30, 7)
+        )
+
+    def test_a_set_whose_mark_of_keeping_is_taken_away_gets_the_days_that_apply_then(self):
+        """A file set that is kept has no time of expiry. When its mark is taken
+        away, its time comes from the days that apply then, counted from its
+        seal: a lower number of days makes it end sooner."""
+        owner, admin = self.caller("owner"), self.caller("admin")
+        self.service.set_days(owner, self.lab, 90)
+        ident = self.prepared("seal", self.users["creator"])
+        self.assertEqual(
+            self.service.seal(self.caller("creator"), ident, SEALED, limits=self.limits).state,
+            "ready",
+        )
+        sealed = self.store.get(ident)
+        assert sealed.sealed_at is not None and sealed.expires_at is not None
+        self.assertEqual(sealed.expires_at, sealed.sealed_at + timedelta(days=90))
+        self.service.set_kept(owner, ident, True, limits=self.limits)
+        self.assertIsNone(self.store.get(ident).expires_at)
+        self.service.set_days(owner, self.lab, 7)
+        self.assertIsNone(self.store.get(ident).expires_at)
+        self.service.set_kept(admin, ident, False, limits=self.limits)
+        found = self.store.get(ident)
+        assert found.sealed_at is not None and found.expires_at is not None
+        self.assertEqual(
+            (found.kept, found.expires_at), (False, found.sealed_at + timedelta(days=7))
+        )
+
+    def test_the_same_days_again_change_nothing(self):
+        """The same days again write no event and do not move the time of the
+        row. The days of the deployment, asked for while the Project has no
+        days of its own, make no row."""
+        owner = self.caller("owner")
+        self.service.set_days(owner, self.lab, None)
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+        self.service.set_days(owner, self.lab, 7)
+        before, rows = self.settings_row(), self.audit_rows()
+        self.service.set_days(owner, self.lab, 7)
+        self.assertEqual(self.settings_row(), before)
+        self.assertEqual(self.audit_rows(), rows)
+        self.service.set_days(self.caller("admin"), self.lab, None)
+        self.assertEqual(self.store.retention_days(self.lab), None)
+        self.service.set_days(self.caller("owner"), self.lab, None)
+        self.assertEqual(self.audit_rows(), rows + 1)
+
+    def test_the_days_are_not_set_on_a_deleted_project(self):
+        """A Project that is deleted has nobody with a role: the Owner gets the
+        answer that there is no such Project, and nothing is written."""
+        self.projects.delete_project(self.lab, actor_user_id=self.owner)
+        who = self.caller("owner")
+        with self.assertRaises(FileSetNotFoundError):
+            self.service.set_days(who, self.lab, 7)
+        self.assertIsNone(self.settings_row())
+        [refused, *more] = self.events(self.ACTION)
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", who.user_id, "not_a_member"),
+        )
+
+    def test_the_role_read_after_the_lock_is_the_one_that_decides(self):
+        """An Admin asks for the days while the change of their role to a member
+        waits for the lock of the Project and is not committed. The role is read
+        after that lock: the call is refused, and nothing changes."""
+        admin = self.caller("admin")
+        outcomes: list[str] = []
+
+        def set_days(admin=admin, outcomes=outcomes) -> None:
+            try:
+                self.service.set_days(admin, self.lab, 7)
+                outcomes.append("allowed")
+            except AccessDeniedError as error:
+                outcomes.append(f"denied: {error.reason}")
+            except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+                outcomes.append(f"error: {type(error).__name__}: {error}")
+
+        with connect(self.url) as held:
+            held.autocommit = False
+            self.projects.set_role(self.lab, self.users["admin"], "member", conn=held)
+            changer = threading.Thread(target=set_days)
+            changer.start()
+            self.wait_for_lock(held, changer, outcomes)
+        self.assertEqual(self.outcome_in(changer, outcomes), "denied: role")
+        self.assertIsNone(self.settings_row())
+        self.assertEqual(self.events(self.EVENT), [])
+        [refused, *more] = self.events(self.ACTION)
+        self.assertEqual(
+            (more, refused[1], refused[3], refused[8]),
+            ([], "denied", self.users["admin"], "role"),
         )
 
 

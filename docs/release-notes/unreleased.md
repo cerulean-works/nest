@@ -646,6 +646,15 @@
   keeping answers the sealed set. Two audit events are written: `file_set.listed`
   for each page of the file list that is read, and `file_set.links.issued` with the
   direction `download` for download links. No migration.
+- **The days of a Project (#527).** Nothing changes for users yet: no call reaches
+  the act. Through the service of the Controller, an Owner or an Admin of a Project
+  sets how many days the file sets of their Project stay, from 1 to 90, or clears the
+  number so that the days of the deployment apply. Each change is recorded once as
+  `project.file_settings.updated`, with the days before and after; asking for the
+  days the Project already has changes nothing. A lower number does not move the
+  time of a file set that is sealed. A file set whose "kept" mark is taken away
+  later gets its time from the days that apply then, counted from its seal, so it
+  can expire at once. No migration.
 
 ## Run archive
 
