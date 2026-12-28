@@ -579,7 +579,7 @@ class ListTests(_Base):
     def test_the_sets_of_a_project_come_newest_first_in_pages(self):
         other = self.projects.create_project("other", created_by_user_id=self.owner).id
         first = [self.ready(label=f"kept {number}") for number in range(3)]
-        uploading = self.set("current")
+        uploading = self.set(label="current")
         self.set(project=other)
         with mock.patch.object(file_sets, "LIST_ROWS", 2):
             page = self.store.list(self.lab)
@@ -610,7 +610,7 @@ class ListTests(_Base):
 
     def test_a_set_that_is_deleted_is_not_listed(self):
         gone = self.ready("gone")
-        kept = self.set("kept")
+        kept = self.set(label="kept")
         self.store.request_deletion(gone.id)
         self.assertEqual([row.id for row in self.store.list(self.lab)], [kept.id, gone.id])
         self.store.mark_deleted(gone.id)

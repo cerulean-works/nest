@@ -1123,6 +1123,9 @@ class UploadTests(_Base):
         self.assertEqual(self.audit_rows(), rows)
         self.bucket.refusal = None
         self.assertEqual(len(self.service.upload_links(who, with_page, 0)), 1)
+        # Asking for upload links marks activity, so the rows are read again here:
+        # only the acts with the file store off are compared with this reading.
+        after_links = (self.store.get(fresh.id), self.store.get(with_page))
         # A Controller with the file store off gives no bucket to the service.
         off = FileSetService(self.db)
         for act, call in (
@@ -1137,7 +1140,7 @@ class UploadTests(_Base):
                 ),
             ):
                 call()
-        self.assertEqual((self.store.get(fresh.id), self.store.get(with_page)), before)
+        self.assertEqual((self.store.get(fresh.id), self.store.get(with_page)), after_links)
 
     def test_upload_links_mark_activity_and_asking_what_is_missing_does_not(self):
         """One link by record of the page, signed for its file. A file sent through
@@ -1166,6 +1169,9 @@ class UploadTests(_Base):
             [MissingFile(0, FILE, len(body_of()), entry_of().sha256)],
             "a file of another size than its record is missing too",
         )
+        # The link lets no object be replaced: the object of another size goes
+        # first, and the store finds nothing at the place when the file arrives.
+        self.objects.bucket.remove([f"sets/{made}/files/0"])
         request = urllib.request.Request(
             link.url, data=body_of(), headers=link.headers, method="PUT"
         )
