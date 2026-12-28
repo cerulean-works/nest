@@ -369,6 +369,12 @@ traceback is written for it.
 - `GetFileSet`, `PutFileSetPage` and `GetFileSetMissingFiles` write no row
   when they are allowed. A file fault at a seal writes no row.
 
+The row of an allowed act says where the call came from, as the row of a refusal
+does. Over gRPC it holds `grpc` in `interface`, the ID of the request and, in
+its details, the address of the client. An act the Controller does on its own
+says `controller` without anything more. The line on `nest.audit` is written
+after the transaction of the act commits, never when the act is rolled back.
+
 No row holds a path, a link or a key, and the label of a file set is never
 written. See [Review the security audit log](../audit-log).
 
