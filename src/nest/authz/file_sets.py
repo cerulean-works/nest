@@ -147,6 +147,10 @@ class _Grant:
 class FileSetService:
     """The file sets of the Projects, each act allowed to its caller and recorded.
 
+    A caller who is not a member of the Project gets the same answer for a file set
+    that exists and for one that does not exist, but the two answers do not take
+    the same time: the first reads the row of the file set, and the second does not.
+
     Args:
         database ([`db.Database`]): The Controller's database.
         store ([`db.FileSetStore`], *optional*): Defaults to one on `database`.
@@ -560,7 +564,7 @@ class FileSetService:
     def remove_names(self, principal: Principal, file_set_id: UUID | str) -> FileSetView:
         """
         Removes the names of a file set whose deletion was asked or that is deleted. The
-        User who made it while they are not a viewer, and the Owners and Admins. The
+        User who made it, whoever their role is now, and the Owners and Admins. The
         names go only with a deletion or after it: the store refuses another state.
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
