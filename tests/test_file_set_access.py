@@ -246,17 +246,20 @@ class RightsTests(_Base):
             (after.state, after.kept, after.sealed_at, after.names_removed_at, after.label),
             (before.state, False, None, None, LABEL),
         )
-        # An Owner seals a set that another member made, and keeps it.
-        theirs = self.prepared("seal", self.users["creator"])
-        owner = self.caller("owner")
+        # Only the maker seals: a member who is not a viewer seals their own set,
+        # and keeps it. An Owner is refused for a set of another maker in the table.
+        own_of_member = self.prepared("seal", self.users["creator"])
+        maker = self.caller("creator")
         self.assertEqual(
-            self.service.seal(owner, theirs, whole(0), limits=self.limits, kept=True).state, "ready"
+            self.service.seal(maker, own_of_member, whole(0), limits=self.limits, kept=True).state,
+            "ready",
         )
-        self.assertTrue(self.store.get(theirs).kept)
-        [kept, *more] = self.events("file_set.sealed")
+        self.assertTrue(self.store.get(own_of_member).kept)
+        [sealed, *more] = self.events("file_set.sealed")
         self.assertEqual(more, [])
         self.assertEqual(
-            (kept[3], kept[7], kept[9]["kept"]), (self.users["owner"], str(theirs), True)
+            (sealed[3], sealed[7], sealed[9]["kept"]),
+            (self.users["creator"], str(own_of_member), True),
         )
 
     def test_a_cli_session_needs_the_scope_of_the_act(self):
