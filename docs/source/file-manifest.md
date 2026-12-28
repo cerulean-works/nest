@@ -1,0 +1,161 @@
+# File sets: the manifest, paths and hashes
+
+File transfer sends a folder as a **file set**. This page describes the format
+that both sides share: how a file is cut into parts, which paths are allowed,
+what a page of the manifest looks like, how the hashes are made and where the
+parts and the pages live in the file store. The manifest is made by the SDK on
+the sender's machine and checked by the Controller, which reads pages and never
+hashes a file itself.
+
+Nothing here changes how you call `nest`. File transfer is off by default
+(`NEST_FILES_BACKEND=none`) and is not complete yet.
+
+## Parts of a file
+
+A file is sent in parts. The SDK works the parts out from the size of the file
+alone; the Controller works them out again from the size in the record and
+refuses a record that differs.
+
+| Size of the file | Parts |
+| --- | --- |
+| 0 to 64 MiB (67,108,864 bytes) | One part, sent in one request. The record has no list of parts. |
+| Larger, up to 625 GiB | Parts of 64 MiB. The last part is what is left, from 1 byte to 64 MiB. |
+| Larger, up to the largest file | The part grows to the least whole number of MiB that keeps at most 10,000 parts. |
+| Over 10,000 × 5 GiB (about 48.8 TiB) | Refused by the SDK before a byte is read. |
+
+Some sizes, as numbers:
+
+| Size | Parts | Size of every part but the last |
+| --- | --- | --- |
+| 0 bytes | 1 | 0 |
+| 64 MiB exactly | 1 | 64 MiB |
+| 64 MiB and 1 byte | 2 | 64 MiB (the last part is 1 byte) |
+| 10 GiB | 160 | 64 MiB |
+| 500 GB | 7,451 | 64 MiB |
+| 625 GiB | 10,000 | 64 MiB |
+| 625 GiB and 1 byte | 9,847 | 65 MiB |
+| 1 TiB | 9,987 | 105 MiB |
+| 10,000 × 5 GiB | 10,000 | 5 GiB |
+
+These numbers follow what the stores take. Amazon S3 takes from 5 MiB to 5 GiB
+in a part, with no minimum for the last part, at most 10,000 parts and an object
+of at most 48.8 TiB ([Amazon S3 multipart upload limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)).
+Cloudflare R2 takes an object of at most 5 TiB in at most 10,000 parts
+([Cloudflare R2 limits](https://developers.cloudflare.com/r2/platform/limits/)).
+No part but the last is under 64 MiB, so the least size of a part that Amazon S3
+has, 5 MiB, never binds here.
+
+A file is never split by lines or by meaning: every part is a run of bytes, and
+the cut depends on the size of the file only.
+
+## Paths
+
+A path in the manifest is relative to the root of the file set. For inputs, the
+root is the directory the user names; for artifacts, it is the run's `outputs/`
+directory. `/` separates names, also on Windows. The text of a path is kept as
+it is.
+
+A path is refused when it is:
+
+- empty, or starts with `/`;
+- written with a backslash;
+- empty between two `/`, or holds `.` or `..` as a name;
+- holding a control character, U+0000 to U+001F or U+007F to U+009F;
+- not UTF-8 text;
+- over 1,024 bytes in UTF-8, or holding a name over 255 bytes.
+
+Two names that differ by case only are both allowed, and so is a name that
+starts with a dot. What a download does with such names on macOS or Windows is
+decided separately.
+
+A path may not repeat in a file set, and two paths may not be the same text
+after Unicode normalization. A path may not be both a file and a directory: `a`
+and `a/b` cannot be in one file set. These rules hold over the whole manifest,
+not page by page, as two paths that break a rule need not sit next to each other
+or on the same page.
+
+Files are listed in the order of their paths as UTF-8 bytes.
+
+## Links, empty directories and special files
+
+The format has no way to write a symbolic link, so the Controller refuses one.
+
+- **Inputs:** the SDK refuses the whole folder before it sends anything and
+  names the first link it finds.
+- **Artifacts:** a link is skipped and reported, and the rest of the folder is sent.
+
+A directory that is a link is not walked. An empty directory is not sent; the
+SDK says how many it left out, and that is not an error. A socket, a named pipe
+or a device is skipped and reported.
+
+Version 1 of the format holds no rights of a file: not the permission bits, and
+not whether a file may be run. A script in the inputs is started through its
+interpreter, for example `bash run.sh`.
+
+## A page of the manifest
+
+A page is JSON in UTF-8 with no space outside strings. Keys come in the order
+of their names, letters are written as they are and numbers are plain whole
+numbers. Every page starts with `"version": 1`.
+
+This page holds one small file and one file of two parts (hashes shortened):
+
+```json
+{"files":[{"path":"data/notes.txt","sha256":"7e8113…","size":14},{"part_size":67108864,"parts":["3b6a07…","6e340b…"],"path":"data/weights.bin","sha256":"919909…","size":67108865}],"page":0,"version":1}
+```
+
+A record holds `path`, `sha256` and `size`. A file of more than one part also
+holds `part_size`, the size of every part but the last, and `parts`, the hash of
+each part in order. The keys are named here in the order they are written.
+
+The Controller reads a page again after parsing it and refuses what is not in
+this exact form: a space outside strings, a key out of order, a letter written
+as an escape, a key given twice, a key that is missing or not allowed, a number
+that is not a plain whole number such as `1.0` or `1e3`, or another `version`.
+
+### Limits of a file set
+
+| Limit | Value |
+| --- | --- |
+| Records on one page | 1,000 |
+| Bytes on one page | 1 MiB; a record is never split, and may take a page alone |
+| Files in one file set | 100,000 |
+| Pages in one manifest | 1,000 |
+| All pages of one manifest together | 128 MiB |
+
+The largest record, that of a file of 10,000 parts, is about 670,000 bytes, so a
+page always holds at least one record.
+
+## Hashes
+
+Every hash is SHA-256, written as 64 lowercase hex letters. A record holds no
+name of an algorithm.
+
+- The **hash of a file** is the SHA-256 of all its bytes. It does not depend on
+  where the file was cut into parts.
+- The **hash of a part** is the SHA-256 of the bytes of that part.
+- The **hash of a page** is the SHA-256 of the bytes of the page as it was sent.
+- The **hash of a manifest** is the SHA-256 over the raw 32 bytes of each page
+  hash, one after another, not over their hex text.
+
+The SDK computes the hash of the file and the hashes of its parts in one pass
+over the file, and refuses a file that changes while it is read. An empty file
+is a file, with the hash of no bytes.
+
+The Controller never computes the hash of a file. It checks a page against the
+form above and takes the hashes of the files from it. A part is sent with its
+hash, and Amazon S3 compares that hash with the bytes it received
+([Checking object integrity for data uploads in Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html)).
+
+## Keys in the file store
+
+Every file set has an ID. Its parts and its pages live under that ID:
+
+```text
+sets/<ID>/files/<place>     a file, one object sent in its parts
+sets/<ID>/pages/<number>    a page of the manifest
+```
+
+The place of a file counts through the whole file set and starts at 0, and so
+does the number of a page. The order of the entries in the manifest is the order
+of these places.

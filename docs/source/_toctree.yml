@@ -184,6 +184,8 @@ reference:
     sections:
       - local: configuration
         title: Environment variables and defaults
+      - local: file-manifest
+        title: File sets: manifest, paths and hashes
       - local: controller-config-file
         title: Controller configuration file
       - local: api/config

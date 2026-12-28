@@ -571,6 +571,18 @@
   (`https://[::1`), is refused with a message, for the run archive and for the file store
   alike. Before, the port was not checked when the settings were read, and the host in
   brackets raised an error.
+- **File transfer, part 2 (#527).** Nothing changes for users yet. The format of a
+  file set is fixed in `nest.manifest` and documented: a manifest of JSON pages, each
+  with at most 1,000 records and 1 MiB, for at most 100,000 files, 1,000 pages and
+  128 MiB of pages together. A file of at most 64 MiB is one part; a larger file is
+  cut into 64 MiB parts, and above 625 GiB the part grows so that no file has more
+  than 10,000 parts. A file over 10,000 × 5 GiB is refused. Paths are relative, with
+  `/` between names, and a symbolic link, a control character and a path that is
+  also a directory are refused. Every hash is SHA-256; the hash of a manifest is
+  taken over the raw 32 bytes of its page hashes. The Controller reads a page and
+  refuses what is not of this exact form. No RPC, no CLI and no migration: the
+  manifest is not sent or stored yet. See *File sets: the manifest, paths and
+  hashes*.
 
 ## Run archive
 
