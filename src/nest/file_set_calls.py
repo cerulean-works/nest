@@ -74,7 +74,7 @@ _ROWS: dict[tuple[str, str | None], type[FileSetError]] = {
 _ACCESS_KINDS = frozenset({"role", "scope", "browser_only"})
 """The kinds of a refusal by a right on a file set."""
 
-_FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown"})
+_FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown", "manifest"})
 """The kinds of a file fault, which answers `FileSetFilesError` with its trailers."""
 
 LABEL_CHARACTERS = 200

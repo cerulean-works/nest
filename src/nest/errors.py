@@ -916,8 +916,13 @@ class FileSetHashError(FileSetError):
 
 class FileSetFilesError(FileSetError):
     """
-    The files in the file store are not those of the pages of the file set. The
-    kind names the fault: `missing`, `size`, `page`, `place` or `unknown`.
+    The files in the file store are not those of the pages of the file set, or
+    the pages break a rule that holds over all of them. The kind names the
+    fault: `missing`, `size`, `page`, `place`, `unknown` or `manifest`.
+
+    `manifest` comes at a seal: the message says which kind of rule the pages
+    break, and names no page and no path. No file is counted and no place is
+    given for it, and it always says to start again.
 
     Attributes:
         count (`int`): How many files or objects it concerns.

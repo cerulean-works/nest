@@ -372,7 +372,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready`; the file set is not `ready` where its file list or its download links are asked or it is marked kept; its deletion is asked again on a set that is `deleted`, without the names or with names that are gone already |
 | `FAILED_PRECONDITION` | `limit` or `sets` | A page or a new file set takes the Project over its bytes (`limit`), or a new file set takes it over its count of file sets in `uploading` (`sets`) |
 | `FAILED_PRECONDITION` | `manifest_hash` | The hash is not the hash of the pages the Controller accepted |
-| `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule that holds over all of them (below) |
+| `FAILED_PRECONDITION` | `missing`, `size`, `page`, `place`, `unknown` or `manifest` | A file fault: the files in the file store are not those of the pages, or the pages break a rule over all of them (below) |
 | `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
 | `UNAVAILABLE` | `file_store_off` | The file store is off for this Controller: the operator has to turn it on |
 | `UNAVAILABLE` | `file_store` | The file store is set for this Controller and cannot be reached or refuses; the caller can ask again later |
@@ -396,6 +396,26 @@ files it concerns and the first of them by their place. It holds no key of an
 object, no bucket name and no link. A file fault changes nothing: the file set
 stays as it was and no row is written in the audit log. When files are
 missing, `GetFileSetMissingFiles` answers all of them.
+
+The reason `manifest` comes at a seal alone: the manifest of the file set
+breaks a rule that holds over all of its pages. Its message is "The manifest
+of the file set breaks a rule over its pages: <kind>.", where `<kind>` is one
+of these sentences, each for one rule:
+
+- "it has more pages than a file set takes"
+- "a page is not in the form the Controller accepts"
+- "its pages are together larger than a file set takes"
+- "a page stands where another page is due"
+- "the paths are not in order over its pages, or one is in it twice"
+- "it has more files than a file set takes"
+- "it has no page"
+- "a page with no record stands with other pages"
+- "two paths are the same after Unicode normalization, or one path is both a
+  file and a folder"
+
+For `manifest` the count is 0 and no place is given: no page is named. The
+text names no path either. `nest-file-set-start-again` is `true`, so the file
+set is to be deleted and a new one started.
 
 ### A Controller with the file store off
 
