@@ -676,7 +676,7 @@ name_entries() {
     local job='[1-9][0-9]{0,17}' gc='\.gc\.[0-9a-f]{32}' id='[A-Za-z0-9_-]{1,64}\.[0-9]+'
     PRIVATE="(wheels|lists)/\\.aside\\.$hash\\.$id\\.[0-9]+|lists/\\.$hash\\.$id"
     PRIVATE+="|partial/\\.checked\\.$hash\\.[0-9a-f]{32}"
-    ASIDE="(wheels|lists)/$gc\\.$hash|partial/$gc\\.$partial|builds/$gc\\.$job"
+    ASIDE="(wheels|lists)/$gc\\.$hash|partial/$gc\\.$partial|builds/$gc\\.(m\\.)?$job"
     case "$WHAT" in
         wheels | lists) ENTRIES="$WHAT/$hash" ;;
         partial) ENTRIES="partial/$partial" ;;
@@ -804,8 +804,11 @@ put_back() {
 
 # Sets files aside, each only if it is still the one that `survey` saw. TAKE has a line
 # for each: path, inode, modification time and size.
+#
+# A directory is called `.gc.<token>.m.<name>` until it is clear that it is the one that was
+# seen. If it isn't, a job may have made it since, so `settle` treats that name differently.
 take() {
-    local path inode time size file private taken=""
+    local path inode time size file private first taken=""
     name_entries
     [[ "$WHAT" != aside && "$TOKEN" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
     check_store
@@ -816,6 +819,8 @@ take() {
         [[ -n "$path" ]] || continue
         split_path "$path"
         file="$TYPE $inode $size $time" private="$DIR/.gc.$TOKEN.$NAME"
+        first=$private
+        [[ "$TYPE" == f ]] || first="$DIR/.gc.$TOKEN.m.$NAME"
         # Nobody waits for this step any more when its time is over.
         if (( SECONDS >= WAIT_SECONDS )) || [[ "$(identity "$DIR/$NAME")" != "$file" ]] ||
             [[ -e "$private" || -L "$private" ]]; then
@@ -828,17 +833,20 @@ take() {
             remove_receipts
         fi
         check_marker
-        mv -nT -- "$DIR/$NAME" "$private"
-        if [[ "$(identity "$private")" == "$file" ]]; then
-            taken+=1
-            continue
+        mv -nT -- "$DIR/$NAME" "$first"
+        if [[ "$(identity "$first")" == "$file" ]]; then
+            [[ "$first" == "$private" ]] || mv -nT -- "$first" "$private"
+            if [[ "$first" == "$private" || ! -e "$first" && ! -L "$first" ]]; then
+                taken+=1
+                continue
+            fi
         fi
         # Another file came in between, or another node was faster.
         taken+=0
-        if [[ -e "$private" || -L "$private" ]]; then
+        if [[ -e "$first" || -L "$first" ]]; then
             check_marker
-            # A directory whose name is taken stays aside. The next pass settles it.
-            put_back "$private" "$DIR/$NAME" || (( $? == 2 )) || result tool_failed tool=mv
+            # A directory whose name is taken stays aside.
+            put_back "$first" "$DIR/$NAME" || (( $? == 2 )) || result tool_failed tool=mv
         fi
     done < <(printf '%s\n' "$TAKE")
     result ok "taken=${taken:--}"
@@ -846,14 +854,18 @@ take() {
 
 # Ends what `take` began. SETTLE has a line for each file: `delete` or `back`, and the
 # path of the private file. The answer has a letter for each: d(eleted), b(ack), r(eplaced),
-# g(one), when another Controller has settled it or it was never set aside, or s(till there),
-# when that failed. One such file must not keep the others from being settled.
+# m(oved by mistake), g(one), when another Controller has settled it or it was never set
+# aside, or s(till there), when that failed. One such file must not keep the others from
+# being settled.
+#
+# m: `take` moved a build's directory that wasn't the one it had seen. It should go back, but
+# its name is taken. Nothing shows that its job has ended, so it stays until `delete` says so.
 #
 # r: a build's directory should go back, but there is a new one, so the old one was deleted.
 # No job can need it: a build only makes the name anew after the last start is over, and it
 # deletes what it finds there first.
 settle() {
-    local what path name old=0 ended=""
+    local what path name status moved old=0 ended=""
     WHAT=aside
     name_entries
     check_store
@@ -867,7 +879,8 @@ settle() {
         [[ -n "$what" ]] || continue
         split_path "$path"
         name=${NAME#.gc.}
-        name=${name#*.}
+        name=${name#*.} moved=0
+        [[ "$TYPE $name" != "d m."* ]] || name=${name#m.} moved=1
         if ! describe "$DIR/$NAME"; then
             ended+=g
             continue
@@ -882,10 +895,15 @@ settle() {
             if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
         elif put_back "$DIR/$NAME" "$DIR/$name"; then
             ended+=b
-        elif (( $? == 2 )) && remove_build "$DIR/$NAME"; then
-            ended+=r
         else
-            ended+=s
+            status=$?
+            if (( status == 2 && moved )); then
+                ended+=m
+            elif (( status == 2 )) && remove_build "$DIR/$NAME"; then
+                ended+=r
+            else
+                ended+=s
+            fi
         fi
     done < <(printf '%s\n' "$SETTLE")
     result ok "ended=${ended:--}"

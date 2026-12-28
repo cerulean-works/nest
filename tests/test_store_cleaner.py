@@ -1275,6 +1275,17 @@ def test_without_slurm_a_larger_run_ends_in_the_pass_that_helps_a_smaller_one(wo
     assert world.deleted == [wheel] and world.passes == 1
 
 
+def _cancel(world: World, monkeypatch, request: _Request) -> None:
+    """Right before the runs get their answers."""
+    real = world.cleaner._answer
+
+    def answer(possible):
+        world.cleaner._requests.remove(request)
+        real(possible)
+
+    monkeypatch.setattr(world.cleaner, "_answer", answer)
+
+
 @pytest.mark.parametrize(("larger", "answered"), [(2, "freed"), (4, "unsure")])
 def test_without_slurm_a_run_may_take_the_room_of_one_that_was_cancelled(
     world, monkeypatch, larger, answered
@@ -1283,15 +1294,39 @@ def test_without_slurm_a_run_may_take_the_room_of_one_that_was_cancelled(
     world.put("builds/7", 50 * GB)
     world.wheel(9, 2 * GB)
     first, second = _waiting(world, GB), _waiting(world, larger * GB)
-    real = world.cleaner._answer
-
-    def answer(possible):
-        world.cleaner._requests.remove(first)
-        real(possible)
-
-    monkeypatch.setattr(world.cleaner, "_answer", answer)
+    _cancel(world, monkeypatch, first)
     world.cleaner.clean(room=True)
-    assert (first.answer, second.answer) == (None, answered) and world.space._promised == {}
+    assert (first.answer, second.answer) == (None, answered)
+    promised = {second.run: 2 * GB} if answered == "freed" else {}
+    assert world.space._promised == promised
+    world.space.end(second.run)
+
+
+@pytest.mark.parametrize(
+    ("third", "wheels", "answered"),
+    [
+        (1, 2, "freed"),  # Exactly the room of the cancelled one.
+        (2, 2, "unsure"),
+        (2, 3, "freed"),  # It looks again, and one more wheel can go for it.
+        (3, 3, "unsure"),
+    ],
+)
+def test_without_slurm_only_the_room_of_the_cancelled_run_is_there_for_others(
+    world, monkeypatch, third, wheels, answered
+):
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    for number in range(wheels):
+        world.wheel(9 + number, GB)
+    cancelled, helped, other = (_waiting(world, size * GB) for size in (1, 1, third))
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (cancelled.answer, helped.answer, other.answer) == (None, "freed", answered)
+    assert len(world.deleted) == 2
+    promised = {helped.run: GB} | ({other.run: GB} if third == 1 else {})
+    assert world.space._promised == promised
+    for request in (helped, other):
+        world.space.end(request.run)
 
 
 def test_without_slurm_a_run_is_not_left_out_for_one_that_got_no_room(world):

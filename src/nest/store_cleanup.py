@@ -250,11 +250,14 @@ class Collected:
         back (`int`): How many went back: a run or a build needs them, or may.
         replaced (`tuple[StoreFile, ...]`): Build directories that should have gone back,
             but there were new ones. So these are gone, too.
+        moved (`int`): How many build directories stay aside that were moved by mistake:
+            their names are taken, and nothing shows that their jobs have ended.
     """
 
     deleted: tuple[StoreFile, ...] = ()
     back: int = 0
     replaced: tuple[StoreFile, ...] = ()
+    moved: int = 0
 
 
 class UnsettledError(Exception):
@@ -266,12 +269,15 @@ class UnsettledError(Exception):
         collected ([`store_cleanup.Collected`] | None): What became of the others, or
             `None` when nobody knows.
         aside (`int`): How many are, or may be.
+        builds (`bool`): Whether nobody knows what became of build directories that should
+            go back. One that has been replaced is deleted then.
     """
 
-    def __init__(self, aside: int, collected: Collected | None = None):
+    def __init__(self, aside: int, collected: Collected | None = None, *, builds: bool = False):
         super().__init__("Files may still be set aside")
         self.aside = aside
         self.collected = collected
+        self.builds = builds
 
 
 class Steps:
@@ -450,11 +456,17 @@ def _settle(
         ends = steps.run(step)
     except InfrastructureError as failure:
         logger.error("Files of the wheel store may still be set aside files=%s", len(asides))
-        raise UnsettledError(len(asides)) from (error or failure)
+        builds = any(
+            file.kind == "builds" and not delete
+            for file, (_, delete) in zip(files, asides, strict=True)
+        )
+        raise UnsettledError(len(asides), builds=builds) from (error or failure)
     replaced = _ended(files, ends, "replaced")
     if replaced:
         steps.replaced(replaced)  # Here, so that it is told whatever failed before or after.
-    done = Collected(_ended(files, ends, "deleted"), ends.count("back"), replaced)
+    done = Collected(
+        _ended(files, ends, "deleted"), ends.count("back"), replaced, ends.count("moved")
+    )
     if aside := ends.count("aside"):
         logger.error("Files of the wheel store are still set aside files=%s", aside)
         raise UnsettledError(aside, done) from error
@@ -669,7 +681,13 @@ class StoreCleaner(Steps):
         if self.jobs is not None:
             self.jobs.begin()
         try:
-            self._settle_all()
+            moved = self._settle_all()
+            if moved and not room:
+                logger.warning(
+                    "Build directories that were moved by mistake stay aside in the wheel "
+                    "store until their jobs have ended directories=%s",
+                    moved,
+                )
             if room:
                 self._collect_builds("space")
                 with self._changed:
@@ -714,14 +732,17 @@ class StoreCleaner(Steps):
         """Tells every run that waits. `possible` is what could still be freed; `None`
         after a failure."""
         with self._changed:
-            gone = [request for request in self._helped if request not in self._requests]
-            for request in self._helped:
+            helped = [request for request in self._helped if request in self._requests]
+            left_out = self._left_out if helped else []
+            if len(helped) < len(self._helped) and possible is not None and self._unsure():
+                # Only the room of those that are cancelled is there for others. One that
+                # needs what could still be deleted, too, looks again and asks for it.
+                helped, _ = self._fit(0, helped)
+                fit, _ = self._fit(possible, helped)
+                left_out = [request for request in self._requests if request not in fit]
+            for request in helped:
                 # Otherwise one that needs more could take the room of several.
-                if request not in gone:
-                    self.space.promise(request.run, request.needed)
-            # Only beside runs that have their room. Once one of those is cancelled, that
-            # room is there for the others.
-            left_out = self._left_out if self._helped and not gone else []
+                self.space.promise(request.run, request.needed)
             self._helped, self._left_out = [], []
             waiting = self._requests
             for request in list(waiting):
@@ -752,8 +773,9 @@ class StoreCleaner(Steps):
 
     # What a pass does -------------------------------------------------------------
 
-    def _settle_all(self) -> None:
-        """What earlier passes left aside, also another Controller's."""
+    def _settle_all(self) -> int:
+        """What earlier passes left aside, also another Controller's. Returns how many
+        build directories stay that were moved by mistake."""
         while True:
             self._check_open()
             done = self._settled(
@@ -769,7 +791,7 @@ class StoreCleaner(Steps):
             )
             # The files that stay are found again each time.
             if not (done.deleted or done.back or done.replaced):
-                break
+                return done.moved
             self._stuck = 0
 
     def _sweep(self) -> None:
@@ -906,21 +928,28 @@ class StoreCleaner(Steps):
         A wheel that two of them need counts twice, which costs at most some old wheels.
         """
         with self._changed:
-            goal = needed = 0
-            spare: int | None = None
-            helped = []
-            for request in sorted(self._requests, key=lambda request: request.needed):
-                # Each of them counted on the same room that is there already.
-                own = request.needed - request.goal
-                least = own if spare is None else min(spare, own)
-                if needed + request.needed - least <= self._freed + left:
-                    needed, spare = needed + request.needed, least
-                    goal = needed - spare
-                    helped.append(request)
+            helped, goal = self._fit(left)
             self._chosen = helped
             self._helped = helped if goal <= self._freed else []
             self._left_out = [request for request in self._requests if request not in helped]
             return goal - self._freed
+
+    def _fit(self, left: int, first: Sequence[_Request] = ()) -> tuple[list[_Request], int]:
+        """The runs that all get their room when `left` more bytes are freed, and what has to
+        be freed for them in all. Those in `first` come before the others, then those that
+        need least. The lock is held."""
+        goal = needed = 0
+        spare: int | None = None
+        fit: list[_Request] = []
+        for request in sorted(self._requests, key=lambda r: (r not in first, r.needed)):
+            # Each of them counted on the same room that is there already.
+            own = request.needed - request.goal
+            least = own if spare is None else min(spare, own)
+            if needed + request.needed - least <= self._freed + left:
+                needed, spare = needed + request.needed, least
+                goal = needed - spare
+                fit.append(request)
+        return fit, goal
 
     def _collect(
         self,
@@ -969,6 +998,9 @@ class StoreCleaner(Steps):
             stuck, done = error, error.collected
         if said:
             self.audit.collected(reason, None if done is None else done.deleted)
+        elif stuck is not None and stuck.builds:
+            # Nothing was announced, but an old directory may be gone. See `replaced`.
+            self.audit.collected("ended", None)
         if done is not None:
             if done.deleted:
                 self._outcomes.add("removed")

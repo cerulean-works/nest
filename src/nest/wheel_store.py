@@ -204,7 +204,7 @@ _PARTIAL = rf"{_HASH}\.[0-9a-f]{{32}}\.[A-Za-z0-9_-]{{1,64}}"
 _GC = r"\.gc\.[0-9a-f]{32}\."
 _FILE = (
     rf"(?:(?:wheels|lists)/(?:{_GC})?{_HASH}|partial/(?:{_GC})?{_PARTIAL}"
-    rf"|builds/(?:{_GC})?[1-9][0-9]{{0,17}})"
+    rf"|builds/(?:{_GC}(?:m\.)?)?[1-9][0-9]{{0,17}})"
     rf":{_NUMBER}:[0-9]{{1,18}}\.[0-9]{{1,12}}:{_NUMBER}:{_NUMBER}:{_NUMBER}:{_NUMBER}"
 )
 _VALUES = {
@@ -222,7 +222,7 @@ _VALUES = {
     "more": "[01]",
     "other": _NUMBER,
     "taken": "-|[01]+",
-    "ended": "-|[dbrgs]+",
+    "ended": "-|[dbrmgs]+",
     "removed": _NUMBER,
     "bytes": _NUMBER,
     "kept": _NUMBER,
@@ -647,7 +647,8 @@ class WheelStore:
             `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
                 `aside` when that failed and it still is. When another file has its name by
                 now, that one stays, and this one is deleted: `back` for a file, `replaced`
-                for a build's directory.
+                for a build's directory. But one that `set_aside` moved by mistake stays
+                aside then: `moved`.
         """
         if not 0 < len(asides) <= SURVEY_FILES:
             raise ValueError("Too many files, or none")
@@ -656,7 +657,14 @@ class WheelStore:
         fields = self._step("settle", values, timeout=SETTLE_SECONDS)
         if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
             raise WheelStoreError("no_answer")
-        ends = {"d": "deleted", "b": "back", "r": "replaced", "g": "gone", "s": "aside"}
+        ends = {
+            "d": "deleted",
+            "b": "back",
+            "r": "replaced",
+            "m": "moved",
+            "g": "gone",
+            "s": "aside",
+        }
         return tuple(ends[letter] for letter in fields["ended"])
 
     def sweep(self, age: timedelta = SWEEP_AGE) -> Swept:

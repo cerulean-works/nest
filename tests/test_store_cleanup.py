@@ -659,18 +659,55 @@ class BuildTests(_CleanupBase):
         self.assert_replaced()
         self.assertEqual(self.records(), [self.record_of(old.disk)])
 
-    def test_a_lost_answer_says_nothing_about_a_replaced_directory(self):
+    def lose(self) -> None:
+        raise SSHTimeoutError("cut off")
+
+    def test_a_lost_answer_is_recorded_when_a_directory_may_have_been_replaced(self):
+        """Without saying that something was deleted: nobody knows."""
+        failed = ("wheel_store.collected", "failed", "ended", {})
         self.build()
-        self.store.after["take"] = self.again
-
-        def lost() -> None:
-            raise SSHTimeoutError("cut off")
-
-        self.store.after["settle"] = lost
+        self.store.after = {"take": self.again, "settle": self.lose}
         with self.assertLogs("nest", "ERROR"):
             self.cleaner().clean(room=True)
         self.assert_replaced()
-        self.assertEqual(self.records(), [])
+        self.assertEqual(self.records(), [failed])
+
+    def test_a_lost_answer_about_a_leftover_is_recorded(self):
+        self.build()
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (True,))
+        self.again()
+        self.store.after["settle"] = self.lose
+        with self.assertLogs("nest", "ERROR"):
+            self.cleaner().clean(room=True)
+        self.assert_replaced()
+        self.assertEqual(self.records(), [("wheel_store.collected", "failed", "ended", {})])
+
+    def test_a_lost_answer_about_an_announced_deletion_is_recorded_once(self):
+        self.build()
+        self.store.after["settle"] = self.lose
+        with self.assertLogs("nest", "ERROR"):
+            self.cleaner().clean(room=True)
+        said, done = self.records()
+        self.assertEqual((said[0], done[:2]), ("wheel_store.collecting", (done[0], "failed")))
+
+    def test_a_replaced_directory_is_recorded_when_another_one_stays_aside(self):
+        self.build()
+        self.build(8)
+        replaced = next(file for file in self.files("builds") if file.job == 7)
+        self.no_rm("8")
+
+        def again() -> None:
+            self.again()
+            self.slurm.queued.add(8)
+            (self.path / "builds/8").mkdir(mode=0o700)
+
+        self.store.after["take"] = again
+        cleaner = self.cleaner()
+        with self.assertLogs("nest", "ERROR"):
+            cleaner.clean(room=True)
+        self.assertEqual([file.job for file in self.files("aside")], [8])
+        self.assertEqual(self.records(), [self.record_of(replaced.disk)])
+        self.assertEqual(cleaner._freed, replaced.disk)
 
     def test_a_failed_record_of_a_replaced_directory_is_only_logged(self):
         self.build()
@@ -711,23 +748,73 @@ class BuildTests(_CleanupBase):
         self.assertEqual(self.store.settle([(aside.path, False)]), ("back",))
         self.assert_stays(path)
 
-    def test_a_directory_moved_by_mistake_is_not_deleted_unseen(self):
+    def tool(self, name: str, text: str) -> Path:
+        """Runs before the real one, as `$real`."""
+        tool = self.root / "tools" / name
+        tool.write_text(f"#!/bin/bash\nreal={shutil.which(name, path=SYSTEM)}\n{text}\n")
+        tool.chmod(0o755)
+        return tool
+
+    def mistake(self) -> Path:
         """The job makes its directory right before the move, and once more right after."""
         path = self.build()
         [seen] = self.files("builds")
-        mv = shutil.which("mv", path=SYSTEM)
-        tool = self.root / "tools/mv"
-        tool.write_text(
-            f"#!/bin/bash\nrm -rf {path}; mkdir -m 700 {path}\n"
-            f'{mv} "$@"; mkdir -m 700 {path}; touch {path}/new.whl\n'
-        )
-        tool.chmod(0o755)
+        make = f"mkdir -m 700 {path}; touch {path}"
+        tool = self.tool("mv", f'rm -rf {path}; {make}/moved.whl; $real "$@"; {make}/new.whl')
         self.assertEqual(self.store.set_aside([seen], "7" * 32), (False,))
         tool.unlink()
-        self.assertTrue((path / "new.whl").exists())
-        [aside] = self.files("aside")
-        self.assertEqual(self.store.settle([(aside.path, False)]), ("replaced",))
-        self.assertTrue((path / "new.whl").exists())
+        self.assertEqual([p.name for p in path.iterdir()], ["new.whl"])
+        return path
+
+    def moved(self) -> list[str]:
+        """What is in the directories that are aside."""
+        aside = [self.path / file.path for file in self.files("aside")]
+        return [file.name for path in aside for file in path.iterdir()]
+
+    def test_a_directory_moved_by_mistake_stays_until_its_job_has_ended(self):
+        path = self.mistake()
+
+        def deleted() -> list[tuple]:
+            return [row[:3] for row in self.records() if "builds_files" in row[3]]
+
+        with self.subTest("running"):
+            self.slurm.queued = {7}
+            with self.assertLogs("nest.store_cleanup", "WARNING") as logs:
+                self.cleaner().clean(room=False)
+            [line] = [line for line in logs.output if "moved by mistake" in line]
+            self.assertTrue(line.endswith(" directories=1"), line)
+            self.assertNotIn("builds", line)
+            self.cleaner().clean(room=True)
+            self.assertEqual(self.moved(), ["moved.whl"])
+        with self.subTest("no answer"):
+            self.slurm.queued = set()
+            self.slurm.on = lambda question: self.lose()
+            with self.assertLogs("nest", "WARNING"):
+                self.cleaner().clean(room=True)
+            self.assertEqual(self.moved(), ["moved.whl"])
+            self.slurm.on = lambda question: None
+        self.assertEqual([p.name for p in path.iterdir()], ["new.whl"])
+        self.assertEqual(deleted(), [])
+        with self.subTest("ended"):
+            self.cleaner().clean(room=True)
+            self.assertEqual(self.files("aside"), [])
+            [said, done, *_] = deleted()
+            self.assertEqual(said, ("wheel_store.collecting", "succeeded", "leftovers"))
+            self.assertEqual(done, ("wheel_store.collected", "succeeded", "leftovers"))
+
+    def test_a_directory_moved_by_mistake_goes_back_when_its_name_is_free(self):
+        path = self.mistake()
+        self.slurm.queued = {7}
+        shutil.rmtree(path)
+        self.cleaner().clean(room=True)
+        self.assertEqual([p.name for p in path.iterdir()], ["moved.whl"])
+        self.assertEqual((self.files("aside"), self.records()), ([], []))
+
+    def test_a_directory_whose_second_move_fails_goes_back(self):
+        path = self.build()
+        self.tool("mv", '[[ "$3" == *.m.7 && "$4" == *.gc.* ]] || exec $real "$@"\nexit 1')
+        self.assertEqual(self.store.set_aside(self.files("builds"), "7" * 32), (False,))
+        self.assert_stays(path)
 
     def test_a_directory_that_changed_since_it_was_seen_stays(self):
         path = self.build()
