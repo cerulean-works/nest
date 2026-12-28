@@ -345,8 +345,8 @@ class FileSetObjects:
         """The check of the files at a seal; answers how many files the set has.
 
         Under the gate, every page is read from the store and must hash to the
-        hash of the page that was accepted, and [`manifest.check_manifest`] runs
-        over the pages. Then the objects of the set are listed: every file of the
+        hash of the page that was accepted, [`manifest.check_manifest`] runs over
+        the pages, and the objects of the set are listed: every file of the
         manifest must be in the store with the size of its record, and no other
         object may be there. The gate is held until the check has ended: while
         the objects are listed and compared, the records of the manifest are

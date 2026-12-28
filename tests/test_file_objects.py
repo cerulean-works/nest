@@ -570,7 +570,7 @@ def test_two_checks_do_not_run_side_by_side_and_the_gate_is_given_back(full, sto
 
 class _HeldListing:
     """The bucket of a test, where the listing of the objects waits until the
-    test lets it go."""
+    test lets it go. A read of an object answers at once."""
 
     def __init__(self, real: FileBucketClient):
         self.real = real
