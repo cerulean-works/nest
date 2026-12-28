@@ -13,8 +13,9 @@ on the machine of the user.
 
 from __future__ import annotations
 
+import fnmatch
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,6 +72,53 @@ def _under(root: Path, top: str) -> Iterator[tuple[str, os.DirEntry[str]]]:
                 yield path, entry
 
 
+def _patterns(exclude) -> tuple[str, ...]:
+    """The patterns of `exclude` as text, or `TypeError` for the patterns given
+    as one text and for anything else that is not text."""
+    if isinstance(exclude, str):
+        raise TypeError("exclude takes its patterns in a list or a tuple, not as text alone.")
+    given = tuple(exclude)
+    if any(not isinstance(pattern, str) for pattern in given):
+        raise TypeError("Every pattern of exclude is text.")
+    return given
+
+
+class _Leaving:
+    """Says whether the file at a path is left out by `exclude`.
+
+    A file is left out when its path, or the path of a folder of its path,
+    matches a pattern with `fnmatchcase` on the whole path, where `*` also
+    matches `/`. So a pattern that matches the path of a folder leaves the
+    folder out with all that is under it.
+    """
+
+    def __init__(self, patterns: tuple[str, ...]) -> None:
+        self.patterns = patterns
+        self.matched: set[str] = set()
+        """The patterns that matched a path so far."""
+        self.folders: dict[str, bool] = {}
+        """For each folder met: whether a file under it is left out."""
+
+    def _matches(self, path: str) -> bool:
+        hit = {pattern for pattern in self.patterns if fnmatch.fnmatchcase(path, pattern)}
+        self.matched.update(hit)
+        return bool(hit)
+
+    def __call__(self, path: str) -> bool:
+        names = path.split("/")
+        out = False
+        for count in range(1, len(names)):
+            folder = "/".join(names[:count])
+            if folder not in self.folders:
+                self.folders[folder] = out or self._matches(folder)
+            out = self.folders[folder]
+        return out or self._matches(path)
+
+    def nothing(self) -> tuple[str, ...]:
+        """The patterns that matched no path, in the order they were given."""
+        return tuple(p for p in self.patterns if p not in self.matched)
+
+
 @dataclass(frozen=True)
 class Walked:
     """A folder as it was walked: what a send of it sends.
@@ -124,25 +172,46 @@ def _file(path: str, entry: os.DirEntry[str]) -> manifest.Entry:
         raise InvalidManifestError(_unread("file", path, error)) from None
 
 
-def walk(directory) -> Walked:
+def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     """The folder `directory` as it is on this machine: every regular file under
-    it is hashed once, and the pages of their manifest are made. The folder may
-    be a link; no link inside it is followed. Nothing is sent to any Controller.
+    it that `exclude` leaves out is skipped, each other one is hashed once, and
+    the pages of their manifest are made. The folder may be a link; no link
+    inside it is followed. Nothing is sent to any Controller.
 
-    Raises [`errors.InvalidManifestError`]: A file or a folder cannot be read, a
-        symbolic link, a file that is not a regular file or one over the limit
-        of a file set is under the folder, a path is one the manifest does not
-        take, a file changed while it was hashed, or the folder is over the
-        limits of a file set.
-    Raises `ValueError`: `directory` is not a folder, or it holds no file.
+    `exclude` holds patterns on the whole path of a file, where `*` also
+    matches `/`. A file is left out when its path, or the path of a folder of
+    its path, matches a pattern.
+
+    Raises [`errors.InvalidManifestError`]: What is not left out cannot be
+        read, is a link, is not a regular file or is over the limit of a file
+        set, has a path the manifest does not take, changed while it was
+        hashed; or the folder is over the limits of a file set.
+    Raises `ValueError`: `directory` is no folder, a pattern matches no file,
+        or no file is left to send.
+    Raises `TypeError`: `exclude` is one text, or holds something not text.
     """
     shown = _shown(directory)
+    patterns = _patterns(exclude)
+    leaving = _Leaving(patterns) if patterns else None
     entries: list[manifest.Entry] = []
     dotted = 0
+    met = 0
     for path, entry in _under(_folder(directory), shown):
+        met += 1
+        if leaving is not None and leaving(path):
+            continue
         entries.append(_file(path, entry))
         dotted += _dotted(path)
+    if not met:
+        raise ValueError(f"The folder {shown} holds no file to send.")
+    if leaving is not None:
+        for pattern in leaving.nothing():
+            raise ValueError(f'The pattern "{pattern}" of exclude matches no file in the folder.')
     if not entries:
+        if patterns:
+            raise ValueError(
+                f"exclude took every file of the folder {shown}, so there is no file to send."
+            )
         raise ValueError(f"The folder {shown} holds no file to send.")
     entries.sort(key=lambda entry: entry.path.encode("utf-8"))
     try:

@@ -219,3 +219,155 @@ def test_a_file_that_changed_while_it_was_hashed_is_refused_by_its_path(tmp_path
 
     assert str(refused.value) == said
     assert refused.value.__cause__ is None
+
+
+def paths(walked):
+    """The paths of the files a walk holds, in order."""
+    return [entry.path for entry in walked.entries]
+
+
+PATTERN_TREE = (
+    ".git/config",
+    ".git/HEAD",
+    "a.txt",
+    "docs/.git/config",
+    "docs/readme.md",
+    "docs/__pycache__/y.cpython-312.pyc",
+    "__pycache__/x.cpython-312.pyc",
+    "a.log",
+    "logs/b/debug.log",
+    "a.JPG",
+    "data/2024-01.csv",
+    "data/2025-06.csv",
+)
+EVERY_PATH = sorted(PATTERN_TREE)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "gone"),
+    [
+        ("*.log", ["a.log", "logs/b/debug.log"]),
+        ("a.txt", ["a.txt"]),
+        (".git", [".git/HEAD", ".git/config"]),
+        ("*/.git", ["docs/.git/config"]),
+        ("__pycache__", ["__pycache__/x.cpython-312.pyc"]),
+        ("*/__pycache__", ["docs/__pycache__/y.cpython-312.pyc"]),
+        ("data/2024-*", ["data/2024-01.csv"]),
+        ("docs/*", ["docs/.git/config", "docs/__pycache__/y.cpython-312.pyc", "docs/readme.md"]),
+    ],
+)
+def test_a_pattern_leaves_out_the_paths_it_matches_on_the_whole_path(tmp_path, pattern, gone):
+    walked = file_transfer.walk(tree(tmp_path / "folder", *PATTERN_TREE), exclude=[pattern])
+
+    assert paths(walked) == [path for path in EVERY_PATH if path not in gone]
+    assert [entry.path for entry in manifest.check_manifest(walked.pages)] == paths(walked)
+    # Each pattern is matched once against each path it comes near: `docs/*`
+    # also matches the folder `docs/.git` and `docs/__pycache__`.
+
+
+def test_more_than_one_pattern_is_given_and_each_one_leaves_its_own_paths_out(tmp_path):
+    walked = file_transfer.walk(
+        tree(tmp_path / "folder", *PATTERN_TREE), exclude=("*.log", ".git", "data")
+    )
+
+    assert paths(walked) == [
+        "__pycache__/x.cpython-312.pyc",
+        "a.JPG",
+        "a.txt",
+        "docs/.git/config",
+        "docs/__pycache__/y.cpython-312.pyc",
+        "docs/readme.md",
+    ]
+
+
+def test_what_a_pattern_leaves_out_is_never_opened(tmp_path, monkeypatch):
+    root = tree(tmp_path / "folder", "a.txt", "logs/b/debug.log")
+    (root / "logs" / "b" / "debug.log").write_bytes(b"x" * (file_objects.LARGEST_FILE_BYTES + 1))
+    os.symlink(root / "a.txt", root / "logs" / "link")
+    hashed = []
+    real = file_transfer._file
+
+    def kept(path, entry):
+        hashed.append(path)
+        return real(path, entry)
+
+    monkeypatch.setattr(file_transfer, "_file", kept)
+
+    walked = file_transfer.walk(root, exclude=["logs"])
+
+    assert paths(walked) == ["a.txt"]
+    assert hashed == ["a.txt"]
+
+
+def test_a_pattern_that_matches_no_file_is_refused_by_its_text(tmp_path):
+    root = tree(tmp_path / "folder", "a.log", "a.txt")
+
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(root, exclude=["*.log", "*.tmp"])
+
+    assert str(refused.value) == 'The pattern "*.tmp" of exclude matches no file in the folder.'
+
+
+@pytest.mark.parametrize("pattern", ["*", "a*", "a.txt"])
+def test_exclude_that_takes_every_file_is_refused_before_any_file_is_hashed(
+    tmp_path, monkeypatch, pattern
+):
+    def no_hash(path, relative):
+        raise AssertionError(f"{relative} was hashed though exclude took every file.")
+
+    monkeypatch.setattr(file_transfer, "_file", no_hash)
+    shown = str(tmp_path / "folder")
+    root = tree(tmp_path / "folder", "a.txt", "empty/")
+
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(root, exclude=[pattern])
+
+    assert str(refused.value) == (
+        f"exclude took every file of the folder {shown}, so there is no file to send."
+    )
+
+
+def test_a_folder_that_holds_no_file_says_so_before_any_pattern_is_named(tmp_path):
+    root = tree(tmp_path / "folder", "empty/")
+    shown = str(tmp_path / "folder")
+
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(root, exclude=["*.log"])
+
+    assert str(refused.value) == f"The folder {shown} holds no file to send."
+
+
+def test_a_pattern_that_names_a_link_saves_the_walk_from_that_link(tmp_path):
+    root = tree(tmp_path / "folder", "a.txt", "skip/b.txt")
+    os.symlink(root / "a.txt", root / "skip" / "link")
+
+    with pytest.raises(errors.InvalidManifestError, match="skip/link is a symbolic link"):
+        file_transfer.walk(root)
+    assert paths(file_transfer.walk(root, exclude=["*/link"])) == ["a.txt", "skip/b.txt"]
+
+
+def test_the_count_of_dotted_files_counts_the_files_that_are_sent(tmp_path):
+    root = tree(tmp_path / "folder", ".env", ".git/config", "a.txt", "docs/.hidden/y")
+
+    assert file_transfer.walk(root).dotted == 3
+    assert file_transfer.walk(root, exclude=[".env"]).dotted == 2
+    assert file_transfer.walk(root, exclude=[".git", "docs/.hidden/y"]).dotted == 1
+
+
+def test_exclude_given_as_one_text_is_refused(tmp_path):
+    root = tree(tmp_path / "folder", "a.txt")
+
+    with pytest.raises(TypeError) as refused:
+        file_transfer.walk(root, exclude="*.log")
+
+    assert str(refused.value) == (
+        "exclude takes its patterns in a list or a tuple, not as text alone."
+    )
+
+
+@pytest.mark.parametrize("patterns", [["*.log", 3], (None,)])
+def test_a_pattern_that_is_not_text_is_refused(tmp_path, patterns):
+    root = tree(tmp_path / "folder", "a.txt")
+
+    with pytest.raises(TypeError, match="Every pattern of exclude is text."):
+        file_transfer.walk(root, exclude=patterns)
