@@ -67,7 +67,9 @@ An allowed act on a file set also says where its call came from, as a refusal
 does. Over gRPC its row holds `grpc` in `interface`, the ID of the request and,
 in its details, the address of the client. An act the Controller does on its own
 says `controller` without anything more. The line on `nest.audit` is written
-after the transaction of the act commits, never when the act is rolled back.
+after the transaction of the act commits, never when the act is rolled back. That
+holds for a connection that `Database.connection` lent, or one in autocommit mode: a
+connection that is neither writes no line.
 
 The days of a Project (`project_file_settings.retention_days`) are not recorded
 when they are changed with plain SQL: only a change made through the service of
