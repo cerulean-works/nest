@@ -74,6 +74,12 @@ DATABASE_MESSAGE = (
     "The Controller database is unavailable, so the call was not run. Try again later."
 )
 
+PLACES_METADATA = "nest-file-set-places"
+COUNT_METADATA = "nest-file-set-count"
+START_AGAIN_METADATA = "nest-file-set-start-again"
+"""The trailers of a file fault: the first places it concerns, how many files, and whether
+sending the files again can help. ASCII and short, as the plan of #527 says."""
+
 NOT_FOUND = "not_found"
 """The kind of an answer that there is no such file set for the caller."""
 
@@ -106,11 +112,17 @@ _ENDED = (
 
 
 def _refused(
-    context: grpc.ServicerContext, status: grpc.StatusCode, message: str, kind: str | None = None
+    context: grpc.ServicerContext,
+    status: grpc.StatusCode,
+    message: str,
+    kind: str | None = None,
+    more: tuple[tuple[str, str], ...] = (),
 ) -> NoReturn:
-    """Ends a call that was refused, with the reason in `nest-error-kind` when there is one."""
-    if kind is not None:
-        context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
+    """Ends a call that was refused, with the reason in `nest-error-kind` when there is one
+    and the trailers of `more` after it."""
+    trailers = (((ERROR_KIND_METADATA, kind),) if kind is not None else ()) + more
+    if trailers:
+        context.set_trailing_metadata(trailers)
     context.abort(status, message)
     raise AssertionError("context.abort raises")
 
@@ -202,7 +214,17 @@ class FileSetRpc:
         elif isinstance(exc, FileSetHashError):
             _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), MANIFEST_HASH)
         elif isinstance(exc, FileSetFilesError):
-            _refused(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc), exc.reason)
+            _refused(
+                context,
+                grpc.StatusCode.FAILED_PRECONDITION,
+                str(exc),
+                exc.reason,
+                (
+                    (PLACES_METADATA, ",".join(map(str, exc.places))),
+                    (COUNT_METADATA, str(exc.count)),
+                    (START_AGAIN_METADATA, "true" if exc.start_again else "false"),
+                ),
+            )
         elif isinstance(exc, InvalidManifest):
             # The text of the service names a file of the page; the status is logged.
             _refused(context, grpc.StatusCode.INVALID_ARGUMENT, MANIFEST_MESSAGE, MANIFEST)
