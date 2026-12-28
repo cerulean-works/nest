@@ -33,15 +33,16 @@ logger = get_logger("nest.file_sets")
 LABEL_CHARACTERS = 200
 """The most characters a label of a file set holds (`db.FileSetStore.create`)."""
 
-FILE_STORE_OFF = "file_store_off"
-"""The kind of an answer of a Controller that has the file store off."""
-
-FILE_STORE_FAILED = "file_store_failed"
-"""The kind of an answer of a Controller whose file store did not answer."""
+FILE_STORE = "file_store"
+"""The kind of an answer for a file store that is off on this Controller or did not
+answer: one kind, as the plan of #527 says, and the caller can do nothing about either."""
 
 DATABASE_MESSAGE = (
     "The Controller database is unavailable, so the call was not run. Try again later."
 )
+
+NOT_FOUND = "not_found"
+"""The kind of an answer that there is no such file set for the caller."""
 
 _UNAVAILABLE = "unavailable, try again"
 """The ruled words for a failure of the file store."""
@@ -115,9 +116,9 @@ class FileSetRpc:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "database_unavailable"),))
             context.abort(grpc.StatusCode.UNAVAILABLE, DATABASE_MESSAGE)
         elif isinstance(exc, FileSetStoreUnavailableError):
-            _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE_FAILED)
+            _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE)
         elif isinstance(exc, FileSetNotFoundError):
-            _refused(context, grpc.StatusCode.NOT_FOUND, str(exc))
+            _refused(context, grpc.StatusCode.NOT_FOUND, str(exc), NOT_FOUND)
         elif isinstance(exc, AccessDeniedError):
             _refused(context, grpc.StatusCode.PERMISSION_DENIED, str(exc), exc.reason)
         elif isinstance(exc, FileSetLimitError):
@@ -130,7 +131,7 @@ class FileSetRpc:
         """`CreateFileSet`: a file set of inputs in the Project the metadata names. A
         Controller with the file store off makes none, as the set could not receive a file."""
         if self.service.objects is None:
-            _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE_OFF)
+            _refused(context, grpc.StatusCode.UNAVAILABLE, _UNAVAILABLE, FILE_STORE)
         if request.kind != "inputs":
             _refused(
                 context,
