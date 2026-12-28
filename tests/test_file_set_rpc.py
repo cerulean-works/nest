@@ -125,6 +125,14 @@ def call(name, request, *, metadata=PROJECT_METADATA, service=None, caller=PRINC
     return answer, context, stand_in
 
 
+def _links_request(ident):
+    return execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident, number=0)
+
+
+def _missing_request(ident):
+    return execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident, number=0)
+
+
 def view(*, label="faces of the test"):
     """A file set as the service answers it."""
     return FileSetView(
@@ -316,12 +324,33 @@ def test_an_id_that_is_not_a_uuid_ends_get_before_the_service_is_asked():
     assert service.calls == []
 
 
-def test_a_call_with_no_session_ends_before_the_service_is_asked():
-    request = execution_pb2.CreateFileSetRequest(kind="inputs")
+CALLS = [
+    (
+        "CreateFileSet",
+        "create",
+        lambda: execution_pb2.CreateFileSetRequest(kind="inputs", label=MARKER),
+    ),
+    ("GetFileSet", "get", lambda: execution_pb2.GetFileSetRequest(file_set_id=str(SET))),
+    (
+        "PutFileSetPage",
+        "put_page",
+        lambda: execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=b"p"),
+    ),
+    ("GetFileSetUploadLinks", "upload_links", lambda: _links_request(str(SET))),
+    ("GetFileSetMissingFiles", "missing", lambda: _missing_request(str(SET))),
+    (
+        "SealFileSet",
+        "seal",
+        lambda: execution_pb2.SealFileSetRequest(file_set_id=str(SET), manifest_sha256="a" * 64),
+    ),
+]
+"""The six calls of a sender: the name of the call, the act of the service it runs and a
+request of it that reaches the service."""
 
-    answer, context, service = call(
-        "CreateFileSet", request, caller=UnauthenticatedError("missing_token")
-    )
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_a_call_with_no_session_ends_before_the_service_is_asked(name, act, make):
+    answer, context, service = call(name, make(), caller=UnauthenticatedError("missing_token"))
 
     assert (answer, context.status) == (None, grpc.StatusCode.UNAUTHENTICATED)
     assert context.details() == (
@@ -331,11 +360,11 @@ def test_a_call_with_no_session_ends_before_the_service_is_asked():
     assert service.calls == []
 
 
-def test_a_service_principal_is_refused_before_the_service_is_asked():
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_a_service_principal_is_refused_before_the_service_is_asked(name, act, make):
     caller = ServicePrincipalCall(cast(ServiceCaller, SimpleNamespace(service_principal_id=USER)))
-    request = execution_pb2.CreateFileSetRequest(kind="inputs")
 
-    answer, context, service = call("CreateFileSet", request, caller=caller)
+    answer, context, service = call(name, make(), caller=caller)
 
     assert (answer, context.status) == (None, grpc.StatusCode.PERMISSION_DENIED)
     assert context.trailers == ((ERROR_KIND_METADATA, HPC_AUTHORITY_REASON),)
@@ -354,20 +383,48 @@ class _Kept(logging.Handler):
 
 
 def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
-    service = FileSetServiceStandIn()
-    service.answers["create"] = view(label=MARKER)
-    request = execution_pb2.CreateFileSetRequest(kind="inputs", label=MARKER)
+    """Each call of a sender answers with the marker in what it took or answered, ends on
+    an error of the store whose text holds the marker, and is refused."""
+    answers = {
+        "create": view(label=MARKER),
+        "get": view(label=MARKER),
+        "put_page": view(label=MARKER),
+        "upload_links": links(2),
+        "missing": [MissingFile(0, MARKER, 1, "0" * 64)],
+        "seal": view(label=MARKER),
+    }
+    # The page refused is the case to watch: the text of the service names the file.
+    failures = {
+        "put_page": InvalidManifest(f"The size of the file {MARKER} is not a number."),
+        "seal": FileSetStoreUnavailableError(f"HTTP 503 of {MARKER}"),
+    }
+    ends = []
     logger, kept = logging.getLogger("nest"), _Kept()
     logger.addHandler(kept)
     try:
         with caplog.at_level(logging.INFO, logger="nest"):
-            answer, context, _ = call("CreateFileSet", request, service=service)
+            for name, act, make in CALLS:
+                service = FileSetServiceStandIn()
+                service.answers[act] = answers[act]
+                answered, _, _ = call(name, make(), service=service)
+                service.raises[act] = failures.get(
+                    act, FileSetStoreUnavailableError(f"HTTP 503 of {MARKER}")
+                )
+                _, context, _ = call(name, make(), service=service)
+                service.raises[act] = REFUSED
+                refused, refused_context, _ = call(name, make(), service=service)
+                ends.append((answered is not None, context.status, refused_context.status))
     finally:
         logger.removeHandler(kept)
 
-    assert (answer is not None, context.status) == (True, None)
-    assert kept.records, "the call writes lines of the log"
-    assert [record.getMessage() for record in kept.records if MARKER in record.getMessage()] == []
+    unavailable, refused = grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.PERMISSION_DENIED
+    assert ends == [
+        (True, unavailable if act != "put_page" else grpc.StatusCode.INVALID_ARGUMENT, refused)
+        for _, act, _ in CALLS
+    ]
+    assert kept.records, "the calls write lines of the log"
+    named = [record.getMessage() for record in kept.records if MARKER in record.getMessage()]
+    assert named == []
 
 
 # PutFileSetPage ---------------------------------------------------------------------------
