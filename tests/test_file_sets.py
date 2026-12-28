@@ -363,8 +363,11 @@ class MoveTests(_Base):
         for days in (0, 91):
             with self.subTest(days=days), self.assertRaises(ValueError):
                 self.store.set_retention_days(self.lab, days)
-        with self.assertRaises(FileSetNotFoundError):
-            self.store.set_retention_days(uuid.uuid4(), 30)
+        gone = self.projects.create_project("gone", created_by_user_id=self.owner).id
+        self.projects.delete_project(gone, actor_user_id=self.owner)
+        for name, project in (("unknown", uuid.uuid4()), ("deleted", gone)):
+            with self.subTest(project=name), self.assertRaises(FileSetNotFoundError):
+                self.store.set_retention_days(project, 30)
 
 
 class ProjectTests(_Base):

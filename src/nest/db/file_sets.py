@@ -255,6 +255,17 @@ class FileSetStore:
         return row
 
     @staticmethod
+    def _require_project(cursor: psycopg.Cursor[Any], project_id: UUID) -> None:
+        """The Project exists and is not deleted, locked for the transaction. Call
+        this before `_lock_project`: the row of the settings points at the Project,
+        so it cannot be made for a Project that is not there."""
+        found = cursor.execute(
+            "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR SHARE", (project_id,)
+        ).fetchone()
+        if found is None:
+            raise FileSetNotFoundError("No Project with that ID that is not deleted")
+
+    @staticmethod
     def _lock_project(cursor: psycopg.Cursor[Any], project_id: UUID) -> None:
         """
         Locks the row of the Project's file settings for this transaction, and
@@ -360,12 +371,7 @@ class FileSetStore:
             raise ValueError("A label has at most 200 characters")
         ident = uuid4()
         with transaction(self.database, conn, "make a file set") as cursor:
-            project = cursor.execute(
-                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR SHARE",
-                (pid,),
-            ).fetchone()
-            if project is None:
-                raise FileSetNotFoundError("No Project with that ID that is not deleted")
+            self._require_project(cursor, pid)
             self._lock_project(cursor, pid)
             open_sets = cursor.execute(
                 "SELECT count(*) AS sets FROM file_sets WHERE project_id = %s AND state = 'uploading'",
@@ -695,7 +701,8 @@ class FileSetStore:
     ) -> None:
         """
         Sets how many days the file sets of the Project stay, or `None` for the
-        default of the deployment. The value is used when a file set is sealed;
+        default of the deployment. The row of the settings of the Project is made
+        here when the Project has none. The value is used when a file set is sealed;
         one that is sealed keeps its time.
 
         Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not deleted.
@@ -704,12 +711,8 @@ class FileSetStore:
         if days is not None and not 1 <= days <= 90:
             raise ValueError("days must be from 1 to 90, or None")
         with transaction(self.database, conn, "set the file settings of a Project") as cursor:
+            self._require_project(cursor, pid)
             self._lock_project(cursor, pid)
-            project = cursor.execute(
-                "SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL FOR SHARE", (pid,)
-            ).fetchone()
-            if project is None:
-                raise FileSetNotFoundError("No Project with that ID that is not deleted")
             cursor.execute(
                 "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, %s) "
                 "ON CONFLICT (project_id) DO UPDATE SET retention_days = EXCLUDED.retention_days, "
