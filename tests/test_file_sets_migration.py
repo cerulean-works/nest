@@ -270,10 +270,12 @@ class SchemaTests(_Base):
             with self.subTest(move=f"{source} to {target}"):
                 ident = self.in_state(source)
                 seal = ", sealed_at = now(), manifest_sha256 = %s" if target == "ready" else ""
+                # A set is `failed` only with its reason.
+                reason = "limit" if target == "failed" else None
                 self.assertIsNone(
                     self.refused(
-                        f"UPDATE file_sets SET state = %s, failure = NULL{seal} WHERE id = %s",
-                        (target, digest(99), ident) if seal else (target, ident),
+                        f"UPDATE file_sets SET state = %s, failure = %s{seal} WHERE id = %s",
+                        (target, reason, digest(99), ident) if seal else (target, reason, ident),
                     )
                 )
                 self.assertEqual(self.state(ident), target)
@@ -387,7 +389,8 @@ class SchemaTests(_Base):
         insert = "INSERT INTO project_file_settings (project_id, retention_days) VALUES (%s, %s)"
         for days in (1, 90, None):
             with self.subTest(days=days):
-                self.assertIsNone(self.refused(insert, (self.project_id, days)))
+                own = self.project(self.owner, f"days-{days}")
+                self.assertIsNone(self.refused(insert, (own, days)))
         for days in (0, 91):
             with self.subTest(days=days):
                 self.assert_refused(
