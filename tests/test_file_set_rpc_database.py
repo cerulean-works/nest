@@ -1005,6 +1005,42 @@ class SevenCallsTests(_Base):
         )
         self.assertEqual(len(self.events()), before + 1)
 
+    def test_delete_asked_again_on_a_deleting_set_answers_the_set_and_records_it_again(self):
+        """The store refuses a set that is `deleted` alone. A second call on a set
+        whose deletion was asked answers the set as it stands and writes a second
+        row, which names the state the set was in: `deleting`."""
+        ident = self.sealed((FILE,))
+        request = execution_pb2.DeleteFileSetRequest(file_set_id=ident)
+        self.call("DeleteFileSet", request)
+        before = len(self.events())
+        again = self.call("DeleteFileSet", request)
+        self.assertEqual((again.state, again.label, again.files), ("deleting", LABEL, 1))
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.delete_requested",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+                None,
+            ),
+        )
+        self.assertEqual(
+            row[9],
+            {
+                "client_address": "127.0.0.1",
+                "from_state": "deleting",
+                "remove_names": False,
+                **self.totals(),
+            },
+        )
+
     def test_delete_with_the_names_removes_the_names_of_a_set_asked_for_deletion(self):
         ident = self.sealed((FILE,))
         self.store.request_deletion(ident)
