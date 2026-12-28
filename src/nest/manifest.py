@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import stat
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
@@ -40,8 +41,9 @@ _NOT_BYTES = "A page of the manifest is bytes and nothing else."
 _PAGE_KEYS = frozenset({"files", "page", "version"})
 _RECORD_KEYS = frozenset({"path", "sha256", "size"})
 _PART_KEYS = frozenset({"part_size", "parts"})
-_HEX = frozenset("0123456789abcdef")
-_CONTROL = frozenset(range(32)) | frozenset(range(0x7F, 0xA0))
+# A control character (U+0000 to U+001F, U+007F to U+009F) and 64 lowercase hex letters.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+_HEX = re.compile("[0-9a-f]{64}")
 
 
 class ManifestRefused(ValueError):
@@ -107,13 +109,13 @@ def check_path(path: str) -> str:
         raise ValueError(f"The path {path} is over {PATH_BYTES} bytes.")
     if "\\" in path or path.startswith("/"):
         raise ValueError(f"The path {path} does not lead from the root of the file set.")
-    for name in path.split("/"):
-        if name in ("", ".", ".."):
+    if _CONTROL.search(path):
+        raise ValueError(f"The path {path} has a control character in it.")
+    for name in encoded.split(b"/"):
+        if name in (b"", b".", b".."):
             raise ValueError(f"The path {path} has an empty name, `.` or `..` in it.")
-        if len(name.encode("utf-8")) > NAME_BYTES:
+        if len(name) > NAME_BYTES:
             raise ValueError(f"A name of the path {path} is over {NAME_BYTES} bytes.")
-        if any(ord(letter) in _CONTROL for letter in name):
-            raise ValueError(f"The path {path} has a control character in it.")
     return path
 
 
@@ -128,9 +130,8 @@ class _Order:
         """Take one more path; `ValueError` when it does not come after the last one.
 
         A path comes after another in the order of UTF-8 bytes and is never the
-        same as the last one.
+        same as the last one. The path itself was checked before, by `check_path`.
         """
-        check_path(path)
         encoded = path.encode("utf-8")
         if self.last is not None:
             if path == self.last:
@@ -202,6 +203,7 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
         if count > SET_FILES:
             raise ManifestRefused(f"The file set has more than {SET_FILES} files.")
         try:
+            check_path(entry.path)
             order.add(entry.path)
         except ValueError as refused:
             raise ManifestRefused(str(refused)) from None
@@ -321,7 +323,7 @@ def manifest_hash(page_hashes: Iterable[str]) -> str:
 
 def _digest(text: object) -> bytes:
     """The 32 bytes of a SHA-256 written as 64 lowercase hex letters."""
-    if not isinstance(text, str) or len(text) != 64 or any(c not in _HEX for c in text):
+    if not isinstance(text, str) or not _HEX.fullmatch(text):
         raise ValueError("A SHA-256 in the manifest is not 64 lowercase hex letters.")
     return bytes.fromhex(text)
 
