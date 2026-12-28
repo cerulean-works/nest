@@ -5,7 +5,9 @@ hashes of the pages accepted are given to the module as the store holds them."""
 import hashlib
 import threading
 import urllib.request
+from unittest import mock
 
+import botocore.exceptions
 import pytest
 from file_store_standin import FileStore
 
@@ -285,6 +287,31 @@ def test_a_store_that_refuses_or_cannot_be_reached_says_unavailable_and_nothing_
     assert made.listed(SET) == {
         place: len(body_of(path)) for place, path in enumerate(("a.txt", "b.txt", "c.txt"))
     }
+
+
+def test_a_failure_while_a_link_is_signed_says_unavailable_and_tells_nothing(full):
+    """An error of the SDK while a link is signed answers "unavailable, try
+    again" for both kinds of link, as the other calls do. The text holds neither
+    the report of the SDK nor a key: a report may name the parameters."""
+    made, _pages, _hashes = full
+    placed = [(0, entry_of("a.txt"))]
+    key = f"sets/{SET}/files/000000"
+    report = f"bad parameter for {key}: a made-up secret"
+
+    def broken(*_args, **_kwargs):
+        raise botocore.exceptions.ParamValidationError(report=report)
+
+    with mock.patch.object(made.bucket._client, "generate_presigned_url", broken):
+        acts = (lambda: made.upload_links(SET, placed), lambda: made.download_links(SET, placed))
+        for act in acts:
+            with pytest.raises(FileSetStoreUnavailableError) as refused:
+                act()
+            assert not isinstance(refused.value, botocore.exceptions.BotoCoreError)
+            assert str(refused.value) == (
+                "The file store is not available now (ParamValidationError); try again later."
+            )
+            assert report not in str(refused.value)
+    assert len(made.upload_links(SET, placed)) == len(made.download_links(SET, placed)) == 1
 
 
 class _HeldBucket:

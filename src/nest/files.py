@@ -331,6 +331,7 @@ class FileBucketClient:
 
         Raises:
             `ValueError`: If `key` is not a key the bucket may hold.
+            `StoreFailed`: When the link could not be made.
         """
         full = check_key(key)
         # One link is made at a time: see `_LINKS`.
@@ -342,17 +343,20 @@ class FileBucketClient:
 
             self._client.meta.events.register_first("before-sign.s3.PutObject", hold)
             try:
-                self._client.generate_presigned_url(
-                    "put_object",
-                    Params={
-                        "Bucket": self.bucket,
-                        "Key": full,
-                        "ContentLength": size,
-                        "ChecksumAlgorithm": "SHA256",
-                        "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
-                        "IfNoneMatch": "*",
-                    },
-                    ExpiresIn=self.link_seconds,
+                # An error of the signing is `StoreFailed`, as for any other call.
+                self._asked(
+                    lambda: self._client.generate_presigned_url(
+                        "put_object",
+                        Params={
+                            "Bucket": self.bucket,
+                            "Key": full,
+                            "ContentLength": size,
+                            "ChecksumAlgorithm": "SHA256",
+                            "ChecksumSHA256": base64.b64encode(bytes.fromhex(sha256)).decode(),
+                            "IfNoneMatch": "*",
+                        },
+                        ExpiresIn=self.link_seconds,
+                    )
                 )
             finally:
                 self._client.meta.events.unregister("before-sign.s3.PutObject", hold)
@@ -365,11 +369,17 @@ class FileBucketClient:
             return request.url, headers
 
     def download_link(self, key: str) -> str:
-        """A link that downloads `key`, for `link_seconds`. Log it never."""
-        return self._client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": self.bucket, "Key": check_key(key)},
-            ExpiresIn=self.link_seconds,
+        """A link that downloads `key`, for `link_seconds`. Log it never.
+
+        Raises:
+            `StoreFailed`: When the link could not be made.
+        """
+        return self._asked(
+            lambda: self._client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": check_key(key)},
+                ExpiresIn=self.link_seconds,
+            )
         )
 
     def _asked(self, call: Callable[[], Any]) -> Any:

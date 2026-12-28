@@ -202,30 +202,33 @@ class FileSetObjects:
         """A link for each file, at its place: signed for the key, the size and
         the SHA-256 of the file, with "don't overwrite". The entries were checked
         by [`check_page`], so each file has one part of at most
-        `LARGEST_FILE_BYTES`."""
+        `LARGEST_FILE_BYTES`. A link that the store could not sign makes the
+        whole call one that says the store is not available."""
         made = []
         for place, entry in placed:
-            url, headers = self.bucket.upload_link(
-                manifest.object_key(set_id, place), size=entry.size, sha256=entry.sha256
-            )
+            try:
+                url, headers = self.bucket.upload_link(
+                    manifest.object_key(set_id, place), size=entry.size, sha256=entry.sha256
+                )
+            except StoreFailed as exc:
+                raise self._unavailable(exc) from None
             made.append(Link(place, entry.path, entry.size, entry.sha256, url, headers))
         return made
 
     def download_links(
         self, set_id: str, placed: Sequence[tuple[int, manifest.Entry]]
     ) -> list[Link]:
-        """A link for each file, at its place, signed for its key only."""
-        return [
-            Link(
-                place,
-                entry.path,
-                entry.size,
-                entry.sha256,
-                self.bucket.download_link(manifest.object_key(set_id, place)),
-                {},
-            )
-            for place, entry in placed
-        ]
+        """A link for each file, at its place, signed for its key only. A link
+        that the store could not sign makes the whole call one that says the
+        store is not available."""
+        made = []
+        for place, entry in placed:
+            try:
+                url = self.bucket.download_link(manifest.object_key(set_id, place))
+            except StoreFailed as exc:
+                raise self._unavailable(exc) from None
+            made.append(Link(place, entry.path, entry.size, entry.sha256, url, {}))
+        return made
 
     def listed(self, set_id: str, first: int = 0, last: int | None = None) -> dict[int, int]:
         """The size of the object at each place of the file set, over every page
