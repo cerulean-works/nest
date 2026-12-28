@@ -576,7 +576,10 @@ from 1 to 90; without a row, or with NULL, the Project uses
 Every foreign key of the migration refuses the removal of the row it points
 to. A Project and a User are never removed: they are only marked deleted, as
 before. **Deleting a Project works as before.** Its file sets stay as they are
-and count as expired; the sweep of PR 9 deletes them.
+and count as expired; the sweep of PR 9 deletes them. An older Controller does
+not start on the new schema: `nest-db verify` refuses the migration it does not
+have, as for every migration. A Controller that runs during the upgrade keeps
+working.
 
 **Rollback.** Restore the backup taken before the upgrade, as for every
 migration. The file sets made since are lost with the backup.
