@@ -180,6 +180,11 @@ class FileRecord:
     sha256: str
 
 
+DEFAULT_DAYS = "default"
+"""In a row of the audit, the days of the deployment, where the column holds NULL;
+the function that writes a row strips a null value from the details."""
+
+
 def _totals(found: FileSet) -> dict[str, object]:
     """What a file set holds, for an audit event: counts and sizes only."""
     return {
@@ -694,8 +699,9 @@ class FileSetService:
         The same days again change nothing: no row of the event and no change of
         the time of the row. A change writes the event
         `project.file_settings.updated` with the days after the change
-        (`retention_days`) and those before it (`was`); `None` stands for the
-        days of the deployment. The Commander ruled on the days of a Project
+        (`retention_days`) and those before it (`was`); the word `"default"`
+        stands for the days of the deployment, as a row holds no null value.
+        The Commander ruled on the days of a Project
         of #527: "The same days again: no event and no change." and "The event
         holds both values".
 
@@ -733,7 +739,10 @@ class FileSetService:
                         principal,
                         "project.file_settings.updated",
                         pid,
-                        {"retention_days": days, "was": was},
+                        {
+                            "retention_days": DEFAULT_DAYS if days is None else days,
+                            "was": DEFAULT_DAYS if was is None else was,
+                        },
                         resource_type="project",
                     )
         if not decision:

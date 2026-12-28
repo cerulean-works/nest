@@ -1134,7 +1134,12 @@ class DaysTests(_Waiting):
             self.assertEqual(self.store.retention_days(self.lab), days)
         [first, second, *more] = self.events(self.EVENT)
         self.assertEqual(more, [])
-        for row, who, days, was in ((first, callers[0], 7, None), (second, callers[1], None, 7)):
+        # A row holds no null value: the word "default" stands for the days of
+        # the deployment.
+        for row, who, days, was in (
+            (first, callers[0], 7, "default"),
+            (second, callers[1], "default", 7),
+        ):
             self.assertEqual(
                 (row[1], row[3], row[4], row[5], row[6], row[7], row[9]),
                 (
@@ -1299,9 +1304,17 @@ class DaysTests(_Waiting):
         self.service.set_days(owner, self.lab, 7)
         self.assertEqual(self.settings_row(), before)
         self.assertEqual(self.audit_rows(), rows)
-        self.service.set_days(self.caller("admin"), self.lab, None)
+        admin = self.caller("admin")
+        self.service.set_days(admin, self.lab, None)
         self.assertEqual(self.store.retention_days(self.lab), None)
         self.service.set_days(self.caller("owner"), self.lab, None)
+        [first, second, *more] = self.events(self.EVENT)
+        self.assertEqual(more, [])
+        for row, who, days, was in ((first, owner, 7, "default"), (second, admin, "default", 7)):
+            self.assertEqual(
+                (row[1], row[3], row[9]),
+                ("succeeded", who.user_id, {"retention_days": days, "was": was}),
+            )
         self.assertEqual(self.audit_rows(), rows + 1)
 
     def test_the_days_are_not_set_on_a_deleted_project(self):
