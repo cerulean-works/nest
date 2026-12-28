@@ -34,7 +34,7 @@ from nest.db import (
     FileSetNotFoundError,
 )
 from nest.errors import ERROR_KIND_METADATA
-from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE_OFF, FileSetRpc
+from nest.file_set_rpc import DATABASE_MESSAGE, FILE_STORE, FileSetRpc
 from nest.proto import execution_pb2
 
 USER = UUID("00000000-0000-4000-8000-000000000001")
@@ -156,7 +156,11 @@ def test_a_file_set_is_answered_with_no_label_when_the_caller_may_not_read_it():
 @pytest.mark.parametrize(
     "error, status, kind",
     [
-        (FileSetNotFoundError("No Project with that ID that is not deleted"), "NOT_FOUND", None),
+        (
+            FileSetNotFoundError("No Project with that ID that is not deleted"),
+            "NOT_FOUND",
+            "not_found",
+        ),
         (REFUSED, "PERMISSION_DENIED", "scope"),
         (FileSetLimitError("sets"), "FAILED_PRECONDITION", "sets"),
     ],
@@ -171,7 +175,7 @@ def test_a_refusal_of_the_service_ends_the_call_with_its_status_and_reason(error
     assert answer is None
     assert context.status == getattr(grpc.StatusCode, status)
     assert context.details() == str(error)
-    assert context.trailers == (() if kind is None else ((ERROR_KIND_METADATA, kind),))
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
 
 
 @pytest.mark.parametrize("kind", ["artifacts", "", "INPUTS"])
@@ -250,7 +254,7 @@ def test_a_controller_with_the_file_store_off_makes_no_file_set():
         grpc.StatusCode.UNAVAILABLE,
         "unavailable, try again",
     )
-    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE_OFF),)
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_STORE),)
     assert service.calls == []
 
 
@@ -270,7 +274,7 @@ def test_get_answers_the_file_set_as_the_caller_may_see_it():
 @pytest.mark.parametrize(
     "error, status, kind",
     [
-        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", None),
+        (FileSetNotFoundError("No file set with that ID"), "NOT_FOUND", "not_found"),
         (REFUSED, "PERMISSION_DENIED", "scope"),
     ],
 )
@@ -284,7 +288,7 @@ def test_get_ends_on_a_refusal_of_the_service_with_its_status_and_reason(error, 
     assert answer is None
     assert context.status == getattr(grpc.StatusCode, status)
     assert context.details() == str(error)
-    assert context.trailers == (() if kind is None else ((ERROR_KIND_METADATA, kind),))
+    assert context.trailers == ((ERROR_KIND_METADATA, kind),)
 
 
 def test_an_id_that_is_not_a_uuid_ends_get_before_the_service_is_asked():
