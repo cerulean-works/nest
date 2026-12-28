@@ -1,0 +1,529 @@
+"""
+A stand-in for the S3-compatible file store, for tests only (#527).
+
+Why it exists: moto does not check the sha256 a link signs and does not check
+signatures, so a test on moto alone can show that the product's check refuses a
+store that answers wrongly, never that it passes a store that answers right. This
+server answers like a service that checks both, and the product's own sending of
+a link is used as it is.
+
+What it is not: a real service. It is a small HTTP server written for these
+tests, with the rules of the checks and nothing more (see the list at the end
+of this text), and a test that passes on it shows what the product does when a
+store answers as the design needs, not what any real service does.
+
+It runs on the loopback address with a port the system gives, started and
+stopped by the handle a test holds: a thread and a socket. It logs nothing: a
+signed link carries its signature in its query, so no request line is printed.
+
+What it answers: the upload of an object through a link and of one part of a
+multipart upload, with the signature made again and the body's sha256 checked (`unchecked` leaves
+a check out);
+`GetBucketVersioning`, `GetBucketEncryption` and `GetObjectLockConfiguration`
+as a test sets them; the listing of versions; and `DeleteObject`, with or
+without a version ID, in one call for up to a thousand of them; and one page of
+the listing of versions at a time when `page_size` is set. It knows path-style
+addressing, one bucket, the checksum
+header `x-amz-checksum-sha256` and "don't overwrite" as `*` only. It does not
+answer `Get Object`, the other calls of a multipart upload, a paginated
+listing of objects, chunked uploads or security tokens; a request it does not
+know gets 501. A delete follows the documentation of S3: by version ID, and a delete
+without one inserts a delete marker where versioning is enabled or suspended.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import threading
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Self, cast
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
+
+LOOPBACK = "127.0.0.1"
+XML_HEAD = '<?xml version="1.0" encoding="UTF-8"?>\n'
+S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
+UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
+NO_CONFIGURATION = "The bucket does not have this configuration."
+
+
+class FileStore:
+    """
+    The stand-in's state and its server. `with FileStore(...) as store:` starts
+    and stops it.
+
+    A test sets the answers the checks read:
+    `versioning` (`Enabled`, `Suspended`, `off`, `error`, or any other text to
+    stand for a store that says nothing useful), `encryption` (the rules of a
+    default encryption configuration, `None` for a bucket without one, or
+    `error`) and `object_lock` (`False`, `True` or `error`). `error` answers
+    503, as a store that cannot be reached does; `unsupported` answers 501, as a
+    store that does not make the call does.
+
+    `versions` is every version and delete marker the store holds, in the order
+    they were made: `{"key", "id", "body"}` with `body` `None` for a delete
+    marker. `put` makes a version without a request, to prepare a state.
+    `failures` holds the type names of the stand-in's own errors.
+    """
+
+    def __init__(
+        self, *, bucket: str, access_key_id: str, secret_access_key: str, region: str = "us-east-1"
+    ):
+        self.bucket = bucket
+        self.region = region
+        self._keys = {access_key_id: secret_access_key}
+        self.versioning: Any = "off"
+        self.encryption: Any = None
+        self.object_lock: Any = False
+        self.redirect: int | None = None
+        """The status sent to any upload the stand-in would take, in place of 200:
+        a store that answers a redirect."""
+        self.unchecked: set[str] = set()
+        """The checks the stand-in leaves out, by name: `signature` makes it send
+        no request back for a signature that differs from the one it makes again,
+        as a store that only looks for the signed headers does. The signed headers
+        must still be there, and the checksum must still match."""
+        self.page_size: int | None = None
+        """The most versions and delete markers one page of the listing of the
+        versions holds; every entry is on one page when it is unset."""
+        self.undeletable: set[str] = set()
+        """The IDs of versions and delete markers the stand-in answers it did not
+        remove, when it is asked to remove several at a time."""
+        self.uploads: dict[str, int] = {}
+        """The status sent to an upload in place of its refusal, by the error code
+        of the refusal: `{"BadDigest": 501}` answers 501 where the stand-in would
+        answer 400."""
+        self.versions: list[dict[str, Any]] = []
+        self.places: dict[tuple[str, str], int] = {}
+        """Where every version and delete marker was made, by key and by version
+        ID, counting from 0. A place stays after its version is removed, so a
+        listing goes on after the markers of its request even then."""
+        self.made = 0
+        """How many versions and delete markers were made."""
+        self.parts: dict[tuple[str, str, int], bytes] = {}
+        self.failures: list[str] = []
+        self.now = _now
+        """The clock; a test sets it to make a link expired."""
+        self._server: _Server | None = None
+        self._thread: threading.Thread | None = None
+
+    def _running(self) -> tuple[_Server, threading.Thread]:
+        """The server and its thread; stops when the stand-in is not started."""
+        if self._server is None or self._thread is None:
+            raise RuntimeError("the stand-in is not started")
+        return self._server, self._thread
+
+    @property
+    def endpoint_url(self) -> str:
+        server, _ = self._running()
+        return f"http://{LOOPBACK}:{server.server_address[1]}"
+
+    def start(self) -> None:
+        self._server = _Server((LOOPBACK, 0), _Handler)
+        self._server.store = self
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stops the server by its handles: the thread's loop and the socket."""
+        server, thread = self._running()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
+
+    def put(self, key: str, body: bytes) -> None:
+        self._store(key, body)
+
+    def keys(self) -> list[str]:
+        """The keys with a version or a delete marker, each once, in order."""
+        return list(dict.fromkeys(v["key"] for v in self.versions))
+
+    def _store(self, key: str, body: bytes) -> None:
+        if self.versioning == "Enabled":
+            self._add(key, _new_id(), body)
+            return
+        kept = [v for v in self.versions if not (v["key"] == key and v["id"] == "null")]
+        kept.append(self._add(key, "null", body))
+        self.versions[:] = kept
+
+    def _add(self, key: str, version_id: str, body: bytes | None) -> dict[str, Any]:
+        """Puts a version, or a delete marker for `body` `None`, in the store with
+        its place in the order of the store."""
+        self.made += 1
+        version = {"key": key, "id": version_id, "body": body}
+        self.versions.append(version)
+        self.places[(key, version_id)] = self.made - 1
+        return version
+
+    def _delete(self, key: str, version_id: str | None) -> None:
+        if version_id is not None:
+            self.versions[:] = [
+                v for v in self.versions if not (v["key"] == key and v["id"] == version_id)
+            ]
+            return
+        # A delete without a version: with versioning on, or suspended, a delete
+        # marker is inserted; otherwise the one version is removed.
+        if self.versioning != "Enabled":
+            self.versions[:] = [
+                v for v in self.versions if not (v["key"] == key and v["id"] == "null")
+            ]
+        if self.versioning in ("Enabled", "Suspended"):
+            self._add(key, _new_id(), None)
+
+    # The signature.
+
+    def auth_error(
+        self, method: str, path: str, query: str, headers: Any, body: bytes
+    ) -> str | None:
+        """The error code of a request that is not signed the way its maker says,
+        or `None`. The signature is made again from the request as it came: the
+        method, the path, the query, the headers the request names as signed, and
+        the body's hash."""
+        # The query as the signature is made over it: every parameter but the
+        # signature, each name and value URI-encoded, in order of the names.
+        pairs = sorted(
+            f"{quote(name, safe='-_.~')}={quote(value, safe='-_.~')}"
+            for name, value in parse_qsl(query, keep_blank_values=True)
+            if name != "X-Amz-Signature"
+        )
+        query_values = dict(parse_qsl(query, keep_blank_values=True))
+        if "X-Amz-Algorithm" in query_values:
+            # A request signed in its query, as a link is.
+            if query_values["X-Amz-Algorithm"] != "AWS4-HMAC-SHA256":
+                return "AuthorizationQueryParametersError"
+            date = query_values.get("X-Amz-Date", "")
+            credential = query_values.get("X-Amz-Credential", "")
+            given = query_values.get("X-Amz-Signature", "")
+            names = query_values.get("X-Amz-SignedHeaders", "").split(";")
+            payload = headers.get("x-amz-content-sha256") or UNSIGNED_PAYLOAD
+        else:
+            # A request signed in its Authorization header.
+            rest = headers.get("Authorization", "").partition(" ")[2]
+            fields = dict(field.strip().partition("=")[::2] for field in rest.split(","))
+            date = headers.get("x-amz-date", "")
+            credential = fields.get("Credential", "")
+            given = fields.get("Signature", "")
+            names = fields.get("SignedHeaders", "").split(";")
+            payload = headers.get("x-amz-content-sha256", "")
+        canonical_query = "&".join(sorted(pairs))
+        scope = credential.split("/")
+        if len(scope) != 5 or scope[1:] != [date[:8], self.region, "s3", "aws4_request"]:
+            return "SignatureDoesNotMatch"
+        if scope[0] not in self._keys:
+            return "InvalidAccessKeyId"
+        if (
+            not names
+            or names != sorted(names)
+            or names != [n.strip() for n in names]
+            or "host" not in names
+        ):
+            return "SignatureDoesNotMatch"
+        lines = []
+        for name in names:
+            values = headers.get_all(name)
+            if values is None:
+                # A header the signature was made with is not in the request.
+                return "SignatureDoesNotMatch"
+            lines.append(f"{name}:{' '.join(','.join(values).split())}")
+        if payload != UNSIGNED_PAYLOAD and payload != hashlib.sha256(body).hexdigest():
+            return "XAmzContentSHA256Mismatch"
+        canonical = "\n".join(
+            (method, path, canonical_query, "\n".join(lines), "", ";".join(names), payload)
+        )
+        key = ("AWS4" + self._keys[scope[0]]).encode()
+        for part in (date[:8], self.region, "s3", "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        string_to_sign = "\n".join(
+            (
+                "AWS4-HMAC-SHA256",
+                date,
+                "/".join(scope[1:]),
+                hashlib.sha256(canonical.encode()).hexdigest(),
+            )
+        )
+        made = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(made, given) and "signature" not in self.unchecked:
+            return "SignatureDoesNotMatch"
+        if "X-Amz-Algorithm" in query_values:
+            try:
+                end = datetime.strptime(date, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC) + timedelta(
+                    seconds=int(query_values.get("X-Amz-Expires", ""))
+                )
+            except ValueError:
+                return "AuthorizationQueryParametersError"
+            if self.now() > end:
+                # A link that is too old is refused, like any other.
+                return "AccessDenied"
+        return None
+
+    # The answers, as a service gives them.
+
+    def bucket_answer(self, name: str, query: dict[str, str]) -> tuple[int, str]:
+        setting = getattr(self, {"object-lock": "object_lock"}.get(name, name))
+        if setting == "error":
+            return 503, _error("SlowDown", "Please reduce your request rate.")
+        if setting == "unsupported":
+            # The store says it does not make this call.
+            return 501, _error("NotImplemented", "A header you provided is not implemented.")
+        if setting is None or setting is False:
+            code = {"object-lock": "ObjectLockConfigurationNotFoundError"}.get(
+                name, "ServerSideEncryptionConfigurationNotFoundError"
+            )
+            return 404, _error(code, NO_CONFIGURATION)
+        if name == "versioning":
+            return (
+                200,
+                f"{XML_HEAD}<VersioningConfiguration><Status>{escape(str(setting))}</Status></VersioningConfiguration>",
+            )
+        if name == "encryption":
+            rules = "".join(
+                "<Rule><ApplyServerSideEncryptionByDefault>"
+                f"<SSEAlgorithm>{escape(rule['SSEAlgorithm'])}</SSEAlgorithm>"
+                + (
+                    f"<KMSMasterKeyID>{escape(rule['KMSMasterKeyID'])}</KMSMasterKeyID>"
+                    if rule.get("KMSMasterKeyID")
+                    else ""
+                )
+                + "</ApplyServerSideEncryptionByDefault></Rule>"
+                for rule in setting
+            )
+            return 200, (
+                f"{XML_HEAD}<ServerSideEncryptionConfiguration "
+                f'xmlns="{S3_XMLNS}">{rules}</ServerSideEncryptionConfiguration>'
+            )
+        return 200, (
+            f"{XML_HEAD}<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+            "</ObjectLockConfiguration>"
+        )
+
+    def objects_xml(self, prefix: str) -> str:
+        """The answer to the listing of objects: the newest version of each key
+        that is not a delete marker."""
+        latest: dict[str, Any] = {}
+        for v in self.versions:
+            latest[v["key"]] = v
+        out = [
+            f"<Contents><Key>{escape(key)}</Key><Size>{len(v['body'])}</Size></Contents>"
+            for key, v in latest.items()
+            if key.startswith(prefix) and v["body"] is not None
+        ]
+        return (
+            f"{XML_HEAD}<ListBucketResult>{''.join(out)}"
+            "<IsTruncated>false</IsTruncated></ListBucketResult>"
+        )
+
+    def versions_xml(self, prefix: str, key_marker: str = "", version_marker: str = "") -> str:
+        """One page of the answer to the listing of versions: the entries that
+        start with `prefix`, from the one after the key and the version ID named
+        as the markers of the request, as many as `page_size` when it is set.
+        The markers of the next page are named when there is one.
+
+        The order is the one of the service: by key, and inside a key the last
+        made first. A listing goes on after the place of the markers even when
+        that version is gone, as a removal during the listing makes happen."""
+
+        def order(version: dict[str, Any]) -> tuple[str, int]:
+            return (version["key"], -self.places[(version["key"], version["id"])])
+
+        entries = sorted((v for v in self.versions if v["key"].startswith(prefix)), key=order)
+        marker = (key_marker, version_marker)
+        if marker in self.places:
+            place = (key_marker, -self.places[marker])
+            entries = [v for v in entries if order(v) > place]
+        page = entries if self.page_size is None else entries[: self.page_size]
+        latest: dict[str, Any] = {}
+        for v in self.versions:
+            latest[v["key"]] = v
+        out = []
+        for v in page:
+            tag = "Version" if v["body"] is not None else "DeleteMarker"
+            out.append(
+                f"<{tag}><Key>{escape(v['key'])}</Key><VersionId>{escape(v['id'])}</VersionId>"
+                f"<IsLatest>{str(v is latest[v['key']]).lower()}</IsLatest>"
+            )
+            if v["body"] is not None:
+                out.append(f"<Size>{len(v['body'])}</Size>")
+            out.append(f"</{tag}>")
+        more = len(page) < len(entries)
+        end = (
+            f"<IsTruncated>true</IsTruncated>"
+            f"<NextKeyMarker>{escape(page[-1]['key'])}</NextKeyMarker>"
+            f"<NextVersionIdMarker>{escape(page[-1]['id'])}</NextVersionIdMarker>"
+            if more
+            else "<IsTruncated>false</IsTruncated>"
+        )
+        return f"{XML_HEAD}<ListVersionsResult>" + "".join(out) + end + "</ListVersionsResult>"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _new_id() -> str:
+    return os.urandom(16).hex()
+
+
+def _error(code: str, message: str) -> str:
+    return f"{XML_HEAD}<Error><Code>{code}</Code><Message>{escape(message)}</Message></Error>"
+
+
+class _Server(ThreadingHTTPServer):
+    """The stand-in's server: it holds the store, and prints no traceback."""
+
+    store: FileStore
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """`socketserver` prints a traceback for a dropped request otherwise; the
+        handler has counted it instead."""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        """No request line is logged: a link's query holds its signature."""
+        del format, args
+
+    def do_GET(self) -> None:
+        self.answer()
+
+    def do_PUT(self) -> None:
+        self.answer()
+
+    def do_DELETE(self) -> None:
+        self.answer()
+
+    def do_POST(self) -> None:
+        self.answer()
+
+    def answer(self) -> None:
+        store = cast(_Server, self.server).store
+        try:
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        except ValueError, OSError:
+            body = b""
+        try:
+            self._answer(store, body)
+        except Exception as exc:  # noqa: BLE001
+            store.failures.append(type(exc).__name__)
+            self._send(500, _error("InternalError", "The stand-in failed."))
+
+    def _send(self, status: int, text: str = "") -> None:
+        if status in (400, 403, 412) and self.command == "PUT":
+            # The status a test set for an upload refused with this error code.
+            code = text.partition("<Code>")[2].partition("</Code>")[0]
+            status = cast(_Server, self.server).store.uploads.get(code, status)
+        data = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _answer(self, store: FileStore, body: bytes) -> None:
+        parts = urlsplit(self.path)
+        path = unquote(parts.path)
+        items = path.split("/")[1:]
+        bucket, key = (items[0] if items else ""), "/".join(items[1:])
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        if bucket != store.bucket:
+            self._send(404, _error("NoSuchBucket", "The specified bucket does not exist."))
+            return
+        code = store.auth_error(self.command, parts.path, parts.query, self.headers, body)
+        if code is not None:
+            self._send(403, _error(code, "The request is not signed right."))
+            return
+        if self.command == "GET" and not key:
+            for name in ("object-lock", "encryption", "versioning"):
+                if name in query:
+                    status, text = store.bucket_answer(name, query)
+                    self._send(status, text)
+                    return
+            if query.get("list-type") == "2":
+                self._send(200, store.objects_xml(query.get("prefix", "")))
+                return
+            if "versions" in query:
+                self._send(
+                    200,
+                    store.versions_xml(
+                        query.get("prefix", ""),
+                        query.get("key-marker", ""),
+                        query.get("version-id-marker", ""),
+                    ),
+                )
+                return
+        if self.command == "POST" and not key and "delete" in query:
+            self._delete_many(store, body)
+            return
+        if self.command == "DELETE" and key:
+            store._delete(key, query.get("versionId"))
+            self._send(204)
+            return
+        if self.command == "PUT" and key:
+            self._put(store, key, query, body)
+            return
+        self._send(501, _error("NotImplemented", "A header you provided is not implemented."))
+        return
+
+    def _delete_many(self, store: FileStore, body: bytes) -> None:
+        """`DeleteObjects`: every version named in the body is removed, except the
+        ones in `undeletable`, which are answered as errors."""
+        root = ElementTree.fromstring(body)
+        errors = []
+        for item in root.iter():
+            if item.tag.rpartition("}")[2] != "Object":
+                continue
+            fields = {child.tag.rpartition("}")[2]: child.text or "" for child in item}
+            key = fields.get("Key", "")
+            version_id = fields.get("VersionId")
+            if version_id in store.undeletable:
+                errors.append(
+                    f"<Error><Key>{escape(key)}</Key><VersionId>{escape(version_id or '')}</VersionId>"
+                    "<Code>AccessDenied</Code><Message>Access Denied.</Message></Error>"
+                )
+            else:
+                store._delete(key, version_id)
+        self._send(200, f"{XML_HEAD}<DeleteResult>{''.join(errors)}</DeleteResult>")
+
+    def _put(self, store: FileStore, key: str, query: dict[str, str], body: bytes) -> None:
+        signed = self.headers.get("x-amz-checksum-sha256")
+        if (
+            signed is not None
+            and signed != base64.b64encode(hashlib.sha256(body).digest()).decode()
+        ):
+            self._send(
+                400,
+                _error(
+                    "BadDigest",
+                    "The checksum value you specified did not match the checksum value calculated for the request.",
+                ),
+            )
+            return
+        if "partNumber" in query and "uploadId" in query:
+            store.parts[(key, query["uploadId"], int(query["partNumber"]))] = body
+            self._send(200)
+            return
+        if self.headers.get("if-none-match") == "*":
+            latest = [w for w in store.versions if w["key"] == key][-1:]
+            # The newest version of the key exists and is not a delete marker.
+            if latest and latest[0]["body"] is not None:
+                self._send(
+                    412,
+                    _error(
+                        "PreconditionFailed",
+                        "At least one of the preconditions you specified did not hold.",
+                    ),
+                )
+                return
+        store._store(key, body)
+        self._send(200 if store.redirect is None else store.redirect)
