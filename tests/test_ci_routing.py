@@ -40,7 +40,7 @@ DEFAULT_EVERGREEN = "evergreen-ci-4vcpu-8gbram"
 REPOSITORY = "cerulean-works/nest"
 # The only jobs that may run on Evergreen. Adding one is a reviewed change here.
 ROUTED = {
-    "tests.yml": {"test", "coverage"},
+    "tests.yml": {"test"},
     "code-quality.yml": {"lint"},
     "console.yml": {"console"},
     "controller-image.yml": {"smoke", "test"},
@@ -235,7 +235,8 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(found, ROUTED)
 
     def test_the_windows_job_is_hosted_and_read_only(self) -> None:
-        job = load("tests.yml")["jobs"]["windows-locks"]
+        workflow = load("windows-locks.yml")
+        job = workflow["jobs"]["windows-locks"]
         self.assertEqual(job["runs-on"], "windows-2025")
         self.assertEqual(job["permissions"], {"contents": "read"})
         self.assertNotIn("needs", job)
@@ -245,6 +246,22 @@ class WorkflowRoutingTest(unittest.TestCase):
             re.findall(r"tests/\S+", run),
             ["tests/test_file_lock.py", "tests/test_credentials_lock.py"],
         )
+        # A pull request runs it for a change to these tests, the workflow, or a module
+        # that takes the lock; every push runs it.
+        paths = set(workflow["on"]["pull_request"]["paths"])
+        self.assertEqual([path for path in paths if not (ROOT / path).is_file()], [])
+        lock = "src/nest/file_lock.py"
+        users = {
+            str(path.relative_to(ROOT))
+            for path in (ROOT / "src" / "nest").rglob("*.py")
+            if re.search(r"(?m)^\s*(from|import) .*\bfile_lock\b", path.read_text())
+        }
+        self.assertIn("src/nest/login.py", users)
+        tests = {"tests/test_file_lock.py", "tests/test_credentials_lock.py"}
+        workflow_file = ".github/workflows/windows-locks.yml"
+        self.assertLessEqual({lock, workflow_file, *users, *tests}, paths)
+        self.assertNotIn("paths", workflow["on"]["push"])
+        self.assertIn("dev", workflow["on"]["push"]["branches"])
 
     def test_publishing_workflows_never_reach_the_route(self) -> None:
         for name, workflow in workflows().items():
@@ -265,14 +282,23 @@ class WorkflowRoutingTest(unittest.TestCase):
         job = load("tests.yml")["jobs"]["test"]
         matrix = job["strategy"]["matrix"]
         self.assertEqual(len(matrix["python-version"]), 1, "job-total counts shards only")
-        self.assertEqual(matrix["shard"], list(range(1, len(matrix["shard"]) + 1)))
+        # One job on Evergreen, which reports the coverage itself; shards on GitHub's
+        # runners, whose coverage another job combines.
+        self.assertEqual(
+            matrix["shard"],
+            "${{ fromJSON(needs.route.outputs.self-hosted == 'true' && '[1]' || '[1, 2, 3, 4]') }}",
+        )
+        coverage = load("tests.yml")["jobs"]["coverage"]
+        self.assertEqual(coverage["if"], "needs.route.outputs.self-hosted != 'true'")
+        [alone] = [s for s in job["steps"] if "coverage report" in s.get("run", "")]
+        self.assertEqual(alone["if"], "strategy.job-total == 1")
         self.assertIn("/${{ strategy.job-total }})", job["name"])
         # The suite's step; the root step after it runs one test, in shard 1 only.
         [test] = [s for s in job["steps"] if "--numprocesses" in s.get("run", "")]
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
-        self.assertIn('--numprocesses "$(( cpus < 8 ? cpus : 8 ))"', test["run"])
+        self.assertIn('--numprocesses "$(( cpus < 16 ? cpus : 16 ))"', test["run"])
 
     def test_routed_jobs_bind_no_fixed_host_port_or_container_name(self) -> None:
         for name, job_ids in ROUTED.items():
