@@ -602,67 +602,161 @@ def test_a_link_is_never_logged_or_shown_in_an_error(store):
     assert store.failures == []
 
 
-def test_no_debug_record_of_the_sdk_holds_a_link_or_an_answer_during_the_checks(store):
-    # Ruling on #549: the SDK's libraries write a link's signature and the bytes of
-    # an answer into DEBUG records. The root logger is at DEBUG before the client
-    # is made, as that is when the client sets the levels of those libraries, and
-    # the checks run with a hold on every record. The signatures looked for are
-    # those of the links made inside the checks, which no test can know before.
-    class Holding(logging.Handler):
-        """Every record that reaches the root logger, at every level."""
+@contextmanager
+def every_record_at_debug() -> Generator[list[str]]:
+    """Every record that reaches the root logger, at every level, while the root
+    logger is at DEBUG. The root logger's level is put back at the end."""
+    held: list[str] = []
 
+    class Holding(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             held.append(self.format(record))
 
+    root = logging.getLogger()
+    handler = Holding(level=logging.DEBUG)
+    level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        yield held
+    finally:
+        root.setLevel(level)
+        root.removeHandler(handler)
+
+
+def test_no_debug_record_of_the_sdk_holds_a_link_or_an_answer_during_the_checks(store):
+    # Ruling on #549: the SDK's libraries write a link's signature and the bytes of
+    # an answer into DEBUG records. The root logger is at DEBUG and the three
+    # loggers have no level of their own before the client is made, as that is
+    # when the client gives them their level, and the checks run with a hold on
+    # every record. The signatures looked for are those of the links made inside
+    # the checks, which no test can know before.
+    names = ("botocore", "boto3", "urllib3")
+    levels = [logging.getLogger(name).level for name in names]
+    try:
+        for name in names:
+            logging.getLogger(name).setLevel(logging.NOTSET)
+        with every_record_at_debug() as held:
+            product = client(store)
+            assert [logging.getLogger(name).level for name in names] == [logging.INFO] * 3
+            made: list[str] = []
+            real = product.upload_link
+
+            def noting(key: str, **keywords: Any) -> tuple[str, dict[str, str]]:
+                url, headers = real(key, **keywords)
+                made.append(url)
+                return url, headers
+
+            with mock.patch.object(product, "upload_link", noting):
+                assert product.check_store() == (PASSED, "")
+            signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
+            # Six links; three are for the same file, so they can share a signature.
+            assert len(made) == 6 and len(signatures) == 4
+            logging.getLogger("nest.probe").debug(
+                "a link, to show that the hold sees it: %s", made[0]
+            )
+            # The hold sees DEBUG records: one that holds a link is caught, and is
+            # then taken out, as it is the test's own.
+            assert any(value in held[-1] for value in signatures)
+            del held[-1]
+            text = "\n".join(held)
+            for value in signatures:
+                assert value not in text, "a signature of a link is in a DEBUG record"
+            assert NO_CONFIGURATION not in text, "the bytes of an answer are in a DEBUG record"
+
+            # Without the levels the client sets, the same records hold both: this is
+            # what the client keeps from being written.
+            for name in names:
+                logging.getLogger(name).setLevel(logging.NOTSET)
+            made.clear()
+            held.clear()
+            with mock.patch.object(product, "upload_link", noting):
+                assert product.check_store() == (PASSED, "")
+            without = "\n".join(held)
+            signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
+            assert any(value in without for value in signatures)
+            assert NO_CONFIGURATION in without
+    finally:
+        for name, was in zip(names, levels, strict=True):
+            logging.getLogger(name).setLevel(was)
+    assert store.failures == []
+
+
+def test_a_root_logger_set_to_debug_after_the_client_is_made_does_not_bring_the_records_back(store):
+    # Ruling on #549: each logger of the SDK's libraries gets a level of its own,
+    # the level in effect when the client is made, here WARNING from the root
+    # logger as the product has it. A root logger set to DEBUG afterwards changes
+    # what a logger without a level of its own lets through, not these.
     names = ("botocore", "boto3", "urllib3")
     levels = [logging.getLogger(name).level for name in names]
     root = logging.getLogger()
     level = root.level
-    handler = Holding(level=logging.DEBUG)
-    held: list[str] = []
-    root.addHandler(handler)
-    root.setLevel(logging.DEBUG)
     try:
-        product = client(store)
-        assert [logging.getLogger(name).level for name in names] == [logging.INFO] * 3
-        made: list[str] = []
-        real = product.upload_link
-
-        def noting(key: str, **keywords: Any) -> tuple[str, dict[str, str]]:
-            url, headers = real(key, **keywords)
-            made.append(url)
-            return url, headers
-
-        with mock.patch.object(product, "upload_link", noting):
-            assert product.check_store() == (PASSED, "")
-        signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-        # Six links; three are for the same file, so they can share a signature.
-        assert len(made) == 6 and len(signatures) == 4
-        logging.getLogger("nest.probe").debug("a link, to show that the hold sees it: %s", made[0])
-        # The hold sees DEBUG records: one that holds a link is caught, and is
-        # then taken out, as it is the test's own.
-        assert any(value in held[-1] for value in signatures)
-        del held[-1]
-        text = "\n".join(held)
-        for value in signatures:
-            assert value not in text, "a signature of a link is in a DEBUG record"
-        assert NO_CONFIGURATION not in text, "the bytes of an answer are in a DEBUG record"
-
-        # Without the levels the client sets, the same records hold both: this is
-        # what the client keeps from being written.
+        root.setLevel(logging.WARNING)
         for name in names:
             logging.getLogger(name).setLevel(logging.NOTSET)
-        made.clear()
-        held.clear()
-        with mock.patch.object(product, "upload_link", noting):
-            assert product.check_store() == (PASSED, "")
-        without = "\n".join(held)
-        signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-        assert any(value in without for value in signatures)
-        assert NO_CONFIGURATION in without
+        product = client(store)
+        assert [logging.getLogger(name).level for name in names] == [logging.WARNING] * 3
+        with every_record_at_debug() as held:
+            product = client(store)
+            made: list[str] = []
+            real = product.upload_link
+
+            def noting(key: str, **keywords: Any) -> tuple[str, dict[str, str]]:
+                url, headers = real(key, **keywords)
+                made.append(url)
+                return url, headers
+
+            with mock.patch.object(product, "upload_link", noting):
+                assert product.check_store() == (PASSED, "")
+            signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
+            assert len(made) == 6 and len(signatures) == 4
+            logging.getLogger("nest.probe").debug(
+                "a link, to show that the hold sees it: %s", made[0]
+            )
+            # The hold sees DEBUG records; the one that holds a link is the test's own.
+            assert any(value in held[-1] for value in signatures)
+            del held[-1]
+            text = "\n".join(held)
+            for value in signatures:
+                assert value not in text, "a signature of a link is in a DEBUG record"
+            assert NO_CONFIGURATION not in text, "the bytes of an answer are in a DEBUG record"
     finally:
         root.setLevel(level)
-        root.removeHandler(handler)
+        for name, was in zip(names, levels, strict=True):
+            logging.getLogger(name).setLevel(was)
+    assert store.failures == []
+
+
+def test_each_logger_of_the_sdk_gets_the_stricter_of_info_and_its_level_in_effect(store):
+    # Ruling on #549: each of the three loggers gets a level of its own, the
+    # stricter of INFO and the level in effect when the client is made. One that
+    # inherits WARNING keeps WARNING, one that inherits DEBUG gets INFO, and one
+    # with a stricter level of its own keeps it. None is set lower than it was.
+    names = ("botocore", "boto3", "urllib3")
+    levels = [logging.getLogger(name).level for name in names]
+    root = logging.getLogger()
+    level = root.level
+    # The level of the root logger, the level of each logger, the level it keeps.
+    cases = [
+        (logging.WARNING, logging.NOTSET, logging.WARNING),
+        (logging.DEBUG, logging.NOTSET, logging.INFO),
+        (logging.WARNING, logging.ERROR, logging.ERROR),
+    ]
+    try:
+        for of_root, own, kept in cases:
+            root.setLevel(of_root)
+            loggers = [logging.getLogger(name) for name in names]
+            for logger in loggers:
+                logger.setLevel(own)
+            in_effect = [logger.getEffectiveLevel() for logger in loggers]
+            client(store)
+            after = [logger.level for logger in loggers]
+            assert after == [kept] * 3, (of_root, own)
+            for was, now in zip(in_effect, after, strict=True):
+                assert now >= was and now >= logging.INFO
+    finally:
+        root.setLevel(level)
         for name, was in zip(names, levels, strict=True):
             logging.getLogger(name).setLevel(was)
     assert store.failures == []

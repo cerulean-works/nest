@@ -27,7 +27,7 @@ A link works for one file and for a short time, so it is never logged, shown in
 an error or put on a command line. An error names an HTTP status or the name of
 an exception's type, never the text a store sends. The SDK's libraries write a
 link's signature and an answer's bytes into DEBUG records, so a client of this
-module keeps their loggers at INFO or stricter ([`files._quiet_sdk`]).
+module gives their loggers a level of their own, INFO or stricter ([`files._quiet_sdk`]).
 """
 
 from __future__ import annotations
@@ -128,16 +128,19 @@ def _status_of_put(url: str, headers: dict[str, str], body: bytes) -> int | None
 
 def _quiet_sdk() -> None:
     """No DEBUG record of the SDK's libraries, which hold a link's signature and
-    the bytes of an answer: the levels of `botocore`, `boto3` and `urllib3` are
-    set to INFO when they are not stricter, counting the level a logger inherits.
-    A level on a parent covers its children, as `botocore.auth` and
-    `botocore.parsers` have no level of their own; a filter on the parent alone
-    would not. The same loggers serve the client of the run archive, which is
+    the bytes of an answer. Each of `botocore`, `boto3` and `urllib3` gets a
+    level of its own: the stricter of INFO and the level in effect at that
+    moment. One that inherits WARNING gets WARNING, one that inherits DEBUG
+    gets INFO, and one with a stricter level keeps it, so nothing gets louder
+    than it was. The level is the logger's own, so that a parent's level changed
+    later, the root logger's to DEBUG, does not bring the records back. A level
+    on a parent covers its children, as `botocore.auth` and `botocore.parsers`
+    have no level of its own; a filter on the parent alone would not. The same
+    loggers serve the client of the run archive, which is
     made quieter as well."""
     for name in ("botocore", "boto3", "urllib3"):
         logger = logging.getLogger(name)
-        if logger.getEffectiveLevel() <= logging.INFO:
-            logger.setLevel(logging.INFO)
+        logger.setLevel(max(logging.INFO, logger.getEffectiveLevel()))
 
 
 def _changed_signature(link: str) -> str:
