@@ -230,9 +230,9 @@ class StoreTests(_Base):
         collecting = self.store.start_collection(self.set("artifacts").id)
         self.assertEqual(collecting.state, "collecting")
         self.page(collecting.id, 0, bytes=900, size=50, limits=limits)
-        with self.assertRaises(FileSetLimitError) as caught:
-            self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
-        self.assertEqual(caught.exception.reason, "limit")
+        # An artifact set raises nothing: it is returned as it is then.
+        refused = self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
+        self.assertEqual((refused.state, refused.failure), ("failed", "limit"))
         failed = self.row(collecting.id)
         self.assertEqual(
             (failed["state"], failed["failure"], failed["pages"]), ("failed", "limit", 1)
@@ -240,6 +240,35 @@ class StoreTests(_Base):
         again = self.store.start_collection(collecting.id)
         self.assertEqual((again.state, again.failure), ("collecting", None))
         self.assertEqual(self.page(again.id, 1, bytes=80, size=1).pages, 2)
+
+    def test_a_collection_that_fails_in_the_transaction_of_the_caller(self):
+        """Nothing is raised for an artifact set, so no error makes the caller roll
+        back: the caller commits the failure, or rolls back and the set stays open."""
+        limits = FileLimits(1_000, 30)
+
+        def collecting() -> uuid.UUID:
+            ident = self.set("artifacts").id
+            started = self.store.start_collection(ident)
+            self.page(started.id, 0, bytes=900, size=50, limits=limits)
+            return started.id
+
+        with connect(self.url) as own:
+            own.autocommit = False
+            ident = collecting()
+            failed = self.page(ident, 1, bytes=80, size=1, limits=limits, conn=own)
+            self.assertEqual((failed.state, failed.failure), ("failed", "limit"))
+            self.assertEqual(self.store.get(ident).state, "collecting", "not committed yet")
+            own.commit()
+            self.assertEqual(self.store.get(ident).state, "failed")
+        with connect(self.url) as own:
+            own.autocommit = False
+            ident = collecting()
+            failed = self.page(ident, 1, bytes=80, size=1, limits=limits, conn=own)
+            self.assertEqual(failed.state, "failed")
+            own.rollback()
+            open_set = self.store.get(ident)
+            self.assertEqual((open_set.state, open_set.failure), ("collecting", None))
+            self.assertEqual(self.page(ident, 1, bytes=80, size=1).pages, 2)
 
     def test_a_set_that_failed_for_the_limit_can_be_deleted(self):
         """The database holds a reason only while the state is `failed`, so the
@@ -249,8 +278,8 @@ class StoreTests(_Base):
         def failed() -> uuid.UUID:
             collecting = self.store.start_collection(self.set("artifacts").id)
             self.page(collecting.id, 0, bytes=900, size=50, limits=limits)
-            with self.assertRaises(FileSetLimitError):
-                self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
+            refused = self.page(collecting.id, 1, bytes=80, size=1, limits=limits)
+            self.assertEqual((refused.state, refused.failure), ("failed", "limit"))
             return collecting.id
 
         asked = self.store.request_deletion(failed())

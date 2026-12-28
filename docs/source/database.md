@@ -564,10 +564,13 @@ transaction when the Project has none, so two transactions that accept a page
 for one Project at the same time cannot both pass at the limit. A page that
 does not fit is refused for inputs. For artifacts the set becomes `failed` with
 the reason `limit`: the files stay on the cluster, and a new collection works
-once there is room. Such a set can be deleted as any other, and the reason goes
-with the request for its deletion. `project_file_settings.retention_days` holds
-the days a Project sets for itself, from 1 to 90; without a row, or with NULL,
-the Project uses `NEST_FILES_RETENTION_DAYS`.
+once there is room. `accept_page` raises nothing then and returns the set as it
+is, so a caller with its own transaction commits as after any page and cannot
+lose the failure by rolling back on an error. Such a set can be deleted as any
+other, and the reason goes with the request for its deletion.
+`project_file_settings.retention_days` holds the days a Project sets for itself,
+from 1 to 90; without a row, or with NULL, the Project uses
+`NEST_FILES_RETENTION_DAYS`.
 
 **Older Controllers.** Nothing writes these tables before part 3b is merged.
 Every foreign key of the migration refuses the removal of the row it points

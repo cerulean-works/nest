@@ -442,7 +442,10 @@ class FileSetStore:
         count towards the limit of the Project. For inputs, a page over the
         limit is refused and the file set stays as it was. For artifacts, the
         file set becomes `failed` with the reason `limit`: the files stay on
-        the cluster, and a new collection works once there is room.
+        the cluster, and a new collection works once there is room. Then nothing
+        is raised: the file set is returned as it is then, `failed`. The caller
+        commits as after any page, so a caller with its own `conn` cannot lose
+        the `failed` by rolling back on an error.
 
         Args:
             file_set_id: The file set.
@@ -460,9 +463,9 @@ class FileSetStore:
             [`db.FileSetStateError`]: The file set takes no page in its state, the
                 page is not the next one, or it takes the file set over a limit
                 of the manifest format.
-            [`db.FileSetLimitError`]: The page takes the Project over its limit;
-                `reason` is `limit`. For an artifact set, the file set is `failed`
-                when this is raised.
+            [`db.FileSetLimitError`]: The page takes the Project over its limit
+                and the file set is one of inputs; `reason` is `limit`. For an
+                artifact set nothing is raised: the file set returned is `failed`.
         """
         ident = as_uuid(file_set_id, "file_set_id")
         digest = _digest(sha256, "sha256")
@@ -470,7 +473,6 @@ class FileSetStore:
             raise ValueError("A page lists a count from 0 and has a size from 1 byte")
         if files > FILE_SET_PAGE_FILES or size > FILE_SET_PAGE_BYTES:
             raise FileSetStateError("A page lists at most 1,000 files and is at most 1 MiB")
-        refused: str | None = None
         with transaction(self.database, conn, "accept a page of a manifest") as cursor:
             held = self._read(cursor, ident)
             self._lock_project(cursor, held["project_id"])
@@ -487,17 +489,18 @@ class FileSetStore:
                 raise FileSetStateError(f"A file set holds at most {FILE_SET_FILES} files")
             if row["manifest_bytes"] + size > FILE_SET_BYTES:
                 raise FileSetStateError(f"A manifest holds at most {FILE_SET_BYTES} bytes of pages")
-            if self._held(cursor, row["project_id"]) + bytes + size > limits.project_bytes:
-                if row["kind"] == "inputs":
-                    raise FileSetLimitError("limit")
-                # The failure is written in this transaction; the error is raised
-                # once the transaction has committed.
+            over = self._held(cursor, row["project_id"]) + bytes + size > limits.project_bytes
+            if over and row["kind"] == "inputs":
+                raise FileSetLimitError("limit")
+            if over:
+                # Artifacts: the failure is written and nothing is raised. The
+                # file set is returned as it is then, with or without a caller's
+                # transaction.
                 cursor.execute(
                     "UPDATE file_sets SET state = 'failed', failure = 'limit', "
                     "updated_at = now() WHERE id = %s",
                     (ident,),
                 )
-                refused = "limit"
             else:
                 cursor.execute(
                     "INSERT INTO file_set_pages (file_set_id, number, sha256, files, bytes, size) "
@@ -505,8 +508,6 @@ class FileSetStore:
                     (ident, number, digest, files, bytes, size),
                 )
             found = self._read(cursor, ident)
-        if refused is not None:
-            raise FileSetLimitError(refused)
         return _file_set(found)
 
     def _change(
