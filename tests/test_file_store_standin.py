@@ -4,6 +4,7 @@ to the stand-in on the loopback address with nothing replaced."""
 
 import base64
 import hashlib
+import http.client
 import logging
 import os
 import re
@@ -496,6 +497,28 @@ def test_a_url_or_header_urllib_cannot_send_names_its_type_only():
             REFUSED,
             "the store's answer to an upload through a link is not an HTTP answer (ValueError)",
         )
+
+
+def test_a_store_that_closes_the_connection_without_an_answer_is_not_reachable():
+    # A store that reads an upload through a link and closes the connection without
+    # an answer. `http.client` raises `RemoteDisconnected` for it, which is one of
+    # its own errors and an `OSError` at the same time. It is a connection error, so
+    # the outcome is `not reachable`, not the one for an answer it cannot read.
+    # The reads before the link checks are made to pass, as above, and the probe
+    # files are not looked for in a store.
+    with raw_store(b"") as endpoint, ExitStack() as patched:
+        product = client(store=None, endpoint_url=endpoint)
+        with pytest.raises(http.client.RemoteDisconnected) as caught:
+            files._send(*link(product))
+        assert isinstance(caught.value, OSError)
+        for check in ("_check_object_lock", "_check_versioning", "_check_encryption"):
+            patched.enter_context(mock.patch.object(product, check, return_value=(PASSED, "")))
+        patched.enter_context(mock.patch.object(product, "_removed", return_value=None))
+        outcome, message = product.check_store()
+    assert (outcome, message) == (
+        UNREACHABLE,
+        "The file store could not be checked: the uploads through a link could not reach the store",
+    )
 
 
 def test_an_ambient_endpoint_is_ignored(tmp_path):

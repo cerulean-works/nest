@@ -107,6 +107,12 @@ def _send(url: str, headers: dict[str, str], body: bytes) -> int:
             return answer.status
     except urllib.error.HTTPError as exc:
         return exc.code
+    except OSError:
+        # A connection error, left to the caller. It comes first, as
+        # `http.client.RemoteDisconnected` is one as well as an error of the HTTP
+        # library: a store that closes the connection without an answer could not
+        # be reached for this upload, and its answer is not one that cannot be read.
+        raise
     except (http.client.HTTPException, ValueError) as exc:
         # `http.client` raises the first for an answer it cannot read; its text holds
         # what it read. `urllib` raises the second for a URL or a header it cannot
