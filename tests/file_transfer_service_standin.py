@@ -156,13 +156,16 @@ class TransferService(FileSetServiceStandIn):
 class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
     """The calls a send makes, served over the stand-in with a state as
     `FileSetServicer` serves them. `endings` gives, by the name of a call, how
-    its first calls end, in order: a status and a message. `requests` holds
-    every request that came, by the name of its call."""
+    its first calls end, in order: a status and a message, or `None` for a call
+    that goes on; `late` does the same after the act ran, so what it did stands
+    and its answer is lost. `requests` holds every request that came, by the name
+    of its call."""
 
     def __init__(self, store: FileStore) -> None:
         self.service = TransferService(store)
         self.rpc = FileSetRpc(cast(FileSetService, self.service), LIMITS)
         self.endings: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
+        self.late: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
         self.requests: list[tuple[str, object]] = []
 
     def __getattribute__(self, name: str) -> Any:
@@ -174,9 +177,13 @@ class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
             kept = object.__getattribute__(self, "requests")
             kept.append((name, request))
             done = sum(asked == name for asked, _ in kept)
-            if done <= len(endings):
+            if done <= len(endings) and endings[done - 1] is not None:
                 context.abort(*endings[done - 1])
             rpc = object.__getattribute__(self, "rpc")
-            return getattr(rpc, ACTS[name])(PRINCIPAL, request, context)
+            answer = getattr(rpc, ACTS[name])(PRINCIPAL, request, context)
+            lost = object.__getattribute__(self, "late").get(name, [])
+            if done <= len(lost) and lost[done - 1] is not None:
+                context.abort(*lost[done - 1])
+            return answer
 
         return served

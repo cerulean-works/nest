@@ -21,14 +21,17 @@ import dataclasses
 import threading
 import time
 from collections import deque
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
 
 import grpc
 
-from . import client
+from . import client, manifest
 from ._logging import request_context
 from .errors import (
     _FAILED_RPC_ATTRIBUTE,
@@ -1199,3 +1202,159 @@ def project_file_days() -> ProjectFileDays:
     """
     with _Act() as act:
         return days(act)
+
+
+LARGEST_JOBS = 16
+"""The most files a send of a folder sends at once."""
+
+LINK_TRIES = 3
+"""How many links of one file a send tries: the store may refuse a link that ran
+out, and the file then gets a new one, at most so many in all."""
+
+
+def _whole(name: str, value: object) -> int:
+    """`value` as a whole number named `name`, or `TypeError`."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} is a whole number.")
+    return value
+
+
+def _text(name: str, value: object) -> str:
+    """`value` as text named `name`, or `TypeError`."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} is text.")
+    return value
+
+
+def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None:
+    """Puts the pages of a manifest in the file set from `first` on, one by one.
+    When the answer of a call was lost, the pages the Controller accepted are
+    read, and a page is sent again only when it was not accepted."""
+    number = first
+    while number < len(made):
+        try:
+            put_page(act, ident, made[number])
+        except ConnectionError, RpcTimeoutError:
+            number = max(number, len(pages(act, ident)))
+            continue
+        number += 1
+
+
+def _sent(
+    links: Iterable[FileLink], root: Path, jobs: int, tries: dict[int, int]
+) -> tuple[FileLink, ...]:
+    """Sends the files of `links` from `root`, at most `jobs` at a time, and
+    answers the links the store refused whose file has a link left to try. The
+    third refusal of a file, and any other error, end the sends of the round:
+    the other files being sent end first, and it is raised then."""
+    from . import file_transfer
+
+    refused = []
+    failure: Exception | None = None
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        sent = {
+            pool.submit(file_transfer.send_file, link, root / link.path): link for link in links
+        }
+        for future in as_completed(sent):
+            link = sent[future]
+            try:
+                future.result()
+            except FileSetBusyError:
+                tries[link.place] = tries.get(link.place, 0) + 1
+                if tries[link.place] == LINK_TRIES:
+                    failure = failure or file_transfer._refused(link, LINK_TRIES)
+                else:
+                    refused.append(link)
+            except (OSError, ValueError) as error:
+                failure = failure or error
+    if failure is not None:
+        raise failure
+    return tuple(refused)
+
+
+def _files_sent(act: _Act, ident: str, number: int, root: Path, jobs: int) -> None:
+    """Sends the files of page `number` the store has not got, through the links
+    the Controller gives for them. A file whose link the store refused gets a new
+    link after the round of its page, at most [`LINK_TRIES`] links in all."""
+    tries: dict[int, int] = {}
+    again = []
+    links, after = upload_links(act, ident, number)
+    while True:
+        again += _sent(links, root, jobs, tries)
+        if after is None:
+            break
+        links, after = upload_links(act, ident, number, after=after)
+    while again:
+        fresh = []
+        for link in again:
+            new, _ = upload_links(act, ident, number, after=link.place)
+            if new and new[0].place == link.place:
+                fresh.append(new[0])
+        again = _sent(fresh, root, jobs, tries)
+
+
+def _finished(
+    act: _Act, ident: str, made: Sequence[bytes], first: int, root: Path, jobs: int
+) -> FileSet:
+    """Puts the pages of `made` in the file set from `first` on, sends the files
+    the store has not got, page by page, and seals the set. A page is asked for
+    its links only when it has a file missing."""
+    _put_pages(act, ident, made, first)
+    for number in range(len(made)):
+        if missing(act, ident, number):
+            _files_sent(act, ident, number, root, jobs)
+    whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
+    return seal(act, ident, whole)
+
+
+def send_files(
+    directory, *, label: str = "", file_set_id: str | None = None, jobs: int = 4, exclude=()
+) -> FileSet:
+    """Sends the folder `directory` as a file set of inputs of your Project and
+    answers the set, in the state `ready`. With `file_set_id`, the file set that
+    was not sealed is taken up again: only the pages it did not accept and the
+    files it has not got are sent. Before the first call one line says how many
+    files and how many bytes are sent.
+
+    Args:
+        directory: The folder. It may be a link; no link inside it is sent.
+        label (`str`, *optional*): The name of a new file set.
+        file_set_id (`str`, *optional*): The file set to take up again.
+        jobs (`int`, *optional*): How many files are sent at once, from 1 to
+            [`LARGEST_JOBS`].
+        exclude: Patterns on the paths of the files; a file is left out when its
+            path, or the path of a folder of its path, matches one.
+
+    Returns:
+        `FileSet`: The file set, ready.
+
+    Raises:
+        `TypeError`: If `label`, `file_set_id`, `jobs` or `exclude` is of a wrong
+            type; nothing was sent then.
+        `ValueError`: If a field is over its bound, `directory` is no folder, no
+            file is left to send, the folder has changed since the pages the
+            file set accepted, or a file changed while it was sent. Nothing was
+            sent to the store then.
+        [`errors.FileSetError`]: If the Controller refused a call; the class
+            says which.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+
+    from . import file_transfer  # here: that module takes `FileLink` from this one
+
+    name = _label(_text("label", label))
+    taken = None if file_set_id is None else _id(_text("file_set_id", file_set_id))
+    count = _whole("jobs", jobs)
+    if not 1 <= count <= LARGEST_JOBS:
+        raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
+    walked = file_transfer.walk(directory, exclude=exclude)
+    file_transfer.tell(walked)
+    root = file_transfer._folder(directory)
+    with _Act() as act:
+        if taken is None:
+            made = create(act, label=name)
+            return _finished(act, made.file_set_id, walked.pages, 0, root, count)
+        get(act, taken)
+        accepted = pages(act, taken)
+        file_transfer.compare_pages(walked.pages, accepted)
+        return _finished(act, taken, walked.pages, len(accepted), root, count)

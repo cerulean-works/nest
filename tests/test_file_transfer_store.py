@@ -10,9 +10,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
+from threading import Barrier
 from typing import IO, Self, cast
 from urllib.parse import urlsplit
 
+import grpc
 import pytest
 from file_store_standin import LOOPBACK, FileStore
 from file_transfer_service_standin import TransferServicer
@@ -411,3 +414,327 @@ def test_the_stand_in_refuses_a_seal_while_a_file_is_missing(served, tmp_path):
     said = fault.value
     assert (said.reason, said.places, said.start_again) == ("missing", (0,), False)
     assert served.service.state == "uploading"
+
+
+class Clock:
+    """The clock of the pacing as a test moves it: a wait moves the clock and
+    takes no real second."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.waits: list[float] = []
+
+    def read(self) -> float:
+        return self.now
+
+    def wait(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self.now += seconds
+
+
+def names_of(served) -> list[str]:
+    """The calls the stand-in got, by name, in their order."""
+    return [name for name, _ in served.requests]
+
+
+def held_bodies(store) -> list[bytes]:
+    """The bytes the store holds for the files of the set, sorted."""
+    return sorted(
+        version["body"]
+        for version in store.versions
+        if version["key"].startswith(f"sets/{IDENT}/files/")
+    )
+
+
+def folder(tmp_path, *files: tuple[str, bytes]) -> Path:
+    """A folder under `tmp_path` with the files given, each by its path and its bytes."""
+    for path, body in files:
+        where = tmp_path / "folder" / path
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.write_bytes(body)
+    return tmp_path / "folder"
+
+
+def test_a_folder_is_sent_to_a_file_set_that_is_ready(store, served, tmp_path, capsys):
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b/c.txt", b"of the test"), ("a.txt", b""))
+
+    sent = file_set_calls.send_files(where, label="a test")
+
+    said = (sent.file_set_id, sent.state, sent.files, sent.label)
+    assert said == (IDENT, "ready", 3, "a test")
+    assert names_of(served) == [
+        "CreateFileSet",
+        "PutFileSetPage",
+        "GetFileSetMissingFiles",
+        "GetFileSetUploadLinks",
+        "SealFileSet",
+    ]
+    assert held_bodies(store) == sorted([b"", b"faces", b"of the test"])
+    assert capsys.readouterr().err == "nest: sending 3 files (16 bytes).\n"
+
+
+LOST = (grpc.StatusCode.UNAVAILABLE, "connection reset")
+"""How a call ends when the connection to the Controller was lost."""
+
+
+@pytest.mark.parametrize(
+    ("given", "wrong", "said"),
+    [
+        ({"label": 1}, TypeError, "label is text."),
+        ({"file_set_id": 1}, TypeError, "file_set_id is text."),
+        ({"jobs": "4"}, TypeError, "jobs is a whole number."),
+        ({"jobs": True}, TypeError, "jobs is a whole number."),
+        ({"jobs": 0}, ValueError, "jobs is from 1 to 16."),
+        ({"jobs": 17}, ValueError, "jobs is from 1 to 16."),
+        ({"file_set_id": "no ID"}, ValueError, "file_set_id is not a valid UUID"),
+        ({"label": "x" * 201}, ValueError, "at most 200"),
+    ],
+)
+def test_an_argument_that_is_wrong_ends_the_send_before_any_call(
+    served, tmp_path, given, wrong, said
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    with pytest.raises(wrong, match=said):
+        file_set_calls.send_files(where, **given)
+
+    assert served.requests == []
+
+
+def test_a_link_refused_twice_is_taken_at_its_third_try(store, served, tmp_path):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    store.refuse_links = 2
+
+    sent = file_set_calls.send_files(where)
+
+    assert (sent.state, sent.files) == ("ready", 1)
+    assert held_bodies(store) == [b"faces"]
+    assert names_of(served).count("GetFileSetUploadLinks") == 3
+
+
+def test_a_link_refused_three_times_ends_the_send_and_the_seal_is_not_asked(
+    store, served, tmp_path
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    store.refuse_links = 3
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_set_calls.send_files(where)
+
+    assert str(refused.value) == (
+        "The link of the file a.bin (place 0) was refused 3 times by the file store; "
+        "ask again later."
+    )
+    assert names_of(served).count("GetFileSetUploadLinks") == 3
+    assert "SealFileSet" not in names_of(served)
+    assert held_bodies(store) == []
+
+
+def test_a_file_changed_after_its_links_were_asked_ends_the_send_before_the_seal(
+    store, served, tmp_path, monkeypatch
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    real = file_set_calls.upload_links
+
+    def asked_then_changed(*args, **kwargs):
+        answer = real(*args, **kwargs)
+        (where / "a.bin").write_bytes(b"other")
+        return answer
+
+    monkeypatch.setattr(file_set_calls, "upload_links", asked_then_changed)
+
+    with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
+        file_set_calls.send_files(where)
+
+    assert "SealFileSet" not in names_of(served)
+    assert held_bodies(store) == []
+
+
+def test_a_page_whose_call_was_lost_is_sent_again_when_it_was_not_accepted(served, tmp_path):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    served.endings["PutFileSetPage"] = [LOST]
+
+    sent = file_set_calls.send_files(where)
+
+    assert sent.state == "ready"
+    assert names_of(served) == [
+        "CreateFileSet",
+        "PutFileSetPage",
+        "GetFileSetPages",
+        "PutFileSetPage",
+        "GetFileSetMissingFiles",
+        "GetFileSetUploadLinks",
+        "SealFileSet",
+    ]
+
+
+def test_a_page_the_controller_accepted_is_not_sent_again_when_its_answer_was_lost(
+    served, tmp_path
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    served.late["PutFileSetPage"] = [LOST]
+
+    sent = file_set_calls.send_files(where)
+
+    assert sent.state == "ready"
+    assert names_of(served) == [
+        "CreateFileSet",
+        "PutFileSetPage",
+        "GetFileSetPages",
+        "GetFileSetMissingFiles",
+        "GetFileSetUploadLinks",
+        "SealFileSet",
+    ]
+
+
+def test_a_file_set_is_not_made_again_when_no_page_can_be_sent_after_a_lost_answer(
+    served, tmp_path
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    served.endings["PutFileSetPage"] = [LOST]
+    served.endings["GetFileSetPages"] = [LOST]
+
+    with pytest.raises(ConnectionError):
+        file_set_calls.send_files(where)
+
+    assert names_of(served) == ["CreateFileSet", "PutFileSetPage", "GetFileSetPages"]
+
+
+@pytest.mark.parametrize("jobs", [2, 4])
+def test_the_files_are_sent_at_most_jobs_at_a_time(store, served, tmp_path, monkeypatch, jobs):
+    where = folder(tmp_path, *((f"f{number}", b"f") for number in range(2 * jobs)))
+    real = file_transfer.send_file
+    inside = Barrier(jobs)
+
+    def together(link, path, **kwargs):
+        # The send waits until `jobs` files are being sent at the same time.
+        inside.wait(timeout=30)
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", together)
+
+    assert file_set_calls.send_files(where, jobs=jobs).state == "ready"
+
+    assert held_bodies(store) == [b"f"] * (2 * jobs)
+
+
+class _NoObjects:
+    """The objects of a file set for a test where no file is sent: every page is
+    new, and the check at a seal passes over any pages."""
+
+    def put_page(self, set_id: str, number: int, data: bytes) -> bool:
+        return True
+
+    def listed(self, set_id: str, first: int = 0, last: int | None = None) -> dict[int, int]:
+        return {}
+
+    def check(self, set_id: str, hashes: list[str]) -> int:
+        return 0
+
+
+def test_a_hundred_pages_are_sent_in_202_calls_paced_after_the_first_twenty(
+    served, tmp_path, monkeypatch
+):
+    """No file is sent and the store is not asked in this test. A page holds two
+    files, so that a hundred pages stay small; the objects of the stand-in answer
+    that every page is new and that the check at a seal passes; the SDK is told
+    that no file is missing. So a send makes one call by page for its files
+    missing and asks for no link."""
+
+    monkeypatch.setattr(manifest, "PAGE_FILES", 2)
+    where = folder(tmp_path, *((f"f{number:03}", b"f") for number in range(200)))
+    monkeypatch.setattr(served.service, "objects_kept", _NoObjects())
+    real = file_set_calls.missing
+
+    def nothing_missing(act, ident, number):
+        real(act, ident, number)
+        return ()
+
+    monkeypatch.setattr(file_set_calls, "missing", nothing_missing)
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+
+    assert file_set_calls.send_files(where).state == "ready"
+
+    # A set made, a page put and its missing files asked for a hundred times each,
+    # and the seal: 202 calls, 182 of them after the first twenty, in windows of
+    # twenty calls and five seconds.
+    assert len(served.requests) == 202
+    assert "GetFileSetUploadLinks" not in names_of(served)
+    assert clock.waits == [5.0] * 10
+
+
+def two_pages(store, served, tmp_path, monkeypatch) -> Path:
+    """A folder of four pages of two files whose first send ended at the links
+    of its second page: its pages are accepted and the files of its first page
+    are in the store."""
+    monkeypatch.setattr(manifest, "PAGE_FILES", 2)
+    where = folder(tmp_path, *((f"f{number:03}", b"f") for number in range(8)))
+    served.endings["GetFileSetUploadLinks"] = [None, LOST]
+
+    with pytest.raises(ConnectionError):
+        file_set_calls.send_files(where)
+
+    assert held_bodies(store) == [b"f"] * 2
+    return where
+
+
+def test_a_set_taken_up_again_sends_the_pages_after_and_the_files_missing(
+    store, served, tmp_path, monkeypatch
+):
+    where = two_pages(store, served, tmp_path, monkeypatch)
+    for number in range(8, 12):
+        (where / f"f{number:03}").write_bytes(b"f")
+    before = len(served.requests)
+
+    sent = file_set_calls.send_files(where, file_set_id=IDENT)
+
+    again = names_of(served)[before:]
+    assert (sent.file_set_id, sent.state, sent.files) == (IDENT, "ready", 12)
+    assert again[:3] == ["GetFileSet", "GetFileSetPages", "PutFileSetPage"]
+    assert "CreateFileSet" not in again
+    # The pages 4 and 5 are put, and only the five pages with a file missing are
+    # asked for their links: the files of page 0 were sent before.
+    assert again.count("PutFileSetPage") == 2
+    assert again.count("GetFileSetMissingFiles") == 6
+    assert again.count("GetFileSetUploadLinks") == 5
+    assert again[-1] == "SealFileSet"
+    assert held_bodies(store) == [b"f"] * 12
+
+
+def test_the_comparison_ends_a_send_that_takes_a_set_up_again_before_any_page_is_sent(
+    store, served, tmp_path, monkeypatch
+):
+    where = two_pages(store, served, tmp_path, monkeypatch)
+    (where / "f002").write_bytes(b"other")
+    before = len(served.requests)
+
+    with pytest.raises(FileChangedError) as changed:
+        file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert str(changed.value) == (
+        "The folder has changed since its first pages were sent: f002 stands in page 1, "
+        "which is not the page the file set accepted. Send the folder again as a new file set."
+    )
+    assert names_of(served)[before:] == ["GetFileSet", "GetFileSetPages"]
+    assert held_bodies(store) == [b"f"] * 2
+
+
+def test_a_set_that_is_ready_is_answered_sealed_when_its_folder_is_sent_again(
+    store, served, tmp_path
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    assert file_set_calls.send_files(where).state == "ready"
+    before = len(served.requests)
+
+    sent = file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert (sent.file_set_id, sent.state) == (IDENT, "ready")
+    assert names_of(served)[before:] == [
+        "GetFileSet",
+        "GetFileSetPages",
+        "GetFileSetMissingFiles",
+        "SealFileSet",
+    ]
+    assert held_bodies(store) == [b"faces"]
