@@ -10,6 +10,7 @@ connection:
 - `fetch` continues one download for some seconds, with the login node's own `curl`.
 - `verify` checks a complete file and gives it its final name.
 - `write_list` writes the run's list, whose SHA-256 the build job gets as an argument.
+- `survey`, `set_aside`, `settle` and `sweep` are for the cleanup ([`store_cleanup`]).
 
 `scripts/environment-smoke.sbatch` then installs from the store and checks every hash
 again.
@@ -41,6 +42,7 @@ import secrets
 import shlex
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -56,13 +58,17 @@ __all__ = [
     "BUILD_WHEELS_CHANGED_EXIT",
     "DownloadRecord",
     "FetchResult",
+    "StoreFile",
     "StoreState",
+    "Survey",
     "WheelStore",
     "WheelStoreError",
+    "aside_path",
     "build_end",
     "check_store_path",
     "download_record",
     "new_check",
+    "new_token",
     "wheel_list",
 ]
 
@@ -88,6 +94,24 @@ PREPARE_SECONDS = 600.0
 """Time for `prepare`, which looks at every file of the store. Half of it is for measuring
 the store; when that isn't enough, the answer says that the size isn't known."""
 
+SETTLE_SECONDS = 600.0
+"""Time for a step of the cleanup that renames or deletes files. Large ones can take a
+while."""
+
+SURVEY_FILES = 500
+"""How many files one look at the store returns."""
+
+ASIDE_FILES = 20
+"""How many files are set aside at once: few, because a new run may miss them."""
+
+SWEEP_AGE = timedelta(hours=24)
+"""How long nothing changed in what a killed step left, before it is deleted."""
+
+MARKER_AGE = timedelta(hours=24)
+"""How old the Platform's name in the store's marker must be before the cleanup sets
+anything aside or deletes it. On a network filesystem, a login node may see only later that
+another deployment has put its name there too."""
+
 BUILD_WHEELS_CHANGED_EXIT = (6, 0)
 """The `ExitCode` of a build whose list or wheel is missing or damaged in the store."""
 
@@ -109,7 +133,7 @@ _MAX_WHEELS = 20_000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHECK = re.compile(r"[0-9a-f]{32}")
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]{0,250}\.whl")
-_FIELD = re.compile(r"([a-z]+)=([A-Za-z0-9_-]+)")
+_FIELD = re.compile(r"([a-z]+)=([A-Za-z0-9_./:,-]+)")
 _STORE_PATH = re.compile(r"(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
 
 _STATUS = {
@@ -125,6 +149,7 @@ _STATUS = {
     "store_full": 18,
     "changed": 19,
     "wrong_size": 20,
+    "too_young": 21,
 }
 """Every reason of `wheel_store.sh` and its exit status. Both must agree."""
 
@@ -147,6 +172,10 @@ _SUCCESS = {
     "fetch": {"state", "size", "gained"},
     "verify": {"state", "size"},
     "list": set(),
+    "survey": {"files", "more", "other"},
+    "take": {"taken"},
+    "settle": {"ended"},
+    "sweep": {"removed", "bytes"},
 }
 """The fields of each step's `ok`. A `partial` fetch also has `curl`."""
 
@@ -162,10 +191,18 @@ _REFUSAL = {
     "store_full": set(),
     "changed": set(),
     "wrong_size": set(),
+    "too_young": set(),
 }
 """The fields of every other reason."""
 
 _NUMBER = r"[0-9]{1,18}"
+_HASH = "[0-9a-f]{64}"
+_PARTIAL = rf"{_HASH}\.[0-9a-f]{{32}}\.[A-Za-z0-9_-]{{1,64}}"
+_GC = r"\.gc\.[0-9a-f]{32}\."
+_FILE = (
+    rf"(?:(?:wheels|lists)/(?:{_GC})?{_HASH}|partial/(?:{_GC})?{_PARTIAL})"
+    rf":{_NUMBER}:[0-9]{{1,18}}\.[0-9]{{1,12}}:{_NUMBER}:{_NUMBER}:{_NUMBER}"
+)
 _VALUES = {
     "used": rf"-|{_NUMBER}",
     "free": _NUMBER,
@@ -177,6 +214,13 @@ _VALUES = {
     "code": r"[0-9]{3}",
     "what": r"[a-z]+",
     "tool": r"[a-z0-9]+",
+    "files": rf"-|{_FILE}(,{_FILE})*",
+    "more": "[01]",
+    "other": _NUMBER,
+    "taken": "-|[01]+",
+    "ended": "-|[dbgs]+",
+    "removed": _NUMBER,
+    "bytes": _NUMBER,
 }
 """What each field may hold. `state` and `rule` depend on the step and the reason."""
 
@@ -242,6 +286,50 @@ class FetchResult:
 
 
 @dataclass(frozen=True)
+class StoreFile:
+    """
+    A file of the store, as [`wheel_store.WheelStore.survey`] saw it.
+
+    Attributes:
+        path (`str`): Below the store, such as `wheels/<sha256>`.
+        inode (`str`), modified (`str`), size (`int`): Which file it was: one that has
+            the name later is another.
+        links (`int`): More than 1 while a build uses it.
+        age (`timedelta`): Since its last modification, by the clock of the server that
+            keeps the store.
+    """
+
+    path: str
+    inode: str
+    modified: str
+    size: int
+    links: int
+    age: timedelta
+
+    @property
+    def kind(self) -> str:
+        """`wheels`, `lists` or `partial`."""
+        return self.path.partition("/")[0]
+
+    @property
+    def sha256(self) -> str:
+        """The hash in its name: of the wheel, also of a partial one, or of the list."""
+        found = re.search(_HASH, self.path)
+        assert found is not None
+        return found[0]
+
+
+@dataclass(frozen=True)
+class Survey:
+    """One look at the store: `more` files follow, and `other` ones have a name or type
+    that Nest never gives. Those are only counted."""
+
+    files: tuple[StoreFile, ...]
+    more: bool
+    other: int
+
+
+@dataclass(frozen=True)
 class DownloadRecord:
     """What the audit log keeps about a download: never a URL."""
 
@@ -285,6 +373,17 @@ def new_check() -> str:
     """An ID for one check of a marked wheel. Make it after the mark was read, and use it
     only to ask for that check again: a check that began earlier can't know it."""
     return secrets.token_hex(16)
+
+
+def new_token() -> str:
+    """Names what one [`wheel_store.WheelStore.set_aside`] sets aside."""
+    return secrets.token_hex(16)
+
+
+def aside_path(path: str, token: str) -> str:
+    """Where a file is while it is set aside."""
+    directory, name = path.split("/")
+    return f"{directory}/.gc.{token}.{name}"
 
 
 def download_record(downloaded: Iterable[tuple[Wheel, int]]) -> DownloadRecord:
@@ -445,6 +544,100 @@ class WheelStore:
         self._step("list", {"SHA": digest, "LIST": text})
         return digest
 
+    # The cleanup's steps. [`store_cleanup.collect`] calls them in the right order.
+
+    def survey(self, what: str, *, after: str = "", limit: int = SURVEY_FILES) -> Survey:
+        """
+        The files of one kind, by name.
+
+        Args:
+            what (`str`): `wheels`, `lists`, `partial`, or `aside` for what an earlier
+                cleanup set aside and never settled.
+            after (`str`): The path of the last file of the look before this one.
+        """
+        if what not in ("wheels", "lists", "partial", "aside") or not 0 < limit <= SURVEY_FILES:
+            raise ValueError("Not a look at the store")
+        fields = self._step("survey", {"WHAT": what, "AFTER": after, "LIMIT": str(limit)})
+        files = [part.split(":") for part in fields["files"].split(",") if part != "-"]
+        found = tuple(
+            StoreFile(path, inode, modified, int(size), int(links), timedelta(seconds=int(age)))
+            for path, inode, modified, size, links, age in files
+        )
+        if len(found) > limit or any(
+            (what != "aside" and file.kind != what) or ("/.gc." in file.path) != (what == "aside")
+            for file in found
+        ):
+            raise WheelStoreError("no_answer")
+        return Survey(found, fields["more"] == "1", int(fields["other"]))
+
+    def set_aside(self, files: Sequence[StoreFile], token: str) -> tuple[bool, ...]:
+        """
+        Gives files of one kind a private name, each only if it is still the one that was
+        seen. Builds and other steps don't find them any more.
+
+        Without an answer, any of them may have been set aside: call
+        [`wheel_store.WheelStore.settle`] for all.
+
+        Args:
+            token (`str`): From [`wheel_store.new_token`], a new one for each call.
+
+        Raises:
+            [`wheel_store.WheelStoreError`]: `too_young` before the store has been this
+                Platform's for [`wheel_store.MARKER_AGE`]. Then nothing was set aside.
+        """
+        [what] = {file.kind for file in files}
+        if len(files) > ASIDE_FILES or any("/.gc." in file.path for file in files):
+            raise ValueError("These files can't be set aside together")
+        lines = [f"{file.path} {file.inode} {file.modified} {file.size}" for file in files]
+        fields = self._step(
+            "take",
+            {"WHAT": what, "TOKEN": token, "TAKE": "\n".join(lines)} | _marker_age(),
+            timeout=SETTLE_SECONDS,
+        )
+        if len(fields["taken"]) != len(files) or "-" in fields["taken"]:
+            raise WheelStoreError("no_answer")
+        return tuple(letter == "1" for letter in fields["taken"])
+
+    def settle(self, asides: Sequence[tuple[str, bool]]) -> tuple[str, ...]:
+        """
+        Ends what `set_aside` began. Can be repeated.
+
+        Args:
+            asides (`Sequence[tuple[str, bool]]`): Paths from [`wheel_store.aside_path`],
+                and whether to delete that file. One with another link goes back even so,
+                and all do before [`wheel_store.MARKER_AGE`].
+
+        Returns:
+            `tuple[str, ...]`: For each, `deleted`, `back`, `gone` when it isn't there, or
+                `aside` when that failed and it still is. `back` also when another file has
+                its name by now, and stays instead.
+        """
+        if not 0 < len(asides) <= SURVEY_FILES:
+            raise ValueError("Too many files, or none")
+        lines = [f"{'delete' if delete else 'back'} {path}" for path, delete in asides]
+        values = {"SETTLE": "\n".join(lines)} | _marker_age()
+        fields = self._step("settle", values, timeout=SETTLE_SECONDS)
+        if len(fields["ended"]) != len(asides) or "-" in fields["ended"]:
+            raise WheelStoreError("no_answer")
+        ends = {"d": "deleted", "b": "back", "g": "gone", "s": "aside"}
+        return tuple(ends[letter] for letter in fields["ended"])
+
+    def sweep(self, age: timedelta = SWEEP_AGE) -> tuple[int, int]:
+        """
+        Deletes what killed steps left and nobody can need, when nothing changed there for
+        `age`: files that a check found damaged, receipts, unfinished lists, and the
+        directories of claims to the store.
+
+        Returns:
+            `tuple[int, int]`: How many files and claims, and the files' bytes.
+
+        Raises:
+            [`wheel_store.WheelStoreError`]: `too_young`, as for `set_aside`.
+        """
+        values = {"AGE": str(int(age.total_seconds()))} | _marker_age()
+        fields = self._step("sweep", values, timeout=SETTLE_SECONDS)
+        return int(fields["removed"]), int(fields["bytes"])
+
     def _wheel(self, wheel: Wheel) -> dict[str, str]:
         return {
             "SHA": _sha256(wheel.sha256),
@@ -559,6 +752,10 @@ def _size(value: int | None) -> str:
     if value < 0:
         raise ValueError("Not a size")
     return str(value)
+
+
+def _marker_age() -> dict[str, str]:
+    return {"MARKER_AGE": str(int(MARKER_AGE.total_seconds()))}
 
 
 def _tag(wheel: Wheel) -> str:

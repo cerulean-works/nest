@@ -496,7 +496,8 @@ def test_close_during_a_check_leaves_no_process(make, selections):
     assert group != os.getpgrp() and all(map(alive, pids))
     checks.close()
     assert checks.join(5)
-    assert not any(map(alive, pids))
+    # The kernel needs a moment to end what was killed.
+    until(lambda: not any(map(alive, pids)), 10)
     assert list((selections / "tmp").iterdir()) == []
     assert (registry.claimed, registry.results) == ([1], {})
 

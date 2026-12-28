@@ -489,6 +489,176 @@ class MarkTests(_PackagesBase):
         self.assertEqual(errors, [])
 
 
+class StoreUseTests(_PackagesBase):
+    """`wheel_use` and `list_use`: what the store's cleanup may take."""
+
+    A, B, C = WHEELS
+
+    def reach(self, attempt: int, status: str) -> None:
+        """Takes an attempt that waits to this status, as the Controller would."""
+        if status == "submitting":
+            return
+        if status == "unknown":
+            self.registry.pass_sbatch_fence(attempt)
+        elif status in ("submitted", "running", "succeeded"):
+            self.registry.record_submission(attempt, 4000 + attempt)
+        if status == "running":
+            self.registry.record_running(attempt, ["gpu01"])
+        elif status == "cancelled":
+            self.cancel(attempt)  # Before `sbatch`, so this ends it.
+        elif status != "submitted":
+            self.registry.finish_attempt(attempt, status)
+        found = self.registry.get_attempt(attempt)
+        assert found is not None and found.status == status
+
+    def used(self, hours: float, *attempts: int, download: float | None = None) -> None:
+        """So long ago was the last sign of these attempts."""
+        for table, column, ago in (
+            ("execution_attempts", "id", hours),
+            ("attempt_package_downloads", "attempt_id", hours if download is None else download),
+        ):
+            self.conn.execute(
+                f"UPDATE {table} SET updated_at = now() - %s WHERE {column} = ANY(%s)",
+                (timedelta(hours=ago), list(attempts)),
+            )
+
+    def old_list(self, name: str, wheels: list[str], hours: float = 100) -> None:
+        """A list that no attempt has any more."""
+        self.conn.execute(
+            "INSERT INTO wheel_lists (platform_id, list_sha256, wheels, created_at) "
+            "VALUES (%s, %s, %s, now() - %s)",
+            (self.alpha.id, name, wheels, timedelta(hours=hours)),
+        )
+
+    def wheel(self, sha256: str | None = None):
+        return self.packages.wheel_use(self.alpha.id, [sha256 or self.A])[sha256 or self.A]
+
+    def hours(self, sha256: str | None = None) -> float:
+        return round(self.wheel(sha256).idle / timedelta(hours=1), 1)
+
+    def test_every_attempt_that_is_not_final_protects_its_wheels(self):
+        for status in ("submitting", "submitted", "running", "unknown"):
+            attempt = self.listed()
+            self.reach(attempt, status)
+            self.used(1000, attempt)
+            with self.subTest(status):
+                self.assertTrue(self.wheel().protected)
+                self.assertTrue(self.packages.list_use(self.alpha.id, [LIST])[LIST].protected)
+            self.registry.finish_attempt(attempt, "failed")
+            self.assertFalse(self.wheel().protected)
+
+    def test_a_final_attempt_protects_nothing(self):
+        for status in ("succeeded", "failed", "cancelled"):
+            attempt = self.listed()
+            self.assertTrue(self.wheel().protected)
+            self.reach(attempt, status)
+            with self.subTest(status):
+                self.assertFalse(self.wheel().protected)
+                self.assertFalse(self.packages.list_use(self.alpha.id, [LIST])[LIST].protected)
+
+    def test_the_end_of_the_download_says_nothing_about_the_run(self):
+        """Its build still needs the wheels. And a row can stay open for ever."""
+        building = self.listed()
+        self.assertEqual(self.packages.finish_downloads([building]), {building})
+        self.assertIsNotNone(self.download(building).finished_at)
+        self.assertTrue(self.wheel().protected)
+        self.reach(building, "failed")
+        cancelled = self.listed()
+        self.reach(cancelled, "cancelled")
+        self.assertIsNone(self.download(cancelled).finished_at)
+        self.assertFalse(self.wheel().protected)
+
+    def test_a_second_attempt_of_a_run_protects_by_itself(self):
+        """The first one is final. The second has its list before it looks into the store."""
+        first = self.listed()
+        self.reach(first, "failed")
+        self.used(1000, first)
+        self.assertFalse(self.wheel().protected)
+        second = self.begin(self.execution_of(first)).id
+        self.assertEqual(self.execution_of(second), self.execution_of(first))
+        self.assertTrue(self.packages.join_download(second, ENV))
+        # It has no list yet, so nobody can know what it needs.
+        self.assertFalse(self.wheel().protected)
+        self.assertEqual(self.list_for(second), {second})
+        self.assertTrue(self.wheel().protected)
+        self.reach(second, "failed")
+        self.assertFalse(self.wheel().protected)
+
+    def test_one_open_attempt_among_many_is_enough(self):
+        attempts = [self.listed() for _ in range(3)]
+        for attempt in attempts[:2]:
+            self.reach(attempt, "failed")
+        other = self.attempt()
+        self.packages.join_download(other, ENV)
+        self.list_for(other, list_sha256="2" * 64, wheels=[self.A])
+        self.reach(attempts[2], "failed")
+        # `B` is only in the first list, `A` also in the open run's.
+        use = self.packages.wheel_use(self.alpha.id, WHEELS)
+        self.assertEqual(
+            {k: v.protected for k, v in use.items()}, {self.A: True, self.B: False, self.C: False}
+        )
+
+    def test_the_last_use_is_the_latest_sign_of_any_run(self):
+        first, second = self.listed(), self.listed()
+        self.conn.execute("ALTER TABLE wheel_lists DISABLE TRIGGER USER")
+        self.addCleanup(self.conn.execute, "ALTER TABLE wheel_lists ENABLE TRIGGER USER")
+        self.conn.execute("UPDATE wheel_lists SET created_at = now() - interval '500 hours'")
+        for attempt in (first, second):
+            self.reach(attempt, "failed")
+        self.used(50, first)
+        self.used(30, second)
+        self.assertEqual(self.hours(), 30)
+        self.used(20, second, download=90)
+        self.assertEqual(self.hours(), 20)
+        self.used(90, second, download=10)
+        self.assertEqual(self.hours(), 10)
+        self.used(900, first, second)
+        self.assertEqual(self.hours(), 500)
+
+    def test_the_latest_of_several_lists_counts(self):
+        self.old_list("3" * 64, [self.A, self.B], hours=100)
+        self.old_list("4" * 64, [self.A], hours=40)
+        self.assertEqual((self.hours(self.A), self.hours(self.B)), (40, 100))
+
+    def test_a_list_without_a_run_still_knows_its_wheels(self):
+        self.old_list("3" * 64, [self.A])
+        self.assertEqual((self.wheel().protected, self.hours()), (False, 100))
+        self.assertEqual(self.packages.list_use(self.alpha.id, ["3" * 64, LIST]).keys(), {"3" * 64})
+
+    def test_what_was_never_listed_on_this_platform_is_unknown(self):
+        self.listed()
+        self.assertEqual(self.packages.wheel_use(self.beta.id, WHEELS), {})
+        self.assertEqual(self.packages.list_use(self.beta.id, [LIST]), {})
+        unknown = "f" * 64
+        self.assertEqual(self.packages.wheel_use(self.alpha.id, [unknown, self.B]).keys(), {self.B})
+        # A list's hash is no wheel, and a wheel's no list.
+        self.assertEqual(self.packages.wheel_use(self.alpha.id, [LIST]), {})
+        self.assertEqual(self.packages.list_use(self.alpha.id, [self.A]), {})
+        self.assertEqual(self.packages.wheel_use(self.alpha.id, []), {})
+
+    def test_an_error_is_never_an_empty_answer(self):
+        with self.assertRaises(ValueError):
+            self.packages.wheel_use(self.alpha.id, [self.A, "../x"])
+        self.conn.execute("ALTER TABLE attempt_package_downloads RENAME TO away")
+        self.addCleanup(self.conn.execute, "ALTER TABLE away RENAME TO attempt_package_downloads")
+        for ask, name in ((self.packages.wheel_use, self.A), (self.packages.list_use, LIST)):
+            with self.assertRaises(DatabaseError):
+                ask(self.alpha.id, [name])
+
+    def test_each_reading_sees_what_was_committed_before_it(self):
+        attempt = self.attempt()
+        self.packages.join_download(attempt, ENV)
+        self.old_list(LIST, WHEELS)
+        with connect(self.url) as holder, holder.transaction():
+            holder.execute(
+                "UPDATE attempt_package_downloads SET list_sha256 = %s, files = 3 "
+                "WHERE attempt_id = %s",
+                (LIST, attempt),
+            )
+            self.assertFalse(self.wheel().protected)
+        self.assertTrue(self.wheel().protected)
+
+
 class SelectionTests(_PackagesBase):
     REFUSALS = (Refusal("demo", "1.0", "no_wheel"), Refusal("inner", None, "host", "x.example"))
 

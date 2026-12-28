@@ -23,6 +23,7 @@ result() {
         store_full) exit 18 ;;
         changed) exit 19 ;;
         wrong_size) exit 20 ;;
+        too_young) exit 21 ;;
     esac
     exit 1
 }
@@ -123,7 +124,7 @@ check_marker() {
 # this Platform wins, that is just as good.
 #
 # A `prepare` that was killed leaves its private directory. It is never used again: its age
-# would not be that of the claim.
+# would not be that of the claim. `sweep` removes it.
 claim_store() {
     local new="$STORE/.nest-store.$NODE.$$.$RANDOM$RANDOM$RANDOM" file
     mkdir -m 700 -- "$new" || result tool_failed tool=mkdir
@@ -363,7 +364,7 @@ name_partial() {
 # Continues one wheel's partial file for at most SECONDS_LIMIT seconds.
 fetch() {
     local final="$STORE/wheels/$SHA" part
-    local before=0 after=0 code status=0 limit=$MAX_BYTES
+    local before=0 after=0 there=0 answer code=000 received=0 status=0 limit=$MAX_BYTES
     name_partial
     part=$PART
     [[ "$WANTED_SIZE" == - ]] || limit=$WANTED_SIZE
@@ -392,16 +393,18 @@ fetch() {
 
     # The limit on the file's size also ends a transfer whose server announces no size.
     # A redirect is not followed, and --fail doesn't count it as a failure.
-    code=$(
+    answer=$(
         ulimit -f $(( (limit + 1023) / 1024 )) || exit 126
         exec curl -q --silent --fail --globoff --proto =https --tlsv1.2 --max-redirs 0 \
             --connect-timeout 10 --max-time "$SECONDS_LIMIT" --max-filesize "$limit" \
-            --continue-at - --output "$part" --write-out '%{http_code}' "$URL"
+            --continue-at - --output "$part" --write-out '%{http_code} %{size_download}' "$URL"
     ) || status=$?
-    [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+    if [[ "$answer" =~ ^([0-9]{3})(\ ([0-9]+))? ]]; then
+        code=${BASH_REMATCH[1]} received=${BASH_REMATCH[3]:-0}
+    fi
     if describe "$part"; then
         require_file partial
-        after=$SIZE
+        there=1 after=$SIZE
     fi
     if [[ "$code" == 416 ]] && (( before > 0 )); then
         # Nothing follows what is there. Without a known size the file was complete, and
@@ -421,6 +424,11 @@ fetch() {
     case "$status" in
         0)
             [[ "$code" != 000 ]] || result tool_failed tool=curl
+            # There were bytes, and the file is gone: the cleanup, maybe on another login
+            # node, set it aside meanwhile. That says nothing about its size. Start again.
+            if (( ! there && before + received > 0 )); then
+                result ok state=partial size=0 gained=0 "curl=$status"
+            fi
             if (( after > limit )); then
                 remove "$part"
                 result too_large
@@ -477,7 +485,7 @@ write_receipt() {
 
 # Before a wrong wheel goes away, so that no receipt can speak for the next one.
 remove_receipts() {
-    [[ "$OP" == verify ]] || return 0
+    [[ "$OP" != list ]] || return 0
     find "$STORE/partial" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f \
         -name ".checked.$SHA.*" -exec rm -f -- {} + || result tool_failed tool=find
 }
@@ -641,6 +649,273 @@ write_list() {
     result ok
 }
 
+# The cleanup's steps. The Controller decides what is unused, because only its database
+# knows: it asks for the files (`survey`), sets some aside (`take`), asks its database
+# again, and deletes them or puts them back (`settle`).
+#
+# A file that is set aside is called `.gc.<token>.<name>`, in the same directory. No other
+# step uses that name. `check_final` calls its own files `.aside.*`: those had a wrong
+# hash, and never come back.
+#
+# Each of them checks the store's marker again right before it renames or deletes a file.
+# Another deployment that started at the same time can have added its name meanwhile, and
+# then nobody knows whose files these are.
+#
+# A network filesystem can go on showing a node an old listing without that name. So
+# nothing is set aside or deleted before this Platform's own name is MARKER_AGE old: no
+# such cache lives that long.
+
+# Sets ENTRIES to the regular expression for the paths, below the store, of what the
+# cleanup handles in $WHAT. `aside` stands for everything `take` has set aside. PRIVATE is
+# the one for what `sweep` deletes by age. The two have no path in common.
+name_entries() {
+    local hash='[0-9a-f]{64}' partial='[0-9a-f]{64}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{1,64}'
+    local gc='\.gc\.[0-9a-f]{32}' id='[A-Za-z0-9_-]{1,64}\.[0-9]+'
+    PRIVATE="(wheels|lists)/\\.aside\\.$hash\\.$id\\.[0-9]+|lists/\\.$hash\\.$id"
+    PRIVATE+="|partial/\\.checked\\.$hash\\.[0-9a-f]{32}"
+    ASIDE="(wheels|lists)/$gc\\.$hash|partial/$gc\\.$partial"
+    case "$WHAT" in
+        wheels | lists) ENTRIES="$WHAT/$hash" ;;
+        partial) ENTRIES="partial/$partial" ;;
+        aside) ENTRIES=$ASIDE ;;
+        *) result tool_failed tool=bash ;;
+    esac
+}
+
+# Sets NOW to the time of the server that keeps the store. Only that clock is compared
+# with a file's times.
+read_clock() {
+    touch -- "$STORE/lock" || result tool_failed tool=touch
+    NOW=$(find "$STORE/lock" -maxdepth 0 -printf '%T@') || result tool_failed tool=find
+    NOW=${NOW%%.*}
+    [[ "$NOW" =~ ^[0-9]+$ ]] || result tool_failed tool=find
+}
+
+# Whether this Platform's name is in the marker for long enough. Needs NOW.
+marker_is_old() {
+    local times
+    times=$(find "$STORE/.nest-store/$PLATFORM" -maxdepth 0 -printf '%T@ %C@') ||
+        result tool_failed tool=find
+    set_changed "$times"
+    (( NOW - CHANGED >= MARKER_AGE ))
+}
+
+# Sets CHANGED to the later one of "<modification time> <change time>". A rename or a
+# restored copy doesn't show in the first.
+set_changed() {
+    local time='([0-9]+)(\.[0-9]*)?'
+    [[ "$1" =~ ^$time\ $time$ ]] || result tool_failed tool=find
+    CHANGED=$(( BASH_REMATCH[1] > BASH_REMATCH[3] ? BASH_REMATCH[1] : BASH_REMATCH[3] ))
+}
+
+# Which files of one kind are there: at most LIMIT, by name, after the one called AFTER.
+# A name that a look misses because it is just being changed is found by the next pass.
+survey() {
+    local dir found path inode time size links entries="" count=0 more=0 other
+    local -a dirs=()
+    name_entries
+    check_store
+    take_lock
+    read_clock
+    for dir in wheels partial lists; do
+        [[ "$WHAT" != "$dir" && "$WHAT" != aside ]] || dirs+=("$STORE/$dir")
+    done
+    found=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f \
+        -user "$EUID" -regextype posix-extended -regex ".*/($ENTRIES)" \
+        -printf '%p %i %T@ %s %n\n') || result tool_failed tool=find
+    # What has no name that a step gives.
+    other=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+        -regextype posix-extended ! \( -type f -user "$EUID" \
+        -regex ".*/($ENTRIES|$ASIDE|$PRIVATE)" \) -printf x) || result tool_failed tool=find
+    found=$(printf '%s\n' "$found" | sort) || result tool_failed tool=sort
+    while read -r path inode time size links; do
+        path=${path#"$STORE/"}
+        [[ -n "$path" && "$path" > "$AFTER" ]] || continue
+        if (( count == LIMIT )); then
+            more=1
+            break
+        fi
+        entries+="${entries:+,}$path:$inode:$time:$size:$links:"
+        entries+=$(( NOW > ${time%%.*} ? NOW - ${time%%.*} : 0 ))
+        count=$(( count + 1 ))
+    done < <(printf '%s\n' "$found")
+    [[ -n "$entries" ]] || entries=-
+    result ok "files=$entries" "more=$more" "other=${#other}"
+}
+
+# Splits the path of a file to clean up, which must be one of $WHAT.
+split_path() {
+    [[ "$1" =~ ^($ENTRIES)$ ]] || result tool_failed tool=bash
+    NAME=${1##*/}
+    DIR=$STORE/${1%%/*}
+}
+
+# Gives a file that was set aside its name back. Never replaces one that has it now: then
+# only that one stays. Fails when the private name is still there.
+put_back() {
+    if ! ln -T -- "$1" "$2" && [[ ! -e "$2" && ! -L "$2" ]]; then
+        mv -nT -- "$1" "$2"
+        [[ -e "$1" || -L "$1" ]] || return 0
+        [[ -e "$2" || -L "$2" ]] || return 1
+    fi
+    rm -f -- "$1"
+}
+
+# Sets files aside, each only if it is still the one that `survey` saw. TAKE has a line
+# for each: path, inode, modification time and size.
+take() {
+    local path inode time size file private taken=""
+    name_entries
+    [[ "$WHAT" != aside && "$TOKEN" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
+    check_store
+    take_lock
+    read_clock
+    marker_is_old || result too_young
+    while read -r path inode time size; do
+        [[ -n "$path" ]] || continue
+        split_path "$path"
+        file="f $inode $size $time" private="$DIR/.gc.$TOKEN.$NAME"
+        # Nobody waits for this step any more when its time is over.
+        if (( SECONDS >= WAIT_SECONDS )) || [[ "$(identity "$DIR/$NAME")" != "$file" ]] ||
+            [[ -e "$private" || -L "$private" ]]; then
+            taken+=0
+            continue
+        fi
+        if [[ "$WHAT" == wheels ]]; then
+            SHA=$NAME
+            check_marker
+            remove_receipts
+        fi
+        check_marker
+        mv -nT -- "$DIR/$NAME" "$private"
+        if [[ "$(identity "$private")" == "$file" ]]; then
+            taken+=1
+            continue
+        fi
+        # Another file came in between, or another node was faster.
+        taken+=0
+        if [[ -e "$private" || -L "$private" ]]; then
+            check_marker
+            put_back "$private" "$DIR/$NAME" || result tool_failed tool=mv
+        fi
+    done < <(printf '%s\n' "$TAKE")
+    result ok "taken=${taken:--}"
+}
+
+# Ends what `take` began. SETTLE has a line for each file: `delete` or `back`, and the
+# path of the private file. The answer has a letter for each: d(eleted), b(ack), g(one),
+# when another Controller has settled it or it was never set aside, or s(till there), when
+# that failed. One such file must not keep the others from being settled.
+settle() {
+    local what path name old=0 ended=""
+    WHAT=aside
+    name_entries
+    check_store
+    take_lock
+    # Only a deletion needs the time.
+    if [[ "$SETTLE" == *"delete "* ]]; then
+        read_clock
+        if marker_is_old; then old=1; fi
+    fi
+    while read -r what path; do
+        [[ -n "$what" ]] || continue
+        split_path "$path"
+        name=${NAME#.gc.}
+        name=${name#*.}
+        if ! describe "$DIR/$NAME"; then
+            ended+=g
+            continue
+        fi
+        # Another link means that a build may use it.
+        [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] && (( old )) || what=back
+        check_marker
+        if [[ "$what" == delete ]]; then
+            if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
+        else
+            if put_back "$DIR/$NAME" "$DIR/$name"; then ended+=b; else ended+=s; fi
+        fi
+    done < <(printf '%s\n' "$SETTLE")
+    result ok "ended=${ended:--}"
+}
+
+# Deletes what steps that were killed have left, and needs no database for: files that
+# `check_final` found damaged, empty receipts, lists never finished, and the directories
+# of claims.
+#
+# Their age is that of the last change of any kind: a rename doesn't change the
+# modification time, and a wheel that was just set aside may still be a good one.
+sweep() {
+    local path size changed status count=0 bytes=0 found
+    WHAT=aside
+    name_entries
+    check_store
+    take_lock
+    read_clock
+    marker_is_old || result too_young
+    found=$(find "$STORE/wheels" "$STORE/partial" "$STORE/lists" \
+        -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f -user "$EUID" \
+        -regextype posix-extended -regex ".*/($PRIVATE)" \
+        -printf '%p %s %T@ %C@\n') || result tool_failed tool=find
+    while read -r path size changed status; do
+        [[ -n "$path" ]] || continue
+        # A receipt is empty.
+        [[ "$path" != */.checked.* || "$size" == 0 ]] || continue
+        set_changed "$changed $status"
+        (( NOW - CHANGED >= AGE )) || continue
+        check_marker
+        remove "$path"
+        count=$(( count + 1 )) bytes=$(( bytes + size ))
+    done < <(printf '%s\n' "$found")
+    sweep_claims
+    result ok "removed=$count" "bytes=$bytes"
+}
+
+# Removes what `claim_store` left, and adds to `count`. The store has its name by now, so
+# no claim that is still going on can win. Only `rmdir` is used: a directory that anything
+# else is in stays, and doesn't keep the rest from being cleaned.
+sweep_claims() {
+    local name changed status id ids found
+    found=$(find "$STORE" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type d \
+        -user "$EUID" -regextype posix-extended \
+        -regex '.*/\.nest-store\.[A-Za-z0-9_-]{1,64}\.[0-9]+\.[0-9]+' \
+        -printf '%f %T@ %C@\n') || result tool_failed tool=find
+    while read -r name changed status; do
+        [[ -n "$name" ]] || continue
+        set_changed "$changed $status"
+        (( NOW - CHANGED >= AGE )) || continue
+        ids=$(find "$STORE/$name" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+            -regex '.*/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' -printf '%f\n') || continue
+        for id in $ids; do
+            check_marker
+            rmdir -- "$STORE/$name/$id"
+        done
+        check_marker
+        if rmdir -- "$STORE/$name"; then count=$(( count + 1 )); fi
+    done < <(printf '%s\n' "$found")
+}
+
+MACHINE_ID=/etc/machine-id
+
+# Sets NODE, the part of this node's own file names that tells it from other nodes. Two
+# login nodes can have the same name, so a short hash of the machine's ID follows. The ID
+# is not to be shown, so it never appears itself. A machine without a usable ID has only
+# its name.
+name_node() {
+    local id="" hash
+    NODE=$(uname -n) || result tool_failed tool=uname
+    NODE=${NODE//[^A-Za-z0-9-]/_}
+    # A FIFO or a device could block. More than the ID is never read.
+    if [[ -f "$MACHINE_ID" ]]; then
+        { IFS= read -r -n 33 id < "$MACHINE_ID"; } || :
+    fi
+    if [[ "$id" =~ ^[0-9a-fA-F]{32}$ ]]; then
+        hash=$(printf '%s' "$id" | sha256sum) || result tool_failed tool=sha256sum
+        [[ "$hash" =~ ^[0-9a-f]{64}\  ]] || result tool_failed tool=sha256sum
+        NODE=${NODE:0:55}-${hash:0:8}
+    fi
+    NODE=${NODE:0:64}
+}
+
 main() {
     set -uf
     umask 077
@@ -648,14 +923,16 @@ main() {
     # connects, but `result`.
     exec 3>&1 > /dev/null 2>&1 < /dev/null
     # Before the lock and the partial files of this node are named.
-    NODE=$(uname -n) || result tool_failed tool=uname
-    NODE=${NODE//[^A-Za-z0-9-]/_}
-    NODE=${NODE:0:64}
+    name_node
     case "$OP" in
         prepare) prepare ;;
         fetch) fetch ;;
         verify) verify ;;
         list) write_list ;;
+        survey) survey ;;
+        take) take ;;
+        settle) settle ;;
+        sweep) sweep ;;
     esac
     result tool_failed tool=bash
 }
