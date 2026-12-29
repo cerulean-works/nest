@@ -1762,6 +1762,7 @@ the interrupt is handled."""
 import contextlib
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -1777,6 +1778,10 @@ serve = contextlib.contextmanager(_serve)
 started, slow, waiting, bodies = [], [], [], {}
 real_read, real_send = file_transfer._Body.read, file_transfer.send_file
 
+# A pytest started with SIGINT ignored hands that on to this process, and
+# Python keeps the signal ignored then. The handler of Python is set again,
+# so that SIGINT ends the send wherever it is handled.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 '''
 CHILD = (
