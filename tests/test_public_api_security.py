@@ -477,7 +477,8 @@ class CredentialTests(_Base):
     def setUp(self):
         super().setUp()
         self.policy = RpcPolicy(user_rate=6)
-        self.guard = RpcGuard(self.policy)
+        # The clock stands still: slow calls must not refill the burst of five.
+        self.guard = RpcGuard(self.policy, clock=lambda: 1000.0)
         service = ExecutionService(
             self.backend,
             executor="slurm",
@@ -572,7 +573,8 @@ class CredentialTests(_Base):
         self.assertEqual(error.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
         # Failed authentication is not charged to the User whose token was guessed.
         for _ in range(10):
-            self.refused(lambda: self.execute(token="guess"))
+            error = self.refused(lambda: self.execute(token="guess"))
+            self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
 
     def test_logs_never_carry_credentials(self):
         token = self.token(self.member)
