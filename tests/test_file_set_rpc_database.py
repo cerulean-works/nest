@@ -1378,23 +1378,30 @@ class SevenCallsTests(_Base):
                 self.assertEqual(names[9], self.names_row(state))
                 self.assertEqual(len(self.events()), before + 1)
 
-    def test_delete_with_the_names_on_a_set_whose_names_are_gone_answers_it_and_writes_no_row(
+    def test_delete_with_the_names_on_a_set_whose_names_are_gone_answers_a_deleting_set_and_refuses_a_deleted_one(
         self,
     ):
-        """With `remove_names`, on a set whose names are gone, the set is answered and
-        nothing is written, in each state that a deletion leaves."""
-        for state in ("deleting", "deleted"):
+        """With `remove_names`, on a set whose names are gone: a set that is
+        `deleting` is answered, and one that is `deleted` is refused with
+        `FAILED_PRECONDITION` and the kind `state`. Nothing is written in either
+        case, and the row of the set does not change."""
+        for state, refused in (("deleting", False), ("deleted", True)):
             with self.subTest(state=state):
                 ident = self.deleting_or_deleted(state)
                 self.store.request_deletion(ident, remove_names=True)
                 before, row = len(self.events()), self.store.get(ident)
+                request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True)
 
-                answer = self.call(
-                    "DeleteFileSet",
-                    execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
-                )
+                if refused:
+                    error = self.refused("DeleteFileSet", request)
+                    self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(
+                        dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"}
+                    )
+                else:
+                    answer = self.call("DeleteFileSet", request)
+                    self.assertEqual((answer.state, answer.label), (state, ""))
 
-                self.assertEqual((answer.state, answer.label), (state, ""))
                 self.assertEqual(self.store.get(ident), row)
                 self.assertEqual(len(self.events()), before)
 

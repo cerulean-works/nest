@@ -327,21 +327,6 @@ def _days(own: int | None, limits: FileLimits) -> execution_pb2.ProjectFileDays:
     )
 
 
-def _deleted(
-    service: FileSetService, principal: Principal, ident: UUID, remove_names: bool
-) -> FileSetView:
-    """Asks the service for the deletion of a file set, with the names or without
-    them. When the store refuses to remove the names alone, because the file set is
-    neither `deleting` nor `deleted`, the deletion is asked with the names. No other
-    error is caught."""
-    if not remove_names:
-        return service.request_deletion(principal, ident)
-    try:
-        return service.remove_names(principal, ident)
-    except FileSetStateError:
-        return service.request_deletion(principal, ident, remove_names=True)
-
-
 class FileSetRpc:
     """The calls of the file sets of the protocol, each on one act of the service.
 
@@ -694,14 +679,17 @@ class FileSetRpc:
         self, principal: Principal, request: execution_pb2.DeleteFileSetRequest, context
     ) -> execution_pb2.FileSet:
         """`DeleteFileSet`: asks for the deletion of a file set and answers it as it
-        stands after. With `remove_names`, the names go with the deletion: the names
-        are removed first. When the store refuses because the file set is neither
-        `deleting` nor `deleted`, the deletion is asked with the names."""
+        stands after. With `remove_names`, the names go with the deletion: the
+        store removes them in the transaction of the deletion, or when they are
+        still there on a set that is `deleting` or `deleted`. A set that is
+        `deleted` and whose names are gone ends the call with a state error."""
         ident = _set_id(context, request.file_set_id)
         answer = self._answered(
             context,
             "DeleteFileSet",
-            lambda: _answer(_deleted(self.service, principal, ident, request.remove_names)),
+            lambda: _answer(
+                self.service.request_deletion(principal, ident, remove_names=request.remove_names)
+            ),
         )
         logger.info(
             "File set deletion asked file_set_id=%s remove_names=%s", ident, request.remove_names
