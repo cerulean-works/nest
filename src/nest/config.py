@@ -68,7 +68,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
-from ._logging import LOG_LEVELS, parse_log_level
+from ._logging import LOG_LEVELS, parse_log_level, register_secret
 from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, NO_NETWORK
 from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
@@ -5033,9 +5033,10 @@ def _s3(
     for `bucket`, `region`, `endpoint`, `path_style`, `access_key_id`,
     `secret_access_key` and `secret_access_key_file`, and for `prefix` when
     `names` has it. Bucket, region and both credentials are required; the secret
-    key comes from the environment or a file, and no message shows it. The `s3`
-    extra must be installed. Problems name the setting and `owner`, which says
-    which backend needs them. Returns `None` when any problem was found.
+    key comes from the environment or a file, no message shows it, and it is
+    registered with the log filter. The `s3` extra must be installed. Problems
+    name the setting and `owner`, which says which backend needs them. Returns
+    `None` when any problem was found.
     """
     import importlib.util
 
@@ -5110,11 +5111,13 @@ def _s3(
         secret_raw = reader._file_text(names["secret_access_key_file"], secret_file)
     if secret_raw is None or bucket is None or region is None or access_key_id is None:
         return None
+    secret_raw = secret_raw.strip()
+    register_secret(secret_raw)
     return {
         "bucket": bucket,
         "region": region,
         "access_key_id": access_key_id,
-        "secret_access_key": Secret(secret_raw.strip()),
+        "secret_access_key": Secret(secret_raw),
         "endpoint_url": endpoint.rstrip("/") if endpoint else None,
         "path_style": path_style,
         "prefix": prefix,

@@ -792,6 +792,7 @@
     reached the Controller cannot be audited; the listing of environments
     stops at 20,000 names without saying so; and `environments/.gc-trash` can
     be replaced after its check.
+- **The S3 settings are handled like the other credentials.** No setting changes.
 
 ## Platforms
 
