@@ -66,7 +66,17 @@ def _folder(directory) -> Path:
     return Path(real)
 
 
-def _under(root: Path, top: str, leaving: _Leaving | None = None) -> Iterator[tuple[str, _Seen]]:
+def open_root(directory) -> manifest.Root:
+    """The folder `directory` names, resolved once as `_folder` resolves it, as
+    the root a send keeps: its one handle is opened here and stays open while
+    the folder is walked and its files are sent. The send closes it at its end.
+    Raises `ValueError` as `_folder` does, before anything is opened."""
+    return manifest.Root(_folder(directory))
+
+
+def _under(
+    root: manifest.Root, top: str, leaving: _Leaving | None = None
+) -> Iterator[tuple[str, _Seen]]:
     """Every entry under `root` that is not a folder, folder by folder, each
     with the path it has from the folder given. A folder is opened through a
     handle, as [`manifest.open_folder`] says, and listed through it, so a
@@ -167,14 +177,16 @@ class Walked:
         pages (`tuple[bytes, ...]`): The pages of their manifest, by number.
         dotted (`int`): How many of the files have a name, or are in a folder,
             that starts with a dot.
-        root (`Path`): The folder that was walked, as it was resolved once
-            before the walk: the files are sent from it.
+        root (`manifest.Root`): The folder that was walked, as it was resolved
+            once before the walk, with the handle of it that the files are
+            hashed and sent through. A walk alone closes that handle before it
+            answers; a send keeps it until the send ends.
     """
 
     entries: tuple[manifest.Entry, ...]
     pages: tuple[bytes, ...]
     dotted: int
-    root: Path
+    root: manifest.Root
 
     @property
     def size(self) -> int:
@@ -198,7 +210,7 @@ class _Seen(NamedTuple):
     size: int
 
 
-def _file(path: str, seen: _Seen, root: Path) -> manifest.Entry:
+def _file(path: str, seen: _Seen, root: manifest.Root) -> manifest.Entry:
     """The record of one entry under the folder given, as the walk saw it:
     `manifest.hash_file` for a regular file under the limit. The file is opened
     through `manifest.open_under`, by a handle of `root`: a folder of its path
@@ -233,7 +245,10 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     the pages of their manifest are made. The folder may be a link; no link
     inside it is followed. Nothing is sent to any Controller. The answer holds
     the folder that was walked (`Walked.root`): the folder is resolved once,
-    here, and a send reads the files from that one.
+    here, and a send reads the files from that one, through the handle of it
+    that is opened here. A walk of a folder alone closes that handle before it
+    answers. A send gives the root it keeps open instead, as [`open_root`]
+    answers it, and closes the handle when the send ends.
 
     `exclude` holds patterns on the whole path of a file, where `*` also
     matches `/`. A file is left out when its path, or the path of a folder of
@@ -247,36 +262,45 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
         or no file is left to send.
     Raises `TypeError`: `exclude` is one text, or holds something not text.
     """
-    shown = _shown(directory)
-    patterns = _patterns(exclude)
-    leaving = _Leaving(patterns) if patterns else None
-    entries: list[manifest.Entry] = []
-    dotted = 0
-    met = 0
-    root = _folder(directory)
-    for path, entry in _under(root, shown, leaving):
-        met += 1
-        if leaving is not None and leaving(path):
-            continue
-        entries.append(_file(path, entry, root))
-        dotted += _dotted(path)
-    if not met:
-        raise ValueError(f"The folder {shown} holds no file to send.")
-    if leaving is not None:
-        for pattern in leaving.nothing():
-            raise ValueError(f'The pattern "{pattern}" of exclude matches no file in the folder.')
-    if not entries:
-        if patterns:
-            raise ValueError(
-                f"exclude took every file of the folder {shown}, so there is no file to send."
-            )
-        raise ValueError(f"The folder {shown} holds no file to send.")
-    entries.sort(key=lambda entry: entry.path.encode("utf-8"))
+    given = isinstance(directory, manifest.Root)
+    root = directory if given else open_root(directory)
     try:
-        made = tuple(manifest.pages(entries))
-    except manifest.ManifestRefused as refused:
-        raise InvalidManifestError(str(refused)) from None
-    return Walked(tuple(entries), made, dotted, root)
+        shown = _shown(directory)
+        patterns = _patterns(exclude)
+        leaving = _Leaving(patterns) if patterns else None
+        entries: list[manifest.Entry] = []
+        dotted = 0
+        met = 0
+        for path, entry in _under(root, shown, leaving):
+            met += 1
+            if leaving is not None and leaving(path):
+                continue
+            entries.append(_file(path, entry, root))
+            dotted += _dotted(path)
+        if not met:
+            raise ValueError(f"The folder {shown} holds no file to send.")
+        if leaving is not None:
+            for pattern in leaving.nothing():
+                raise ValueError(
+                    f'The pattern "{pattern}" of exclude matches no file in the folder.'
+                )
+        if not entries:
+            if patterns:
+                raise ValueError(
+                    f"exclude took every file of the folder {shown}, so there is no file to send."
+                )
+            raise ValueError(f"The folder {shown} holds no file to send.")
+        entries.sort(key=lambda entry: entry.path.encode("utf-8"))
+        try:
+            made = tuple(manifest.pages(entries))
+        except manifest.ManifestRefused as refused:
+            raise InvalidManifestError(str(refused)) from None
+        return Walked(tuple(entries), made, dotted, root)
+    finally:
+        # A walk of a folder alone closes the handle it opened. A send that
+        # gave its own root keeps that handle open until the send ends.
+        if not given:
+            root.close()
 
 
 KIB = 1024
@@ -464,7 +488,7 @@ def checked(link: FileLink, entries: Sequence[manifest.Entry]) -> FileLink:
     return link
 
 
-def _opened(root: Path, path: str) -> tuple[IO[bytes], os.stat_result]:
+def _opened(root: manifest.Root | Path, path: str) -> tuple[IO[bytes], os.stat_result]:
     """The file at `path` under the folder `root`, opened as `manifest.hash_file`
     opens one, through `manifest.open_under`, and what `fstat` says of it then.
     What is not a regular file, or cannot be opened, raises

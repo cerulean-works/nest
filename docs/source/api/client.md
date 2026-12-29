@@ -152,6 +152,10 @@ nothing of the place the link points to:
 
 > The folder data is a symbolic link, which is not sent.
 
+The folder you give is opened once, before the walk, and stays open until the
+send ends: a folder above it that is moved, or changed into a link, during the
+send changes nothing of what is sent.
+
 On a system where a file cannot be opened through a handle of a folder, the
 file is opened by its path. There, nobody else should be able to change the
 folder during a send.

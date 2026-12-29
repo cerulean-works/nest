@@ -3,6 +3,7 @@ store and the client of the bucket, as `tests/test_file_objects.py` uses them.
 A link is made as the Controller makes one, for one file."""
 
 import dataclasses
+import errno
 import hashlib
 import http.client
 import json
@@ -1438,6 +1439,38 @@ def test_the_comparison_ends_a_send_that_takes_a_set_up_again_before_any_page_is
     assert held_bodies(store) == [b"f"] * 2
 
 
+def test_a_folder_above_the_root_swapped_before_the_upload_changes_nothing_that_is_sent(
+    store, served, tmp_path, monkeypatch
+):
+    """The folder is given as `a/folder`. After its walk and before the first
+    file is sent, `a` is moved away and a link to another folder takes its
+    place, where `folder` holds a file of the same name and another content.
+    The root was opened once, before the walk, and its handle is kept: the
+    file sent is the one that was walked. The send ends ready and the store
+    holds the bytes of that file."""
+    above = tmp_path / "a"
+    where = above / "folder"
+    where.mkdir(parents=True)
+    (where / "a.bin").write_bytes(b"faces")
+    other = tmp_path / "b" / "folder"
+    other.mkdir(parents=True)
+    (other / "a.bin").write_bytes(b"other")
+    real = file_transfer.send_file
+
+    def send(link, root, **kwargs):
+        if not above.is_symlink():
+            above.rename(tmp_path / "moved")
+            above.symlink_to(tmp_path / "b", target_is_directory=True)
+        return real(link, root, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", send)
+
+    sent = file_set_calls.send_files(where)
+
+    assert (sent.state, sent.files) == ("ready", 1)
+    assert held_bodies(store) == [b"faces"]
+
+
 def test_a_set_that_is_ready_is_answered_as_it_was_read_when_its_folder_is_sent_again(
     store, served, tmp_path
 ):
@@ -1490,6 +1523,47 @@ def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, ser
     assert "send_files" in nest.__all__
     assert (sent.file_set_id, sent.state) == (IDENT, "ready")
     assert held_bodies(store) == [b"faces"]
+
+
+@pytest.mark.parametrize("end", ["the seal", "an error", "Ctrl+C"])
+def test_the_handle_of_the_root_is_closed_at_each_end_of_the_send(
+    store, served, tmp_path, monkeypatch, end
+):
+    """One handle of the root is opened before the walk and kept while the files
+    are sent. It is closed when the send ends: after the seal, when an error
+    ends the send before the file set is made, and on Ctrl+C."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    kept = []
+    real = file_transfer.walk
+
+    def walk(directory, **kwargs):
+        walked = real(directory, **kwargs)
+        kept.append((walked.root, walked.root.handle))
+        return walked
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_transfer, "walk", walk)
+    if end == "an error":
+        served.endings["CreateFileSet"] = [NEVER_SENT]
+    if end == "Ctrl+C":
+        monkeypatch.setattr(file_set_calls, "seal", interrupt)
+
+    if end == "the seal":
+        assert file_set_calls.send_files(where).state == "ready"
+    else:
+        ended = ConnectionError if end == "an error" else KeyboardInterrupt
+        with pytest.raises(ended):
+            file_set_calls.send_files(where)
+
+    assert len(kept) == 1
+    root, handle = kept[0]
+    assert root.closed
+    if handle is not None:
+        with pytest.raises(OSError) as gone:
+            os.fstat(handle)
+        assert gone.value.errno == errno.EBADF
 
 
 CHILD_HEAD = '''"""The child of the test of Ctrl+C: it sends a folder of large files and tells

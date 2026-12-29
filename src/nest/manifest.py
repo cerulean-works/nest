@@ -356,6 +356,49 @@ def _no_folder(relative: str, error: OSError, link: bool) -> ManifestRefused:
     )
 
 
+class Root:
+    """The folder a send walks and sends its files from, with the one handle of
+    it that the send keeps from before its walk to after its end. Every folder is
+    listed, and every file is hashed and sent, through this handle: a folder
+    above the root that is moved, or changed into a link, during the send
+    changes nothing of what is sent. Where no handle can be used
+    ([`BY_HANDLE`] is false) there is none, and the files are opened by their
+    paths.
+
+    Attributes:
+        path (`Path`): The folder, as it was resolved once before the walk.
+        handle (`int | None`): The handle; `None` where none can be used, and
+            after `close`.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.handle = os.open(path, _DIR_FLAGS) if BY_HANDLE else None
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    @property
+    def closed(self) -> bool:
+        """Whether the handle is closed, or was never opened."""
+        return self.handle is None
+
+    def close(self) -> None:
+        """Closes the handle. A send closes it at its end, also when an error
+        ends the send and on Ctrl+C. Closing a closed handle changes nothing."""
+        if self.handle is not None:
+            os.close(self.handle)
+            self.handle = None
+
+
+def _opening(root) -> int:
+    """A handle to open what is under `root` from, which the caller closes: a
+    double of the handle a send keeps, when it keeps one that can be used; else
+    the folder opened by its path."""
+    kept = getattr(root, "handle", None)
+    return os.dup(kept) if kept is not None else os.open(os.fspath(root), _DIR_FLAGS)
+
+
 def open_under(root, relative: str) -> int:
     """The handle of the file at `relative` under the folder `root`, open to
     read only, without waiting and without following a link. The hashing and
@@ -368,7 +411,9 @@ def open_under(root, relative: str) -> int:
     read. The caller closes the handle.
 
     Args:
-        root: The folder the path is under, as `file_transfer.walk` resolved it.
+        root: The folder the path is under, as `file_transfer.walk` resolved
+            it, or the [`Root`] a send keeps: its handle is used then, and no
+            folder above it is opened by its path.
         relative: The path of the file under it, with `/` between its names.
 
     Returns:
@@ -384,7 +429,7 @@ def open_under(root, relative: str) -> int:
     if not BY_HANDLE:
         return _open_by_path(os.fspath(root), parts)
     try:
-        folder = os.open(os.fspath(root), _DIR_FLAGS)
+        folder = _opening(root)
     except OSError as error:
         raise _no_folder("", error, False) from None
     try:
@@ -409,7 +454,9 @@ def open_folder(root, relative: str) -> int:
     through the handle of the folder above it. The caller closes the handle.
 
     Args:
-        root: The folder the path is under, as `file_transfer.walk` resolved it.
+        root: The folder the path is under, as `file_transfer.walk` resolved
+            it, or the [`Root`] a send keeps: its handle is used then, and no
+            folder above it is opened by its path.
         relative: The path of the folder under it, with `/` between its names;
             empty for `root` itself.
 
@@ -431,8 +478,8 @@ def open_folder(root, relative: str) -> int:
                 raise _no_folder(relative, error, os.path.islink(where)) from None
             raise
     if not parts:
-        return os.open(where, _DIR_FLAGS)
-    folder = os.open(os.fspath(root), _DIR_FLAGS)
+        return _opening(root)
+    folder = _opening(root)
     try:
         for depth, part in enumerate(parts, start=1):
             try:
@@ -463,7 +510,7 @@ def _open_by_path(where: str, parts: list[str]) -> int:
     return os.open(checked, _FILE_FLAGS)
 
 
-def hash_file(root: Path, relative: str) -> Entry:
+def hash_file(root: Path | Root, relative: str) -> Entry:
     """The entry of one regular file, read once, without following a link.
 
     The whole file and every part are hashed in that one pass. Raises

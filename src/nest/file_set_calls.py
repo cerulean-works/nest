@@ -1315,7 +1315,7 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
 
 def _sent(
     links: Iterable[FileLink],
-    root: Path,
+    root: manifest.Root | Path,
     jobs: int,
     tries: dict[int, int],
     entries: Sequence[manifest.Entry],
@@ -1429,7 +1429,7 @@ def _files_sent(
     ident: str,
     number: int,
     absent: Iterable[FileRecord],
-    root: Path,
+    root: manifest.Root | Path,
     jobs: int,
     entries: Sequence[manifest.Entry],
 ) -> None:
@@ -1480,7 +1480,7 @@ def _finished(
     ident: str,
     made: Sequence[bytes],
     first: int,
-    root: Path,
+    root: manifest.Root | Path,
     jobs: int,
     entries: Sequence[manifest.Entry],
 ) -> FileSet:
@@ -1525,7 +1525,8 @@ def send_files(
     Args:
         directory: The folder. It may be a link; it is resolved once, before
             the walk, and the files are read from the folder that was walked. No
-            link inside it is sent.
+            link inside it is sent. The folder is opened once, before the walk,
+            and its handle stays open until the send ends.
         label (`str`, *optional*): The name of a new file set. It is not given
             with `file_set_id`: the send ends with `ValueError` before any call.
         file_set_id (`str`, *optional*): The file set to take up again.
@@ -1567,7 +1568,14 @@ def send_files(
     count = _whole("jobs", jobs)
     if not 1 <= count <= LARGEST_JOBS:
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
-    walked = file_transfer.walk(directory, exclude=exclude)
+    # The root is opened once, here, and its handle is kept for the walk and
+    # the upload: it is closed when the send ends, however it ends.
+    opened = file_transfer.open_root(directory)
+    try:
+        walked = file_transfer.walk(opened, exclude=exclude)
+    except BaseException:
+        opened.close()
+        raise
     root = walked.root
     # The file set of the send: the one given, or `None` until a new one is
     # made; and whether it is ready already. An error of the first read of a
@@ -1600,3 +1608,5 @@ def send_files(
         if known is not None:
             _names(error, known)
         raise
+    finally:
+        opened.close()
