@@ -5,6 +5,7 @@ only for the reading of a file and for the reader of a page."""
 
 import hashlib
 import os
+import threading
 import tracemalloc
 from types import SimpleNamespace
 from typing import cast
@@ -1038,3 +1039,25 @@ def test_a_name_that_is_no_utf_8_text_or_holds_a_line_break_is_named_in_an_escap
 
     assert str(refused.value) == "The path a\\x0ab has a control character in it."
     assert manifest.shown("data/_faces.txt") == "data/_faces.txt"
+
+
+def test_a_fifo_is_refused_at_once_without_waiting(tmp_path):
+    """A FIFO put in the place of a regular file: `hash_file` opens it without
+    waiting and refuses it as not regular. The open ends within five seconds
+    when it does not wait; one that waits holds the thread past that bound."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    outcome = []
+
+    def hash_it():
+        try:
+            manifest.hash_file(pipe, "pipe")
+        except manifest.ManifestRefused as refused:
+            outcome.append(str(refused))
+
+    worker = threading.Thread(target=hash_it, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "the open of the FIFO waited"
+    assert outcome == ["The path pipe is not a regular file."]

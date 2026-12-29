@@ -315,9 +315,10 @@ def hash_file(path: Path, relative: str) -> Entry:
     The whole file and every part are hashed in that one pass. Raises
     `ManifestRefused`, naming `relative`, for a path the manifest allows no, a
     symbolic link, a file that is not a regular file, a file over the largest
-    size and a file that changes while it is read. A file changed less than two
-    seconds ago is waited for before it is read. One that is still too new after
-    that wait is refused.
+    size and a file that changes while it is read. The file is known to be
+    regular before any wait: a FIFO put in the place of a regular file is
+    refused at once. A file changed less than two seconds ago is waited for
+    before it is read. One that is still too new after that wait is refused.
 
     The entry describes the file as it was opened. A file put under the same
     path during the read is not seen here. The caller sends the bytes of the same
@@ -334,7 +335,14 @@ def hash_file(path: Path, relative: str) -> Entry:
 
     if os.path.islink(path):
         raise link()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    # Opened without waiting: a FIFO does not hold the caller until something
+    # writes to it.
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         handle = os.open(path, flags)
     except OSError as error:
@@ -342,10 +350,12 @@ def hash_file(path: Path, relative: str) -> Entry:
             raise link() from None
         raise
     try:
-        _settle(handle, told)
+        # The file is known to be regular before any wait: a FIFO put in the
+        # place of a regular file is refused at once.
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode):
             raise ManifestRefused(f"The path {told} is not a regular file.")
+        _settle(handle, told)
         source = os.fdopen(handle, "rb")
     except BaseException:
         os.close(handle)
