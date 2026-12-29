@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import grpc
+import psycopg
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
 from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of
@@ -42,6 +43,7 @@ from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import FileSetObjects
 from nest.file_set_rpc import (
     COUNT_METADATA,
+    FAILED_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
     FileSetRpc,
@@ -557,7 +559,10 @@ class CallsTests(_Base):
             self.assertNoLogs("nest.audit", logging.INFO),
         ):
             error = self.refused("SealFileSet", request)
-        self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(
+            (error.code(), error.details()),
+            (grpc.StatusCode.INTERNAL, FAILED_MESSAGE),
+        )
         self.assertEqual(
             (self.events("file_set.sealed"), self.store.get(ident).state), ([], "uploading")
         )
@@ -572,3 +577,36 @@ class CallsTests(_Base):
             ["file_set.sealed"],
         )
         self.assertEqual(len(self.events("file_set.sealed")), 1)
+
+    def test_a_caught_error_of_a_later_statement_ends_the_act_and_logs_no_line(self):
+        """A statement of the act fails after its row was written and the block catches
+        its error. The commit at the end of the block would be a rollback that says
+        nothing. The helper of the transaction sees that it is in error and raises:
+        the call ends as one of a database that is unavailable, nothing stays and no
+        line is written. The call made after it makes the change and writes its line."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def catching(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            try:
+                args[0].execute("SELECT * FROM a_table_a_test_made_up")
+            except psycopg.errors.UndefinedTable:
+                pass
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", catching),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())

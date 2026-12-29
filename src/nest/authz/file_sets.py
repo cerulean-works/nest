@@ -59,9 +59,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
+from psycopg.pq import TransactionStatus
+
 from ..audit import AuditLog, PendingEvent
 from ..db._transaction import as_uuid, transaction
-from ..db.connection import Database
+from ..db.connection import Database, DatabaseError
 from ..db.file_sets import (
     FileLimits,
     FileSet,
@@ -330,6 +332,27 @@ class FileSetService:
         )
 
     @contextmanager
+    def _transaction(self, what: str) -> Generator[tuple[psycopg.Connection, psycopg.Cursor[Any]]]:
+        """Opens the transaction of an act that records: a connection of the pool, and
+        the transaction on it.
+
+        Raises [`db.DatabaseError`]: The transaction is in error when the block
+            ends. A statement that failed and whose error the block caught leaves
+            it so, and the commit that ends the block is then a rollback that says
+            nothing. So the helper looks before the connection goes back and
+            commits: the act ends with an error, reports no change that was not
+            made and writes no line.
+        """
+        with self.database.connection() as conn:
+            with transaction(self.database, conn, what) as cursor:
+                yield conn, cursor
+            if conn.info.transaction_status == TransactionStatus.INERROR:
+                raise DatabaseError(
+                    f"Cannot {what} in {self.database.describe()}: a statement of the "
+                    "transaction failed, and nothing of it was committed"
+                )
+
+    @contextmanager
     def _allowed(
         self,
         principal: Principal,
@@ -340,6 +363,9 @@ class FileSetService:
         by_store: bool = False,
     ) -> Generator[_Grant]:
         """Runs the block in one transaction only if the caller may do `action` now.
+
+        The transaction is opened by [`FileSetService._transaction`], which ends
+        the act with an error when it is in error at the end of the block.
 
         The row of the Project is locked first; the role of the caller and the row
         of the file set are read after the lock, so a removal or a demotion of the
@@ -353,10 +379,7 @@ class FileSetService:
                 the lock of the Project.
         """
         refused: tuple[Action, Decision, UUID] | None = None
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, what) as cursor,
-        ):
+        with self._transaction(what) as (conn, cursor):
             seen = self.store.get(file_set_id, conn=conn)
             cursor.execute(_LOCK_PROJECT, (seen.project_id,))
             # Another act on the file set may have committed while this one waited
@@ -752,10 +775,7 @@ class FileSetService:
         pid = as_uuid(project_id, "project_id")
         decision = Decision(False, "not_a_member")
         events: list[PendingEvent] = []
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "set the days of a Project") as cursor,
-        ):
+        with self._transaction("set the days of a Project") as (conn, cursor):
             cursor.execute(_LOCK_PROJECT, (pid,))
             role = self._role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.PROJECT_FILE_SETTINGS_UPDATE)
@@ -812,10 +832,7 @@ class FileSetService:
         decision = Decision(False, "not_a_member")
         found: FileSetView | None = None
         events: list[PendingEvent] = []
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "make a file set") as cursor,
-        ):
+        with self._transaction("make a file set") as (conn, cursor):
             cursor.execute(_LOCK_PROJECT, (pid,))
             role = self._role_in(cursor, pid, principal.user_id)
             decision = decide(principal, role, Action.FILE_SET_CREATE)

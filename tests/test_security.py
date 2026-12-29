@@ -28,6 +28,7 @@ import grpc
 import psycopg
 from admin_fixture import owned_project
 from postgres_fixture import PostgresTestCase, connect
+from psycopg.pq import TransactionStatus
 
 from nest import _logging
 from nest.audit import AuditLog, PendingEvent, audit_interface, redact_details
@@ -35,6 +36,7 @@ from nest.authz import (
     AccessDeniedError,
     AllowedProjects,
     ExecutionAccess,
+    FileSetService,
     Principal,
     ProjectService,
 )
@@ -51,6 +53,7 @@ from nest.config import (
 from nest.controller import ExecutionService, build_access, record_start
 from nest.db import (
     Database,
+    DatabaseError,
     IdentityStore,
     JobStore,
     PlatformStore,
@@ -232,6 +235,9 @@ class _Connection:
             raise psycopg.OperationalError("commit failed")
         self.done.append("committed" if kind is None else "rolled back")
 
+    def cursor(self, row_factory=None):
+        return _Cursor(self)
+
 
 class _Cursor:
     """A stand-in of a cursor: it keeps each statement and its values."""
@@ -239,6 +245,12 @@ class _Cursor:
     def __init__(self, conn):
         self.connection = conn
         self.run: list[tuple[str, dict]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *arguments) -> None:
+        return None
 
     def execute(self, statement, values):
         self.run.append((statement, values))
@@ -331,6 +343,31 @@ class RecordOnCursorTests(unittest.TestCase):
         ):
             self.record(_Cursor(conn), "file_set.created", **self.where)
         self.assertEqual(self.pool.conn.done, [])
+
+    def test_an_act_whose_transaction_is_in_error_at_its_end_raises_before_the_commit(
+        self,
+    ):
+        """The helper that opens the transaction of an act looks before the connection
+        goes back and commits. A transaction left in error by a statement whose error
+        the block caught ends the act with an error: the pool then rolls back, where
+        its commit would have been a rollback that says nothing. A transaction that
+        is not in error is committed as before."""
+        service = FileSetService(self.db)
+
+        def status(name: TransactionStatus) -> None:
+            self.pool.conn.info = types.SimpleNamespace(transaction_status=name)
+
+        status(TransactionStatus.IDLE)
+        with service._transaction("make a file set") as (conn, cursor):
+            self.assertIs(cursor.connection, conn)
+        self.assertEqual(self.pool.conn.done, ["committed"])
+
+        status(TransactionStatus.IDLE)
+        with self.assertRaises(DatabaseError) as caught, service._transaction("make a file set"):
+            # A statement failed in the block, and the block caught its error.
+            status(TransactionStatus.INERROR)
+        self.assertIn("make a file set", str(caught.exception))
+        self.assertEqual(self.pool.conn.done, ["committed", "rolled back"])
 
     def test_a_line_that_cannot_be_written_is_an_error_and_does_not_stop_the_next(self):
         """The line of an event whose row cannot be turned into JSON is not written: an
