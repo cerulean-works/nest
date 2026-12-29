@@ -4807,13 +4807,20 @@ def main():
         server,
     )
 
+    stopping = False
+    started = False
+
     def stop_server(signum, frame):
         """Stops accepting RPCs and gives active calls ten seconds to finish."""
+        nonlocal stopping
+        stopping = True
         logger.info("Controller stopping signal=%s", signum)
         if packages is not None:
             # First, so that calls that wait for packages end within the grace period.
             packages.close()
-        server.stop(grace=10)
+        if started:
+            # Never stop the server while start() is still running.
+            server.stop(grace=10)
 
     signal.signal(signal.SIGTERM, stop_server)
     signal.signal(signal.SIGINT, stop_server)
@@ -4842,7 +4849,15 @@ def main():
             session_cleaner.start()
         if packages is not None:
             packages.start()
+        if stopping:
+            return
         server.start()
+        started = True
+        if stopping:
+            # The handler did not stop the server while start() was running.
+            server.stop(grace=10)
+            server.wait_for_termination()
+            return
         record_start(config, database)
         auth = start_auth_service(
             config.google,
@@ -4878,18 +4893,19 @@ def main():
                 config.workload.audience,
                 config.workload.token_ttl,
             )
-        logger.info(
-            "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
-            "database=%s email=%s google_sign_in=%s",
-            listening,
-            config.executor,
-            slurm_backend is not None,
-            config.tls is not None,
-            config.auth,
-            database.describe() if database else "none",
-            "enabled" if email.enabled else "disabled",
-            auth.address or "disabled",
-        )
+        if not stopping:
+            logger.info(
+                "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
+                "database=%s email=%s google_sign_in=%s",
+                listening,
+                config.executor,
+                slurm_backend is not None,
+                config.tls is not None,
+                config.auth,
+                database.describe() if database else "none",
+                "enabled" if email.enabled else "disabled",
+                auth.address or "disabled",
+            )
         server.wait_for_termination()
     except KeyboardInterrupt:
         logger.info("Controller interrupted")
