@@ -153,6 +153,13 @@ SERVICE_RPC_ACTIONS = {
     "GetFileSetUploadLinks": Action.FILE_SET_PAGE_PUT,
     "GetFileSetMissingFiles": Action.FILE_SET_PAGE_PUT,
     "SealFileSet": Action.FILE_SET_SEAL,
+    "ListFileSets": Action.FILE_SET_SEE,
+    "GetFileSetPages": Action.FILE_SET_READ,
+    "GetFileSetFiles": Action.FILE_SET_READ,
+    "GetFileSetDownloadLinks": Action.FILE_SET_READ,
+    "SetFileSetKept": Action.FILE_SET_KEEP,
+    "GetProjectFileDays": Action.PROJECT_READ,
+    "DeleteFileSet": Action.FILE_SET_DELETE,
 }
 """The audit event recorded when a service principal calls each RPC."""
 
