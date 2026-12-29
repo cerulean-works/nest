@@ -86,3 +86,56 @@ verify that version. See [Python version mismatch](../remote-errors#python-versi
 [[autodoc]] errors.ExecutionTimeoutError
 
 [[autodoc]] errors.RpcTimeoutError
+
+## File sets
+
+A call on a file set ([File sets](client#file-sets)) raises `FileSetError` or
+one of its classes below. The text is the message of the Controller as it was
+sent: the SDK adds no address, no status and no kind to it. Each error holds
+the kind the Controller answered in `reason` and the name of its status in
+`status`, or `None` when it answered none. This holds when the answer names a
+kind the Controller sends in `nest-error-kind` on a call on file sets, whatever
+its status: `DatabaseUnavailableError`,
+for example, carries the message of the Controller with the kind
+`database_unavailable`.
+
+With no kind, or any other kind (one the Controller sends on another call of
+the protocol included), the message is not passed on. The error has a text Nest
+writes itself, with the name of the
+status: `ControllerRefusalError` for a refusal or for `INTERNAL`,
+`RemoteAccessDeniedError` for `PERMISSION_DENIED` and `NOT_FOUND`, and the
+class Nest uses for a sign-in, a timeout or a connection, with the hint Nest
+writes for it. The call that ended is not chained to any error of a call on
+file sets, so no message and no trailer of the wire reaches a traceback.
+
+`FileSetUnknownError` is the one class under `FileSetError` whose text the SDK
+writes itself. A call that changes a file set raises it when it ended without
+an answer that says whether the Controller ran it; the other classes carry
+what the Controller sent.
+
+A refusal for which the Controller has no class here raises
+`ControllerRefusalError`. Its `reason` is the reason at the end of its message,
+or the kind of its trailer when the message ends with none. The errors of the
+other calls of the SDK come as
+they do there: for example `AuthenticationRequiredError` when a Nest session
+is needed and none was accepted, `RemoteAccessDeniedError` when you may not
+do what you asked, and `RpcTimeoutError` or `ConnectionError` when the
+Controller does not answer.
+
+[[autodoc]] errors.FileSetError
+
+[[autodoc]] errors.FileSetNotFoundError
+
+[[autodoc]] errors.FileSetStateError
+
+[[autodoc]] errors.FileSetLimitError
+
+[[autodoc]] errors.FileSetHashError
+
+[[autodoc]] errors.FileSetFilesError
+
+[[autodoc]] errors.FileSetBusyError
+
+[[autodoc]] errors.FileSetUnavailableError
+
+[[autodoc]] errors.FileSetUnknownError

@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -854,8 +854,140 @@ class SubmissionNotAcknowledgedError(ConnectionError):
         return self._recover()
 
 
+class FileSetError(RuntimeError):
+    """
+    A Controller refused or failed a call on a file set. The class under this
+    one that the error comes as says what the Controller answered.
+
+    The text is the message of the Controller as it was sent. The SDK adds no
+    address, no status and no kind to it.
+
+    Attributes:
+        reason (`str | None`): The kind the Controller answered, such as
+            `not_found`, or `None` when it answered none.
+        status (`str | None`): The name of the status the Controller answered,
+            or `None` for an error the SDK makes on the machine of the user.
+    """
+
+    def __init__(self, message: str, reason: str | None = None, status: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.status = status
+
+
+class FileSetNotFoundError(FileSetError):
+    """
+    There is no file set with that ID for the caller. One who is not a member
+    of the Project of the file set gets the same answer.
+    """
+
+
+class FileSetStateError(FileSetError):
+    """
+    The state of the file set refuses what was asked: a page, an upload link,
+    a question about its files or a seal in a state that takes none, a page
+    that was not accepted, or a deletion asked again on a set that is deleted.
+    The message names the state and what it refuses.
+
+    The kind is `state`.
+    """
+
+
+class FileSetLimitError(FileSetError):
+    """
+    A limit of the Project refuses the call. Nothing was changed.
+
+    Attributes:
+        reason (`str`): `limit` when a page or a new file set takes the Project
+            over its bytes; `sets` when a new file set takes it over its count
+            of file sets in `uploading`.
+    """
+
+
+class FileSetHashError(FileSetError):
+    """
+    The hash the sender expects is not the hash of the pages the Controller
+    accepted. The file set is not sealed and stays open.
+
+    The kind is `manifest_hash`. The sender asks for the deletion of the set
+    and makes a new one.
+    """
+
+
+class FileSetFilesError(FileSetError):
+    """
+    The files in the file store are not those of the pages of the file set, or
+    the pages break a rule that holds over all of them. The kind names the
+    fault: `missing`, `size`, `page`, `place`, `unknown` or `manifest`.
+
+    `manifest` comes at a seal: the message says which kind of rule the pages
+    break, and names no page and no path. No file is counted and no place is
+    given for it, and it always says to start again.
+
+    Attributes:
+        count (`int`): How many files or objects it concerns.
+        places (`tuple[int, ...]`): The first of them by their place, at most
+            five. An empty tuple when the Controller named none.
+        start_again (`bool`): Whether sending again cannot help: the file set
+            is to be deleted and a new one started.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        reason: str | None = None,
+        status: str | None = None,
+        *,
+        count: int = 0,
+        places: Iterable[int] = (),
+        start_again: bool = False,
+    ):
+        super().__init__(message, reason, status)
+        self.count = count
+        self.places = tuple(places)
+        self.start_again = start_again
+
+
+class FileSetBusyError(FileSetError):
+    """
+    Another seal is being checked in the Controller. Nothing was changed;
+    ask again later.
+
+    The kind is `busy`.
+    """
+
+
+class FileSetUnavailableError(FileSetError):
+    """
+    The file store of the Controller cannot be used now. Nothing was changed.
+
+    The kind says why. `file_store`: the store cannot be reached or refuses;
+    ask again later. `file_store_off`: the store is off for this Controller;
+    the message says to ask the operator to turn it on.
+    """
+
+
+class FileSetUnknownError(FileSetError):
+    """
+    A call that changes a file set ended, and the SDK cannot say whether the
+    Controller made the change: the answer was lost, the call came to no end,
+    or a refusal came that does not say whether anything ran.
+
+    The other classes under [`errors.FileSetError`] carry the message of the
+    Controller. This one carries a text written by the SDK, as the answer that
+    would say what happened did not arrive. The text names the change and a read
+    to look with first, and says that the answer of that read is no proof of what
+    the call did. Nothing of the call that ended is kept with the error, so
+    nothing from the wire reaches the one who catches it: `reason` is `None`, and
+    that call is not the cause of this error.
+
+    No text asks for the same call again. A file set made twice is two file sets.
+    """
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
+
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(?:bearer|basic)\s+[^\s,;\"'}]+"),
