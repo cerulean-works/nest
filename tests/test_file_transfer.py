@@ -519,3 +519,33 @@ def test_the_first_page_that_differs_is_the_one_named(tmp_path):
         f"{first} stands in page 1, which is not the page the file set accepted. "
         "Send the folder again as a new file set."
     )
+
+
+def test_a_folder_that_is_left_out_is_not_opened(tmp_path, monkeypatch):
+    """A folder whose path matches a pattern of `exclude` is not opened: a
+    stand-in of `os.scandir` refuses it as a folder that cannot be read is
+    refused, and the walk goes on. The same folder, when nothing is left out,
+    ends the walk with the error of a folder that cannot be read."""
+    root = tmp_path / "folder"
+    (root / "kept").mkdir(parents=True)
+    (root / "kept" / "a.txt").write_text("a")
+    (root / "locked").mkdir()
+    (root / "locked" / "b.txt").write_text("b")
+    real = os.scandir
+
+    def scandir(path="."):
+        if str(path).endswith("locked"):
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    walked = file_transfer.walk(root, exclude=("locked",))
+
+    assert [entry.path for entry in walked.entries] == ["kept/a.txt"]
+    assert walked.dotted == 0
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+
+    assert str(refused.value) == "The folder locked could not be read: permission denied."

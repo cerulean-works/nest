@@ -61,11 +61,15 @@ def _folder(directory) -> Path:
     return Path(real)
 
 
-def _under(root: Path, top: str) -> Iterator[tuple[str, os.DirEntry[str]]]:
+def _under(
+    root: Path, top: str, leaving: _Leaving | None = None
+) -> Iterator[tuple[str, os.DirEntry[str]]]:
     """Every entry under `root` that is not a folder, folder by folder, each
     with the path it has from the folder given. A folder is walked into and a
-    link is never followed. A folder that cannot be read raises
-    [`errors.InvalidManifestError`]; `top` names the first folder in that error."""
+    link is never followed. A folder that `leaving` leaves out is not opened:
+    it is answered as its one entry. A folder that is not left out and cannot
+    be read raises [`errors.InvalidManifestError`]; `top` names the first
+    folder in that error."""
     folders = [("", root)]
     while folders:
         prefix, folder = folders.pop()
@@ -76,10 +80,13 @@ def _under(root: Path, top: str) -> Iterator[tuple[str, os.DirEntry[str]]]:
             raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
         for entry in entries:
             path = f"{prefix}/{entry.name}" if prefix else entry.name
-            if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
-                folders.append((path, Path(entry.path)))
-            else:
+            # A folder that is left out is answered as its one entry and is not
+            # opened: what cannot be read there does not stop the walk.
+            left_out = leaving is not None and leaving(path)
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False) or left_out:
                 yield path, entry
+            else:
+                folders.append((path, Path(entry.path)))
 
 
 def _patterns(exclude) -> tuple[str, ...]:
@@ -212,7 +219,7 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     dotted = 0
     met = 0
     root = _folder(directory)
-    for path, entry in _under(root, shown):
+    for path, entry in _under(root, shown, leaving):
         met += 1
         if leaving is not None and leaving(path):
             continue

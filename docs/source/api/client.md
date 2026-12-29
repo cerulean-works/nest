@@ -160,7 +160,9 @@ whose name starts with a dot, such as `.env`. `exclude=` takes patterns on the
 whole path of a file, from the folder given, with `/` between its names; `*`
 also matches `/`. A file is left out when its path matches a pattern, or when
 the path of a folder of its path does. So `.git` leaves out `.git` at the top
-of the folder alone, and `*/.git` leaves out a `.git` in a folder below it:
+of the folder alone, and `*/.git` leaves out a `.git` in a folder below it. A
+folder that is left out is not opened, so one that cannot be read does not
+stop the send:
 
 ```python
 nest.send_files("data", exclude=(".git", "*/.git"))
