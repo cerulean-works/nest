@@ -698,12 +698,16 @@ class Clock:
         self.waits = []
         self.after_wait = None
         """Called at the end of each wait, as a write during the wait would be."""
+        self.ticks = start
+        """The clock that never steps; only a wait moves it."""
         monkeypatch.setattr(manifest, "_now", lambda: self.at)
+        monkeypatch.setattr(manifest, "_tick", lambda: self.ticks)
         monkeypatch.setattr(manifest, "_sleep", self.sleep)
 
     def sleep(self, seconds):
         self.waits.append(seconds)
         self.at += round(seconds * NANOS)
+        self.ticks += round(seconds * NANOS)
         if self.after_wait is not None:
             self.after_wait()
 
@@ -996,3 +1000,26 @@ def test_two_paths_that_differ_only_after_normalization_are_refused_under_two_sp
     two = [manifest.page(paths[:1], 0), manifest.page(paths[1:], 1)]
     with pytest.raises(manifest.InvalidManifest, match="twice after Unicode normalization"):
         manifest.check_manifest(two)
+
+
+def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeypatch):
+    """During the first wait the clock of the machine steps back one hour, and
+    the file is written again. The wait that follows would stand for an hour
+    on that clock: it is cut by the bound, which is counted on a clock that
+    does not step."""
+    path = tmp_path / "still.bin"
+    path.write_bytes(b"still")
+    refused = "changed less than 2 seconds ago. Send it again later"
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+
+    def during_wait():
+        times.rewrite(clock)
+        clock.at -= 3600 * NANOS
+
+    clock.after_wait = during_wait
+
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path, "still.bin")
+
+    assert clock.waits == [1.6]

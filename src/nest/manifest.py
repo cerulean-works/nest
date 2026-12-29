@@ -269,13 +269,14 @@ def _settle(handle: int, relative: str) -> None:
     The change time is read and not the modification time: a rewrite that puts
     the old modification time back still moves the change time.
 
-    The wait is at most `SETTLE_MOST_NS`. A file whose change time is still too
-    new at the end, because it was written again or because its time is ahead of
-    the clock of this machine, raises `ManifestRefused`, naming `relative`.
+    The wait is at most `SETTLE_MOST_NS`, counted on the clock that never
+    steps. A file whose change time is still too new at the end, because it
+    was written again or because its time is ahead of the clock of this
+    machine, raises `ManifestRefused`, naming `relative`.
     """
-    end = _now() + SETTLE_MOST_NS
+    began = _tick()
     while (left := os.fstat(handle).st_ctime_ns + SETTLE_NS - _now()) > 0:
-        if left > end - _now():
+        if left > SETTLE_MOST_NS - (_tick() - began):
             raise ManifestRefused(
                 f"The file {relative} changed less than {SETTLE_NS // 1_000_000_000} seconds ago. "
                 "Send it again later."
@@ -284,7 +285,10 @@ def _settle(handle: int, relative: str) -> None:
 
 
 _now = time.time_ns
-"""The clock the change time of a file is read against; a test stands in for it."""
+"""The clock the change time of a file is read against; a test stands in for
+it."""
+_tick = time.monotonic_ns
+"""The clock the bound of a wait is counted on, which never steps back."""
 _sleep = time.sleep
 
 
