@@ -1570,9 +1570,10 @@ def send_files(
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
     walked = file_transfer.walk(directory, exclude=exclude)
     root = walked.root
-    # The file set of the send, or `None` while it is not known, and whether
-    # it is ready already.
-    known: str | None = None
+    # The file set of the send: the one given, or `None` until a new one is
+    # made; and whether it is ready already. An error of the first read of a
+    # set taken up again names that set already.
+    known: str | None = taken
     ready = False
     try:
         with _Act() as act:
@@ -1582,7 +1583,6 @@ def send_files(
                 file_transfer.tell(walked, known)
                 return _finished(act, known, walked.pages, 0, root, count, walked.entries)
             found = get(act, taken)
-            known = taken
             ready = found.state == "ready"
             accepted = pages(act, taken)
             file_transfer.compare_pages(walked.pages, accepted)

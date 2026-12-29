@@ -37,6 +37,7 @@ from nest.errors import (
     FileChangedError,
     FileSetBusyError,
     FileSetFilesError,
+    FileSetNotFoundError,
     FileSetUnknownError,
     FileTransferError,
     InvalidManifestError,
@@ -972,6 +973,46 @@ def test_an_error_before_the_file_set_was_made_names_no_file_set(store, served, 
     assert str(refused.value) == 'The pattern "*.none" of exclude matches no file in the folder.'
     assert not hasattr(refused.value, "file_set_id")
     assert names_of(served) == []
+
+
+GONE = (grpc.StatusCode.NOT_FOUND, "There is no such file set.", "not_found")
+"""How the service ends the read of a file set that is not there."""
+
+FIRST_READS = [
+    ("GetFileSet", GONE, FileSetNotFoundError),
+    (
+        "GetFileSet",
+        (grpc.StatusCode.PERMISSION_DENIED, "said the service"),
+        RemoteAccessDeniedError,
+    ),
+    ("GetFileSetPages", GONE, FileSetNotFoundError),
+    ("GetFileSetPages", LOST, ConnectionError),
+]
+"""The first reads of a file set taken up again that can end the send, each
+with how it ends in the test below."""
+
+
+@pytest.mark.parametrize(
+    "call, ending, wrong",
+    FIRST_READS,
+    ids=["no such set", "set refused", "no pages of a set", "pages lost"],
+)
+def test_an_error_of_the_first_read_of_a_file_set_taken_up_again_names_that_set(
+    store, served, tmp_path, call, ending, wrong
+):
+    """With `file_set_id` given, an error of the first read of that file set
+    ends the send before any page is put. The ID is set as soon as it is
+    given: the error names the file set, in `file_set_id` and at the end
+    of its text."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    served.endings[call] = [ending]
+
+    with pytest.raises(wrong) as refused:
+        file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert vars(refused.value)["file_set_id"] == IDENT
+    assert str(refused.value).endswith(f"The ID of the file set is {IDENT}.")
+    assert names_of(served)[-1] == call and "PutFileSetPage" not in names_of(served)
 
 
 def test_no_line_is_on_stderr_before_the_file_set_is_made(store, served, tmp_path, capsys):

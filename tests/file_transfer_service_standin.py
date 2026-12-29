@@ -29,6 +29,7 @@ from nest.authz.file_sets import MissingFile
 
 # The classes the service raises, which `FileSetRpc` ends as a refusal.
 from nest.db.file_sets import FileSetHashError, FileSetStateError, Page
+from nest.errors import ERROR_KIND_METADATA
 from nest.file_set_rpc import FileSetRpc
 from nest.files import FileBucketClient
 from nest.proto import execution_pb2_grpc
@@ -185,15 +186,18 @@ class TransferService(FileSetServiceStandIn):
 class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
     """The calls a send makes, served over the stand-in with a state as
     `FileSetServicer` serves them. `endings` gives, by the name of a call, how
-    its first calls end, in order: a status and a message, or `None` for a call
-    that goes on; `late` does the same after the act ran, so what it did stands
-    and its answer is lost. `requests` holds every request that came, by the name
-    of its call."""
+    its first calls end, in order: a status and a message, the kind of the
+    ending after them when the service sends one in its trailer, or `None` for
+    a call that goes on; `late` does the same after the act ran, so what it
+    did stands and its answer is lost. `requests` holds every request that
+    came, by the name of its call."""
 
     def __init__(self, store: FileStore) -> None:
         self.service = TransferService(store)
         self.rpc = FileSetRpc(cast(FileSetService, self.service), LIMITS)
-        self.endings: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
+        self.endings: dict[
+            str, list[tuple[grpc.StatusCode, str] | tuple[grpc.StatusCode, str, str]]
+        ] = {}
         self.late: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
         self.requests: list[tuple[str, object]] = []
 
@@ -207,7 +211,11 @@ class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
             kept.append((name, request))
             done = sum(asked == name for asked, _ in kept)
             if done <= len(endings) and endings[done - 1] is not None:
-                context.abort(*endings[done - 1])
+                status, message, kind = (*endings[done - 1], None, None)[:3]
+                if kind is not None:
+                    # As the service ends a call whose reason is a kind Nest knows.
+                    context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
+                context.abort(status, message)
             rpc = object.__getattribute__(self, "rpc")
             answer = getattr(rpc, ACTS[name])(PRINCIPAL, request, context)
             lost = object.__getattribute__(self, "late").get(name, [])
