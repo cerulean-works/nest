@@ -1,17 +1,20 @@
 """Tests for scripts/verify-sbatch-gpu-override.py against fake Slurm tools.
 
-The script is run as a subprocess with a temporary PATH containing only stand-in
-`sbatch`, `scontrol` and `scancel` executables. The stand-ins record every call
-and simulate acceptance, refusal, scheduling output and failures through state
-files; no real cluster or Slurm command is contacted.
+Every test uses a temporary PATH with only stand-in `sbatch`, `scontrol`,
+`scancel` and `squeue` executables. The stand-ins record calls and simulate
+acceptance, refusals, hangs, signals and failures through state files; no real
+cluster or Slurm command is contacted.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import signal
 import subprocess
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,524 +35,823 @@ PRIVATE_HOST = "login-sentinel.private.invalid"
 PRIVATE_ACCOUNT = "acct-sentinel-9384"
 PRIVATE_PATH = "/private/sentinel/run"
 PRIVATE_SENTINELS = (PRIVATE_HOST, PRIVATE_ACCOUNT, PRIVATE_PATH)
+TOOLS = ("sbatch", "scontrol", "scancel", "squeue")
 
-REQUIRED_CASES = (
-    "no GPU request",
-    "--gpus=1",
-    "--gpus-per-node=1",
-    "--gpus-per-task=1",
-    "--gpus-per-socket=1",
-    "--gres=gpu:1",
-    "--gres=shard:1",
-    "--gres=mps:50",
-    "--tres-per-task=gres/gpu=1",
-    "-G 1",
-    "-G1",
-    "--mem-per-gpu=10G",
-    "--cpus-per-gpu=4",
-)
-REQUIRED_CANDIDATES = {
-    "--gres=none",
-    "--gpus=0",
-    "--gpus-per-node=0",
-    "--gres=none --gpus=0",
-    "--gres=none --gpus-per-node=0",
-    "--gpus=0 --gpus-per-node=0",
-}
-
-STUB_TEMPLATE = r'''"""Stand-in Slurm tools for tests/test_verify_sbatch_gpu_override.py."""
-
-import json
-import os
-import re
-import sys
+STUB = r"""#!__PYTHON__
+import json, os, sys, time
 from pathlib import Path
-
-STATE = Path(os.environ["FAKE_SLURM_STATE"])
-PRIVATE_HOST = "__PRIVATE_HOST__"
-PRIVATE_ACCOUNT = "__PRIVATE_ACCOUNT__"
-PRIVATE_PATH = "__PRIVATE_PATH__"
-CANDIDATE_FLAGS = ("--gres=none", "--gpus=0", "--gpus-per-node=0")
-
-
-def load_config():
-    path = STATE / "config.json"
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {}
-
-
-def append_call(record):
-    STATE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "calls.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
-
-
-def listed(rule, value):
-    return rule == "all" or value in rule
-
-
-def script_case(path):
-    text = Path(path).read_text(encoding="utf-8")
-    directive = None
-    for line in text.splitlines():
-        if line.startswith("#SBATCH "):
-            directive = line[len("#SBATCH "):].strip()
-    return text, directive or "no GPU request"
-
-
-def candidate_label(argv):
-    return " ".join(token for token in argv if token in CANDIDATE_FLAGS)
-
-
-def private_error(tool, detail):
-    return (
-        f"{tool}: error: {detail} on {PRIVATE_HOST} account {PRIVATE_ACCOUNT} "
-        f"path {PRIVATE_PATH}"
-    )
-
-
-def sbatch(argv, config):
-    script_path = argv[-1] if argv else ""
-    try:
-        text, case = script_case(script_path)
-    except OSError:
-        text, case = "", "no GPU request"
-    candidate = candidate_label(argv)
-    pair = [case, candidate]
-    admitted = True
-    reason = None
-    if config.get("refuse_all"):
-        admitted = False
-        reason = "refused all"
-    elif pair in config.get("refuse_pairs", []):
-        admitted = False
-        reason = "refused pair"
-    elif candidate in config.get("refuse_candidates", []):
-        admitted = False
-        reason = "refused candidate"
-    elif case in config.get("refuse_cases", []):
-        admitted = False
-        reason = "refused case"
-    record = {
-        "tool": "sbatch",
-        "argv": argv,
-        "case": case,
-        "candidate": candidate,
-        "script": text,
-        "accepted": admitted,
-        "job_id": None,
+S = Path(os.environ["FAKE_SLURM_STATE"]); TOOL = Path(sys.argv[0]).name
+ARGV = sys.argv[1:]; HOST, ACCOUNT, SECRET_PATH = "__HOST__", "__ACCOUNT__", "__PATH__"
+WATCH = ("SLURM_CONF", "SLURM_JOB_ID", "SLURM_JOB_NAME", "SBATCH_GRES",
+         "SBATCH_GPUS", "SBATCH_GPUS_PER_NODE", "SBATCH_WAIT", "SALLOC_TEST",
+         "SRUN_TEST", "SCANCEL_STATE", "SCANCEL_NAME", "SCONTROL_TEST", "SQUEUE_FORMAT")
+CFG = json.loads((S / "config.json").read_text()); CALLS = S / "calls.jsonl"; JOBS = S / "jobs"
+def prior():
+    return [json.loads(x) for x in CALLS.read_text().splitlines() if x.strip()] if CALLS.exists() else []
+def record(**extra):
+    rec = {"tool": TOOL, "argv": ARGV, "env": {k: os.environ[k] for k in WATCH if k in os.environ}}
+    rec.update(extra)
+    with CALLS.open("a") as f: f.write(json.dumps(rec) + "\n")
+def nth(): return sum(r["tool"] == TOOL for r in prior()) + 1
+def active(spec, case=None, cand=None):
+    if not spec: return False
+    if spec is True: return True
+    if not isinstance(spec, dict): return False
+    return (("nth" not in spec or nth() == spec["nth"]) and
+            ("min_nth" not in spec or nth() >= spec["min_nth"]) and
+            ("case" not in spec or case == spec["case"]) and
+            ("candidate" not in spec or cand == spec["candidate"]))
+def spec_get(spec, key, default): return spec.get(key, default) if isinstance(spec, dict) else default
+def fail(msg):
+    print(f"{TOOL}: error: {msg} (sentinel {HOST}/{ACCOUNT}/{SECRET_PATH})", file=sys.stderr)
+    sys.exit(1)
+def refusal_text(reason, case, cand):
+    exact = {
+        "gres": "sbatch: error: Batch job submission failed: Requested node configuration is not available",
+        "option": f"sbatch: error: invalid option '{cand or case}'",
+        "limit": "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user's size and/or time limits)",
+        "site": "sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified",
     }
-    if not admitted:
-        append_call(record)
-        print(private_error("sbatch", reason or "refused"), file=sys.stderr)
+    return exact.get(reason, f"sbatch: error: {reason} (sentinel {HOST}/{ACCOUNT}/{SECRET_PATH})")
+def case_of(path):
+    try: text = Path(path).read_text()
+    except OSError: return "no GPU request"
+    return next((l[8:].strip() for l in text.splitlines() if l.startswith("#SBATCH ")), "no GPU request")
+def cand_of(argv): return " ".join(a for a in argv if a in ("--gres=none", "--gpus=0", "--gpus-per-node=0"))
+def refusal(case, cand):
+    for row in CFG.get("accept_pairs", []):
+        if row[0] == case and row[1] == cand: return None
+    for row in CFG.get("refuse_pairs", []):
+        if row[0] == case and row[1] == cand: return row[2] if len(row) > 2 else CFG.get("refuse_reason", "gres")
+    if cand and CFG.get("refuse_all_candidates"):
+        return CFG["refuse_all_candidates"] if isinstance(CFG["refuse_all_candidates"], str) else "gres"
+    if case in CFG.get("refuse_cases", {}): return CFG["refuse_cases"][case]
+    if CFG.get("refuse_all"): return CFG["refuse_all"] if isinstance(CFG["refuse_all"], str) else "gres"
+def jobs(): return [json.loads(p.read_text()) for p in sorted(JOBS.glob("*.json"))]
+def save(job): (JOBS / f"{job['id']}.json").write_text(json.dumps(job))
+def cluster_args():
+    return ([a.split("=", 1)[1] for a in ARGV if a.startswith("--clusters=")],
+            [a for a in ARGV if not a.startswith("--clusters=")])
+def load_job(text):
+    if not text.isdigit(): fail("invalid job id")
+    path = JOBS / f"{text}.json"
+    if not path.exists(): fail("unknown job")
+    job = json.loads(path.read_text()); opts, _ = cluster_args()
+    if (job.get("cluster") or None) != (opts[0] if opts else None): fail("unknown job for cluster")
+    return job
+def derived(case):
+    tres = CFG.get("default_tres", "cpu=1,mem=1G,node=1"); fields = {}
+    if case != "no GPU request" and CFG.get("derive_gpu", True) and case not in CFG.get("hide_gpu_cases", []):
+        if "shard" in case: tres += ",gres/shard=1"
+        elif "mps" in case: tres += ",gres/mps=50" if "mps:50" in case else ",gres/mps=25"
+        elif "mem-per-gpu" in case: fields["MemPerTres"] = "gres/gpu:10G"
+        elif "cpus-per-gpu" in case: fields["CpusPerTres"] = "gres/gpu:4"
+        else: tres += ",gres/gpu=1"
+    fields.update(CFG.get("fields_by_case", {}).get(case, {}))
+    return CFG.get("tres_by_case", {}).get(case, tres), fields
+def do_sbatch():
+    case = case_of(ARGV[-1] if ARGV else ""); cand = cand_of(ARGV)
+    name = next((a.split("=", 1)[1] for a in ARGV if a.startswith("--job-name=")), "")
+    reason = refusal(case, cand)
+    job_id = CFG.get("next_job_id", 1001) + len(jobs()); suffix = CFG.get("cluster_suffix", "")
+    tres, fields = derived(case)
+    job = {"id": job_id, "case": case, "candidate": cand, "job_name": name, "state": "PENDING",
+           "held": "--hold" in ARGV, "cluster": suffix.lstrip(";") or None, "tres": tres, "fields": fields}
+    if reason:
+        queued = bool(CFG.get("queue_on_refusal"))
+        if queued: save(job)
+        record(case=case, candidate=cand, job_id=job_id if queued else None,
+               accepted=queued, job_name=name, refused=reason)
+        print(refusal_text(reason, case, cand), file=sys.stderr); sys.exit(1)
+    if [case, cand] in CFG.get("malformed_id_pairs", []):
+        record(case=case, candidate=cand, job_id=None, accepted=False, job_name=name)
+        print(f"not-a-job-id {HOST} {ACCOUNT}"); sys.exit(0)
+    save(job); rec = dict(case=case, candidate=cand, job_id=job_id, accepted=True, job_name=name)
+    if active(CFG.get("hang_sbatch"), case, cand):
+        record(**rec, hanging=True)
+        if spec_get(CFG["hang_sbatch"], "print_id", True): print(f"{job_id}{suffix}", flush=True)
+        (S / "hang_sbatch").write_text(str(job_id)); time.sleep(spec_get(CFG["hang_sbatch"], "sleep", 30))
+        print(f"{job_id}{suffix}"); sys.exit(0)
+    if [case, cand] in CFG.get("fail_after_queue_pairs", []):
+        record(**rec, ok=False)
+        print(CFG.get("queue_fail_message", f"sbatch: error: unknown failure (sentinel {HOST}/{ACCOUNT}/{SECRET_PATH})"), file=sys.stderr)
         sys.exit(1)
-    if pair in config.get("malformed_job_id_pairs", []):
-        append_call(record)
-        print(f"not-a-job-id {PRIVATE_HOST} {PRIVATE_PATH} {PRIVATE_ACCOUNT}")
-        sys.exit(0)
-    jobs_dir = STATE / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    existing = [int(path.stem) for path in jobs_dir.glob("*.json")]
-    job_id = config.get("next_job_id", 1001) + len(existing)
-    tres_by_case = config.get("tres_by_case", {})
-    default_tres = config.get("default_tres", "cpu=1,mem=1G,node=1")
-    tres = tres_by_case.get(case, default_tres)
-    held = "--hold" in argv
-    job = {
-        "job_id": job_id,
-        "case": case,
-        "candidate": candidate,
-        "tres": tres,
-        "state": "PENDING" if held else "RUNNING",
-        "held": held,
-    }
-    (jobs_dir / f"{job_id}.json").write_text(
-        json.dumps(job, sort_keys=True), encoding="utf-8"
-    )
-    record["job_id"] = job_id
-    append_call(record)
-    print(f"{job_id}{config.get('cluster_suffix', '')}")
+    if [case, cand] in CFG.get("id_then_fail_pairs", []):
+        record(**rec, ok=False); print(f"{job_id}{suffix}", flush=True); fail("unexpected failure")
+    record(**rec, ok=True); print(f"{job_id}{suffix}"); sys.exit(0)
+def do_scontrol():
+    _, rest = cluster_args()
+    if len(rest) != 3 or rest[:2] != ["show", "job"]: record(ok=False); fail("bad scontrol arguments")
+    job = load_job(rest[2])
+    if job["state"] == "CANCELLED" and CFG.get("scontrol_invalid_job_after_cancel"):
+        record(job_id=job["id"], state=job["state"], ok=False, gone=True)
+        print("slurm_load_jobs error: Invalid job id specified", file=sys.stderr); sys.exit(1)
+    if job["state"] == "CANCELLED" and CFG.get("scontrol_garbage_after_cancel"):
+        record(job_id=job["id"], state=job["state"], ok=True, garbage=True)
+        print("garbage\nJobState=CANCELLED"); sys.exit(0)
+    hanging = active(CFG.get("hang_scontrol"), job["case"], job["candidate"])
+    if hanging:
+        record(job_id=job["id"], state=job["state"], hanging=True)
+        (S / "hang_scontrol").write_text(str(job["id"])); time.sleep(spec_get(CFG["hang_scontrol"], "sleep", 30))
+    if CFG.get("scontrol_fail") or job["id"] in CFG.get("scontrol_fail_for", []):
+        if not hanging: record(job_id=job["id"], state=job["state"], ok=False)
+        fail("scontrol failure")
+    if not hanging: record(job_id=job["id"], state=job["state"], ok=True)
+    field = CFG.get("tres_field", "ReqTRES")
+    bad = [job["case"], job["candidate"]] in CFG.get("bad_tres_pairs", [])
+    lines = [f"JobId={job['id']} JobName={job['job_name']}", f"JobState={job['state']} Reason=None",
+             f"{field}={HOST if bad else job['tres']}"]
+    lines.extend(f"{k}={v}" for k, v in job.get("fields", {}).items())
+    lines.append(f"Account={ACCOUNT} Command={SECRET_PATH} NodeList={HOST}"); print("\n".join(lines)); sys.exit(0)
+def do_scancel():
+    _, rest = cluster_args()
+    if len(rest) != 1: record(ok=False); fail("bad scancel arguments")
+    job = load_job(rest[0])
+    if active(CFG.get("hang_scancel"), job["case"], job["candidate"]):
+        record(job_id=job["id"], ok=False, hanging=True)
+        (S / "hang_scancel").write_text(str(job["id"])); time.sleep(spec_get(CFG["hang_scancel"], "sleep", 30))
+    elif CFG.get("delay_scancel"):
+        record(job_id=job["id"], ok=False, delay=True); (S / "delay_scancel").write_text(str(job["id"]))
+        time.sleep(float(CFG["delay_scancel"])); job["state"] = "CANCELLED"; save(job); sys.exit(0)
+    elif CFG.get("scancel_fail") or job["id"] in CFG.get("scancel_fail_for", []):
+        record(job_id=job["id"], ok=False); fail("scancel failed")
+    elif CFG.get("scancel_noop"):
+        record(job_id=job["id"], ok=True, noop=True); sys.exit(0)
+    else: record(job_id=job["id"], ok=True)
+    job["state"] = "CANCELLED"; save(job); sys.exit(0)
+def do_squeue():
+    name = next((a.split("=", 1)[1] for a in ARGV if a.startswith("--name=")), None)
+    if "--me" not in ARGV or not name: record(ok=False); fail("bad squeue arguments")
+    if CFG.get("squeue_fail"): record(ok=False); fail("squeue failure")
+    if CFG.get("squeue_empty"): record(ok=True, name=name); sys.exit(0)
+    record(ok=True, name=name, garbage=bool(CFG.get("squeue_garbage")))
+    if CFG.get("squeue_garbage"): print("not-a-job-id")
+    suffix = CFG.get("cluster_suffix", "")
+    for job in sorted(jobs(), key=lambda j: j["id"]):
+        if job.get("job_name") == name and job["state"] != "CANCELLED":
+            print(f"{job['id']}{suffix if job.get('cluster') else ''}")
     sys.exit(0)
-
-
-def scontrol(argv, config):
-    record = {"tool": "scontrol", "argv": argv, "job_id": None, "ok": False}
-    if len(argv) != 3 or argv[:2] != ["show", "job"]:
-        append_call(record)
-        print(private_error("scontrol", "unsupported command"), file=sys.stderr)
-        sys.exit(1)
-    job_id = argv[2]
-    record["job_id"] = job_id
-    job_path = STATE / "jobs" / f"{job_id}.json"
-    if not re.fullmatch(r"[0-9]+", job_id) or not job_path.exists():
-        append_call(record)
-        print(private_error("scontrol", "unknown job"), file=sys.stderr)
-        sys.exit(1)
-    if listed(config.get("scontrol_fail_for", []), job_id):
-        append_call(record)
-        print(private_error("scontrol", "lookup failed"))
-        sys.exit(1)
-    job = json.loads(job_path.read_text(encoding="utf-8"))
-    if listed(config.get("scontrol_missing_tres_for", []), job_id):
-        tres_line = ""
-    elif listed(config.get("scontrol_malformed_tres_for", []), job_id):
-        tres_line = f"ReqTRES={PRIVATE_HOST},{PRIVATE_PATH}"
-    else:
-        tres_line = f"ReqTRES={job.get('tres', '')}"
-    lines = [
-        f"JobId={job_id} JobName=survey",
-        f"   UserId=operator(1000) GroupId=staff(1000) Account={PRIVATE_ACCOUNT}",
-        f"   JobState={job.get('state', 'PENDING')} Reason=JobHeldUser",
-        f"   NodeList={PRIVATE_HOST}",
-        f"   WorkDir={PRIVATE_PATH}",
-        f"   Command={PRIVATE_PATH}/survey.sbatch",
-    ]
-    if tres_line:
-        lines.append(f"   {tres_line}")
-    record["ok"] = True
-    append_call(record)
-    print("\n".join(lines))
-    sys.exit(0)
-
-
-def scancel(argv, config):
-    record = {"tool": "scancel", "argv": argv, "job_id": None, "ok": False}
-    if len(argv) != 1 or not re.fullmatch(r"[0-9]+", argv[0]):
-        append_call(record)
-        print(private_error("scancel", "bad job id"), file=sys.stderr)
-        sys.exit(1)
-    job_id = argv[0]
-    record["job_id"] = job_id
-    job_path = STATE / "jobs" / f"{job_id}.json"
-    if not job_path.exists():
-        append_call(record)
-        print(private_error("scancel", "unknown job"), file=sys.stderr)
-        sys.exit(1)
-    if listed(config.get("scancel_fail_for", []), job_id):
-        append_call(record)
-        print(private_error("scancel", "cancellation failed"), file=sys.stderr)
-        sys.exit(1)
-    job = json.loads(job_path.read_text(encoding="utf-8"))
-    job["state"] = "CANCELLED"
-    job_path.write_text(json.dumps(job, sort_keys=True), encoding="utf-8")
-    record["ok"] = True
-    append_call(record)
-    sys.exit(0)
-
-
-def run(tool):
-    argv = sys.argv[1:]
-    config = load_config()
-    if tool == "sbatch":
-        sbatch(argv, config)
-    elif tool == "scontrol":
-        scontrol(argv, config)
-    elif tool == "scancel":
-        scancel(argv, config)
-    else:
-        sys.exit(2)
-'''
-STUB = (
-    STUB_TEMPLATE.replace("__PRIVATE_HOST__", PRIVATE_HOST)
-    .replace("__PRIVATE_ACCOUNT__", PRIVATE_ACCOUNT)
-    .replace("__PRIVATE_PATH__", PRIVATE_PATH)
+{"sbatch": do_sbatch, "scontrol": do_scontrol, "scancel": do_scancel, "squeue": do_squeue}[TOOL]()
+"""
+STUB_TEXT = (
+    STUB.replace("__PYTHON__", sys.executable)
+    .replace("__HOST__", PRIVATE_HOST)
+    .replace("__ACCOUNT__", PRIVATE_ACCOUNT)
+    .replace("__PATH__", PRIVATE_PATH)
 )
 
 
-def write_fake_tools(bin_dir: Path, tools: tuple[str, ...]) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    (bin_dir / "slurm_stub.py").write_text(STUB, encoding="utf-8")
-    for tool in tools:
-        wrapper = bin_dir / tool
-        wrapper.write_text(
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            "from pathlib import Path\n"
-            "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
-            "from slurm_stub import run\n"
-            f"run({tool!r})\n",
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
-
-
+@dataclass
 class Outcome:
-    def __init__(
-        self,
-        returncode: int,
-        stdout: str,
-        stderr: str,
-        calls: list[dict[str, Any]],
-        state: Path,
-    ):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-        self.calls = calls
-        self.state = state
+    returncode: int
+    stdout: str
+    stderr: str
+    state: Path
+
+    def calls(self, tool: str | None = None) -> list[dict[str, Any]]:
+        path = self.state / "calls.jsonl"
+        if not path.exists():
+            return []
+        records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return [rec for rec in records if tool is None or rec["tool"] == tool]
+
+    def jobs(self) -> list[dict[str, Any]]:
+        return [json.loads(p.read_text()) for p in sorted((self.state / "jobs").glob("*.json"))]
 
 
-def run_check(
+def prepare(
     base: Path,
-    *,
     config: dict[str, Any] | None = None,
-    args: tuple[str, ...] = ("--approved",),
-    tools: tuple[str, ...] = ("sbatch", "scontrol", "scancel"),
-) -> Outcome:
-    bin_dir = base / "bin"
+    tools: tuple[str, ...] = TOOLS,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    base.mkdir(parents=True, exist_ok=True)
     state = base / "state"
-    state.mkdir(parents=True, exist_ok=True)
-    write_fake_tools(bin_dir, tools)
+    jobs = state / "jobs"
+    jobs.mkdir(parents=True)
     (state / "config.json").write_text(json.dumps(config or {}), encoding="utf-8")
+    (state / "calls.jsonl").write_text("", encoding="utf-8")
+    bin_dir = base / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "slurm-stub"
+    stub.write_text(STUB_TEXT, encoding="utf-8")
+    stub.chmod(0o755)
+    for tool in tools:
+        (bin_dir / tool).symlink_to(stub.name)
     env = {
         "PATH": str(bin_dir),
         "FAKE_SLURM_STATE": str(state),
         "HOME": str(base),
         "LC_ALL": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
     }
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def run_check(
+    base: Path,
+    config: dict[str, Any] | None = None,
+    args: tuple[str, ...] = ("--approved", "--timeout", "5"),
+    tools: tuple[str, ...] = TOOLS,
+    extra_env: dict[str, str] | None = None,
+    timeout: float = 120,
+) -> Outcome:
+    env = prepare(base, config=config, tools=tools, extra_env=extra_env)
     completed = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
-        cwd=ROOT,
+        cwd=base,
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=timeout,
         check=False,
     )
-    calls_path = state / "calls.jsonl"
-    calls: list[dict[str, Any]] = []
-    if calls_path.exists():
-        for line in calls_path.read_text(encoding="utf-8").splitlines():
-            if line:
-                calls.append(json.loads(line))
-    return Outcome(completed.returncode, completed.stdout, completed.stderr, calls, state)
+    return Outcome(completed.returncode, completed.stdout, completed.stderr, base / "state")
 
 
-def parse_table(stdout: str) -> list[dict[str, str]]:
-    lines = stdout.splitlines()
-    assert lines[0] == "| Case | Command-line candidate | Result | ReqTRES |"
-    assert lines[1] == "| --- | --- | --- | --- |"
-    rows: list[dict[str, str]] = []
+def start_check(
+    base: Path,
+    config: dict[str, Any] | None = None,
+    args: tuple[str, ...] = ("--approved", "--timeout", "10"),
+) -> tuple[subprocess.Popen[str], Path]:
+    env = prepare(base, config=config)
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=base,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc, base / "state"
+
+
+def finish(proc: subprocess.Popen[str], state: Path, timeout: float = 15) -> Outcome:
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        raise
+    return Outcome(proc.returncode, stdout, stderr, state)
+
+
+def wait_for(path: Path, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path.name}")
+
+
+def table_rows(stdout: str) -> list[dict[str, str]]:
+    lines = [line for line in stdout.splitlines() if line.startswith("|")]
+    assert len(lines) >= 2, stdout
+    header = [cell.strip() for cell in lines[0].strip("|").split("|")]
+    assert header == ["Case", "Command-line candidate", "Result", "Reason", "TRES", "GPU TRES"]
+    rows = []
     for line in lines[2:]:
-        assert line.startswith("| ") and line.endswith(" |")
         cells = [cell.strip() for cell in line.strip("|").split("|")]
-        assert len(cells) == 4, line
-        rows.append(dict(zip(("case", "candidate", "result", "tres"), cells)))
+        assert len(cells) == 6, line
+        rows.append(dict(zip(header, cells, strict=True)))
     return rows
 
 
-def assert_no_private(outcome: Outcome, base: Path | None = None) -> None:
+def assert_no_private(outcome: Outcome) -> None:
     for sentinel in PRIVATE_SENTINELS:
         assert sentinel not in outcome.stdout
         assert sentinel not in outcome.stderr
-    assert "nest-gpu-override-" not in outcome.stdout
-    assert "nest-gpu-override-" not in outcome.stderr
-    if base is not None:
-        assert str(base) not in outcome.stdout
-        assert str(base) not in outcome.stderr
+    assert "Traceback" not in outcome.stdout
+    assert "Traceback" not in outcome.stderr
 
 
-def jobs_in(state: Path) -> list[dict[str, Any]]:
-    jobs_dir = state / "jobs"
-    if not jobs_dir.exists():
-        return []
-    return [
-        json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(jobs_dir.glob("*.json"), key=lambda item: int(item.stem))
-    ]
+def run_name_from(outcome: Outcome) -> str:
+    calls = outcome.calls("sbatch")
+    assert calls
+    names = {call["job_name"] for call in calls}
+    assert len(names) == 1
+    name = names.pop()
+    assert name.startswith("nest-gpu-check-")
+    assert len(name) == len("nest-gpu-check-") + 8
+    return name
 
 
-def test_full_matrix_holds_reads_cancels_and_prints_sanitized_table(tmp_path: Path) -> None:
-    refused_pairs = [
-        ["--gpus=1", "--gres=none"],
-        ["--gres=mps:50", "--gpus=0 --gpus-per-node=0"],
-    ]
-    tres_by_case = {
-        "no GPU request": "cpu=1,mem=1G,node=1,billing=1",
-        "--gpus=1": "cpu=1,mem=1G,node=1,gres/gpu=1",
-        "--gres=shard:1": "cpu=1,mem=1G,node=1,gres/shard=1",
-        "--tres-per-task=gres/gpu=1": "cpu=1,mem=1G,node=1,gres/gpu=1",
-    }
-    config = {
-        "refuse_pairs": refused_pairs,
-        "tres_by_case": tres_by_case,
-        "cluster_suffix": ";cluster-sentinel.internal",
-    }
-    outcome = run_check(tmp_path, config=config)
-
-    assert outcome.returncode == 0
-    assert_no_private(outcome, tmp_path)
-    rows = parse_table(outcome.stdout)
-    expected_pairs = [
-        (case.label, " ".join(candidate))
+def block_later_cases(*keep: str) -> dict[str, str]:
+    return {
+        case.label: "option"
         for case in script.CASES
-        for candidate in script.CANDIDATES
+        if case.label != "no GPU request" and case.label not in keep
+    }
+
+
+def test_timeout_after_queued_job_with_printed_id_stops_and_cancels(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": True}},
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "A held job may remain" not in outcome.stderr
+    assert "Job recovery command" not in outcome.stderr
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Command-line candidate"] == ""
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "other"
+    assert not list(tmp_path.glob("slurm-*.out"))
+    assert_no_private(outcome)
+
+
+def test_timeout_after_queued_job_without_id_finds_job_by_name(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False}},
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    sbatch_calls = outcome.calls("sbatch")
+    assert len(sbatch_calls) == 1
+    name = sbatch_calls[0]["job_name"]
+    squeue = outcome.calls("squeue")
+    assert len(squeue) == 1
+    assert "--me" in squeue[0]["argv"]
+    assert f"--name={name}" in squeue[0]["argv"]
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "A held job may remain" not in outcome.stderr
+    assert "Job recovery command" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_sbatch_id_on_stdout_with_exit_one_stops_and_cancels(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"id_then_fail_pairs": [["no GPU request", ""]]},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "A held job may remain" not in outcome.stderr
+    assert "Job recovery command" not in outcome.stderr
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Command-line candidate"] == ""
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "other"
+    assert_no_private(outcome)
+
+
+def test_sbatch_failure_classification_is_conservative() -> None:
+    result = script.CommandResult
+    cases = [
+        (result(1, "", "AssocMaxSubmitJobLimit on host"), "unclear", "limit"),
+        (result(1, "", "Invalid account on host"), "unclear", "site"),
+        (result(1, "", "invalid partition name"), "unclear", "site"),
+        (result(1, "", "missing time limit"), "unclear", "site"),
+        (result(1, "", "missing account"), "unclear", "site"),
+        (result(1, "", "missing partition"), "unclear", "site"),
+        (result(1, "", "Socket timed out"), "unclear", "site"),
+        (result(1, "", "invalid option '--gpus=0'"), "refused", "option"),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Requested node configuration is not available",
+            ),
+            "refused",
+            "gres",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Invalid Trackable RESource (TRES) specification",
+            ),
+            "refused",
+            "gres",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification",
+            ),
+            "refused",
+            "gres",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: --gpus-per-task or --tres-per-task used without either --gpus or -n/--ntasks is not allowed.",
+            ),
+            "refused",
+            "option",
+        ),
+        (
+            result(1, "", "sbatch: error: gres/gpu:1 was mentioned in an unknown error --gpus"),
+            "unclear",
+            "other",
+        ),
+        (
+            result(
+                1,
+                "",
+                "Batch job submission failed: Socket timed out on send/recv operation --gpus=0",
+            ),
+            "unclear",
+            "site",
+        ),
+        (result(1, "", "unexpected site failure"), "unclear", "other"),
     ]
-    assert [(row["case"], row["candidate"]) for row in rows] == expected_pairs
-    assert len(rows) == len(script.CASES) * len(script.CANDIDATES) == 90
-    assert {row["case"] for row in rows} >= set(REQUIRED_CASES)
-    assert {row["candidate"] for row in rows} == REQUIRED_CANDIDATES
-    for row in rows:
-        pair = [row["case"], row["candidate"]]
-        if pair in refused_pairs:
-            assert row["result"] == "refused"
-            assert row["tres"] == "-"
-        else:
-            assert row["result"] == "accepted"
-            assert row["tres"] == tres_by_case.get(row["case"], "cpu=1,mem=1G,node=1")
-
-    sbatch_calls = [call for call in outcome.calls if call["tool"] == "sbatch"]
-    assert len(sbatch_calls) == len(rows)
-    assert [(call["case"], call["candidate"]) for call in sbatch_calls] == expected_pairs
-    for call in sbatch_calls:
-        assert "--hold" in call["argv"]
-        assert "--parsable" in call["argv"]
-        assert call["argv"][-1].endswith(".sbatch")
-    baseline_scripts = [call["script"] for call in sbatch_calls if call["case"] == "no GPU request"]
-    assert baseline_scripts and all("#SBATCH" not in text for text in baseline_scripts)
-    nonbaseline_scripts = [
-        call["script"] for call in sbatch_calls if call["case"] != "no GPU request"
-    ]
-    assert nonbaseline_scripts and all("#SBATCH " in text for text in nonbaseline_scripts)
-
-    accepted_calls = [call for call in sbatch_calls if call["accepted"]]
-    refused_calls = [call for call in sbatch_calls if not call["accepted"]]
-    accepted_ids = [call["job_id"] for call in accepted_calls]
-    assert len(accepted_ids) == len(rows) - len(refused_pairs)
-    assert all(isinstance(job_id, int) for job_id in accepted_ids)
-    assert len(refused_calls) == len(refused_pairs)
-    assert all(call["job_id"] is None for call in refused_calls)
-
-    scontrol_calls = [call for call in outcome.calls if call["tool"] == "scontrol"]
-    scancel_calls = [call for call in outcome.calls if call["tool"] == "scancel"]
-    assert [call["job_id"] for call in scontrol_calls] == [str(job_id) for job_id in accepted_ids]
-    assert [call["job_id"] for call in scancel_calls] == [str(job_id) for job_id in accepted_ids]
-    assert all(call["ok"] for call in scontrol_calls + scancel_calls)
-    assert len(outcome.calls) == len(sbatch_calls) + 2 * len(accepted_ids)
-    for call in scontrol_calls:
-        assert call["argv"] == ["show", "job", call["job_id"]]
-        assert call["job_id"].isdigit()
-    for call in scancel_calls:
-        assert call["argv"] == [call["job_id"]]
-        assert call["job_id"].isdigit()
-
-    for index, call in enumerate(outcome.calls):
-        if call["tool"] == "sbatch" and call["accepted"]:
-            assert outcome.calls[index + 1]["tool"] == "scontrol"
-            assert outcome.calls[index + 1]["job_id"] == str(call["job_id"])
-            assert outcome.calls[index + 2]["tool"] == "scancel"
-            assert outcome.calls[index + 2]["job_id"] == str(call["job_id"])
-    assert "cluster-sentinel.internal" not in outcome.stdout
-    assert "cluster-sentinel.internal" not in outcome.stderr
-
-    jobs = jobs_in(outcome.state)
-    assert len(jobs) == len(accepted_ids)
-    assert all(job["held"] for job in jobs)
-    assert all(job["state"] == "CANCELLED" for job in jobs)
-    assert not any(job["state"] == "RUNNING" for job in jobs)
+    for command, kind, reason in cases:
+        got = script._classify_submit(command)
+        assert (got.kind, got.reason, got.job) == (kind, reason, None), command
+    accepted = script._classify_submit(result(0, "123\n", ""))
+    assert (accepted.kind, accepted.job) == ("accepted", script.JobRef(123))
+    id_then_fail = script._classify_submit(result(1, "123\n", "invalid option '--gpus=0'"))
+    assert (id_then_fail.kind, id_then_fail.job) == ("unclear", script.JobRef(123))
+    cluster = script._classify_submit(result(1, "123;cluster.example\n", "Socket timed out"))
+    assert (cluster.kind, cluster.job) == ("unclear", script.JobRef(123, "cluster.example"))
+    assert script._classify_submit(result(0, "", "")).kind == "unclear"
+    assert script._classify_submit(result(0, "Submitted batch job 1", "")).kind == "unclear"
+    assert script._classify_submit(result(None, "123\n", "", True)).job == script.JobRef(123)
+    assert script._classify_submit(result(None, "", "")).kind == "unclear"
+    assert script._classify_submit(result(-9, "", "")).kind == "unclear"
 
 
-def test_all_refusals_are_reported_without_lookup_or_cancel(tmp_path: Path) -> None:
-    outcome = run_check(tmp_path, config={"refuse_all": True})
+@pytest.mark.parametrize("reason", ("limit", "site", "other"))
+def test_limit_site_and_unknown_errors_are_could_not_tell_and_stop(
+    tmp_path: Path, reason: str
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"refuse_pairs": [["no GPU request", "--gres=none", reason]]},
+        args=("--approved", "--timeout", "5"),
+    )
 
-    assert outcome.returncode == 0
-    assert_no_private(outcome, tmp_path)
-    rows = parse_table(outcome.stdout)
-    assert len(rows) == 90
-    assert all(row["result"] == "refused" and row["tres"] == "-" for row in rows)
-    sbatch_calls = [call for call in outcome.calls if call["tool"] == "sbatch"]
-    assert len(sbatch_calls) == 90
-    assert all("--hold" in call["argv"] and not call["accepted"] for call in sbatch_calls)
-    assert [call for call in outcome.calls if call["tool"] != "sbatch"] == []
-    assert jobs_in(outcome.state) == []
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 2  # baseline control, then one candidate
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == reason
+    assert "refused" not in rows[0]["Result"]
+    assert "scancel" in outcome.stderr  # recovery command for the run's job name
+    assert_no_private(outcome)
 
 
-def test_unreadable_tres_still_cancels_every_job_and_exits_nonzero(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reason", ("limit", "site", "other", "gres", "option"))
+def test_plain_script_without_override_not_accepted_exits_one(tmp_path: Path, reason: str) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"refuse_pairs": [["no GPU request", "", reason]]},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    assert outcome.jobs() == []
+    rows = table_rows(outcome.stdout)
+    if reason in ("limit", "site", "other"):
+        assert len(rows) == 1
+        assert rows[0]["Command-line candidate"] == ""
+        assert rows[0]["Result"] == "could not tell"
+        assert rows[0]["Reason"] == reason
+    else:
+        assert rows == []
+        assert "without an override was refused" in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_baseline_without_gpu_marks_that_cases_rows_and_exits_one(tmp_path: Path) -> None:
     config = {
-        "scontrol_fail_for": ["1001"],
-        "scontrol_missing_tres_for": ["1002"],
-        "scontrol_malformed_tres_for": ["1003"],
+        "hide_gpu_cases": ["--gpus=1"],
+        "refuse_all_candidates": "gres",
+        "refuse_cases": block_later_cases("--gpus=1"),
     }
     outcome = run_check(tmp_path, config=config)
 
     assert outcome.returncode == 1
-    assert_no_private(outcome, tmp_path)
-    rows = parse_table(outcome.stdout)
+    rows = table_rows(outcome.stdout)
     assert len(rows) == 90
-    assert [row["result"] for row in rows[:4]] == ["accepted"] * 4
-    assert [row["tres"] for row in rows[:4]] == [
-        "unknown",
-        "unknown",
-        "unknown",
-        "cpu=1,mem=1G,node=1",
-    ]
-    assert all(row["result"] == "accepted" for row in rows)
-    assert all(row["tres"] == "cpu=1,mem=1G,node=1" for row in rows[3:])
-    accepted_ids = [str(index) for index in range(1001, 1091)]
-    scontrol_calls = [call for call in outcome.calls if call["tool"] == "scontrol"]
-    scancel_calls = [call for call in outcome.calls if call["tool"] == "scancel"]
-    assert [call["job_id"] for call in scontrol_calls] == accepted_ids
-    assert [call["job_id"] for call in scancel_calls] == accepted_ids
-    assert all(call["ok"] for call in scancel_calls)
-    jobs = jobs_in(outcome.state)
-    assert len(jobs) == 90
-    assert all(job["state"] == "CANCELLED" for job in jobs)
+    gpu_rows = [row for row in rows if row["Case"] == "--gpus=1"]
+    assert len(gpu_rows) == 6
+    assert all(row["Result"] == "could not tell" for row in gpu_rows)
+    assert all(row["Reason"] == "baseline" for row in gpu_rows)
+    gpu_calls = [call for call in outcome.calls("sbatch") if call["case"] == "--gpus=1"]
+    assert len(gpu_calls) == 1  # only the control job, no override candidates
+    assert gpu_calls[0]["candidate"] == ""
+    assert all(job["state"] == "CANCELLED" for job in outcome.jobs())
+    assert_no_private(outcome)
 
 
-def test_scancel_failure_stops_further_submissions_and_exits_nonzero(tmp_path: Path) -> None:
-    outcome = run_check(tmp_path, config={"scancel_fail_for": ["1001"]})
+def test_unreadable_tres_stops_and_still_cancels_the_job(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"bad_tres_pairs": [["no GPU request", "--gres=none"]]},
+        args=("--approved", "--timeout", "5"),
+    )
 
     assert outcome.returncode == 1
-    assert_no_private(outcome, tmp_path)
-    rows = parse_table(outcome.stdout)
+    assert len(outcome.calls("sbatch")) == 2
+    jobs = outcome.jobs()
+    assert len(jobs) == 2
+    assert all(job["state"] == "CANCELLED" for job in jobs)
+    rows = table_rows(outcome.stdout)
     assert len(rows) == 1
-    assert rows[0] == {
-        "case": "no GPU request",
-        "candidate": "--gres=none",
-        "result": "accepted",
-        "tres": "cpu=1,mem=1G,node=1",
-    }
-    assert [call["tool"] for call in outcome.calls] == ["sbatch", "scontrol", "scancel"]
-    assert outcome.calls[-1]["ok"] is False
-    jobs = jobs_in(outcome.state)
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "other"
+    assert_no_private(outcome)
+
+
+@pytest.mark.parametrize("config_key", ("scancel_noop", "scancel_fail"))
+def test_cancel_that_does_not_work_retries_confirms_and_reports_recovery(
+    tmp_path: Path, config_key: str
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={config_key: True},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("scancel")) == 3
+    jobs = outcome.jobs()
     assert len(jobs) == 1
-    assert jobs[0]["held"] is True
     assert jobs[0]["state"] == "PENDING"
+    assert "A held job may remain" in outcome.stderr
+    assert str(jobs[0]["id"]) in outcome.stderr
+    assert f"scancel {jobs[0]['id']}" in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_hanging_scancel_times_out_retries_and_reports_recovery(tmp_path: Path) -> None:
+    started = time.monotonic()
+    outcome = run_check(
+        tmp_path,
+        config={"hang_scancel": {"sleep": 30}},
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert time.monotonic() - started < 20
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("scancel")) == 3
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "PENDING"
+    assert f"scancel {jobs[0]['id']}" in outcome.stderr
+    assert "A held job may remain" in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_hanging_scontrol_read_times_out_and_job_is_cancelled(tmp_path: Path) -> None:
+    started = time.monotonic()
+    outcome = run_check(
+        tmp_path,
+        config={"hang_scontrol": {"nth": 1, "sleep": 30}},
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert time.monotonic() - started < 20
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("scancel")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Command-line candidate"] == ""
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "other"
+    assert_no_private(outcome)
+
+
+def test_hanging_cancel_confirmation_times_out_and_reports_recovery(tmp_path: Path) -> None:
+    started = time.monotonic()
+    outcome = run_check(
+        tmp_path,
+        config={"hang_scontrol": {"min_nth": 2, "sleep": 30}},
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert time.monotonic() - started < 20
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("scancel")) == 3
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "A held job may remain" in outcome.stderr
+    assert f"scancel {jobs[0]['id']}" in outcome.stderr
+    assert_no_private(outcome)
 
 
 def test_malformed_job_id_is_never_passed_to_other_tools(tmp_path: Path) -> None:
-    config = {"malformed_job_id_pairs": [["no GPU request", "--gres=none"]]}
-    outcome = run_check(tmp_path, config=config)
+    outcome = run_check(
+        tmp_path,
+        config={"malformed_id_pairs": [["no GPU request", ""]]},
+        args=("--approved", "--timeout", "5"),
+    )
 
     assert outcome.returncode == 1
-    assert_no_private(outcome, tmp_path)
-    rows = parse_table(outcome.stdout)
-    assert rows == [
-        {
-            "case": "no GPU request",
-            "candidate": "--gres=none",
-            "result": "accepted",
-            "tres": "unknown",
-        }
-    ]
-    assert [call["tool"] for call in outcome.calls] == ["sbatch"]
-    assert outcome.calls[0]["job_id"] is None
+    assert len(outcome.calls("sbatch")) == 1
+    assert outcome.calls("scontrol") == []
+    assert outcome.calls("scancel") == []
+    assert len(outcome.calls("squeue")) == 1
+    assert outcome.jobs() == []
+    assert "squeue --me --name=" in outcome.stderr
+    assert 'scancel --user="$USER" --name=' in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_failed_name_lookup_prints_recovery_and_stops(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={
+            "hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False},
+            "squeue_fail": True,
+        },
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("squeue")) == 1
+    assert outcome.calls("scancel") == []
+    assert outcome.jobs()[0]["state"] == "PENDING"
+    assert "A held job may remain" in outcome.stderr
+    assert 'scancel --user="$USER" --name=' in outcome.stderr
+    assert_no_private(outcome)
+
+
+@pytest.mark.parametrize("sig", (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+@pytest.mark.parametrize("phase", ("sbatch", "scontrol"))
+def test_signal_stops_cleanly_and_prints_rows_so_far(tmp_path: Path, sig: int, phase: str) -> None:
+    if phase == "sbatch":
+        config = {"hang_sbatch": {"nth": 3, "print_id": False, "sleep": 30}}
+        marker = "hang_sbatch"
+    else:
+        config = {"hang_scontrol": {"nth": 5, "sleep": 30}}
+        marker = "hang_scontrol"
+    proc, state = start_check(tmp_path, config=config)
+    wait_for(state / marker)
+    proc.send_signal(sig)
+    outcome = finish(proc, state)
+
+    assert outcome.returncode == 128 + sig
+    assert len(outcome.calls("sbatch")) == 3
+    jobs = outcome.jobs()
+    assert len(jobs) == 3
+    assert all(job["state"] == "CANCELLED" for job in jobs)
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Case"] == "no GPU request"
+    assert rows[0]["Command-line candidate"] == "--gres=none"
+    assert rows[0]["Result"] == "accepted"
+    assert_no_private(outcome)
+
+
+def test_second_signal_during_cancel_does_not_break_cleanup(tmp_path: Path) -> None:
+    config = {
+        "hang_scontrol": {"nth": 1, "sleep": 30},
+        "delay_scancel": 0.6,
+    }
+    proc, state = start_check(tmp_path, config=config)
+    wait_for(state / "hang_scontrol")
+    proc.send_signal(signal.SIGTERM)
+    wait_for(state / "delay_scancel")
+    proc.send_signal(signal.SIGINT)
+    outcome = finish(proc, state)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert len(outcome.calls("scancel")) == 1
+    assert "| Case | Command-line candidate | Result | Reason | TRES | GPU TRES |" in outcome.stdout
+    assert_no_private(outcome)
+
+
+def test_signal_with_unconfirmed_cancel_prints_job_recovery(tmp_path: Path) -> None:
+    config = {
+        "hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False, "sleep": 30},
+        "scancel_noop": True,
+    }
+    proc, state = start_check(tmp_path, config=config)
+    wait_for(state / "hang_sbatch")
+    proc.send_signal(signal.SIGTERM)
+    outcome = finish(proc, state)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "PENDING"
+    assert str(jobs[0]["id"]) in outcome.stderr
+    assert f"scancel {jobs[0]['id']}" in outcome.stderr
+    assert "A held job may remain" in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_exception_between_submit_and_cancel_still_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = prepare(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    def boom(_job: object, _timeout: float) -> None:
+        raise RuntimeError("simulated read failure")
+
+    monkeypatch.setattr(script, "_read_job", boom)
+    code = script.main(["--approved", "--timeout", "5"])
+    captured = capsys.readouterr()
+    outcome = Outcome(code, captured.out, captured.err, tmp_path / "state")
+
+    assert code == 1
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("scancel")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "Site check failed before completion" in outcome.stderr
+    assert "RuntimeError" not in outcome.stderr
+    assert "| Case | Command-line candidate | Result | Reason | TRES | GPU TRES |" in outcome.stdout
+    assert_no_private(outcome)
+
+
+def test_main_catches_unexpected_exception_and_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = prepare(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    def fail(_timeout: float, _site_args: object) -> int:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(script, "_check", fail)
+    assert script.main(["--approved"]) == 1
+    err = capsys.readouterr().err
+    assert "Site check failed before completion" in err
+    assert "RuntimeError" not in err
+
+    def interrupt(_timeout: float, _site_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(script, "_check", interrupt)
+    assert script.main(["--approved"]) == 130
+    err = capsys.readouterr().err
+    assert "Interrupted" in err
+
+
+@pytest.mark.parametrize("bad", ("nan", "inf", "-inf", "0", "-1"))
+def test_non_finite_or_non_positive_timeout_is_refused_before_submitting(
+    tmp_path: Path, bad: str
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        args=("--approved", "--timeout", bad),
+    )
+
+    assert outcome.returncode == 2
+    assert outcome.calls() == []
+    assert "timeout" in outcome.stderr
 
 
 def test_missing_approval_and_missing_tools_refuse_before_submitting(tmp_path: Path) -> None:
     unapproved = run_check(tmp_path / "unapproved", args=())
     assert unapproved.returncode == 2
-    assert unapproved.calls == []
+    assert unapproved.calls() == []
     assert "approval" in unapproved.stderr.lower()
     assert "Nothing was submitted" in unapproved.stderr
-    assert_no_private(unapproved, tmp_path / "unapproved")
+    assert_no_private(unapproved)
 
-    for missing in ("sbatch", "scontrol", "scancel"):
-        tools = tuple(tool for tool in ("sbatch", "scontrol", "scancel") if tool != missing)
+    for missing in TOOLS:
+        tools = tuple(tool for tool in TOOLS if tool != missing)
         outcome = run_check(tmp_path / f"missing-{missing}", tools=tools)
         assert outcome.returncode == 2
-        assert outcome.calls == []
+        assert outcome.calls() == []
         assert missing in outcome.stderr
         assert "Nothing was submitted" in outcome.stderr
 
@@ -558,7 +860,7 @@ def test_help_documents_approval_and_manual_use_without_submitting(tmp_path: Pat
     outcome = run_check(tmp_path, args=("--help",))
 
     assert outcome.returncode == 0
-    assert outcome.calls == []
+    assert outcome.calls() == []
     assert "--approved" in outcome.stdout
     assert "approval" in outcome.stdout.lower()
     assert "tests or CI" in outcome.stdout
@@ -567,10 +869,9 @@ def test_help_documents_approval_and_manual_use_without_submitting(tmp_path: Pat
 
 
 def test_site_options_are_passed_to_sbatch_but_never_printed(tmp_path: Path) -> None:
-    config = {"scancel_fail_for": ["1001"]}
     outcome = run_check(
         tmp_path,
-        config=config,
+        config={"refuse_pairs": [["no GPU request", "", "option"]]},
         args=(
             "--approved",
             "--partition",
@@ -583,27 +884,535 @@ def test_site_options_are_passed_to_sbatch_but_never_printed(tmp_path: Path) -> 
     )
 
     assert outcome.returncode == 1
-    assert outcome.calls[0]["tool"] == "sbatch"
-    argv = outcome.calls[0]["argv"]
-    assert argv[:6] == [
-        "--parsable",
-        "--hold",
-        "--partition=cpu-partition",
-        "--account=site-account",
-        "--qos=cpu-qos",
-        "--gres=none",
-    ]
-    assert argv[6].endswith(".sbatch")
-    assert len(argv) == 7
+    calls = outcome.calls("sbatch")
+    assert len(calls) == 1
+    argv = calls[0]["argv"]
+    assert "--parsable" in argv
+    assert "--hold" in argv
+    assert "--output=/dev/null" in argv
+    assert "--time=00:01:00" in argv
+    assert any(arg.startswith("--job-name=nest-gpu-check-") for arg in argv)
+    for value in ("--partition=cpu-partition", "--account=site-account", "--qos=cpu-qos"):
+        assert value in argv
+    assert argv[-1].endswith(".sbatch")
+    assert argv.index("--partition=cpu-partition") < argv.index("--qos=cpu-qos") < len(argv) - 1
     for value in ("cpu-partition", "site-account", "cpu-qos"):
         assert value not in outcome.stdout
         assert value not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_environment_is_scrubbed_for_every_tool(tmp_path: Path) -> None:
+    leak = "leak-sentinel-value"
+    extra_env = {
+        "SLURM_CONF": "/private/sentinel/slurm.conf",
+        "SLURM_JOB_ID": leak,
+        "SLURM_JOB_NAME": leak,
+        "SBATCH_GRES": leak,
+        "SBATCH_GPUS": leak,
+        "SBATCH_GPUS_PER_NODE": leak,
+        "SBATCH_WAIT": leak,
+        "SALLOC_TEST": leak,
+        "SRUN_TEST": leak,
+        "SCANCEL_STATE": leak,
+        "SCANCEL_NAME": leak,
+        "SCONTROL_TEST": leak,
+        "SQUEUE_FORMAT": leak,
+    }
+    outcome = run_check(
+        tmp_path,
+        config={
+            "hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False},
+        },
+        args=("--approved", "--timeout", "2"),
+        extra_env=extra_env,
+    )
+
+    assert outcome.returncode == 1
+    calls = outcome.calls()
+    assert {call["tool"] for call in calls} == {"sbatch", "squeue", "scancel", "scontrol"}
+    allowed = {"SLURM_CONF"}
+    for call in calls:
+        assert call["env"].get("SLURM_CONF") == "/private/sentinel/slurm.conf"
+        assert set(call["env"]) == allowed, call
+    assert leak not in outcome.stdout
+    assert leak not in outcome.stderr
+    assert "/private/sentinel/slurm.conf" not in outcome.stdout
+    assert "/private/sentinel/slurm.conf" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_cluster_suffix_is_passed_to_read_cancel_and_confirm(tmp_path: Path) -> None:
+    config = {
+        "cluster_suffix": ";cluster.example",
+        "refuse_all_candidates": "gres",
+        "refuse_cases": block_later_cases(),
+    }
+    outcome = run_check(tmp_path, config=config, args=("--approved", "--timeout", "5"))
+
+    assert outcome.returncode == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["cluster"] == "cluster.example"
+    assert jobs[0]["state"] == "CANCELLED"
+    for call in outcome.calls("scontrol") + outcome.calls("scancel"):
+        assert "--clusters=cluster.example" in call["argv"], call
+        assert not any(";cluster.example" in arg for arg in call["argv"]), call
+    assert_no_private(outcome)
+
+
+def test_cluster_suffix_is_in_the_recovery_command(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"cluster_suffix": ";cluster.example", "scancel_noop": True},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["cluster"] == "cluster.example"
+    assert f"scancel --clusters=cluster.example {jobs[0]['id']}" in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_tres_field_and_all_gpu_family_fields_are_shown(tmp_path: Path) -> None:
+    extra_fields = {
+        "TresPerJob": "gres/gpu:1",
+        "TresPerNode": "gres/gpu:1",
+        "TresPerSocket": "gres/gpu:1",
+        "TresPerTask": "gres/gpu:1",
+        "CpusPerTres": "gres/gpu:4",
+        "MemPerTres": "gres/gpu:10G",
+    }
+    config = {
+        "tres_field": "TRES",
+        "fields_by_case": {"--gres=gpu:1": extra_fields},
+        "accept_pairs": [["--gres=gpu:1", "--gres=none"]],
+        "refuse_all_candidates": "gres",
+        "refuse_cases": block_later_cases("--gres=gpu:1"),
+    }
+    outcome = run_check(tmp_path, config=config, args=("--approved", "--timeout", "5"))
+
+    assert outcome.returncode == 1
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 90
+    accepted = [
+        row for row in rows if row["Case"] == "--gres=gpu:1" and row["Result"] == "accepted"
+    ]
+    assert len(accepted) == 1
+    row = accepted[0]
+    assert row["TRES"] == "cpu=1,mem=1G,node=1,gres/gpu=1"
+    for field, value in extra_fields.items():
+        assert f"{field}={value}" in row["GPU TRES"]
+    assert "TRES=gres/gpu=1" in row["GPU TRES"]
+    assert_no_private(outcome)
+
+
+def test_all_candidates_refused_is_not_success_and_does_not_cancel_candidates(
+    tmp_path: Path,
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"refuse_all_candidates": "gres"},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 90
+    assert all(row["Result"] == "refused" for row in rows)
+    assert all(row["Reason"] == "gres" for row in rows)
+    assert len(outcome.calls("sbatch")) == 15 + 90
+    jobs = outcome.jobs()
+    assert len(jobs) == 15  # only the no-override controls
+    assert all(job["state"] == "CANCELLED" for job in jobs)
+    assert len(outcome.calls("scancel")) == 15
+    assert len(outcome.calls("scontrol")) == 30
+    assert len(outcome.calls("squeue")) == 90  # lookup after every refusal
+    assert_no_private(outcome)
+
+
+def test_full_matrix_holds_one_job_at_a_time_and_prints_sanitized_table(
+    tmp_path: Path,
+) -> None:
+    config = {
+        "refuse_pairs": [
+            ["--gres=gpu:1", "--gres=none", "gres"],
+            ["--gpus=1", "--gpus=0", "option"],
+        ]
+    }
+    outcome = run_check(tmp_path, config=config, args=("--approved", "--timeout", "5"))
+
+    assert outcome.returncode == 0
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 90
+    refused = [row for row in rows if row["Result"] == "refused"]
+    assert len(refused) == 2
+    assert {row["Reason"] for row in refused} == {"gres", "option"}
+    accepted = [row for row in rows if row["Result"] == "accepted"]
+    assert len(accepted) == 88
+    assert all(row["Result"] in {"accepted", "refused"} for row in rows)
+    assert all("could not tell" not in row["Result"] for row in rows)
+    mem = [row for row in accepted if row["Case"] == "--mem-per-gpu=10G"]
+    cpus = [row for row in accepted if row["Case"] == "--cpus-per-gpu=4"]
+    assert mem and all("MemPerTres=gres/gpu:10G" in row["GPU TRES"] for row in mem)
+    assert cpus and all("CpusPerTres=gres/gpu:4" in row["GPU TRES"] for row in cpus)
+    assert_no_private(outcome)
+
+    name = run_name_from(outcome)
+    assert f"Run job name: {name}" in outcome.stderr
+    assert f"squeue --me --name={name}" in outcome.stderr
+    assert f'scancel --user="$USER" --name={name}' in outcome.stderr
+    for case_label in ("no GPU request", "--gpus-per-task=1", "--gpus-per-socket=1"):
+        assert any(row["Case"] == case_label for row in rows)
+
+    calls = outcome.calls()
+    i = 0
+    accepted_jobs = 0
+    while i < len(calls):
+        call = calls[i]
+        if call["tool"] == "sbatch":
+            argv = call["argv"]
+            assert "--hold" in argv
+            assert "--parsable" in argv
+            assert "--output=/dev/null" in argv
+            assert "--time=00:01:00" in argv
+            assert f"--job-name={name}" in argv
+            if call["accepted"]:
+                accepted_jobs += 1
+                job_id = call["job_id"]
+                assert calls[i + 1]["tool"] == "scontrol"
+                assert calls[i + 1]["job_id"] == job_id
+                assert calls[i + 1]["state"] == "PENDING"
+                assert calls[i + 2]["tool"] == "scancel"
+                assert calls[i + 2]["job_id"] == job_id
+                assert calls[i + 2]["ok"] is True
+                assert calls[i + 3]["tool"] == "scontrol"
+                assert calls[i + 3]["job_id"] == job_id
+                assert calls[i + 3]["state"] == "CANCELLED"
+                i += 4
+                continue
+        i += 1
+    assert i == len(calls)
+    assert accepted_jobs == 15 + 88
+    jobs = outcome.jobs()
+    assert len(jobs) == 15 + 88
+    assert all(job["state"] == "CANCELLED" for job in jobs)
+    assert all(job["held"] for job in jobs)
+    assert not list(tmp_path.glob("slurm-*.out"))
+
+
+def test_wide_gpu_named_error_is_not_a_refusal_and_queued_job_is_cleaned(
+    tmp_path: Path,
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={
+            "fail_after_queue_pairs": [["no GPU request", ""]],
+            "queue_fail_message": "sbatch: error: gres/gpu:1 failed while parsing --gpus",
+        },
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Case"] == "no GPU request"
+    assert rows[0]["Command-line candidate"] == ""
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "other"
+    assert "A held job may remain" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_exact_refusal_still_looks_up_and_cancels_a_queued_job(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={
+            "queue_on_refusal": True,
+            "refuse_pairs": [["no GPU request", "--gres=none", "gres"]],
+        },
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 2
+    jobs = outcome.jobs()
+    assert len(jobs) == 2
+    assert all(job["state"] == "CANCELLED" for job in jobs)
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Command-line candidate"] == "--gres=none"
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "gres"
+    assert "A held job may remain" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_signal_with_empty_squeue_listing_reports_recovery(tmp_path: Path) -> None:
+    config = {
+        "hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False},
+        "squeue_empty": True,
+    }
+    proc, state = start_check(tmp_path, config=config)
+    wait_for(state / "hang_sbatch")
+    proc.send_signal(signal.SIGTERM)
+    outcome = finish(proc, state)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("squeue")) == 1
+    assert outcome.jobs()[0]["state"] == "PENDING"
+    assert "A held job may remain" in outcome.stderr
+    assert "List jobs: squeue --me --name=" in outcome.stderr
+    assert 'Cancel jobs: scancel --user="$USER" --name=' in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_signal_with_failed_squeue_reports_recovery(tmp_path: Path) -> None:
+    config = {
+        "hang_sbatch": {"case": "no GPU request", "candidate": "", "print_id": False},
+        "squeue_fail": True,
+    }
+    proc, state = start_check(tmp_path, config=config)
+    wait_for(state / "hang_sbatch")
+    proc.send_signal(signal.SIGHUP)
+    outcome = finish(proc, state)
+
+    assert outcome.returncode == 128 + signal.SIGHUP
+    assert len(outcome.calls("squeue")) == 1
+    assert outcome.jobs()[0]["state"] == "PENDING"
+    assert "A held job may remain" in outcome.stderr
+    assert "List jobs: squeue --me --name=" in outcome.stderr
+    assert 'Cancel jobs: scancel --user="$USER" --name=' in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_unclear_with_known_id_and_failed_squeue_reports_name_and_cancels(
+    tmp_path: Path,
+) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={
+            "hang_sbatch": {
+                "case": "no GPU request",
+                "candidate": "",
+                "print_id": True,
+            },
+            "squeue_fail": True,
+        },
+        args=("--approved", "--timeout", "2"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("squeue")) == 1
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "A held job may remain" in outcome.stderr
+    assert "List jobs: squeue --me --name=" in outcome.stderr
+    assert 'Cancel jobs: scancel --user="$USER" --name=' in outcome.stderr
+    assert "Job recovery command" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_garbage_scontrol_output_is_not_cancel_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_run(argv: tuple[str, ...], _timeout: float) -> script.CommandResult:
+        calls.append(argv[0])
+        if argv[0] == "scancel":
+            return script.CommandResult(0, "", "")
+        return script.CommandResult(0, "garbage\nJobState=CANCELLED\n", "")
+
+    monkeypatch.setattr(script, "_run", fake_run)
+    monkeypatch.setattr(script.time, "sleep", lambda _seconds: None)
+    assert script._cancel_and_confirm(script.JobRef(7), 5) is False
+    assert calls == ["scancel", "scontrol"] * 3
+
+
+def test_garbage_squeue_lines_are_not_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        script,
+        "_run",
+        lambda _argv, _timeout: script.CommandResult(0, "not-a-job-id\n123\n", ""),
+    )
+    run = script.Run("nest-gpu-check-00000000", 5, ())
+    assert script._lookup_by_name(run) is None
+
+
+def test_failed_squeue_lookup_is_not_an_empty_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        script,
+        "_run",
+        lambda _argv, _timeout: script.CommandResult(1, "", "squeue failure"),
+    )
+    run = script.Run("nest-gpu-check-00000000", 5, ())
+    assert script._lookup_by_name(run) is None
+
+
+def test_invalid_job_id_response_counts_as_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_run(argv: tuple[str, ...], _timeout: float) -> script.CommandResult:
+        calls.append(argv[0])
+        if argv[0] == "scancel":
+            return script.CommandResult(0, "", "")
+        return script.CommandResult(1, "", "slurm_load_jobs error: Invalid job id specified\n")
+
+    monkeypatch.setattr(script, "_run", fake_run)
+    assert script._cancel_and_confirm(script.JobRef(7), 5) is True
+    assert calls == ["scancel", "scontrol"]
+
+
+def test_unclear_override_control_gets_a_row_and_reason(tmp_path: Path) -> None:
+    outcome = run_check(
+        tmp_path,
+        config={"refuse_pairs": [["no GPU request", "", "limit"]]},
+        args=("--approved", "--timeout", "5"),
+    )
+
+    assert outcome.returncode == 1
+    assert len(outcome.calls("sbatch")) == 1
+    assert len(outcome.calls("squeue")) == 1
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 1
+    assert rows[0]["Case"] == "no GPU request"
+    assert rows[0]["Command-line candidate"] == ""
+    assert rows[0]["Result"] == "could not tell"
+    assert rows[0]["Reason"] == "limit"
+    assert_no_private(outcome)
+
+
+def test_run_job_name_is_unique_per_run(tmp_path: Path) -> None:
+    names = []
+    for index in range(2):
+        outcome = run_check(
+            tmp_path / f"run-{index}",
+            config={"refuse_pairs": [["no GPU request", "", "option"]]},
+            args=("--approved", "--timeout", "5"),
+        )
+        assert outcome.returncode == 1
+        calls = outcome.calls("sbatch")
+        assert len(calls) == 1
+        names.append(calls[0]["job_name"])
+    assert len(set(names)) == 2
+    for name in names:
+        assert name.startswith("nest-gpu-check-")
+        assert len(name) == len("nest-gpu-check-") + 8
+
+
+def test_signal_during_table_printing_prints_table_and_exits_signal_code(
+    tmp_path: Path,
+) -> None:
+    driver = (
+        "import importlib.util, pathlib, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('verify', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['verify'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "original = mod._print_table\n"
+        "def slow_print(rows):\n"
+        "    pathlib.Path('table_ready').write_text('1')\n"
+        "    time.sleep(1.0)\n"
+        "    original(rows)\n"
+        "mod._print_table = slow_print\n"
+        "sys.exit(mod.main(['--approved', '--timeout', '5']))\n"
+    )
+    env = prepare(
+        tmp_path,
+        config={
+            "refuse_cases": block_later_cases("no GPU request"),
+            "refuse_all_candidates": "gres",
+            "accept_pairs": [["no GPU request", "--gres=none"]],
+        },
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", driver, str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wait_for(tmp_path / "table_ready", timeout=30)
+    proc.send_signal(signal.SIGTERM)
+    outcome = finish(proc, tmp_path / "state", timeout=20)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    rows = table_rows(outcome.stdout)
+    assert len(rows) == 90
+    assert "Traceback" not in outcome.stderr
+    assert_no_private(outcome)
+
+
+def test_signal_during_error_cleanup_still_cancels_job_and_prints_table(
+    tmp_path: Path,
+) -> None:
+    driver = (
+        "import importlib.util, json, os, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('verify', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['verify'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "state = Path(os.environ['FAKE_SLURM_STATE'])\n"
+        "job = {'id': 1001, 'case': 'no GPU request', 'candidate': '', "
+        "'job_name': 'x', 'state': 'PENDING', 'held': True, 'cluster': None, "
+        "'tres': 'cpu=1', 'fields': {}}\n"
+        "(state / 'jobs' / '1001.json').write_text(json.dumps(job))\n"
+        "def broken(run):\n"
+        "    run.started = True\n"
+        "    run.current = mod.JobRef(1001)\n"
+        "    raise RuntimeError('simulated matrix error')\n"
+        "mod._run_matrix = broken\n"
+        "sys.exit(mod.main(['--approved', '--timeout', '5']))\n"
+    )
+    env = prepare(tmp_path, config={"delay_scancel": 1.0})
+    proc = subprocess.Popen(
+        [sys.executable, "-c", driver, str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wait_for(tmp_path / "state" / "delay_scancel", timeout=30)
+    proc.send_signal(signal.SIGTERM)
+    outcome = finish(proc, tmp_path / "state", timeout=20)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "Site check failed before completion" in outcome.stderr
+    assert "A held job may remain" not in outcome.stderr
+    assert "| Case | Command-line candidate | Result | Reason | TRES | GPU TRES |" in outcome.stdout
+    assert "Traceback" not in outcome.stderr
+    assert_no_private(outcome)
 
 
 def test_parsable_job_id_parsing() -> None:
-    assert script.parse_job_id("123\n") == 123
-    assert script.parse_job_id("123;cluster.example\n") == 123
-    assert script.parse_job_id(" 123 ") == 123
+    assert script.parse_job_id("123\n") == script.JobRef(123)
+    assert script.parse_job_id("123;cluster.example\n") == script.JobRef(123, "cluster.example")
+    assert script.parse_job_id(" 123 ") == script.JobRef(123)
+    ref = script.parse_job_id("123;cluster.example\n")
+    assert ref is not None
+    assert ref.cluster_args == ("--clusters=cluster.example",)
+    assert ref.show_argv == ("scontrol", "--clusters=cluster.example", "show", "job", "123")
+    assert ref.cancel_argv == ("scancel", "--clusters=cluster.example", "123")
+    assert ref.cancel_command == "scancel --clusters=cluster.example 123"
+    plain = script.parse_job_id("123")
+    assert plain is not None
+    assert plain.show_argv == ("scontrol", "show", "job", "123")
+    assert plain.cancel_command == "scancel 123"
     for bad in (
         "",
         "Submitted batch job 123",
@@ -613,20 +1422,60 @@ def test_parsable_job_id_parsing() -> None:
         "00123",
         "123;host\nwarning",
         "123 ;host",
+        "123;",
+        "123;bad/host",
         "1" * 21,
     ):
         assert script.parse_job_id(bad) is None, bad
 
 
-def test_req_tres_parsing() -> None:
+def test_tres_job_and_state_parsing() -> None:
     output = (
         "JobId=7 JobName=survey\n"
         "   Account=secret\n"
         "   NodeList=secret\n"
+        "   JobState=PENDING Reason=None\n"
         "   ReqTRES=cpu=1,mem=1G,node=1,gres/gpu=0\n"
     )
     assert script.parse_tres(output) == "cpu=1,mem=1G,node=1,gres/gpu=0"
-    assert script.parse_tres("JobId=7 ReqTRES=cpu=1,gres/gpu:a100=1") == "cpu=1,gres/gpu:a100=1"
+    assert script.parse_state(output) == "PENDING"
+    assert script.parse_tres("JobId=7 ReqTRES=cpu=1,gres/gpu:a100=1") == ("cpu=1,gres/gpu:a100=1")
+    old_slurm = "JobId=7 TRES=cpu=1,mem=1G,gres/gpu=1\nJobState=CANCELLED\n"
+    assert script.parse_tres(old_slurm) == "cpu=1,mem=1G,gres/gpu=1"
+    assert script.parse_job(old_slurm) == script.JobData(
+        "cpu=1,mem=1G,gres/gpu=1", ("TRES=gres/gpu=1",)
+    )
+    assert script.parse_state(old_slurm) == "CANCELLED"
+    old_gres = "JobId=7 TRES=cpu=1,mem=1G,node=1,gres:gpu:1\nJobState=CANCELLED\n"
+    assert script.parse_tres(old_gres) == "cpu=1,mem=1G,node=1,gres:gpu:1"
+    old_data = script.parse_job(old_gres)
+    assert old_data == script.JobData("cpu=1,mem=1G,node=1,gres:gpu:1", ("TRES=gres:gpu:1",))
+    old_field = script.parse_job(
+        "JobId=7 ReqTRES=cpu=1\nJobState=PENDING\nTresPerNode=gres:gpu:1\n"
+    )
+    assert old_field == script.JobData("cpu=1", ("TresPerNode=gres:gpu:1",))
+    fields = (
+        "JobId=7 ReqTRES=cpu=1,gres/gpu=1\n"
+        "JobState=PENDING\n"
+        "TresPerJob=gres/gpu:1\n"
+        "TresPerNode=gres/gpu:1\n"
+        "TresPerSocket=gres/gpu:1\n"
+        "TresPerTask=gres/gpu:1\n"
+        "CpusPerTres=gres/gpu:4\n"
+        "MemPerTres=gres/gpu:10G\n"
+    )
+    data = script.parse_job(fields)
+    assert data is not None
+    assert data.tres == "cpu=1,gres/gpu=1"
+    assert data.gpu_items == (
+        "ReqTRES=gres/gpu=1",
+        "TresPerJob=gres/gpu:1",
+        "TresPerNode=gres/gpu:1",
+        "TresPerSocket=gres/gpu:1",
+        "TresPerTask=gres/gpu:1",
+        "CpusPerTres=gres/gpu:4",
+        "MemPerTres=gres/gpu:10G",
+    )
     for bad in (
         "JobId=7",
         "ReqTRES=host.example",
@@ -635,8 +1484,28 @@ def test_req_tres_parsing() -> None:
         "ReqTRES=cpu=1, bad=2",
         "ReqTRES=cpu=1\nReqTRES=cpu=2",
         f"ReqTRES=cpu=1,mem={'1' * 200}",
+        "ReqTRES=cpu=1\nTresPerNode=bad,,x",
     ):
         assert script.parse_tres(bad) is None, bad
+    for bad in (
+        "JobId=7",
+        "JobState=PENDING\nJobState=RUNNING",
+        "JobState=NOT SAFE",
+        "JobState=bad-state",
+    ):
+        assert script.parse_state(bad) is None, bad
+
+
+def test_task_and_socket_cases_include_required_companion_directives() -> None:
+    scripts = {case.label: case.script() for case in script.CASES}
+    for label in (
+        "--gpus-per-task=1",
+        "--tres-per-task=gres/gpu=1",
+        "--tres-per-task=gres/shard=1",
+        "--tres-per-task=gres/mps=25",
+    ):
+        assert "#SBATCH --ntasks=1" in scripts[label], label
+    assert "#SBATCH --sockets-per-node=1" in scripts["--gpus-per-socket=1"]
 
 
 def test_cases_cover_cpu_only_gpu_request_families() -> None:
