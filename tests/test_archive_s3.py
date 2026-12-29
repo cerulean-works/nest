@@ -767,7 +767,11 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.backend = object.__new__(SlurmBackend)
         self.env = None  # The remote shell's environment; a stand-in is put first on its PATH.
         self.backend._ssh_bounded = lambda command, limit: subprocess.run(
-            ["sh", "-c", command], capture_output=True, check=False, env=self.env
+            ["sh", "-c", command],
+            capture_output=True,
+            check=False,
+            env=self.env,
+            timeout=60,
         ).stdout[:limit]
         self.plain = self.backend._ssh_bounded
         self.backend._require_session = lambda operation, job_id=None: None
@@ -1642,9 +1646,11 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
         fence = os.path.join(self.attempt, ".nest-sweep.fence")
         ready = os.path.join(self.root, "holder-ready")
         release = os.path.join(self.root, "holder-release")
+        reached = os.path.join(self.root, "delete-flock")
         holder = subprocess.Popen(
             [
                 "flock",
+                "-s",
                 lock,
                 "sh",
                 "-c",
@@ -1684,6 +1690,10 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
             os.path.exists(ready),
             ("lock holder did not become ready", os.path.exists(ready)),
         )
+        real_flock = shutil.which("flock")
+        assert real_flock is not None
+        script = f'printf x > {shlex.quote(reached)}\nexec {shlex.quote(real_flock)} "$@"'
+        self.tool("flock", script)
         result: list[object] = []
 
         def run_delete():
@@ -1695,6 +1705,14 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
         thread = threading.Thread(target=run_delete, daemon=True)
         thread.start()
         try:
+            deadline = time.monotonic() + 30
+            while not os.path.exists(reached) and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNone(holder.poll(), "lock holder exited before it was released")
+            self.assertTrue(
+                os.path.exists(reached),
+                ("delete did not reach flock", thread.is_alive(), result),
+            )
             thread.join(timeout=0.5)
             self.assertIsNone(holder.poll(), "lock holder exited before it was released")
             self.assertTrue(
@@ -1710,7 +1728,7 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
             )
         finally:
             release_holder()
-            thread.join(timeout=30)
+            thread.join(timeout=90)
         self.assertFalse(thread.is_alive(), "delete did not finish after the lock was released")
         self.assertEqual(result, ["fenced"])
         with open(fence) as f:

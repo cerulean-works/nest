@@ -652,7 +652,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         tile = page.get_by_label("Your CPU-hours", exact=True)
         tile.wait_for()
         self.assertIn("26", tile.inner_text())
-        self.assertIn("6", page.get_by_label("Your GPU-hours", exact=True).inner_text())
+        self.assertEqual(
+            page.get_by_label("Your GPU-hours", exact=True).inner_text(), "6\nGPU-hours"
+        )
         page.get_by_text("The CPU-hours are CPUs allocated", exact=False).wait_for()
         # One Platform: no table that would repeat the total.
         self.assertEqual(page.get_by_role("table", name="CPU-hours by Platform").count(), 0)
