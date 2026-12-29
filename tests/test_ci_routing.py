@@ -189,7 +189,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(list(route["on"]), ["workflow_call"])
         self.assertEqual(route["permissions"], {})
         self.assertEqual(route["jobs"]["route"]["permissions"], {})
-        self.assertNotIn("self-hosted", str(route["jobs"]["route"]["runs-on"]))
+        self.assertEqual(route["jobs"]["route"]["runs-on"], "ubuntu-24.04")
 
     def test_only_the_listed_read_only_jobs_use_the_route(self) -> None:
         found: dict[str, set[str]] = {}
@@ -207,9 +207,13 @@ class WorkflowRoutingTest(unittest.TestCase):
                 runs_on = job.get("runs-on", "")
                 text = yaml.safe_dump(runs_on)
                 if "route" not in text:
-                    # A fixed label is never Evergreen or self-hosted.
-                    self.assertNotIn("self-hosted", text, f"{name}: {job_id}")
-                    self.assertNotIn("evergreen-ci", text, f"{name}: {job_id}")
+                    # Every other job names a GitHub-hosted label, never an expression.
+                    if "uses" not in job:
+                        self.assertIn(
+                            runs_on,
+                            ("ubuntu-latest", "ubuntu-24.04", "windows-2025"),
+                            f"{name}: {job_id}",
+                        )
                     continue
                 found.setdefault(name, set()).add(job_id)
                 if runs_on != ROUTED_RUNS_ON:
