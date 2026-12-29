@@ -101,7 +101,9 @@ says whether the Controller ran it; the other classes carry what the
 Controller sent.
 
 A refusal for which the Controller has no class here raises
-`ControllerRefusalError`. The errors of the other calls of the SDK come as
+`ControllerRefusalError`. Its `reason` is the reason at the end of its message,
+or the kind of its trailer when the message ends with none. The errors of the
+other calls of the SDK come as
 they do there: for example `AuthenticationRequiredError` when a Nest session
 is needed and none was accepted, `RemoteAccessDeniedError` when you may not
 do what you asked, and `RpcTimeoutError` or `ConnectionError` when the

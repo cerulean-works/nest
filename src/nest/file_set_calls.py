@@ -32,6 +32,7 @@ from . import client
 from ._logging import request_context
 from .errors import (
     ERROR_KIND_METADATA,
+    ControllerRefusalError,
     FileSetBusyError,
     FileSetError,
     FileSetFilesError,
@@ -603,7 +604,8 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
     """The error of the SDK for a call on a file set that ended in `exc`: the class of
     its row for its status and its kind, with the message of the Controller. A status and
     a kind that no row names give the error the SDK has today for a call that submits
-    nothing, and a refusal with a status of the client gives `ControllerRefusalError`.
+    nothing, and a refusal with a status of the client gives `ControllerRefusalError`,
+    whose reason is the kind of the trailer when the message ends with no reason.
 
     Returns:
         `Exception | None`: The error to raise, or `None` to raise `exc` again.
@@ -627,7 +629,12 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
     if status == grpc.StatusCode.UNIMPLEMENTED:
         return UnsupportedFeatureError(_NO_FILE_SETS, ("file_sets",))
     if status in client._REFUSAL_STATUSES:
-        return client._refusal(call, status)
+        error = client._refusal(call, status)
+        if error.reason is None and isinstance(kind, str):
+            # The kind of the trailer stands in for the reason at the end of the
+            # message, which the Controller did not send.
+            return ControllerRefusalError(status.name, error.message, kind, exc)
+        return error
     return client._controller_error(
         exc,
         act.config.address,

@@ -1700,7 +1700,7 @@ STORE_OFF = (
             BUSY_SAID,
         ),
         ([STORE_OFF], FileSetUnavailableError, 1, STORE_OFF_MESSAGE),
-        ([RATE_LIMITED] * 9, ControllerRefusalError, 9, TOO_MANY),
+        ([RATE_LIMITED] * 9, ControllerRefusalError, 9, f"{TOO_MANY} [rate_limited]"),
     ],
 )
 def test_a_write_the_controller_refused_before_it_ran_keeps_its_error(
@@ -2091,6 +2091,35 @@ def test_the_error_after_20_minutes_says_what_may_be_and_how_to_look_and_to_go_o
     for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
         assert word not in text.lower(), word
     assert (file_set_calls.SEAL_PATIENCE, file_set_calls.SEAL_DEADLINE) == (1200.0, 300.0)
+
+
+ONLY_A_KIND = [
+    (grpc.StatusCode.FAILED_PRECONDITION, 1, "file_sets_unavailable"),
+    (grpc.StatusCode.INVALID_ARGUMENT, 1, "manifest"),
+    (grpc.StatusCode.INVALID_ARGUMENT, 1, "file_too_large"),
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, 9, "rate_limited"),
+]
+
+
+@pytest.mark.parametrize(("status", "sent", "kind"), ONLY_A_KIND)
+def test_a_refusal_whose_message_ends_with_no_reason_takes_its_kind_as_reason(
+    refusing, monkeypatch, status, sent, kind
+):
+    """The Controller names the kind in its trailer alone. A refusal the SDK has
+    no row for keeps its class, and that kind is the reason of the error."""
+    said = "The page sent is over what a file set takes."
+    refusing.endings["PutFileSetPage"] = [(status, said, ((ERROR_KIND_METADATA, kind),))] * sent
+    waits = waits_of(monkeypatch)
+    page = execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=b"{}")
+
+    with _Act() as act:
+        error = refused(act, "PutFileSetPage", page)
+
+    assert type(error) is ControllerRefusalError
+    assert (error.status, error.message, error.reason) == (status.name, said, kind)
+    assert str(error) == f"{said} [{kind}]"
+    assert len(waits) == sent - 1
+    assert len(asked(refusing, "PutFileSetPage")) == sent
 
 
 def test_a_seal_the_controller_refuses_is_not_asked_again(refusing, monkeypatch):
