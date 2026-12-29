@@ -942,40 +942,44 @@ def test_a_file_set_is_not_made_again_when_no_page_can_be_sent_after_a_lost_answ
     assert names_of(served) == ["CreateFileSet", "PutFileSetPage", "GetFileSetPages"]
 
 
-@pytest.mark.parametrize(
-    "ending, cls", [(LOST, FileSetUnknownError), (NEVER_SENT, ConnectionError)]
-)
-def test_three_answers_of_one_page_lost_in_a_row_end_the_send(
-    served, tmp_path, monkeypatch, ending, cls
-):
-    """The answer of the page is lost three times in a row: the third ends the
-    send with the error of that answer, after the waits of a refusal with no
-    kind. The seal is not asked."""
+@pytest.mark.parametrize("ending", [LOST, NEVER_SENT], ids=["a lost answer", "a call never sent"])
+def test_five_answers_of_one_page_lost_in_a_row_end_the_send(served, tmp_path, monkeypatch, ending):
+    """The answer of the page is lost five times in a row: the fifth ends the
+    send with `FileSetUnknownError`, which names the file set and the page. The
+    error of the last call is neither its cause nor its context. Before it the
+    SDK waits as after a refusal with no kind: 2, 4, 8 and 16 seconds. The
+    seal is not asked."""
     where = folder(tmp_path, ("a.bin", b"faces"))
-    served.endings["PutFileSetPage"] = [ending] * 3
+    served.endings["PutFileSetPage"] = [ending] * 5
     waits = []
     monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
 
-    with pytest.raises(cls):
+    with pytest.raises(FileSetUnknownError) as unknown:
         file_set_calls.send_files(where)
 
-    assert waits == [2.0, 4.0]
+    assert str(unknown.value) == (
+        "Nest cannot say whether page 0 of the manifest of the file set "
+        f"{IDENT} was added: the answers of 5 calls that send it in a row were lost. "
+        f'Send the folder again with file_set_id="{IDENT}" to take the send up again.'
+    )
+    assert unknown.value.__cause__ is None and unknown.value.__context__ is None
+    # A call that was never sent has waits of the SDK's own before it, each
+    # shorter than 2 seconds.
+    assert [wait for wait in waits if wait >= 2.0] == [2.0, 4.0, 8.0, 16.0]
+    assert waits == [2.0, 4.0, 8.0, 16.0] or ending == NEVER_SENT
     assert names_of(served) == [
         "CreateFileSet",
-        "PutFileSetPage",
-        "GetFileSetPages",
-        "PutFileSetPage",
-        "GetFileSetPages",
+        *["PutFileSetPage", "GetFileSetPages"] * 4,
         "PutFileSetPage",
     ]
     assert served.service.state == "uploading"
 
 
-@pytest.mark.parametrize("lost", [1, 2])
+@pytest.mark.parametrize("lost", [1, 2, 4])
 def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypatch, lost):
     """Three pages in a row each lose `lost` answers and are taken by the call
-    after. More answers were lost than three, but never three for one page in
-    a row: all four pages are put and no error is raised. The pages and the
+    after. More answers were lost than five, but never five for one page in a
+    row: all four pages are put and no error is raised. The pages and the
     puts are stand-ins that take what the loop gives them."""
     made = [b"page 0", b"page 1", b"page 2", b"page 3"]
     taken: set[int] = set()
@@ -1001,7 +1005,7 @@ def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypa
 
     assert taken == {0, 1, 2, 3}
     assert tries == {0: lost + 1, 1: lost + 1, 2: lost + 1, 3: 1}
-    assert waits == [2.0, 4.0][:lost] * 3
+    assert waits == [2.0, 4.0, 8.0, 16.0][:lost] * 3
 
 
 @pytest.mark.parametrize("jobs", [2, 4])

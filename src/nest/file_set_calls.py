@@ -1230,9 +1230,17 @@ def _text(name: str, value: object) -> str:
     return value
 
 
-LOST_ANSWERS = 3
+LOST_ANSWERS = 5
 """How many answers of one page may be lost in a row before the send ends with
-the error of the last of them."""
+[`PAGE_LOST`]."""
+
+PAGE_LOST = (
+    "Nest cannot say whether page {number} of the manifest of the file set {file_set_id} "
+    "was added: the answers of {count} calls that send it in a row were lost. Send the "
+    'folder again with file_set_id="{file_set_id}" to take the send up again.'
+)
+"""What the SDK says when the answers of [`LOST_ANSWERS`] calls that put one
+page in a row were lost."""
 
 
 def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None:
@@ -1240,26 +1248,34 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
     When the answer of a call was lost, the pages the Controller accepted are
     read, the SDK waits as it does after a refusal with no kind, and a page is
     sent again only when it was not accepted. After [`LOST_ANSWERS`] answers of
-    one page lost in a row, the last of their errors is raised. A page the
-    Controller accepted starts the count again."""
+    one page lost in a row, the send ends with `FileSetUnknownError`, which
+    names the file set. A page the Controller accepted starts the count again.
+    The error is raised outside the block that holds the calls that ended: the
+    last of their errors is not the cause of it."""
     number = first
     lost = 0
-    while number < len(made):
+    error: FileSetUnknownError | None = None
+    while number < len(made) and error is None:
         page = number
         try:
             put_page(act, ident, made[page])
         except ConnectionError, FileSetUnknownError:
             lost += 1
             if lost == LOST_ANSWERS:
-                raise
+                error = FileSetUnknownError(
+                    PAGE_LOST.format(number=page, file_set_id=ident, count=LOST_ANSWERS)
+                )
+                continue
             # A page whose answer was lost is not known to be in the file set: the
             # pages the Controller accepted are read before any page is sent again.
             number = max(page, len(pages(act, ident)))
             act._pause(2.0**lost)
             lost = 0 if number != page else lost
-            continue
-        lost = 0
-        number = page + 1
+        else:
+            lost = 0
+            number = page + 1
+    if error is not None:
+        raise error
 
 
 def _sent(
