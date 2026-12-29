@@ -104,7 +104,7 @@ set (852 tests) with coverage:
 More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
 worker per vCPU, at most 8, and buys its speed with shards instead:
 it splits the suite into four disjoint shards that run on separate runners, 4-vCPU
-GitHub-hosted ones or [self-hosted ones](ci-self-hosted-runner). `NEST_TEST_SHARD` selects one
+GitHub-hosted ones or 8-vCPU [Evergreen ones](#where-ci-runs). `NEST_TEST_SHARD` selects one
 shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
 or by module for plain test functions, and the groups are balanced by the durations
 recorded in `tests/test_durations.json`. A group the file does not list yet counts as
@@ -125,9 +125,8 @@ run. A stale file only unbalances the shards; it never changes which tests run.
 
 Each pull request runs four workflows concurrently. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
-never cancelled. In each workflow a `route` job first decides whether its jobs run on
-GitHub-hosted runners or, for trusted events with `NEST_CI_SELF_HOSTED` set, on the
-self-hosted pool; see [Run CI on a self-hosted runner](ci-self-hosted-runner).
+never cancelled. In each workflow a `route` job first decides
+[where its jobs run](#where-ci-runs).
 
 - **Tests** (`test (3.14, shard N/4)`, `coverage` and `windows-locks`): four parallel shard jobs,
   each with PostgreSQL 17, a TLS PostgreSQL (both throwaway, with `fsync`,
@@ -169,6 +168,32 @@ Controller and database run independently, and the documented backup and restore
 commands work. `bash tests/smoke_compose_postgres_upgrade.sh` runs the documented
 PostgreSQL 17 to 18 upgrade and its rollback, and checks that records and the
 schema history survive both.
+
+### Where CI runs
+
+Pushes to `dev`, `main` and `release`, pull requests from a branch of this repository
+and manual runs use Evergreen CI (`evergreen-ci-*`). Pull requests from forks, tags and
+every job that publishes stay on GitHub-hosted runners. The repository variable
+`NEST_CI_EVERGREEN` changes that for the trusted events:
+
+| `NEST_CI_EVERGREEN` | Trusted events run on |
+| --- | --- |
+| unset or `true` | Evergreen |
+| `dispatch` | Evergreen for manual runs, GitHub-hosted runners for the rest |
+| `false` | GitHub-hosted runners |
+
+**To fall back** when Evergreen is down:
+
+1. Run `gh variable set NEST_CI_EVERGREEN --repo cerulean-works/nest --body false`.
+2. Cancel the runs that wait for Evergreen.
+3. Re-run **all** their jobs. Re-running only the failed ones keeps the earlier choice of
+   runner.
+
+**Approving a fork's CI run.** A fork can edit the workflows and ask for Evergreen itself,
+so the maintainer's approval is what keeps its code off those machines. Read the whole
+diff first, check the latest commit again after every push, and never approve a fork's
+change to `.github/`. The full rule is in
+[Evergreen's docs](https://docs.cerulean.works/infra/main/guide/github-runners/#public).
 
 ## Develop the Console
 

@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -90,9 +90,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has these packages instead
-      # (scripts/ci-runner/image/Dockerfile).
+      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # Evergreen's runner image lacks that source and has these packages already.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -139,9 +138,14 @@ jobs:
       - name: Install the pinned shellcheck
         run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
-      # Evergreen's runner image clears apt lists and does not preinstall zsh.
-      - name: Install zsh for the submission shell tests
-        run: command -v zsh >/dev/null || { sudo apt-get update && sudo apt-get install -y zsh; }
+      # The Tailnet SSH template's tests need nc, and are skipped without it.
+      # Evergreen's runner image clears apt lists and preinstalls neither.
+      - name: Install zsh and nc for the submission shell and Tailnet SSH tests
+        run: |
+          if ! command -v zsh || ! command -v nc; then
+            sudo apt-get update
+            sudo apt-get install -y zsh netcat-openbsd
+          fi
       # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
@@ -188,16 +192,15 @@ jobs:
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
-      # The tests launch headless Chromium, which runs the headless shell only. The
-      # self-hosted runner image has Chromium's system libraries already and no sudo.
+      # The tests launch headless Chromium, which runs the headless shell only. Evergreen's
+      # runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
-      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, as
-      # many as the self-hosted runner's CPU set allows): more workers than cores
-      # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
-      # CI buys its speed with more shards instead (see docs/source/developing.md).
+      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, 8 on
+      # Evergreen): more workers than cores finish a little sooner but leave
+      # timing-sensitive tests short of CPU (#184), so CI buys its speed with more shards instead (see docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
       # wait on one worker's backlog of slow tests. Each shard leaves its combined
       # coverage data and its tests' durations in files of its own for the coverage job.
@@ -213,7 +216,8 @@ jobs:
       # The pool runs as root, which kills a container that survives a failed docker
       # kill or rm through its cgroup and keeps the runner; the step above runs as the
       # runner's user, who can't, so its real-Docker test takes the ALERT path. This
-      # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
+      # runs that test as root too. Hosted runners only: on Evergreen,
+      # Docker runs in a container of its own.
       - name: Test the runner pool's kill outside Docker as root
         if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
         run: >-
@@ -239,7 +243,7 @@ jobs:
 
   # Windows has file locks of its own and refuses to replace a file that is open, so the
   # tests of the stored login's lock run there too (#509). Only those tests, on a hosted
-  # runner, never the self-hosted pool.
+  # runner, never on Evergreen.
   windows-locks:
     runs-on: windows-2025
     timeout-minutes: 10

@@ -1,5 +1,10 @@
 # Run CI on a self-hosted runner
 
+> **Not in use.** Trusted runs use Evergreen CI, and no workflow asks for this pool any
+> more. This page and `scripts/ci-runner/` describe the pool as it was;
+> `NEST_CI_SELF_HOSTED` has no effect. To choose where CI runs, see
+> [Where CI runs](developing#where-ci-runs).
+
 Nest's trusted CI can run on a dedicated self-hosted machine instead of
 GitHub-hosted runners, which shortens the test shards and avoids queueing. The
 repository is public, so the design keeps untrusted code off that machine. Fork pull

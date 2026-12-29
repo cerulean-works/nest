@@ -55,11 +55,12 @@ ROUTE_ENV = {
     "EVERGREEN": "${{ inputs.evergreen }}",
 }
 ROUTED_RUNS_ON = "${{ fromJSON(needs.route.outputs.runs-on) }}"
+HOSTED = r"ubuntu-(?:latest|[0-9.]+)"
 ROUTED_CONDITIONAL_RE = re.compile(
     r"^\$\{\{ needs\.route\.outputs\.self-hosted == 'true' && "
     r"(matrix\.evergreen|'evergreen-ci-"
     r"(?:2vcpu-4gbram|4vcpu-8gbram|8vcpu-16gbram|16vcpu-32gbram)') "
-    r"\|\| '[a-z0-9][a-z0-9.-]*' \}\}$"
+    rf"\|\| '{HOSTED}' \}}\}}$"
 )
 
 
@@ -201,6 +202,7 @@ class WorkflowRoutingTest(unittest.TestCase):
                     self.assertEqual(job_id, "route", name)
                     self.assertEqual(job["uses"], "./.github/workflows/ci-route.yml", name)
                     self.assertIn(job["with"]["evergreen"], EVERGREEN_FLAVORS, name)
+                    self.assertRegex(job["with"]["hosted"], f"^{HOSTED}$", name)
                     continue
                 runs_on = job.get("runs-on", "")
                 text = yaml.safe_dump(runs_on)
