@@ -19,8 +19,17 @@ and never prints any other value. Only `recover-migrate --apply` changes anythin
 and all it can do is remove one container that never started.
 
 A failed Docker or Compose command is reported without Docker's own text, which
-can quote secrets: the message names the step, the exit code (when there is one)
-and the command to run by hand to see why. The command shown holds no secret.
+can quote secrets. The message names the step, the exit code (when there is one)
+and a command to run by hand to see why. A command shown drops the data it would
+print to standard output (`>/dev/null`, or `docker logs --tail 0`), keeping only
+the error. The exception is a probe that runs a script inside a container: it
+reports the step and exit code, without a command. A Compose command is built
+from the call that failed (`env -u`, project, files and profiles, and the unset
+origin range handled as in the preflight override); its output can quote the env
+file and must not be shared. When Compose names a line, the message names the file
+and line and gives no command. When removing the stuck container fails, the message
+suggests running `migrate-status`, then `recover-migrate` again, never a raw
+`docker rm`.
 
 Both failures have occurred on a hosted Dokploy deployment:
 

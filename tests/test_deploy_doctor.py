@@ -275,6 +275,38 @@ class MigrateStatusTests(unittest.TestCase):
         self.assertTrue(rows[1]["replacement"])
         self.assertEqual(code, 3)
 
+    def test_unreadable_logs_keep_the_report_and_exit_code(self):
+        failed = container("nest-migrate-1", "exited", exit_code=3, started="2026-11-26T08:00:00Z")
+        running = container("nest-migrate-1", "running", pid=42, started="2026-11-26T08:00:00Z")
+        _, stuck = incident_containers()
+        cases = {
+            "failed": ([failed], 4, "failed"),
+            "failed and stuck": ([failed, stuck], 3, "failed"),
+            "running": ([running], 5, "running"),
+        }
+        for label, (containers, expected, state_name) in cases.items():
+            for as_json in (False, True):
+                with self.subTest(label=label, json=as_json):
+                    fake = FakeDocker(containers, logs={containers[0]["Id"]: None})
+                    argv = ["migrate-status", "--logs", "3"] + (["--json"] if as_json else [])
+                    code, out = run(argv, fake)
+                    self.assertEqual(code, expected, out)
+                    expected_failure = (
+                        "could not read the logs: docker logs failed: exit code 1; "
+                        f"run it by hand to see why: docker logs --tail 0 "
+                        f"{containers[0]['Id']} >/dev/null"
+                    )
+                    self.assertIn(expected_failure, out)
+                    self.assertNotIn("Error response from daemon", out)
+                    if as_json:
+                        rows = [json.loads(line) for line in out.splitlines()]
+                        row = next(r for r in rows if r["state"] == state_name)
+                        self.assertIn(expected_failure, row["logs"])
+                    else:
+                        self.assertIn(state_name, out)
+                        if expected == 3:
+                            self.assertIn("Recover with:", out)
+
 
 class RecoverMigrateTests(unittest.TestCase):
     def test_dry_run_changes_nothing(self):
@@ -297,6 +329,34 @@ class RecoverMigrateTests(unittest.TestCase):
         self.assertEqual(removals, [["docker", "rm", stuck["Id"]]])
         self.assertEqual(set(fake.containers), {done["Id"], running["Id"]})
         self.assertIn("Deploy again", out)
+
+    def test_a_failed_removal_suggests_status_and_recovery_not_a_raw_removal(self):
+        done, stuck = incident_containers()
+        canary = "remove-canary-91b2"
+        fake = FakeDocker([done, stuck])
+        original = fake.__call__
+
+        def failing_docker(argv):
+            if list(argv[:2]) == ["docker", "rm"]:
+                fake.calls.append(list(argv))
+                return doctor.Result(1, canary, f"Error: {canary}")
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=failing_docker),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn("removing the stuck migrate container failed: exit code 1", output)
+        self.assertIn("migrate-status", output)
+        self.assertIn("recover-migrate", output)
+        self.assertNotIn("docker rm", output)
+        self.assertNotIn(canary, output)
+        self.assertNotIn("Error:", output)
 
     def test_apply_refuses_completed_failed_and_running_containers(self):
         for state in (
@@ -2262,13 +2322,24 @@ class DockerFailureTextTests(unittest.TestCase):
         self.assertIn("docker ps failed: exit code 7; run it by hand to see why: docker ps", output)
         self.assertIn("--filter label=com.docker.compose.project=nest", output)
         self.assertIn("--filter label=com.docker.compose.service=migrate", output)
+        self.assertIn(">/dev/null", output)
         self.assertNotIn(self.CANARY, output)
         self.assertNotIn("Error response from daemon", output)
 
     def test_every_ok_step_reports_its_step_exit_code_and_command(self):
         cases = (
-            (["docker", "network", "ls", "--quiet", "--no-trunc"], "docker network ls", 11),
-            (["docker", "network", "inspect", "net-id"], "docker network inspect", 12),
+            (
+                ["docker", "network", "ls", "--quiet", "--no-trunc"],
+                "docker network ls",
+                11,
+                "docker network ls --quiet --no-trunc >/dev/null",
+            ),
+            (
+                ["docker", "network", "inspect", "net-id"],
+                "docker network inspect",
+                12,
+                "docker network inspect net-id >/dev/null",
+            ),
             (
                 [
                     "docker",
@@ -2281,11 +2352,19 @@ class DockerFailureTextTests(unittest.TestCase):
                 ],
                 "docker ps",
                 13,
+                (
+                    "docker ps --all --quiet --no-trunc --filter "
+                    "label=com.docker.compose.project=nest >/dev/null"
+                ),
             ),
-            (["docker", "container", "inspect", "container-id"], "docker container inspect", 14),
-            (["docker", "rm", "container-id"], "docker rm", 15),
+            (
+                ["docker", "container", "inspect", "container-id"],
+                "docker container inspect",
+                14,
+                "docker container inspect container-id >/dev/null",
+            ),
         )
-        for argv, step, code in cases:
+        for argv, step, code, hint in cases:
             with self.subTest(step=step):
                 docker = doctor.Docker(
                     run=lambda called, argv=argv, code=code: (
@@ -2297,11 +2376,9 @@ class DockerFailureTextTests(unittest.TestCase):
                 with self.assertRaises(doctor.DockerError) as caught:
                     docker._ok(argv)
                 message = str(caught.exception)
-                self.assertTrue(
-                    message.startswith(
-                        f"{step} failed: exit code {code}; run it by hand to see why: "
-                    ),
+                self.assertEqual(
                     message,
+                    f"{step} failed: exit code {code}; run it by hand to see why: {hint}",
                 )
                 self.assertNotIn(self.CANARY, message)
                 self.assertNotIn("last line", message)
@@ -2315,7 +2392,7 @@ class DockerFailureTextTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("could not read the logs: docker logs failed: exit code 9", message)
         self.assertIn(
-            "run it by hand to see why: docker logs --since 2026-11-26T09:00:00Z abc123def456789",
+            "run it by hand to see why: docker logs --tail 0 abc123def456789 >/dev/null",
             message,
         )
         self.assertNotIn(self.CANARY, message)
@@ -2324,13 +2401,18 @@ class DockerFailureTextTests(unittest.TestCase):
             docker.logs("abc123def456", 5)
         message = str(caught.exception)
         self.assertIn("could not read the logs: docker logs failed: exit code 9", message)
-        self.assertIn("run it by hand to see why: docker logs --tail 5 abc123def456", message)
+        self.assertIn(
+            "run it by hand to see why: docker logs --tail 0 abc123def456 >/dev/null", message
+        )
         self.assertNotIn(self.CANARY, message)
 
         with self.assertRaises(doctor.DockerError) as caught:
             doctor.run_command(["nest-no-such-doctor-command", "--flag"])
         self.assertIn("is not installed", str(caught.exception))
-        self.assertIn("the command is: nest-no-such-doctor-command --flag", str(caught.exception))
+        self.assertIn(
+            "the command is: nest-no-such-doctor-command --flag >/dev/null",
+            str(caught.exception),
+        )
 
         with (
             mock.patch.object(
@@ -2344,8 +2426,84 @@ class DockerFailureTextTests(unittest.TestCase):
         self.assertEqual(
             str(caught.exception),
             "docker network ls failed: no answer in 1 s; "
-            "run it by hand to see why: docker network ls --quiet",
+            "run it by hand to see why: docker network ls --quiet >/dev/null",
         )
+
+    def test_a_script_probe_reports_step_and_exit_code_without_a_command(self):
+        for argv in (
+            ["docker", "exec", "cid", "sh", "-c", doctor.SOCKET_TABLES],
+            [
+                "docker",
+                "exec",
+                "cid",
+                "bash",
+                "-c",
+                doctor.ADMIN_GET,
+                "admin",
+                "80",
+                "/config_dump",
+            ],
+            ["docker", "exec", "--detach", "cid", "bash", "-c", "sleep 1"],
+        ):
+            with self.subTest(argv=argv[:6]):
+                message = doctor.command_failure(argv, 3)
+                self.assertIn("docker exec failed: exit code 3", message)
+                self.assertNotIn("run it by hand", message)
+                self.assertNotIn("sh -c", message)
+                self.assertNotIn("bash -c", message)
+
+    def test_every_hint_drops_the_data_a_fake_docker_prints(self):
+        canary = "nest-hint-canary-6a1c"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "docker"
+            program.write_text(f"#!/bin/sh\nprintf '%s\\n' '{canary}'\nexit 1\n")
+            program.chmod(0o755)
+            hints = [
+                doctor.command_failure(["docker", "network", "ls", "--quiet", "--no-trunc"], 7),
+                doctor.command_failure(["docker", "network", "inspect", "net-id"], 7),
+                doctor.command_failure(["docker", "ps", "--all", "--quiet", "--no-trunc"], 7),
+                doctor.command_failure(["docker", "container", "inspect", "container-id"], 7),
+                doctor.command_failure(
+                    ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", "img"], 7
+                ),
+                doctor.command_failure(
+                    ["docker", "logs", "--since", "2026-01-01T00:00:00Z", "cid"], 7
+                ),
+                doctor.command_failure(["docker", "exec", "cid", "cat", "/run/secrets/x"], 7),
+                doctor.command_failure(["docker", "exec", "cid", "getent", "ahosts", "name"], 7),
+                doctor.command_failure(["docker", "exec", "cid", "nest-postgres-tls", "status"], 7),
+                doctor.command_failure(["docker", "compose", "version", "--short"], 7),
+            ]
+            for message in hints:
+                hint = message.split("run it by hand to see why: ", 1)[1]
+                with self.subTest(hint=hint):
+                    done = subprocess.run(
+                        ["/bin/sh", "-c", hint],
+                        env={"PATH": f"{root}:/usr/bin:/bin"},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotIn(canary, done.stdout + done.stderr)
+
+    def test_a_hint_keeps_a_path_with_shell_characters(self):
+        tricky = "nest dir ;$'\"quoted/secret file"
+        message = doctor.command_failure(["docker", "exec", "cid", "cat", tricky], 1)
+        hint = message.split("run it by hand to see why: ", 1)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "docker"
+            program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg" >&2; done\n')
+            program.chmod(0o755)
+            done = subprocess.run(
+                ["/bin/sh", "-c", hint],
+                env={"PATH": f"{directory}:/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr.splitlines(), ["exec", "cid", "cat", tricky])
 
 
 class ComposeVersionTests(unittest.TestCase):
@@ -2386,9 +2544,11 @@ class ComposeVersionTests(unittest.TestCase):
         docker = doctor.Docker(run=missing)
         check = doctor.compose_version_check(docker, True)
         self.assertEqual(check.status, "FAIL")
-        self.assertIn("docker compose version failed", check.detail)
-        self.assertIn("run it by hand to see why: docker compose version --short", check.detail)
-        self.assertNotIn("docker is not installed", check.detail)
+        self.assertIn(
+            "docker compose version failed: docker is not installed; "
+            "run it by hand to see why: docker compose version --short >/dev/null",
+            check.detail,
+        )
 
     def test_a_failed_call_names_step_exit_code_and_command_without_docker_text(self):
         canary = "compose-version-canary-8b2e"
@@ -2397,10 +2557,25 @@ class ComposeVersionTests(unittest.TestCase):
         self.assertIn("needs v2.26", check.detail)
         self.assertIn(
             "docker compose version failed: exit code 7; run it by hand to see why: "
-            "docker compose version --short",
+            "docker compose version --short >/dev/null",
             check.detail,
         )
         self.assertNotIn(canary, check.detail)
+
+    def test_a_timeout_keeps_its_reason_and_safe_command(self):
+        def slow(argv):
+            raise doctor.DockerError(
+                "docker compose version failed: no answer in 30 s",
+                reason="no answer in 30 s",
+            )
+
+        check = doctor.compose_version_check(doctor.Docker(run=slow), True)
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn(
+            "docker compose version failed: no answer in 30 s; "
+            "run it by hand to see why: docker compose version --short >/dev/null",
+            check.detail,
+        )
 
 
 class DokployEnvFormTests(unittest.TestCase):
@@ -2711,9 +2886,10 @@ class LogLeakCheckTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn(
             "could not read the logs: docker logs failed: exit code 1; "
-            "run it by hand to see why: docker logs ",
+            "run it by hand to see why: docker logs --tail 0 ",
             out,
         )
+        self.assertIn(">/dev/null", out)
         self.assertNotIn("Error response from daemon", out)
 
     def test_a_missing_service_or_project_never_passes(self):
@@ -3581,6 +3757,133 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("WARN containers: the Controller was (re)started after the gateway", out)
 
+    def test_failed_calls_report_step_exit_code_and_safe_hint_without_output(self):
+        canary = "gateway-failure-canary-6d1f"
+
+        class CanaryRuntimeDocker(RuntimeDocker):
+            def __call__(self, argv):
+                result = super().__call__(argv)
+                if result.returncode != 0:
+                    return doctor.Result(result.returncode, canary, canary)
+                return result
+
+        controller, gateway = self.following()
+
+        def make(*, resolves="default", sockets=None, **options):
+            if resolves == "default":
+                resolves = ["10.253.250.2"]
+            if sockets is None:
+                sockets = {gateway["Id"]: proc_tcp(PROBE), controller["Id"]: proc_tcp(MIRROR)}
+            proxy = edge_proxy()
+            return CanaryRuntimeDocker(
+                [controller, gateway, proxy],
+                resolves=resolves,
+                sockets=sockets,
+                networks=[edge_network(proxy, gateway), self.origin()],
+                **options,
+            )
+
+        edge_hint = f"docker exec {gateway['Id']}"
+        cases = (
+            (
+                "upstream getent",
+                lambda: make(resolves=None),
+                None,
+                (
+                    "does not resolve inside the gateway; docker exec failed: exit code 2; "
+                    f"run it by hand to see why: {edge_hint} getent ahosts "
+                    "controller-grpc-origin >/dev/null"
+                ),
+                False,
+            ),
+            (
+                "edge getent",
+                lambda: make(edge={"resolves": None}),
+                "edge_proxy_runtime",
+                (
+                    "dokploy-traefik could not be resolved inside the gateway; docker exec "
+                    f"failed: exit code 2; run it by hand to see why: {edge_hint} getent "
+                    "ahosts dokploy-traefik >/dev/null"
+                ),
+                False,
+            ),
+            (
+                "rbac read",
+                lambda: make(edge={"rendered": None}),
+                "edge_proxy_runtime",
+                (
+                    "could not read /tmp/nest-grpc/edge/edge-rbac.yaml in the gateway; "
+                    f"docker exec failed: exit code 1; run it by hand to see why: {edge_hint} "
+                    "cat /tmp/nest-grpc/edge/edge-rbac.yaml >/dev/null"
+                ),
+                False,
+            ),
+            (
+                "watcher state read",
+                lambda: make(edge={"state": None}),
+                "edge_proxy_runtime",
+                (
+                    "edge watcher reports no state; docker exec failed: exit code 1; run it "
+                    f"by hand to see why: {edge_hint} cat "
+                    "/tmp/nest-grpc/edge-proxy.state >/dev/null"
+                ),
+                False,
+            ),
+            (
+                "admin probe script",
+                lambda: make(edge={"enforced": None}),
+                "edge_proxy_runtime",
+                (
+                    "could not read the RBAC peer in effect from Envoy's admin port 9901 in "
+                    "the gateway; docker exec failed: exit code 1;"
+                ),
+                True,
+            ),
+            (
+                "probe launch",
+                lambda: make(probe=1),
+                None,
+                (
+                    "could not start the probe in the gateway (needs bash); docker exec "
+                    "failed: exit code 1"
+                ),
+                True,
+            ),
+            (
+                "gateway socket table",
+                lambda: make(sockets={gateway["Id"]: None, controller["Id"]: proc_tcp(MIRROR)}),
+                None,
+                (
+                    "could not read a socket table (/proc/net/tcp or an existing "
+                    "/proc/net/tcp6) in the gateway; docker exec failed: exit code 3"
+                ),
+                True,
+            ),
+            (
+                "Controller socket table",
+                lambda: make(sockets={gateway["Id"]: proc_tcp(PROBE), controller["Id"]: None}),
+                None,
+                (
+                    "could not read a socket table (/proc/net/tcp or an existing "
+                    "/proc/net/tcp6) in the Controller; docker exec failed: exit code 3"
+                ),
+                True,
+            ),
+        )
+        for label, make_fake, check, expected, script_probe in cases:
+            with self.subTest(label):
+                code, out = self.run_runtime(make_fake())
+                self.assertEqual(code, 1, out)
+                line = self.edge_line(out) if check else out
+                self.assertIn(expected, line)
+                self.assertNotIn(canary, out)
+                if script_probe:
+                    self.assertNotIn("run it by hand", out)
+                    self.assertNotIn("bash -c", out)
+                    self.assertNotIn("sh -c", out)
+                # A failed getent answer is never read as addresses.
+                self.assertNotIn("resolves inside the gateway to", out)
+
     def test_parse_proc_net_byte_order(self):
         text = proc_tcp(PROBE)
         ((local, lport, remote, rport, inode),) = doctor.parse_proc_net(text, "little")
@@ -3937,6 +4240,58 @@ class InternalCARuntimeTests(unittest.TestCase):
                 self.assertEqual(self.statuses(checks)[name], status, checks)
         stale = doctor.internal_ca_checks(dict(self.STATUS), "CC:DD")
         self.assertEqual(self.statuses(stale)["internal_ca_served"], "FAIL")
+
+    def test_failed_status_and_served_probe_report_step_and_exit_code(self):
+        issuer = container("nest-postgres-tls-1", "running", service="postgres-tls", pid=7)
+        server = container("nest-postgres-1", "running", service="postgres", pid=8)
+        status = "".join(f"{k}={v}\n" for k, v in self.STATUS.items())
+        canary = "database-tls-canary-9f3b"
+
+        class Failing(FakeDocker):
+            def __init__(self, containers, *, fail_status=False, fail_server=False):
+                super().__init__(containers)
+                self.fail_status = fail_status
+                self.fail_server = fail_server
+
+            def __call__(self, argv):
+                argv = list(argv)
+                if argv[:2] == ["docker", "exec"]:
+                    self.calls.append(argv)
+                    if argv[2] == issuer["Id"]:
+                        if self.fail_status:
+                            return doctor.Result(4, canary, canary)
+                        return doctor.Result(0, status)
+                    if self.fail_server:
+                        return doctor.Result(5, canary, canary)
+                    return doctor.Result(0, "sha256 Fingerprint=AA:BB\n")
+                return super().__call__(argv)
+
+        code, out = run(
+            ["database-tls-runtime", "--project", "nest"],
+            Failing([issuer, server], fail_status=True),
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            f"FAIL internal_ca_status: nest-postgres-tls status failed: exit code 4; "
+            f"run it by hand to see why: docker exec {issuer['Id']} nest-postgres-tls "
+            f"status >/dev/null",
+            out,
+        )
+        self.assertNotIn(canary, out)
+
+        code, out = run(
+            ["database-tls-runtime", "--project", "nest"],
+            Failing([issuer, server], fail_server=True),
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn(
+            "FAIL internal_ca_served: could not read the served certificate; "
+            "docker exec failed: exit code 5",
+            out,
+        )
+        self.assertNotIn("run it by hand", out)
+        self.assertNotIn("sh -c", out)
+        self.assertNotIn(canary, out)
 
     def test_an_operator_certificate_skips_the_served_check(self):
         status = {**self.STATUS, "mode": "override"}

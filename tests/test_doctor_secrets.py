@@ -6,6 +6,7 @@ import base64
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -495,10 +496,17 @@ esac
                             self.assertIn(f"{name} failed: {reason}", out)
                             self.assertIn("run it by hand to see why: ", out)
                             self.assertNotIn(canary[:6], out)
-                            if step == "exec":
+                            if step == "compose":
+                                self.assertIn(
+                                    "the output can quote the env file and must not be shared", out
+                                )
+                            elif step == "exec":
                                 self.assertIn(f"{service} has the configured", out)
+                                self.assertIn("cat ", out)
+                                self.assertIn(">/dev/null", out)
                             else:
                                 self.assertEqual(len(out.splitlines()), 1, out)
+                                self.assertIn(">/dev/null", out)
                 with self.subTest("not executable", extra=extra):
                     program.chmod(0o644)
                     # A PATH with `env` and no other `docker`.
@@ -601,8 +609,103 @@ class ComposeFileTests(unittest.TestCase):
                     {}, "main", str(env_file), "nest", doctor.Docker(), True, {}
                 )
                 self.assertEqual(check.status, "FAIL")
-                self.assertRegex(check.detail, r"cannot read the env file at line \d+")
+                self.assertRegex(
+                    check.detail, rf"cannot read {re.escape(str(env_file))} at line \d+"
+                )
+                self.assertNotIn("run it by hand", check.detail)
                 self.assertNotIn(token[:6], out.getvalue() + err.getvalue() + check.detail)
+                self.assertIn(
+                    "the output can quote the env file and must not be shared", out.getvalue()
+                )
+
+    def test_hint_keeps_a_path_and_project_name_with_shell_characters(self):
+        tricky = "secrets ;$'\"quoted"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / tricky
+            root.mkdir()
+            shutil.copy(COMPOSE, root / "compose.dokploy.yaml")
+            env_file = root / ".env"
+            env_file.write_text("")
+            project = "proj ;$'\"quoted"
+            with tempfile.TemporaryDirectory() as bin_dir:
+                program = Path(bin_dir) / "docker"
+                program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
+                program.chmod(0o755)
+                hint = doctor.compose_hint(
+                    str(env_file), project, {}, every_profile=False, range_config=False
+                )
+                done = subprocess.run(
+                    hint,
+                    shell=True,
+                    executable="/bin/sh",
+                    env={**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = done.stdout.splitlines()
+        self.assertEqual(args[args.index("-p") + 1], project)
+        self.assertEqual(args[args.index("--env-file") + 1], str(env_file))
+        self.assertEqual(args[args.index("-f") + 1], str(root / "compose.dokploy.yaml"))
+        self.assertNotIn("--profile", args)
+        self.assertEqual(args[-2:], ["config", "--quiet"])
+
+    @unittest.skipUnless(compose_available(), "needs the docker compose CLI")
+    def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
+        """The hint is built from the doctor's own call: with no
+        NEST_GRPC_ORIGIN_IP_RANGE in the env file, both exit 0, and a shell-only
+        range is unset by both."""
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(COMPOSE, Path(directory) / "compose.dokploy.yaml")
+            env_file = Path(directory) / ".env"
+            env_file.write_text("")
+            for shell_range in (None, "10.253.250.8/29"):
+                environ = {} if shell_range is None else {"NEST_GRPC_ORIGIN_IP_RANGE": shell_range}
+                with (
+                    self.subTest(shell_range=shell_range),
+                    mock.patch.dict(os.environ, environ, clear=False),
+                ):
+                    if shell_range is None:
+                        os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
+                    try:
+                        doctor.configured_secrets(
+                            str(env_file), "nest", environ, doctor.capture_bytes
+                        )
+                        doctor_code = 0
+                    except doctor.SecretStepError:
+                        doctor_code = 1
+                    hint = doctor.compose_hint(
+                        str(env_file),
+                        "nest",
+                        environ,
+                        every_profile=False,
+                        range_config=False,
+                    )
+                    done = subprocess.run(
+                        hint, shell=True, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(doctor_code, 0)
+                    self.assertEqual(done.returncode, doctor_code, hint + "\n" + done.stderr)
+            # public-grpc without a range fails in both, and a shell-only range does not
+            # make the hint pass where the doctor unsets it.
+            env_file.write_text("COMPOSE_PROFILES=public-grpc\n")
+            environ = {"NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29"}
+            with mock.patch.dict(os.environ, environ, clear=False):
+                try:
+                    doctor.configured_secrets(str(env_file), "nest", environ, doctor.capture_bytes)
+                    doctor_code = 0
+                except doctor.SecretStepError as error:
+                    doctor_code = 1
+                    self.assertIn("exit code 1", str(error))
+                hint = doctor.compose_hint(
+                    str(env_file), "nest", environ, every_profile=False, range_config=False
+                )
+                done = subprocess.run(hint, shell=True, capture_output=True, text=True, check=False)
+            self.assertEqual(doctor_code, 1)
+            self.assertEqual(done.returncode, doctor_code, hint + "\n" + done.stderr)
+            self.assertIn("env -u", hint)
+            self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
 
 
 if __name__ == "__main__":

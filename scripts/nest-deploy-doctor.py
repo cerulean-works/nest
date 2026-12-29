@@ -155,7 +155,9 @@ secrets-runtime
 
 A failed Docker command is reported without Docker's own text, which can quote
 secrets: the message names the step, the exit code (when there is one) and the
-command to run by hand to see why. The command shown holds no secret.
+command to run by hand to see why, with its output dropped so the data it would
+print is not shown. A probe that runs a script inside a container reports only the
+step and the exit code, without a command.
 
 Exit codes: 0 ok, 1 a check failed, 2 usage or Docker error, 3 stuck, 4 migration
 failed, 5 still in progress or timed out, 6 no migrate container found.
@@ -322,6 +324,12 @@ Capture = Callable[[Sequence[str]], "Captured"]
 class DockerError(RuntimeError):
     """A Docker command failed or could not run."""
 
+    def __init__(self, message: str = "", *, reason: str | None = None):
+        super().__init__(message)
+        # A safe phrase for a failure without an exit code: `<program> is not
+        # installed` or `no answer in N s`. Never Docker's own text.
+        self.reason = reason
+
 
 @dataclass
 class Result:
@@ -333,6 +341,53 @@ class Result:
 def command_line(argv: Sequence[str]) -> str:
     """The command as typed by hand, with every argument quoted."""
     return shlex.join(str(arg) for arg in argv)
+
+
+# Safe reasons a command could not run at all; DockerError.reason carries these for
+# real run_command failures, and a hand-made DockerError may hold one as its text.
+SAFE_REASON = re.compile(
+    r"^(?:\S+ is not installed|no answer in \d+(?:\.\d+)? s|it could not be started)$"
+)
+
+
+def docker_error_reason(error: DockerError) -> str | None:
+    """The safe reason a command could not run, if the error carries one; never its
+    arbitrary text."""
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and SAFE_REASON.fullmatch(reason):
+        return reason
+    text = str(error)
+    return text if SAFE_REASON.fullmatch(text) else None
+
+
+def safe_command(argv: Sequence[str]) -> str | None:
+    """A command to run by hand that keeps the error and drops the data it would print
+    to stdout (which can hold secrets). Scripts a probe runs inside a container get no
+    command: their step and exit code are the whole report. A raw container removal is
+    never suggested."""
+    words = [str(arg) for arg in argv]
+    start = 0
+    if words[:1] == ["env"]:
+        start = 1
+        while start < len(words) and words[start].startswith("-"):
+            start += 2 if words[start] == "-u" else 1
+    docker = words[start:]
+    if docker[:1] != ["docker"]:
+        return f"{command_line(words)} >/dev/null"
+    if docker[:2] == ["docker", "logs"]:
+        tail = docker[-1] if len(docker) > 2 else ""
+        return (
+            f"{command_line(['docker', 'logs', '--tail', '0', tail])} >/dev/null" if tail else None
+        )
+    if docker[:2] == ["docker", "rm"]:
+        return None
+    if docker[:2] == ["docker", "exec"]:
+        rest = docker[2:]
+        if rest[:1] == ["--detach"]:
+            rest = rest[1:]
+        if len(rest) >= 3 and rest[1] in ("sh", "bash") and rest[2] == "-c":
+            return None
+    return f"{command_line(words)} >/dev/null"
 
 
 def docker_step(argv: Sequence[str]) -> str:
@@ -360,36 +415,53 @@ def docker_step(argv: Sequence[str]) -> str:
 
 def command_failure(
     argv: Sequence[str],
-    returncode: int,
+    returncode: int | None = None,
     *,
     step: str | None = None,
     command: str | None = None,
     detail: str | None = None,
+    reason: str | None = None,
 ) -> str:
     """A failed command's report, without its output, which can quote secrets. It names
-    the step, the exit code and the command to run by hand to see why. A command shown
-    must hold no secret."""
-    message = f"{step or docker_step(argv)} failed: exit code {returncode}"
+    the step, the exit code (when there is one), and a command to run by hand that keeps
+    the error and drops the data. A command shown holds no secret. For a script run
+    inside a container, only the step and exit code are reported."""
+    message = f"{step or docker_step(argv)} failed"
+    if returncode is not None:
+        message += f": exit code {returncode}"
+        if reason:
+            message += f"; {reason}"
+    elif reason:
+        message += f": {reason}"
     if detail:
         message += f"; {detail}"
-    return f"{message}; run it by hand to see why: {command or command_line(argv)}"
+    shown = safe_command(argv) if command is None else command
+    if shown:
+        message += f"; run it by hand to see why: {shown}"
+    return message
+
+
+def probe_failure(
+    argv: Sequence[str], returncode: int | None = None, *, reason: str | None = None
+) -> str:
+    """The report of a failed probe script inside a container: step and exit code, no
+    command (the script is not something to run by hand)."""
+    return command_failure(argv, returncode, command="", reason=reason)
 
 
 def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
-    command = command_line(argv)
     try:
         done = subprocess.run(
             list(argv), capture_output=True, text=True, timeout=timeout, check=False
         )
     except FileNotFoundError as error:
-        raise DockerError(
-            f"{docker_step(argv)} failed: {argv[0]} is not installed; the command is: {command}"
-        ) from error
+        reason = f"{argv[0]} is not installed"
+        shown = safe_command(argv)
+        hint = f"; the command is: {shown}" if shown else ""
+        raise DockerError(f"{docker_step(argv)} failed: {reason}{hint}", reason=reason) from error
     except subprocess.TimeoutExpired as error:
-        raise DockerError(
-            f"{docker_step(argv)} failed: no answer in {timeout:.0f} s; "
-            f"run it by hand to see why: {command}"
-        ) from error
+        reason = f"no answer in {timeout:g} s"
+        raise DockerError(command_failure(argv, reason=reason), reason=reason) from error
     return Result(done.returncode, done.stdout, done.stderr)
 
 
@@ -520,7 +592,25 @@ class Docker:
         return result.stdout + result.stderr
 
     def remove(self, container_id: str) -> None:
-        self._ok(["docker", "rm", container_id])
+        argv = ["docker", "rm", container_id]
+        try:
+            result = self.run(argv)
+        except DockerError as error:
+            reason = docker_error_reason(error)
+            if reason:
+                raise DockerError(
+                    "removing the stuck migrate container failed: "
+                    f"{reason}; run migrate-status, then recover-migrate again"
+                ) from error
+            raise DockerError(
+                "removing the stuck migrate container failed: unexpected error; "
+                "run migrate-status, then recover-migrate again"
+            ) from error
+        if result.returncode != 0:
+            raise DockerError(
+                "removing the stuck migrate container failed: "
+                f"exit code {result.returncode}; run migrate-status, then recover-migrate again"
+            )
 
     def exec(self, container_id: str, argv: Sequence[str], *, detach: bool = False) -> Result:
         """Runs `argv` in a running container; the result is returned, not checked."""
@@ -2363,12 +2453,11 @@ def compose_version_check(docker: Docker, deploy: bool) -> Check:
     unreadable = f"cannot read the Docker Compose version; compose.dokploy.yaml needs {minimum}"
     try:
         result = docker.run(command)
-    except DockerError:
+    except DockerError as error:
         return Check(
             "compose_version",
             "FAIL" if deploy else "WARN",
-            f"{unreadable}; {docker_step(command)} failed; "
-            f"run it by hand to see why: {command_line(command)}",
+            f"{unreadable}; {command_failure(command, reason=docker_error_reason(error))}",
         )
     found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
     if result.returncode != 0:
@@ -2411,35 +2500,100 @@ def shell_settings(environ: Mapping[str, str] | None) -> list[str]:
     )
 
 
-def compose_hand_run(env_file: str | None) -> str:
-    """The command to run by hand to see why Compose failed, without secrets: `--quiet`
-    validates without printing the rendered values, which include the env file's."""
-    if not env_file:
-        return (
-            "docker compose -f compose.dokploy.yaml --env-file <file> --profile '*' config --quiet"
+COMPOSE_OUTPUT_WARNING = "the output can quote the env file and must not be shared"
+
+
+def compose_hand_run(argv: Sequence[str], *, range_config: bool = False) -> str:
+    """The command to run by hand from the Compose call that failed: same project,
+    `env -u`, files, env file and profiles, with `--quiet` so it prints no rendered
+    values. The doctor's temporary override file is not reused: `secrets-runtime` has
+    none to keep, and `compose_config` recreates the config a missing
+    NEST_GRPC_ORIGIN_IP_RANGE asks for through stdin (`-f -`)."""
+    words = [str(arg) for arg in argv]
+    if "config" in words:
+        words = words[: words.index("config")]
+    result: list[str] = []
+    files = 0
+    index = 0
+    while index < len(words):
+        if words[index] == "-f":
+            files += 1
+            value = words[index + 1] if index + 1 < len(words) else ""
+            if files == 1:
+                result += ["-f", value]
+            elif range_config:
+                result += ["-f", "-"]
+            index += 2
+            continue
+        result.append(words[index])
+        index += 1
+    result += ["config", "--quiet"]
+    command = command_line(result)
+    if range_config:
+        override = command_line(
+            [
+                "printf",
+                "%s\\n",
+                "configs:",
+                f"  {RANGE_REQUIRED_CONFIG}:",
+                "    content: unset",
+            ]
         )
-    compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
-    return (
-        f"docker compose -f {shlex.quote(str(compose))} "
-        f"--env-file {shlex.quote(str(Path(env_file).resolve()))} "
-        "--profile '*' config --quiet"
+        command = f"{override} | {command}"
+    return command
+
+
+def compose_hint(
+    env_file: str,
+    project: str,
+    environ: Mapping[str, str] | None,
+    *,
+    every_profile: bool,
+    range_config: bool,
+) -> str:
+    """The hand-run hint for a Compose call this doctor builds, without needing its
+    temporary override file."""
+    argv = compose_argv(
+        env_file,
+        project,
+        Path("/nonexistent/nest-doctor-override.yaml"),
+        shell_settings(environ),
+        every_profile,
     )
+    return compose_hand_run(argv, range_config=range_config)
 
 
-def compose_failure(returncode: int, message: str, env_file: str | None = None) -> str:
+def compose_failure(
+    returncode: int | None,
+    message: str,
+    *,
+    hint: str,
+    reason: str | None = None,
+) -> str:
     """What a failed `docker compose config` says, without its text: Compose quotes the
-    env file's content in a syntax error, and with it a secret (#494)."""
-    line = re.search(r"failed to read .*?: line (\d+):", message)
+    env file's content in a syntax error, and with it a secret (#494). A line number is
+    reported with the file and line and no command; any other failure names the command
+    built from the call that failed and warns that its output can quote the env file."""
+    line = re.search(r"failed to read (.+?): line (\d+):", message)
+    if line:
+        return command_failure(
+            ["docker", "compose", "config"],
+            returncode,
+            command="",
+            reason=reason,
+            detail=f"cannot read {line.group(1)} at line {line.group(2)}",
+        )
     detail = (
-        f"cannot read the env file at line {line.group(1)}"
-        if line
-        else "its message is not shown, since it can quote the env file"
+        f"its message is not shown; {COMPOSE_OUTPUT_WARNING}"
+        if returncode is not None
+        else COMPOSE_OUTPUT_WARNING
     )
     return command_failure(
         ["docker", "compose", "config"],
         returncode,
-        command=compose_hand_run(env_file),
+        command=hint,
         detail=detail,
+        reason=reason,
     )
 
 
@@ -2517,20 +2671,40 @@ def compose_config_check(
             encoding="utf-8",
         )
         argv = compose_argv(env_file, project, override, shell_settings(environ), True)
+        hint = compose_hand_run(argv, range_config=True)
         try:
             result = docker.run(argv)
-        except DockerError:
+        except DockerError as error:
             return Check(
                 "compose_config",
                 bad,
-                "cannot run docker compose config; run it by hand to see why: "
-                f"{compose_hand_run(env_file)}",
+                compose_failure(
+                    None,
+                    "",
+                    hint=hint,
+                    reason=docker_error_reason(error),
+                ),
             )
     if result.returncode != 0:
+        if argv[:1] == ["env"] and result.returncode in (126, 127):
+            return Check(
+                "compose_config",
+                bad,
+                compose_failure(
+                    None,
+                    "",
+                    hint=hint,
+                    reason="docker is not installed",
+                ),
+            )
         return Check(
             "compose_config",
             bad,
-            compose_failure(result.returncode, result.stderr or result.stdout, env_file),
+            compose_failure(
+                result.returncode,
+                result.stderr or result.stdout,
+                hint=hint,
+            ),
         )
     try:
         rendered = json.loads(result.stdout)
@@ -3580,7 +3754,10 @@ def migrate_status(args, docker: Docker) -> int:
     lines = min(max(args.logs, 0), MAX_LOG_LINES)
     for state in states:
         if lines and state.state in ("failed", "running"):
-            state.logs = docker.logs(state.id, lines).splitlines()[-lines:]
+            try:
+                state.logs = docker.logs(state.id, lines).splitlines()[-lines:]
+            except DockerError as error:
+                state.logs = [str(error)]
     if args.json:
         for state in states:
             print(json.dumps(state.as_dict(), sort_keys=True))
@@ -3846,19 +4023,24 @@ PROBE_SOCKET = (
 
 def _read_sockets(
     docker: Docker, container_id: str, token: str | None = None
-) -> tuple[list[tuple], set[int]] | None:
+) -> tuple[tuple[list[tuple], set[int]] | None, str | None]:
     """The container's established sockets and, with `token`, the inodes the probe
-    holds; `None` when a table cannot be read."""
+    holds; `None` when a table cannot be read, with a safe failure report when the
+    command failed (step and exit code only: it runs a script in the container)."""
     if token is None:
-        result = docker.exec(container_id, ["sh", "-c", SOCKET_TABLES])
+        command = ["sh", "-c", SOCKET_TABLES]
     else:
-        result = docker.exec(container_id, ["sh", "-c", PROBE_SOCKET, "sockets", token])
-    if result.returncode != 0 or "local_address" not in result.stdout:
-        return None
+        command = ["sh", "-c", PROBE_SOCKET, "sockets", token]
+    argv = ["docker", "exec", container_id, *command]
+    result = docker.exec(container_id, command)
+    if result.returncode != 0:
+        return None, probe_failure(argv, result.returncode)
+    if "local_address" not in result.stdout:
+        return None, None
     inodes = set()
     for match in re.finditer(r"^probe socket:\[(\d+)\]$", result.stdout, re.MULTILINE):
         inodes.add(int(match.group(1)))
-    return parse_proc_net(result.stdout), inodes
+    return (parse_proc_net(result.stdout), inodes), None
 
 
 def _one_running(docker: Docker, project: str, service: str) -> tuple[dict | None, Check | None]:
@@ -3988,38 +4170,42 @@ def private_path(
     """
     gateway_origin, controller_origin = origin
     token = f"nest-doctor-probe-{uuid.uuid4().hex[:12]}"
-    launched = docker.exec(
-        gateway_id,
-        [
-            "bash",
-            "-c",
-            # `; :` keeps this bash, whose command line carries the token, holding fd 3;
-            # otherwise bash replaces itself with the final `sleep`.
-            f'exec 3<>"/dev/tcp/$1/$2" && sleep {PROBE_SECONDS}; :',
-            token,
-            host,
-            str(port),
-        ],
-        detach=True,
-    )
+    probe = [
+        "bash",
+        "-c",
+        # `; :` keeps this bash, whose command line carries the token, holding fd 3;
+        # otherwise bash replaces itself with the final `sleep`.
+        f'exec 3<>"/dev/tcp/$1/$2" && sleep {PROBE_SECONDS}; :',
+        token,
+        host,
+        str(port),
+    ]
+    launched = docker.exec(gateway_id, probe, detach=True)
     if launched.returncode != 0:
+        argv = ["docker", "exec", "--detach", gateway_id, *probe]
         return Check(
-            "private_path", "FAIL", "could not start the probe in the gateway (needs bash)"
+            "private_path",
+            "FAIL",
+            "could not start the probe in the gateway (needs bash); "
+            f"{probe_failure(argv, launched.returncode)}",
         )
     probe = mirror = None
     outgoing: list[tuple] = []
     incoming: list[tuple] = []
     for _ in range(PROBE_SECONDS * 2):
         sleep(0.5)
-        read_gateway = _read_sockets(docker, gateway_id, token)
-        read_controller = _read_sockets(docker, controller_id)
+        (read_gateway, gateway_failure) = _read_sockets(docker, gateway_id, token)
+        (read_controller, controller_failure) = _read_sockets(docker, controller_id)
         if read_gateway is None or read_controller is None:
-            return Check(
-                "private_path",
-                "FAIL",
+            side = "gateway" if read_gateway is None else "Controller"
+            failure = gateway_failure if read_gateway is None else controller_failure
+            detail = (
                 "could not read a socket table (/proc/net/tcp or an existing /proc/net/tcp6) "
-                "in the " + ("gateway" if read_gateway is None else "Controller"),
+                f"in the {side}"
             )
+            if failure:
+                detail += f"; {failure}"
+            return Check("private_path", "FAIL", detail)
         (outgoing, inodes), (incoming, _) = read_gateway, read_controller
         probe = next((s for s in outgoing if s[4] in inodes), None)
         if probe is not None:
@@ -4204,20 +4390,23 @@ def _host_network(text: str):
     return network
 
 
-def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str] | None:
-    """The `direct_remote_ip` principals of the edge RBAC filter Envoy has in effect,
-    from its admin config dump; None when it cannot be read or Envoy has no such
-    filter (a gateway from before the filter moved to edge-rbac.yaml). The whole dump
-    is read: Envoy keeps one ECDS dump per filter type (the HTTP edge gate's comes
-    first), and `?resource=ecds_filters` would return only one of them."""
-    result = docker.exec(gateway_id, ["bash", "-c", ADMIN_GET, "admin", admin, "/config_dump"])
-    body = http_body(result.stdout) if result.returncode == 0 else None
+def _edge_peers_result(
+    docker: Docker, gateway_id: str, admin: str
+) -> tuple[list[str] | None, str | None]:
+    """The enforced edge peers and, when the probe command failed, its safe report
+    (step and exit code, no command)."""
+    command = ["bash", "-c", ADMIN_GET, "admin", admin, "/config_dump"]
+    argv = ["docker", "exec", gateway_id, *command]
+    result = docker.exec(gateway_id, command)
+    if result.returncode != 0:
+        return None, probe_failure(argv, result.returncode)
+    body = http_body(result.stdout)
     if body is None:
-        return None
+        return None, None
     try:
         dump = json.loads(body)
     except ValueError:
-        return None
+        return None, None
     filters = [
         entry
         for config in dump.get("configs") or []
@@ -4239,7 +4428,16 @@ def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str
                     peers.append(f"non-address principal {json.dumps(principal)[:80]}")
                     continue
                 peers.append(f"{ip.get('address_prefix')}/{ip.get('prefix_len', 0)}")
-    return peers if found else None
+    return (peers if found else None), None
+
+
+def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str] | None:
+    """The `direct_remote_ip` principals of the edge RBAC filter Envoy has in effect,
+    from its admin config dump; None when it cannot be read or Envoy has no such
+    filter (a gateway from before the filter moved to edge-rbac.yaml). The whole dump
+    is read: Envoy keeps one ECDS dump per filter type (the HTTP edge gate's comes
+    first), and `?resource=ecds_filters` would return only one of them."""
+    return _edge_peers_result(docker, gateway_id, admin)[0]
 
 
 def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check:
@@ -4291,54 +4489,76 @@ def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
 
     problems = []
     rbac_path = f"{run_dir}/edge/edge-rbac.yaml"
+    rbac_argv = ["docker", "exec", gateway["Id"], "cat", rbac_path]
     rendered_text = docker.exec(gateway["Id"], ["cat", rbac_path])
-    rendered = (
-        [f"{a}/{p}" for a, p in RBAC_PRINCIPAL.findall(rendered_text.stdout)]
-        if rendered_text.returncode == 0
-        else None
-    )
-    enforced = enforced_edge_peers(docker, gateway["Id"], admin)
+    rendered = None
+    rbac_failure = None
+    if rendered_text.returncode == 0:
+        rendered = [f"{a}/{p}" for a, p in RBAC_PRINCIPAL.findall(rendered_text.stdout)]
+    else:
+        rbac_failure = command_failure(rbac_argv, rendered_text.returncode)
+    enforced, enforced_failure = _edge_peers_result(docker, gateway["Id"], admin)
     if enforced is None:
-        return Check(
-            "edge_proxy_runtime",
-            "FAIL",
-            f"could not read the RBAC peer in effect from Envoy's admin port {admin} in the "
-            "gateway; redeploy it from the current deploy/public-grpc (the RBAC filter is "
-            "loaded from edge-rbac.yaml)",
+        detail = (
+            f"could not read the RBAC peer in effect from Envoy's admin port {admin} in the gateway"
         )
+        if enforced_failure:
+            detail += f"; {enforced_failure}"
+        detail += (
+            "; redeploy it from the current deploy/public-grpc (the RBAC filter is loaded "
+            "from edge-rbac.yaml)"
+        )
+        return Check("edge_proxy_runtime", "FAIL", detail)
     if enforced != [str(expected)]:
         problems.append(
             f"Envoy admits {', '.join(enforced) or 'no peer'} but {holder} is {expected} on "
             f"{edge}, so every connection from Traefik is refused"
         )
     if rendered is None:
-        problems.append(f"could not read {rbac_path} in the gateway")
+        detail = f"could not read {rbac_path} in the gateway"
+        if rbac_failure:
+            detail += f"; {rbac_failure}"
+        problems.append(detail)
     elif rendered != enforced:
         problems.append(
             f"edge-rbac.yaml has {', '.join(rendered) or 'no peer'} but Envoy enforces "
             f"{', '.join(enforced) or 'none'}: Envoy refused the file or has not reloaded it"
         )
     if not pinned:
+        getent_argv = ["docker", "exec", gateway["Id"], "getent", "ahosts", name]
         resolved = docker.exec(gateway["Id"], ["getent", "ahosts", name])
-        addresses = sorted(
-            {line.split()[0] for line in resolved.stdout.splitlines() if line.split()}
-        )
-        if addresses != [str(expected.network_address)]:
+        if resolved.returncode != 0:
             problems.append(
-                f"{name} resolves inside the gateway to {', '.join(addresses) or 'nothing'}, "
-                f"not only {expected.network_address}"
+                f"{name} could not be resolved inside the gateway; "
+                f"{command_failure(getent_argv, resolved.returncode)}"
             )
-        state_text = docker.exec(gateway["Id"], ["cat", f"{run_dir}/edge-proxy.state"])
-        state = (
-            dict(line.split("=", 1) for line in state_text.stdout.splitlines() if "=" in line)
-            if state_text.returncode == 0
-            else {}
-        )
+        else:
+            addresses = sorted(
+                {line.split()[0] for line in resolved.stdout.splitlines() if line.split()}
+            )
+            if addresses != [str(expected.network_address)]:
+                problems.append(
+                    f"{name} resolves inside the gateway to {', '.join(addresses) or 'nothing'}, "
+                    f"not only {expected.network_address}"
+                )
+        state_path = f"{run_dir}/edge-proxy.state"
+        state_argv = ["docker", "exec", gateway["Id"], "cat", state_path]
+        state_text = docker.exec(gateway["Id"], ["cat", state_path])
+        state = {}
+        state_failure = None
+        if state_text.returncode == 0:
+            state = dict(
+                line.split("=", 1) for line in state_text.stdout.splitlines() if "=" in line
+            )
+        else:
+            state_failure = command_failure(state_argv, state_text.returncode)
         if state.get("status") != "ok":
-            problems.append(
-                f"the gateway's edge watcher reports {state.get('status') or 'no state'}"
-                + (f": {state['reason']}" if state.get("reason") else "")
-            )
+            detail = f"the gateway's edge watcher reports {state.get('status') or 'no state'}"
+            if state.get("reason"):
+                detail += f": {state['reason']}"
+            if state_failure:
+                detail += f"; {state_failure}"
+            problems.append(detail)
         else:
             stale = watcher_freshness(
                 state, env.get("NEST_GRPC_EDGE_PROXY_REFRESH", ""), time.time()
@@ -4448,21 +4668,36 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
             )
         )
 
+    getent_argv = ["docker", "exec", gateway["Id"], "getent", "ahosts", host]
     resolved = docker.exec(gateway["Id"], ["getent", "ahosts", host])
-    addresses = sorted({line.split()[0] for line in resolved.stdout.splitlines() if line.split()})
-    if resolved.returncode != 0 or not addresses:
-        checks.append(Check("upstream_dns", "FAIL", f"{host} does not resolve inside the gateway"))
-    elif addresses == [controller_origin]:
-        checks.append(Check("upstream_dns", "PASS", f"{host} -> {controller_origin} only"))
-    else:
+    if resolved.returncode != 0:
         checks.append(
             Check(
                 "upstream_dns",
                 "FAIL",
-                f"{host} resolves inside the gateway to {', '.join(addresses)}; expected only "
-                f"{controller_origin} on {origin_name}",
+                f"{host} does not resolve inside the gateway; "
+                f"{command_failure(getent_argv, resolved.returncode)}",
             )
         )
+    else:
+        addresses = sorted(
+            {line.split()[0] for line in resolved.stdout.splitlines() if line.split()}
+        )
+        if not addresses:
+            checks.append(
+                Check("upstream_dns", "FAIL", f"{host} does not resolve inside the gateway")
+            )
+        elif addresses == [controller_origin]:
+            checks.append(Check("upstream_dns", "PASS", f"{host} -> {controller_origin} only"))
+        else:
+            checks.append(
+                Check(
+                    "upstream_dns",
+                    "FAIL",
+                    f"{host} resolves inside the gateway to {', '.join(addresses)}; expected only "
+                    f"{controller_origin} on {origin_name}",
+                )
+            )
 
     checks.append(edge_alias_runtime(docker, gateway, origin_name))
     checks.append(edge_proxy_runtime(docker, gateway, origin_name))
@@ -4538,7 +4773,9 @@ SERVED_FINGERPRINT = (
 )
 
 
-def internal_ca_checks(status: dict[str, str], served: str | None) -> list[Check]:
+def internal_ca_checks(
+    status: dict[str, str], served: str | None, served_failure: str | None = None
+) -> list[Check]:
     """The internal CA's state as `nest-postgres-tls status` reports it (#432): the
     volume and key modes, the server certificate's remaining lifetime and names, and
     whether the server presents it. Only modes, names, times and fingerprints."""
@@ -4633,7 +4870,10 @@ def internal_ca_checks(status: dict[str, str], served: str | None) -> list[Check
             )
         )
     elif served is None:
-        checks.append(Check("internal_ca_served", "FAIL", "could not read the served certificate"))
+        detail = "could not read the served certificate"
+        if served_failure:
+            detail += f"; {served_failure}"
+        checks.append(Check("internal_ca_served", "FAIL", detail))
     elif served != status.get("leaf_fingerprint"):
         checks.append(
             Check(
@@ -4656,21 +4896,39 @@ def database_tls_runtime(args, docker: Docker) -> int:
     if issuer is None:
         emit([problem] if problem else [], args.json)
         return 1
+    status_argv = ["docker", "exec", issuer["Id"], "nest-postgres-tls", "status"]
     result = docker.exec(issuer["Id"], ["nest-postgres-tls", "status"])
     if result.returncode != 0:
-        emit([Check("internal_ca_status", "FAIL", "nest-postgres-tls status failed")], args.json)
+        emit(
+            [
+                Check(
+                    "internal_ca_status",
+                    "FAIL",
+                    command_failure(
+                        status_argv,
+                        result.returncode,
+                        step="nest-postgres-tls status",
+                    ),
+                )
+            ],
+            args.json,
+        )
         return 1
     status = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     served = None
+    served_failure = None
     if status.get("mode") != "override":
         server, problem = _one_running(docker, args.project, "postgres")
         if server is None:
             emit([problem] if problem else [], args.json)
             return 1
+        fingerprint_argv = ["docker", "exec", server["Id"], "sh", "-c", SERVED_FINGERPRINT]
         found = docker.exec(server["Id"], ["sh", "-c", SERVED_FINGERPRINT])
         if found.returncode == 0 and "=" in found.stdout:
             served = found.stdout.strip().split("=", 1)[1]
-    checks = internal_ca_checks(status, served)
+        elif found.returncode != 0:
+            served_failure = probe_failure(fingerprint_argv, found.returncode)
+    checks = internal_ca_checks(status, served, served_failure)
     emit(checks, args.json)
     return 1 if any(c.status == "FAIL" for c in checks) else 0
 
@@ -4760,7 +5018,7 @@ def capture_bytes(argv: Sequence[str]) -> Captured:
 
 
 @contextlib.contextmanager
-def secret_step(name: str, command: str | None = None):
+def secret_step(name: str, command: str | None = None, *, warning: str | None = None):
     """Turns any error but our own into one that names only the step, and the command
     to run by hand when it is known and holds no secret."""
     try:
@@ -4768,8 +5026,12 @@ def secret_step(name: str, command: str | None = None):
     except SecretStepError:
         raise
     except Exception:  # noqa: BLE001 - its text could hold a value
-        hint = f"; run it by hand to see why: {command}" if command else ""
-        raise SecretStepError(f"{name} failed: unexpected error or answer{hint}") from None
+        parts = [f"{name} failed: unexpected error or answer"]
+        if warning:
+            parts.append(warning)
+        if command:
+            parts.append(f"run it by hand to see why: {command}")
+        raise SecretStepError("; ".join(parts)) from None
 
 
 def step_output(
@@ -4778,13 +5040,17 @@ def step_output(
     argv: Sequence[str],
     *,
     hand_run: str | None = None,
+    warning: str | None = None,
 ) -> bytes:
     captured = capture(argv)
     if captured.output is None:
-        command = hand_run if hand_run is not None else command_line(argv)
-        raise SecretStepError(
-            f"{name} failed: {captured.failure}; run it by hand to see why: {command}"
-        )
+        command = hand_run if hand_run is not None else (safe_command(argv) or command_line(argv))
+        parts = [f"{name} failed: {captured.failure}"]
+        if warning:
+            parts.append(warning)
+        if command:
+            parts.append(f"run it by hand to see why: {command}")
+        raise SecretStepError("; ".join(parts))
     return captured.output
 
 
@@ -4805,8 +5071,15 @@ def configured_secrets(
             encoding="utf-8",
         )
         argv = compose_argv(env_file, project, override, shell_settings(environ), False)
+        hint = compose_hand_run(argv, range_config=False)
         rendered = json.loads(
-            step_output(capture, COMPOSE_STEP, argv, hand_run=compose_hand_run(env_file))
+            step_output(
+                capture,
+                COMPOSE_STEP,
+                argv,
+                hand_run=hint,
+                warning=COMPOSE_OUTPUT_WARNING,
+            )
         )
     values, services = rendered["x-nest-secrets"], rendered["services"]
     if not isinstance(services, dict) or not all(isinstance(values[name], str) for name in names):
@@ -4833,13 +5106,15 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
     filters = (f"project={project}", f"service={service}")
     argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
     argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
-    with secret_step("docker ps", command_line(argv)):
+    hint = safe_command(argv) or command_line(argv)
+    with secret_step("docker ps", hint):
         ids = step_output(capture, "docker ps", argv).decode().split()
     if not ids:
         return []
     step = "docker container inspect"
     inspect_argv = ["docker", "container", "inspect", *ids]
-    with secret_step(step, command_line(inspect_argv)):
+    inspect_hint = safe_command(inspect_argv) or command_line(inspect_argv)
+    with secret_step(step, inspect_hint):
         found = json.loads(step_output(capture, step, inspect_argv))
         return [
             {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
@@ -4852,26 +5127,34 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
 def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
     """The file's content; empty when it is absent or holds the placeholder `unset`."""
     argv = ["docker", "exec", container, "cat", target]
-    with secret_step("docker exec", command_line(argv)):
+    hint = safe_command(argv) or command_line(argv)
+    with secret_step("docker exec", hint):
         read = capture(argv)
         if read.failure.startswith("exit code"):
             # Compose v5 mounts no file for an empty secret. An image without `test`,
             # like one without `cat`, stays "not checked".
             absent_argv = ["docker", "exec", container, "test", "!", "-e", target]
-            with secret_step("docker exec", command_line(absent_argv)):
+            absent_hint = safe_command(absent_argv) or command_line(absent_argv)
+            with secret_step("docker exec", absent_hint):
                 absent = capture(absent_argv)
             if absent.output is not None:
                 return b""
         if read.output is None:
             raise SecretStepError(
-                f"docker exec failed: {read.failure}; "
-                f"run it by hand to see why: {command_line(argv)}"
+                f"docker exec failed: {read.failure}; run it by hand to see why: {hint}"
             )
         return b"" if read.output == unset.encode() else read.output
 
 
 def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Check]:
-    with secret_step(COMPOSE_STEP, compose_hand_run(args.env_file)):
+    hint = compose_hint(
+        args.env_file,
+        args.project,
+        environ,
+        every_profile=False,
+        range_config=False,
+    )
+    with secret_step(COMPOSE_STEP, hint, warning=COMPOSE_OUTPUT_WARNING):
         enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
     wanted: list[tuple[str, str, str | None, str]] = [*MOUNTED_SECRETS]
     wanted += [("controller", name, None, "") for name in ENVIRONMENT_SECRETS]

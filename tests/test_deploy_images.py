@@ -829,33 +829,136 @@ class ComposeConfigCheckTests(unittest.TestCase):
         self.assertEqual(check.status, "FAIL")
         self.assertIn("docker compose config failed: exit code 7;", check.detail)
         self.assertIn("its message is not shown", check.detail)
-        self.assertIn("run it by hand to see why: docker compose -f ", check.detail)
-        self.assertIn(f"--env-file {self.env_file}", check.detail)
+        self.assertIn("can quote the env file and must not be shared", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+        self.assertIn("-p nest ", check.detail)
+        self.assertIn(f"-f - --env-file {self.env_file}", check.detail)
         self.assertIn("--profile '*' config --quiet", check.detail)
+        self.assertNotIn("nest-settings.yaml", check.detail)
         self.assertNotIn(canary, check.detail)
-        # Compose's line number is kept, with nothing else of its message.
+        # Compose's line number is kept with the file, and gives no command.
         line = self.check(
             self.stub(
                 returncode=1,
                 stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
             )
         )
-        self.assertIn("cannot read the env file at line 2", line.detail)
+        self.assertIn(f"cannot read {self.env_file} at line 2", line.detail)
         self.assertIn("exit code 1", line.detail)
+        self.assertNotIn("run it by hand", line.detail)
         self.assertNotIn(canary, line.detail)
 
     def test_a_config_that_could_not_run_names_the_safe_command(self):
         canary = "compose-run-canary-" + "8" * 12
 
         def missing(argv):
-            raise self.doctor.DockerError(canary)
+            raise self.doctor.DockerError("docker is not installed")
 
         check = self.check(self.doctor.Docker(run=missing))
         self.assertEqual(check.status, "FAIL")
-        self.assertIn("cannot run docker compose config", check.detail)
-        self.assertIn("run it by hand to see why: docker compose -f ", check.detail)
+        self.assertIn("docker compose config failed: docker is not installed;", check.detail)
+        self.assertIn("can quote the env file and must not be shared", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
         self.assertIn("config --quiet", check.detail)
+
+        def timeout(argv):
+            raise self.doctor.DockerError("no answer in 30 s", reason="no answer in 30 s")
+
+        check = self.check(self.doctor.Docker(run=timeout))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed: no answer in 30 s;", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+
+        def broken(argv):
+            raise self.doctor.DockerError(canary)
+
+        check = self.check(self.doctor.Docker(run=broken))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed;", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
         self.assertNotIn(canary, check.detail)
+
+    def test_a_hint_keeps_a_path_and_project_name_with_shell_characters(self):
+        tricky = "nest dir ;$'\"quoted"
+        directory = self.dir / tricky
+        directory.mkdir()
+        shutil.copy(ROOT / "compose.dokploy.yaml", directory / "compose.dokploy.yaml")
+        env_file = directory / ".env"
+        env_file.write_text("")
+        project = "proj ;$'\"quoted"
+        with tempfile.TemporaryDirectory() as bin_dir:
+            program = Path(bin_dir) / "docker"
+            program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
+            program.chmod(0o755)
+            hint = self.doctor.compose_hint(
+                str(env_file), project, {}, every_profile=True, range_config=True
+            )
+            done = subprocess.run(
+                hint,
+                shell=True,
+                executable="/bin/sh",
+                env={**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = done.stdout.splitlines()
+        self.assertIn(project, args)
+        self.assertEqual(args[args.index("-p") + 1], project)
+        self.assertIn(str(env_file), args)
+        self.assertEqual(args[args.index("--env-file") + 1], str(env_file))
+        self.assertIn(str(directory / "compose.dokploy.yaml"), args)
+        self.assertIn("-f", args)
+        self.assertEqual(args[args.index("-f") + 1], str(directory / "compose.dokploy.yaml"))
+        self.assertIn("-", args)
+        self.assertTrue(hint.startswith("printf "))
+
+    @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
+    def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
+        """The hand-run hint is the call that failed: with no
+        NEST_GRPC_ORIGIN_IP_RANGE in the env file, it has the doctor call's exit
+        status, for profiles that include public-grpc as well as none."""
+        self.env_file.write_text(
+            "NEST_DEPLOY_CHANNEL=main\n" + "".join(f"{k}={v}\n" for k, v in REVISION_IMAGES.items())
+        )
+        for label, profile_line in (
+            ("no profiles", ""),
+            ("public-grpc", "COMPOSE_PROFILES=public-grpc\n"),
+        ):
+            with self.subTest(label):
+                original = self.env_file.read_text()
+                self.env_file.write_text(original + profile_line)
+                codes = []
+
+                def run(argv, codes=codes):
+                    result = self.doctor.run_command(argv)
+                    codes.append(result.returncode)
+                    return result
+
+                check = self.doctor.compose_config_check(
+                    dict(REVISION_IMAGES),
+                    "main",
+                    str(self.env_file),
+                    "nest",
+                    self.doctor.Docker(run=run),
+                    True,
+                    {},
+                )
+                self.assertEqual(codes[0], 0, check.detail)
+                hint = self.doctor.compose_hand_run(
+                    self.doctor.compose_argv(
+                        str(self.env_file),
+                        "nest",
+                        Path("/nonexistent/override.yaml"),
+                        self.doctor.shell_settings({}),
+                        True,
+                    ),
+                    range_config=True,
+                )
+                done = subprocess.run(hint, shell=True, capture_output=True, text=True, check=False)
+                self.assertEqual(done.returncode, codes[0], hint + "\n" + done.stderr)
+                self.env_file.write_text(original)
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_catches_a_value_the_doctor_reads_differently(self):

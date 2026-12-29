@@ -1200,7 +1200,7 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertEqual(
             message,
             "docker container inspect failed: exit code 1; "
-            "run it by hand to see why: docker container inspect lb-dokploy-network",
+            "run it by hand to see why: docker container inspect lb-dokploy-network >/dev/null",
         )
         self.assertNotIn("No such container", message)
 
