@@ -154,6 +154,32 @@ with (
     controller.main()
 """
 
+REAL_START_SIGNAL = r"""
+import os
+import signal
+from unittest import mock
+
+import grpc._server
+
+from nest import controller
+
+original_request_registered_call = grpc._server._request_registered_call
+signalled = False
+
+
+def request_registered_call(state, method):
+    global signalled
+    if not signalled:
+        signalled = True
+        assert state.stage is grpc._server._ServerStage.STARTED
+        os.kill(os.getpid(), signal.SIGTERM)
+    return original_request_registered_call(state, method)
+
+
+with mock.patch.object(grpc._server, "_request_registered_call", request_registered_call):
+    controller.main()
+"""
+
 
 class _ControllerOutput:
     """
@@ -393,6 +419,22 @@ class ControllerTests(unittest.TestCase):
                 output.join()
             self.assertNotIn("Controller listening", output.text())
             self.assertIn("Controller stopped", output.text())
+
+    def test_sigterm_inside_real_server_start_exits_cleanly(self):
+        result = subprocess.run(
+            [sys.executable, "-c", REAL_START_SIGNAL],
+            env=controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("Controller stopping signal=15", output)
+        self.assertNotIn("Controller listening", output)
+        self.assertNotIn("Controller stopped unexpectedly", output)
+        self.assertIn("Controller stopped", output)
 
     def test_slurm_requires_each_deployment_setting(self):
         settings = {
