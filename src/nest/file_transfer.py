@@ -733,7 +733,8 @@ def send_file(
         [`errors.FileTransferError`]: The store answered another status, or
             could not be reached; or its answer could not be read, or the link
             is one that `urllib` refuses. Also when the store answered that
-            the file was taken before the whole file was sent.
+            the file was taken and the whole file was not sent; that answer
+            names its status.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
     source, before = _opened(root, link.path)
@@ -788,8 +789,12 @@ def send_file(
                 f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
             )
         if not body.whole:
-            # The store answered before the whole file was sent: what it holds
-            # is not the file, or not all of it.
+            # A guard that no way of the SDK itself reaches now: an answer of 2xx
+            # comes only after the body was read to its end, and an answer of
+            # 2xx read after the body broke off ends above as an error that
+            # says the store could not be reached. An opener given by a caller
+            # may answer that the file was taken without reading the body. The
+            # file then does not count as sent.
             raise FileTransferError(
                 f"{place}: the file store answered HTTP {status} before the whole file was sent.",
                 link.path,

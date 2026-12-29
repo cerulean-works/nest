@@ -493,6 +493,46 @@ def test_a_store_that_takes_anything_keeps_the_bytes_of_a_file_that_did_not_chan
     assert keeping.length == str(len(body))
 
 
+class _Taking:
+    """An opener of a test that answers that the file was taken without reading
+    one byte of the body."""
+
+    status = 204
+
+    def open(self, request: urllib.request.Request, timeout: float) -> _Taking:
+        return self
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def test_an_opener_that_answers_the_file_taken_without_the_body_is_no_send(store, tmp_path):
+    """The ways of the SDK itself cannot reach the guard that says a 2xx answer
+    is no send when the body was not sent whole: a 2xx read after the body broke
+    off ends as "could not be reached", and the ordinary answer comes after the
+    body was read to its end. An opener of a caller that answers without
+    reading the body reaches it: the file does not count as sent."""
+    body = body_of(BLOCK)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(
+            link_for(store, body),
+            where.parent,
+            opener=cast(urllib.request.OpenerDirector, _Taking()),
+        )
+
+    assert str(failed.value) == (
+        "The file a.bin (place 0) could not be sent: the file store answered HTTP 204 before "
+        "the whole file was sent."
+    )
+    assert (failed.value.path, failed.value.place, failed.value.status) == ("a.bin", 0, 204)
+
+
 def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_takes_anything(
     store, tmp_path
 ):
