@@ -147,6 +147,12 @@ SERVICE_RPC_ACTIONS = {
     "ListPartitions": "run.read",
     "ListGpuTypes": "run.read",
     "GetProjectLimits": "run.read",
+    "CreateFileSet": Action.FILE_SET_CREATE,
+    "GetFileSet": Action.FILE_SET_READ,
+    "PutFileSetPage": Action.FILE_SET_PAGE_PUT,
+    "GetFileSetUploadLinks": Action.FILE_SET_PAGE_PUT,
+    "GetFileSetMissingFiles": Action.FILE_SET_PAGE_PUT,
+    "SealFileSet": Action.FILE_SET_SEAL,
 }
 """The audit event recorded when a service principal calls each RPC."""
 

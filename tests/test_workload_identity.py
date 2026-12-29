@@ -58,6 +58,7 @@ from nest.authz import (
     ServiceAccess,
     ServiceDeniedError,
 )
+from nest.authz.execution import SERVICE_RPC_ACTIONS
 from nest.config import (
     ConfigError,
     LoginNode,
@@ -1260,6 +1261,55 @@ class GrpcTests(_Base):
             self.assertIsNone(event.actor_user_id)
             self.assertEqual(event.project_id, self.project)
             self.assertEqual(event.details["service_principal_id"], str(self.principal.id))
+        self.assertNotIn(token, self.audit_text())
+
+    def test_file_set_rpcs_refuse_a_service_principal_and_are_audited_as_their_actions(self):
+        """A service principal may call no RPC on a file set. Each refusal is audited
+        under the action the call asks for (`SERVICE_RPC_ACTIONS`), never as
+        `run.read`."""
+        token = self.exchange().token
+        stub = self.serve(service_execution=True)
+        metadata = [("authorization", f"Bearer {token}")]
+        asked = {
+            "CreateFileSet": ("file_set.create", execution_pb2.CreateFileSetRequest),
+            "GetFileSet": ("file_set.read", execution_pb2.GetFileSetRequest),
+            "PutFileSetPage": ("file_set.page.put", execution_pb2.PutFileSetPageRequest),
+            "GetFileSetUploadLinks": (
+                "file_set.page.put",
+                execution_pb2.GetFileSetUploadLinksRequest,
+            ),
+            "GetFileSetMissingFiles": (
+                "file_set.page.put",
+                execution_pb2.GetFileSetMissingFilesRequest,
+            ),
+            "SealFileSet": ("file_set.seal", execution_pb2.SealFileSetRequest),
+        }
+        for rpc, (action, request) in asked.items():
+            self.assertEqual(SERVICE_RPC_ACTIONS[rpc], action)
+            with self.subTest(rpc), self.assertRaises(grpc.RpcError) as caught:
+                getattr(stub, rpc)(request(), timeout=10, metadata=metadata)
+            error: Any = caught.exception
+            self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+            kinds = dict(error.trailing_metadata() or ())
+            self.assertEqual(kinds.get(ERROR_KIND_METADATA), HPC_AUTHORITY_REASON)
+            self.assertIn(HPC_AUTHORITY_REASON, error.details())
+
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) FROM security_audit_events WHERE reason = %s",
+                HPC_AUTHORITY_REASON,
+            ),
+            [(6,)],
+        )
+        for action in ("file_set.create", "file_set.read", "file_set.page.put", "file_set.seal"):
+            for event in self.events(action):
+                self.assertEqual(event.reason, HPC_AUTHORITY_REASON)
+                self.assertIsNone(event.actor_user_id)
+                self.assertEqual(event.details["service_principal_id"], str(self.principal.id))
+        self.assertEqual(
+            sorted(e.details["rpc"] for e in self.events("file_set.page.put")),
+            ["GetFileSetMissingFiles", "GetFileSetUploadLinks", "PutFileSetPage"],
+        )
         self.assertNotIn(token, self.audit_text())
 
     def test_without_the_operator_opt_in_granted_run_capabilities_refuse(self):
