@@ -1960,6 +1960,36 @@ def test_the_text_of_a_creation_whose_outcome_is_not_known_names_the_label(
     assert "the newest one there " + named in said
 
 
+@pytest.mark.parametrize(
+    ("kind", "again"),
+    [("rate_limited", True), (None, True), ("limit_waiting_runs", False), ("invalid", False)],
+)
+def test_a_read_is_sent_again_only_after_a_refusal_for_the_rate_or_with_no_kind(
+    refusing, monkeypatch, kind, again
+):
+    """A read is sent again after a refusal for the rate of the Controller, with the
+    status `RESOURCE_EXHAUSTED` and the kind `rate_limited`, and after one with no
+    kind. A refusal with any other kind ends the call: the Controller says why, and
+    sending the same call again changes nothing."""
+    trailers = () if kind is None else ((ERROR_KIND_METADATA, kind),)
+    refusing.endings["GetFileSet"] = [(grpc.StatusCode.RESOURCE_EXHAUSTED, "Refused.", trailers)]
+    refusing.service.answers["get"] = view()
+    waits = waits_of(monkeypatch)
+    caught = None
+
+    with _Act() as act:
+        try:
+            act.read("GetFileSet", ASKED)
+        except Exception as error:  # noqa: BLE001 - what ends the call is not at issue
+            caught = error
+
+    if again:
+        assert caught is None and len(waits) == 1
+    else:
+        assert type(caught) is ControllerRefusalError and waits == []
+    assert len(asked(refusing, "GetFileSet")) == (2 if again else 1)
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""

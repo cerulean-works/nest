@@ -495,11 +495,15 @@ class _Tries:
         kind `rate_limited` the SDK waits as the pollers do, for at most
         [`polling.MAX_REFUSALS`] refusals in a row. With no kind it waits 2, 4 and 8
         seconds, for at most [`UNMARKED_TRIES`]. A call that ended another way is not
-        sent again."""
+        sent again: one with any other kind says why, and the same call again changes
+        nothing."""
         if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
             return None
         if is_rate_limited(exc):
             return self._pacer.after_refusal(exc)
+        trailers = dict(cast(grpc.Call, exc).trailing_metadata() or ())
+        if ERROR_KIND_METADATA in trailers:
+            return None
         self._unmarked += 1
         return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
 
