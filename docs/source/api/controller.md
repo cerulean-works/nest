@@ -264,7 +264,7 @@ a file set that does not exist.
 
 | Call | At most |
 | --- | --- |
-| `CreateFileSet` | A `label` of 200 characters |
+| `CreateFileSet` | A `label` of 200 characters, with no control character |
 | `PutFileSetPage` | A page of 1 MiB with 1,000 records; a file of 64 MiB |
 | `GetFileSetUploadLinks`, `GetFileSetMissingFiles` | A `number` from 0 to 999; an `after` of 0 or more |
 | `SealFileSet` | A `manifest_sha256` of 64 lowercase hexadecimal characters |
@@ -275,8 +275,9 @@ message, the records of one page or a piece of the links of one page, under
 that bound. A field over its bound ends the call with `INVALID_ARGUMENT`
 before the service is asked: a page over 1 MiB (kind `manifest`), a number of
 a page outside 0 to 999, a negative `after`, an ID that is not a UUID, a label
-over 200 characters, a `kind` other than `inputs`, or a hash that is not 64
-lowercase hex letters. A page that names a file over 64 MiB (kind
+over 200 characters or with a control character (U+0000 to U+001F and U+007F
+to U+009F, the set a path in a manifest refuses), a `kind` other than `inputs`, or a
+hash that is not 64 lowercase hex letters. A page that names a file over 64 MiB (kind
 `file_too_large`) and a page that is not in the exact form of a page of the
 manifest (kind `manifest`) are refused with `INVALID_ARGUMENT` too, before
 anything is written. The message of that second refusal is one fixed

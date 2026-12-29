@@ -37,7 +37,7 @@ from .file_objects import (
     FileSetTooLargeError,
     Link,
 )
-from .manifest import PAGE_BYTES, SET_PAGES, InvalidManifest
+from .manifest import PAGE_BYTES, SET_PAGES, InvalidManifest, has_control
 from .proto import execution_pb2
 
 if TYPE_CHECKING:
@@ -46,7 +46,10 @@ if TYPE_CHECKING:
 logger = get_logger("nest.file_sets")
 
 LABEL_CHARACTERS = 200
-"""The most characters a label of a file set holds (`db.FileSetStore.create`)."""
+"""The most characters a label of a file set holds (`db.FileSetStore.create`). A
+label holds no control character, the set of [`manifest.has_control`]."""
+
+LABEL_CONTROL_MESSAGE = "A label has no control character."
 
 ANSWER_BYTES = 3 * 1024 * 1024
 """The most a list of links answers, measured as gRPC encodes it. The rest is answered to a
@@ -285,6 +288,8 @@ class FileSetRpc:
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"A label has at most {LABEL_CHARACTERS} characters",
             )
+        if has_control(request.label):
+            _refused(context, grpc.StatusCode.INVALID_ARGUMENT, LABEL_CONTROL_MESSAGE)
         project_id = self._project_of(context)
         try:
             made = self.service.create(

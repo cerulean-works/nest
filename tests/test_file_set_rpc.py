@@ -239,6 +239,20 @@ def test_a_label_holds_at_most_200_characters(length, refused):
         assert service.calls[0][2] == {"limits": LIMITS, "label": "x" * 200}
 
 
+@pytest.mark.parametrize("label", ["a\x00b", "a\nb", "a\x1bb"], ids=["NUL", "newline", "ESC"])
+def test_a_label_with_a_control_character_is_refused_before_the_service_is_asked(label):
+    """The set is that of a path in a manifest. The label is refused here with a
+    sentence of its own: asked later, the database would refuse a NUL as an error."""
+    service = FileSetServiceStandIn()
+    request = execution_pb2.CreateFileSetRequest(kind="inputs", label=label)
+
+    answer, context, service = call("CreateFileSet", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert context.details() == "A label has no control character."
+    assert service.calls == []
+
+
 @pytest.mark.parametrize(
     "metadata, message",
     [

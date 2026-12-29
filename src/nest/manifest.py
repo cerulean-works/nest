@@ -99,6 +99,15 @@ def cut(size: int) -> tuple[int, int]:
     return _ceil(size, PART_BYTES), PART_BYTES
 
 
+def has_control(text: str) -> bool:
+    """Whether `text` holds a control character: U+0000 to U+001F or U+007F to U+009F.
+
+    A path in a manifest refuses them ([`check_path`]), and so does the label of a
+    file set, so that neither is cut short nor changes a terminal that prints it.
+    """
+    return _CONTROL.search(text) is not None
+
+
 def check_path(path: str) -> str:
     """A path a manifest may hold: relative, `/` between names, no control character.
 
@@ -118,7 +127,7 @@ def check_path(path: str) -> str:
         raise ValueError(f"The path {path} is over {PATH_BYTES} bytes.")
     if "\\" in path or path.startswith("/"):
         raise ValueError(f"The path {path} does not lead from the root of the file set.")
-    if _CONTROL.search(path):
+    if has_control(path):
         raise ValueError(f"The path {path} has a control character in it.")
     for name in encoded.split(b"/"):
         if name in (b"", b".", b".."):
