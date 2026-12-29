@@ -433,6 +433,28 @@ class PackageRegistry:
             ).fetchone()
         return row is not None
 
+    def build_jobs(self, platform_id: UUID | str, jobs: Iterable[int]) -> dict[int, datetime]:
+        """
+        When these build jobs of a Platform were submitted, by the database's clock: each
+        time was stored before `sbatch` ran.
+
+        Left out: a job that isn't in the records, which are written best effort, and an ID
+        that several builds have had. Nobody can say then whose directory it is.
+        """
+        asked = sorted(set(jobs))
+        if not asked:
+            return {}
+        with transaction(self.database, None, "read the build jobs") as cursor:
+            rows = cursor.execute(
+                "SELECT b.slurm_job_id, min(b.queued_at) AS queued_at "
+                "FROM attempt_environment_builds b "
+                "JOIN execution_attempts a ON a.id = b.attempt_id "
+                "WHERE a.platform_id = %s AND b.slurm_job_id = ANY(%s) "
+                "GROUP BY b.slurm_job_id HAVING count(*) = 1",
+                (as_uuid(platform_id, "platform_id"), asked),
+            ).fetchall()
+        return {row["slurm_job_id"]: row["queued_at"] for row in rows}
+
     def _use(
         self,
         items: LiteralString,

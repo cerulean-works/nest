@@ -180,6 +180,8 @@ policy that administrators change at run time.
 
 A complete example is in `nest.toml.example` at the root of the repository.
 
+The `[files]` and `[files.s3]` sections hold the settings of file transfer. With `backend = "s3"` the Controller checks the file store before it uses it; the checks and their three outcomes are in the [Controller settings](configuration#controller).
+
 ## Reference
 
 <!-- BEGIN GENERATED: nest.config_file.reference_markdown -->
@@ -261,6 +263,8 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | --- | --- | --- |
 | `backend` | `NEST_FILES_BACKEND` | string |
 | `link_seconds` | `NEST_FILES_LINK_SECONDS` | integer |
+| `project_bytes` | `NEST_FILES_PROJECT_BYTES` | integer |
+| `retention_days` | `NEST_FILES_RETENTION_DAYS` | integer |
 
 ### `[files.s3]`
 

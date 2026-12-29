@@ -552,7 +552,113 @@
   the archive's, whatever the endpoint. With `NEST_FILES_BACKEND=s3` the Controller
   refuses to start until file transfer is complete, and no setting turns the refusal off.
   `s3` also needs `NEST_FILES_S3_ENCRYPTION_AT_REST=true`, the operator's statement that the
-  storage service encrypts stored data at rest, which no API call can show.
+  storage service encrypts stored data at rest, which no API call can show. A client for the
+  file store is new: it makes links for one file, signed for its key, its size and its sha256,
+  that cannot overwrite an existing file, and it checks the store: Object Lock, versioning,
+  the default encryption rule, and whether uploads through a link follow what the link
+  signed (wrong bytes, a second upload of the file, a signed header left out, a changed
+  signature and a body longer than the link was signed for). It removes the files the check
+  wrote with all their versions, after reading every page of their listing. A check ends in
+  `passed`, `refused` (a wrong or unsupported answer: 501, a redirect, an answer that cannot
+  be read, or a store that accepts an upload a link did not sign) or `not reachable` (a
+  connection error, a timeout or an answer of 500 or above). The loggers of the SDK's
+  libraries are kept at `INFO` or stricter, as their DEBUG records hold a link's signature.
+  The check is not run at the Controller's start yet, and with `NEST_FILES_BACKEND=s3` the
+  Controller refuses to start until file transfer is complete; no setting turns the
+  refusal off.
+- **S3 endpoints (#527).** An endpoint that names a port which is not a number from 1 to
+  65535 (`:0`, `:99999`, `:abc`), or a host in brackets that is not closed
+  (`https://[::1`), is refused with a message, for the run archive and for the file store
+  alike. Before, the port was not checked when the settings were read, and the host in
+  brackets raised an error.
+- **File transfer, part 2 (#527).** Nothing changes for users yet. The format of a
+  file set is fixed in `nest.manifest` and documented: a manifest of JSON pages, each
+  with at most 1,000 records and 1 MiB, for at most 100,000 files, 1,000 pages and
+  128 MiB of pages together. A file of at most 64 MiB is one part; a larger file is
+  cut into 64 MiB parts, and above 625 GiB the part grows so that no file has more
+  than 10,000 parts. A file over 10,000 × 5 GiB is refused. Paths are relative, with
+  `/` between names, and a symbolic link, a control character and a path that is
+  also a directory are refused. Every hash is SHA-256; the hash of a manifest is
+  taken over the raw 32 bytes of its page hashes. The Controller reads a page and
+  refuses what is not of this exact form. No RPC, no CLI and no migration: the
+  manifest is not sent or stored yet. See *File sets: the manifest, paths and
+  hashes*.
+
+- **File transfer, part 3a (#527).** Nothing changes for users yet: no command and no
+  call of the SDK makes a file set before part 3b. The database learns what the Controller
+  keeps about a file set (migration `0057_file_sets`): the days of retention a Project sets for
+  itself, each file set with its state and its totals, and each page of a manifest the
+  Controller accepted, by its hash. The database itself holds the moves of a state: every
+  state but `deleted` can go to `deleting`, a sealed set keeps its hash and its totals,
+  and an accepted page never changes. Nothing that names a user's files is stored: the
+  pages that hold the paths stay in the file store. Two settings of the deployment are
+  read: `NEST_FILES_PROJECT_BYTES` (500 GB, which is 500 × 10^9 bytes, by default) is the
+  most the file sets of a Project hold together, counting the pages of their manifests,
+  and `NEST_FILES_RETENTION_DAYS` (30 by default, from 1 to 90) is how many days a sealed
+  file set that is not kept stays. Deleting a Project works as before; its file sets count
+  as expired, and the sweep of PR 9 deletes them.
+
+- **File transfer, part 3b (#527).** Nothing changes for users yet: no command and no
+  call of the SDK reaches a file set before the next parts. The Controller now has a
+  service, `nest.authz.FileSetService`, that decides who may make a file set, see it,
+  read its list of files, send a page of its manifest, seal it, mark it kept, ask for its
+  deletion and remove its names, and that records each allowed act in the security audit
+  log: `file_set.created`, `file_set.sealed`, `file_set.keep_changed`,
+  `file_set.delete_requested` and `file_set.names_removed`. The User who made a file set
+  keeps the rights of its maker when their role changes; see *File sets* on the page of
+  Projects. A User who is not a member of the Project gets the answer of a file set that
+  does not exist. No migration: the rules of migration `0057_file_sets` are as before.
+- **File transfer, part 4a-1 (#527).** Nothing changes for users yet: no command and no
+  call of the SDK reaches a file set before the calls of the protocol come. The Controller
+  now reads the bytes of a page: `nest.authz.FileSetService` takes a page as the page
+  itself, writes it to the file store and then accepts it, gives upload links for a page
+  the Controller accepted while the file set is `uploading`, and answers which files of
+  such a page are not in the file store yet. Every member of a Project can list its file
+  sets, 100 at a time; the label comes only with the right to read the names. A file is at
+  most 64 MiB. One audit event is added, `file_set.links.issued`, for upload links; a
+  listing of the sets of a Project and a question about missing files are not recorded. A
+  file store that cannot be reached or that refuses gives "unavailable, try again" and
+  nothing changes. The download of files, the check at a seal and the calls of the
+  protocol, the SDK and the CLI come with the next parts. Migration
+  `0058_file_set_activity` replaces the function of the trigger that counts a page: a
+  page accepted now writes its time of last activity in the same way as a link of an
+  upload does, so that a page accepted after a wait for a lock is not refused by the
+  trigger. No table and no column change. See *0058: The time of activity of a page
+  accepted* in the database docs.
+
+- **File transfer, part 4a-2 (#527).** Nothing changes for users yet: no call of the
+  protocol, the SDK or the CLI reaches these acts. `nest.authz.FileSetService` now
+  answers the file list of a file set that is `ready`, one page of the manifest at a
+  time, and gives download links for a page; each record holds the place of its file,
+  its path, its size and its SHA-256. A seal checks the files in the file store
+  against the manifest before the file set becomes `ready`: every page read must hash
+  to the page the Controller accepted, and every file must be there with the size of
+  its record. A check that fails changes nothing, and its error says how many files
+  are wrong and the first of them by their place. If a page in the file store is not
+  the page the Controller accepted or is no longer there, or the file store holds
+  an object the manifest does not list, or a file is there with another size than
+  its record, or an object of the set is under a key that is not a place of six
+  digits, or the pages break a rule that holds over all of them together, the
+  error says to delete the file set and to start a new one, and the Controller
+  logs a warning with the ID of the set. Each of those is named before the files
+  that are missing. One check runs in a
+  Controller at a time, on the thread that serves the call: a second caller gets
+  "try again later" at once, and a seal of a large set can hold one thread of the
+  server for a while. A seal asked again with the same hash and the same mark of
+  keeping answers the sealed set, also when the first seal of the set was still
+  being checked. Two audit events are written: `file_set.listed`
+  for each page of the file list that is read, and `file_set.links.issued` with the
+  direction `download` for download links. No migration.
+- **The days of a Project (#527).** Nothing changes for users yet: no call reaches
+  the act. Through the service of the Controller, an Owner or an Admin of a Project
+  sets how many days the file sets of their Project stay, from 1 to 90, or clears the
+  number so that the days of the deployment apply. Each change is recorded once as
+  `project.file_settings.updated`, with the days before and after; where the days
+  of the deployment apply, the row holds the word `"default"`. Asking for the
+  days the Project already has changes nothing. A lower number does not move the
+  time of a file set that is sealed. A file set whose "kept" mark is taken away
+  later gets its time from the days that apply then, counted from its seal, so it
+  can expire at once. No migration.
 
 ## Run archive
 

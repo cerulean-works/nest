@@ -6,7 +6,8 @@ leads it. A run that shares a download gets a record of its own. The random
 `download_id` links them for the operator: no record names another run, user or Project.
 
 The store's cleanup writes `wheel_store.collecting` before it deletes files, and
-`wheel_store.collected` afterwards.
+`wheel_store.collected` afterwards. One case has only the second: an old build directory
+that went because there was a new one when it should go back.
 """
 
 from __future__ import annotations
@@ -123,8 +124,8 @@ class DownloadAudit:
 
 class CleanupAudit:
     """
-    Writes the records of a store's cleanup: how many files of each kind and their bytes on disk, never
-    a name or a hash.
+    Writes the records of a store's cleanup: how many files of each kind and their bytes on
+    disk, never a name or a hash. A build's directory counts as one file.
 
     Args:
         log ([`audit.AuditLog`]): The security audit log.
@@ -140,8 +141,8 @@ class CleanupAudit:
         These files will be deleted now. Without any, the step itself decides which.
 
         Args:
-            reason (`str`): `space` (a run needs room), `age`, or `leftovers` (of steps
-                that were cut off).
+            reason (`str`): `space` (a run needs room), `age`, `ended` (of build jobs), or
+                `leftovers` (of steps that were cut off).
 
         Raises:
             [`errors.DatabaseUnavailableError`]: If the record can't be stored. Nothing may
@@ -153,7 +154,8 @@ class CleanupAudit:
         self, reason: str, done: Sequence[StoreFile] | Mapping[str, tuple[int, int]] | None
     ) -> None:
         """What was really deleted: the files, or files and bytes by kind. `None` when the
-        store gave no answer."""
+        store gave no answer. Without a `collecting` before it: old build directories that
+        were deleted because there were new ones."""
         outcome = "failed" if done is None else "succeeded"
         kinds = done if isinstance(done, Mapping) else _kinds(done or ())
         self._write("collected", outcome, reason, kinds)
