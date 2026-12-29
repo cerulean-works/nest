@@ -623,7 +623,7 @@ def test_a_manifest_that_breaks_a_rule_over_its_pages_at_the_seal_asks_to_start_
     assert str(error) == (
         "The manifest of the file set breaks a rule over its pages: its pages are "
         "together larger than a file set takes. Sending again does not help: delete "
-        "the file set and start a new one."
+        f"the file set and start a new one. The ID of the file set is {IDENT}."
     )
     assert names_of(served).count("SealFileSet") == 1
     assert served.service.state == "uploading"
@@ -653,7 +653,8 @@ def test_a_page_object_gone_at_the_seal_asks_to_start_again(
     assert (error.reason, error.places, error.start_again) == ("page", (0,), True)
     assert str(error) == (
         "Page 0 in the file store is not the page that was accepted. Sending again "
-        "does not help: delete the file set and start a new one."
+        f"does not help: delete the file set and start a new one. "
+        f"The ID of the file set is {IDENT}."
     )
     assert names_of(served).count("SealFileSet") == 1
     assert served.service.state == "uploading"
@@ -789,11 +790,25 @@ def test_a_link_refused_three_times_ends_the_send_and_the_seal_is_not_asked(
 
     assert str(refused.value) == (
         "The link of the file a.bin (place 0) was refused 3 times by the file store; "
-        "ask again later."
+        f"ask again later. The ID of the file set is {IDENT}."
     )
+    assert vars(refused.value)["file_set_id"] == IDENT
     assert names_of(served).count("GetFileSetUploadLinks") == 3
     assert "SealFileSet" not in names_of(served)
     assert held_bodies(store) == []
+
+
+def test_an_error_before_the_file_set_was_made_names_no_file_set(store, served, tmp_path):
+    """A pattern of `exclude` that matches no file ends the send before any
+    call: the error has no `file_set_id` and names none."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    with pytest.raises(ValueError) as refused:
+        file_set_calls.send_files(where, exclude=("*.none",))
+
+    assert str(refused.value) == 'The pattern "*.none" of exclude matches no file in the folder.'
+    assert not hasattr(refused.value, "file_set_id")
+    assert names_of(served) == []
 
 
 def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_failed(
@@ -1126,8 +1141,10 @@ def test_the_comparison_ends_a_send_that_takes_a_set_up_again_before_any_page_is
 
     assert str(changed.value) == (
         "The folder has changed since its first pages were sent: f002 stands in page 1, "
-        "which is not the page the file set accepted. Send the folder again as a new file set."
+        "which is not the page the file set accepted. Send the folder again as a new file set. "
+        f"The ID of the file set is {IDENT}."
     )
+    assert vars(changed.value)["file_set_id"] == IDENT
     assert names_of(served)[before:] == ["GetFileSet", "GetFileSetPages"]
     assert held_bodies(store) == [b"f"] * 2
 

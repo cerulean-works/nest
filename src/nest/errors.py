@@ -860,9 +860,14 @@ class FileSetError(RuntimeError):
     one that the error comes as says what the Controller answered.
 
     The text is the message of the Controller as it was sent. The SDK adds no
-    address, no status and no kind to it.
+    address, no status and no kind to it. One sentence is added by
+    `nest.send_files`: an error it raises after the Controller made its file
+    set, or after the ID of one was given, names that set in its last sentence.
 
     Attributes:
+        file_set_id (`str`): On an error of `nest.send_files` after the
+            Controller made its file set, or after the ID of one was given:
+            the ID of that set.
         reason (`str | None`): The kind the Controller answered, such as
             `not_found`, or `None` when it answered none.
         status (`str | None`): The name of the status the Controller answered,

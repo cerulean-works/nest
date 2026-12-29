@@ -1388,14 +1388,28 @@ def _finished(
     return seal(act, ident, whole)
 
 
+def _names(error: Exception, ident: str) -> None:
+    """Makes an error that ends a send name the file set `ident` of that send:
+    the attribute `file_set_id` is its ID, and a last sentence names it when
+    the text of the error is one text that does not name it already. The text
+    of an error of the system, which is not one text, is left as it is."""
+    vars(error)["file_set_id"] = ident
+    first = error.args[0] if error.args else None
+    if isinstance(first, str) and ident not in first:
+        error.args = (f"{first} The ID of the file set is {ident}.", *error.args[1:])
+
+
 def send_files(
     directory, *, label: str = "", file_set_id: str | None = None, jobs: int = 4, exclude=()
 ) -> FileSet:
     """Sends the folder `directory` as a file set of inputs of your Project and
     answers the set, in the state `ready`. With `file_set_id`, the file set that
     was not sealed is taken up again: only the pages it did not accept and the
-    files it has not got are sent. Before the first call one line says how many
-    files and how many bytes are sent.
+    files it has not got are sent. Once the file set was made, one line on
+    stderr says how many files and how many bytes are sent, the ID of the file
+    set, and how a send that ends before the seal is taken up again. An error
+    that ends the send after the file set was made, or was given, has its ID
+    as `file_set_id` and names it in its last sentence.
 
     Args:
         directory: The folder. It may be a link; it is resolved once, before
@@ -1440,22 +1454,29 @@ def send_files(
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
     walked = file_transfer.walk(directory, exclude=exclude)
     root = walked.root
-    # The set whose send may end before its seal, or `None` while it is not
-    # known: a set that is ready already is not one to take up again.
-    open_set: str | None = None
+    # The file set of the send, or `None` while it is not known, and whether
+    # it is ready already.
+    known: str | None = None
+    ready = False
     try:
         with _Act() as act:
             if taken is None:
                 made = create(act, label=name)
-                open_set = made.file_set_id
-                file_transfer.tell(walked, open_set)
-                return _finished(act, open_set, walked.pages, 0, root, count)
+                known = made.file_set_id
+                file_transfer.tell(walked, known)
+                return _finished(act, known, walked.pages, 0, root, count)
             found = get(act, taken)
-            open_set = None if found.state == "ready" else taken
+            known = taken
+            ready = found.state == "ready"
             accepted = pages(act, taken)
             file_transfer.compare_pages(walked.pages, accepted)
             return _finished(act, taken, walked.pages, len(accepted), root, count)
     except KeyboardInterrupt:
-        if open_set is not None:
-            file_transfer.tell_stopped(open_set)
+        # A set that is ready already is not one to take up again.
+        if known is not None and not ready:
+            file_transfer.tell_stopped(known)
+        raise
+    except Exception as error:
+        if known is not None:
+            _names(error, known)
         raise

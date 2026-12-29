@@ -195,6 +195,17 @@ line says how many between the two sentences:
 nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
 ```
 
+An error that ends the send after the file set was made, or after its ID was
+given to `file_set_id`, has the ID of the set as `file_set_id` and names it in
+its last sentence:
+
+```python
+try:
+    nest.send_files("data")
+except nest.errors.FileTransferError as error:
+    print(error.file_set_id)
+```
+
 **How the send goes.** The SDK makes a file set, puts the pages of the
 manifest in it one by one, asks each page which of its files the file store
 has not got and, for a page with a file missing, asks for a link for each
