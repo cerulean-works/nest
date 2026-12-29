@@ -210,9 +210,9 @@ order below follows from that.
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
      Release deployment must serve as the release pin (see the gates below).
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
-   that exact commit (Tests, Code Quality, Controller container, HPC runtime
-   image, Deploy images, Docs), the HPC runtime image's `sha-<commit>` tag is
-   published, and so are the deploy images' `release-<commit>` tags.
+   that exact commit (Tests, Code Quality, Controller container, Deployment
+   smokes, HPC runtime image, Deploy images, Docs), the HPC runtime image's
+   `sha-<commit>` tag is published, and so are the deploy images' `release-<commit>` tags.
    A tag must be on `main`, while Release deploys the head of `release`, a merge
    commit that is never on `main`. So check that the `release` head to deploy is
    the merge of this candidate, with the same tree, and record both SHAs:

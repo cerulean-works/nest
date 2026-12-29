@@ -1,8 +1,10 @@
 name: Deployment smokes
 
-# The Compose and Dokploy deployment smoke tests, in one job on one Controller image. Pull requests run them when they change a deployment file, the
-# database, the configuration, or how the Controller serves gRPC and reaches the login
-# node; pushes to dev and main always do.
+# The Compose and Dokploy deployment smoke tests, in one job on one Controller image.
+# Pull requests run them when they change a deployment file, the database, the
+# configuration, or how the Controller serves gRPC and reaches the login node; pushes to
+# dev and main always do. backends/slurm.py is left out on purpose: it changes often, and
+# the smokes only use its call into backends/transport.py, which is listed.
 on:
   pull_request:
     paths:
@@ -23,6 +25,7 @@ on:
       - src/nest/controller*.py
       - src/nest/healthcheck.py
       - src/nest/rpc_guard.py
+      - src/nest/runtime_files.py
       - src/nest/service_auth.py
       - src/nest/backends/transport.py
       - src/nest/auth/__init__.py
@@ -33,6 +36,8 @@ on:
       - tests/run_deployment_smoke.sh
       - tests/kill_marked.sh
       - tests/*_probe.py
+      - tests/edge_relay.py
+      - tests/socks5_proxy.py
       - .github/workflows/deployment-smokes.yml
   push:
     branches: [main, dev]

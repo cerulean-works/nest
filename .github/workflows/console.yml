@@ -10,7 +10,7 @@ on:
       - src/nest/auth/console_assets/**
       - scripts/drop-microsoft-apt-source.sh
       - .github/workflows/console.yml
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners.
   workflow_dispatch:
 
 permissions: {}
