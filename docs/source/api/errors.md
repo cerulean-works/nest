@@ -94,7 +94,8 @@ one of its classes below. The text is the message of the Controller as it was
 sent: the SDK adds no address, no status and no kind to it. Each error holds
 the kind the Controller answered in `reason` and the name of its status in
 `status`, or `None` when it answered none. This holds when the answer names a
-kind the Controller sends, whatever its status: `DatabaseUnavailableError`,
+kind the Controller sends in `nest-error-kind` on any call of the protocol,
+whatever its status: `DatabaseUnavailableError`,
 for example, carries the message of the Controller with the kind
 `database_unavailable`.
 

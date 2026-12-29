@@ -184,12 +184,109 @@ _INFRASTRUCTURE_KINDS = frozenset(
 )
 """The kinds of the errors of the Controller's own state, as `nest.errors` names them."""
 
+_KINDS_ON_OTHER_ANSWERS = frozenset(
+    {
+        "account_not_permitted",
+        "ambiguous",
+        "attempt_in_flight",
+        "authority_not_permitted",
+        "authority_policy_changed",
+        "batch_not_permitted",
+        "batch_script_unreadable",
+        "client_gone",
+        "default_unavailable",
+        "disabled",
+        "endpoint_not_served",
+        "execution_closed",
+        "execution_failed",
+        "execution_no_result",
+        "execution_unknown",
+        "gpu_type_limit_unbounded",
+        "gpu_type_limit_unenforced",
+        "gpu_type_not_permitted",
+        "gpu_type_required",
+        "hpc_binding_missing",
+        "hpc_binding_not_allowed",
+        "hpc_binding_revoked",
+        "hpc_binding_unavailable",
+        "hpc_binding_unverified",
+        "hpc_identity_unconfigured",
+        "identity_not_allowed",
+        "invalid",
+        "invalid_account",
+        "invalid_authority",
+        "limit_batch_scripts_unbounded",
+        "limit_cpu_per_request",
+        "limit_environment_builds",
+        "limit_gpu_per_request",
+        "limit_gpu_type_unbounded",
+        "limit_memory_per_node",
+        "limit_nodes_per_request",
+        "limit_package_downloads",
+        "limit_submissions_per_minute",
+        "limit_waiting_runs",
+        "limit_walltime",
+        "limit_walltime_unbounded",
+        "mode_b_transport_unavailable",
+        "native_default_unsupported",
+        "no_authority_permitted",
+        "no_candidates",
+        "no_login_node",
+        "none_authorized",
+        "noninteractive_auth_unavailable",
+        "other_platform",
+        "outcome_unknown",
+        "package_download_failed",
+        "package_download_timeout",
+        "package_store_busy",
+        "package_store_full",
+        "package_store_unusable",
+        "partition_auto_discovery_unavailable",
+        "partition_auto_invalid",
+        "partition_auto_no_candidates",
+        "partition_auto_not_permitted",
+        "partition_auto_stale",
+        "partition_build_incompatible",
+        "partition_not_permitted",
+        "partition_unknown",
+        "partition_walltime",
+        "platform_has_no_gpu",
+        "platform_not_found",
+        "platform_not_served",
+        "platform_unavailable",
+        "service_mode_unsupported",
+        "shape_cpus_per_node",
+        "shape_gpus",
+        "shape_memory_per_cpu",
+        "shape_nodes",
+        "slurm_defaults_invalid",
+        "slurm_exclusive_gpu_type_unproven",
+        "slurm_exclusive_unaccounted",
+        "slurm_option_not_permitted",
+        "slurm_profile_unknown",
+        "stale",
+        "submitter_not_authorized",
+        "unsupported_batch_characters",
+        "unsupported_batch_directive",
+        "unsupported_batch_option",
+        "unsupported_packages",
+        "user_owned_transport_unavailable",
+        "user_session_required",
+    }
+)
+"""The kinds the Controller sends in its trailer on no list of its own: those its
+admission, its authority over HPC accounts, its service principals, its check of a
+shape and its packages give to an error before anything ran, the limits of an
+execution, and those of the answers about a result. A test reads them, with the
+five lists before, from what the source of the Controller sends in its trailer."""
+
 CONTROLLER_KINDS = (
     _CONTROLLER_KINDS_ON_CALLS
     | _CONTROLLER_KINDS_ON_FILE_SETS
     | _FILE_FAULTS
     | _INFRASTRUCTURE_KINDS
     | _KINDS_OF_RIGHTS
+    | _KINDS_ON_OTHER_ANSWERS
 )
 """Every kind the Controller names in its trailer. A message comes through only with
 one of them: with no kind, or another kind, the error has a text the SDK writes."""
@@ -793,7 +890,8 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
     )
     if error is not None:
         return error
-    # A kind the Controller names, with a status the SDK has no error for.
+    # A kind the Controller names, with a status the SDK has no error for. Its message
+    # may end with the kind, as the error of a refusal does: it is left off then.
     details = message.removesuffix(f" [{kind}]").rstrip() if isinstance(kind, str) else message
     return ControllerRefusalError(status.name, details, kind)
 
