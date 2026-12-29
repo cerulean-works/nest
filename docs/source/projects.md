@@ -146,6 +146,101 @@ or the startup-only list in `NEST_PROVIDER_ALLOWED_PROJECTS`
 ([`authz.AllowedProjects`]); see
 [Authenticated execution](security#authenticated-execution).
 
+## File sets
+
+A file set is a batch of files that a member sends to the file store for a Project:
+the inputs of runs, or the artifacts of one run (see
+[File sets: the manifest, paths and hashes](file-manifest)). [`authz.FileSetService`]
+checks each act on a file set and records it in the security audit log (see
+[Review the security audit log](audit-log)). Its rules follow the role, with one
+addition: some acts are for the User who made the file set, however their own
+role in the Project changes afterwards.
+
+| Act on a file set | Maker of the set | Owner, Admin | Member | Viewer | Maker who is a Viewer now |
+| --- | --- | --- | --- | --- | --- |
+| Make a file set | yes, as a Member | yes | yes | no | no |
+| See its ID, kind, state, totals and time of creation | yes | yes | yes | yes | yes |
+| See its label | yes | yes | no | no | yes |
+| Read the list of files, one page of the manifest at a time, once it is `ready` | yes | yes | no | no | yes |
+| List the file sets of the Project (newest first, 100 at a time) | yes | yes | yes | yes | yes |
+| Send a page of its manifest | yes | no | no | no | yes |
+| Ask for upload links for a page the Controller accepted | yes | no | no | no | yes |
+| Ask which files of an accepted page are not in the file store yet | yes | no | no | no | yes |
+| Seal it, after the Controller has checked the files in the file store | yes | no | no | no | yes |
+| Mark it kept, or not kept any more | yes | yes | no | no | no |
+| Ask for its deletion | yes | yes | no | no | yes |
+| Remove its names, with its deletion or after it | yes | yes | no | no | yes |
+| Ask for download links for a page, once it is `ready` | yes | yes | no | no | yes |
+| Use it in a run | not built yet (part 6 of #527) | | | | |
+
+- **The maker.** The User who made a file set keeps the rights of the maker on
+  that set when their role changes: made a Viewer since, they may still finish
+  and seal an upload they started, read and download the set, ask for its
+  deletion and remove its names, with the deletion or after it. They may not
+  make a new file set, mark one kept, use one in a run or change how long it is
+  kept. A maker who left the Project may do none of it. An Owner or an Admin has the rights of the maker
+  on a set they made, and of their role on every other set.
+- **The label and the list of files.** A Viewer and a Member who did not make the
+  set learn that it exists and what it holds in total (how many files, bytes and
+  pages), and neither its label nor the names of its files. No error tells them
+  the label or who made the set.
+- **A file set of artifacts.** Only a file set of inputs is made through a
+  caller. The Controller makes a file set of artifacts for a run, with its pages
+  and its seal (part 7 of #527); they are its own act. No member makes such a
+  set, sends a page of it or seals it, not even the member recorded as its
+  maker; the service refuses all three. Seeing such a set, reading it, keeping it
+  and asking for its deletion work as for a set of inputs.
+- **Pages, links and files.** A page of the manifest is sent as its bytes. The
+  Controller checks the page and writes it to the file store before it accepts
+  the page. An upload link is given only for a file of a page the Controller
+  accepted, and only while the file set is `uploading`. Asking for links marks
+  activity on the file set; asking which files are missing does not. A file is
+  at most 64 MiB. The listing of the sets of a Project leaves out the sets that
+  are `deleted`, and it shows the label only to a caller who may read the names
+  of that set. If the file store cannot be reached or refuses, the caller gets
+  "unavailable, try again" and nothing changes.
+- **The file list and download links.** Both are given only for a file set that
+  is `ready`: before the seal the Controller has not checked that every file is
+  in the file store, and a set asked for deletion gives none. The file list is
+  read one page of the manifest at a time, and each record holds the place of
+  its file in the set, its path, its size and its SHA-256. A download link is
+  signed for one file. Asking for download links is no activity on the file set.
+- **The seal.** Before the file set becomes `ready`, the Controller checks every
+  file against the manifest: each page read from the file store must hash to the
+  page it accepted, and each file must be in the file store with the size of its
+  record. A file that is missing is sent again, and the seal is asked again.
+  If a file is in the file store with another size than its record, a page in
+  the file store is not the page the Controller accepted or is no longer
+  there, the file store holds an object the manifest does not list, it holds
+  an object of the set under a key that is not a place of six digits, or the
+  pages break a rule that holds over all of them together, sending again
+  does not help: the error says to delete the file set and to start a new
+  one, and the Controller logs a warning with the ID of the set. Each of
+  those is named before the files that are missing. One check runs in a
+  Controller at a time, on the thread
+  that serves the call: a second caller gets "try again later" at once, and a
+  seal of a large set can hold one thread of the server for a while. A seal
+  asked again with the same hash and the same mark of keeping, on a file set
+  that is `ready`, answers the sealed set without a second check. Another hash,
+  or another mark of keeping, is refused. The same answer is given to a seal
+  that was asked again while a first seal of the set was being checked: when
+  the first seal has ended, the one asked again finds the set `ready` and is
+  answered as sealed, with no change and no event.
+- **Who is not a member** gets the answer of a file set that does not exist, for
+  a former Member as for a User who never was one.
+- **Sessions.** A CLI session needs `jobs:run` to make, change or read the list
+  of files of a file set and to ask for upload links or for the files that are
+  missing, and `projects:read` to see one or to list the sets of a Project. A
+  browser session needs nothing more.
+- **Days of a Project.** Only Owners and Admins, in a browser session, set how
+  many days the file sets of their Project stay, from 1 to 90, or clear the number
+  so that the days of the deployment apply (`project.file_settings.update`). Each
+  change is recorded in the audit of the Project; asking for the days the Project
+  already has changes nothing and is not recorded. A lower number does not move
+  the time of a file set that is sealed. A file set whose "kept" mark is taken
+  away later gets its time from the days that apply then, counted from its seal,
+  so it can expire at once. No call of the SDK or command of the CLI does it yet.
+
 ## Sessions and scopes
 
 Changes to a Project or its members need a browser session. A CLI session (see

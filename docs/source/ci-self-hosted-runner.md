@@ -2,7 +2,8 @@
 
 > **Not in use.** Trusted runs use Evergreen CI, and no workflow asks for this pool any
 > more, so the tests of its host kit are gone. This page and `scripts/ci-runner/` describe
-> the pool as it was; `NEST_CI_SELF_HOSTED` has no effect.
+> the pool as it was; `NEST_CI_SELF_HOSTED` has no effect. To choose where CI runs, see
+> [Where CI runs](developing#where-ci-runs).
 
 Nest's trusted CI can run on a dedicated self-hosted machine instead of
 GitHub-hosted runners, which shortens the test shards and avoids queueing. The

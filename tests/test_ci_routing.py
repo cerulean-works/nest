@@ -2,6 +2,7 @@
 untrusted events and publishing jobs never get the self-hosted labels, and the jobs
 that do run there cannot collide with another run on the same host."""
 
+import ast
 import os
 import re
 import shutil
@@ -46,11 +47,12 @@ ROUTE_ENV = {
     "EVERGREEN": "${{ inputs.evergreen }}",
 }
 ROUTED_RUNS_ON = "${{ fromJSON(needs.route.outputs.runs-on) }}"
+HOSTED = r"ubuntu-(?:latest|[0-9.]+)"
 ROUTED_CONDITIONAL_RE = re.compile(
     r"^\$\{\{ needs\.route\.outputs\.self-hosted == 'true' && "
     r"(matrix\.evergreen|'evergreen-ci-"
     r"(?:2vcpu-4gbram|4vcpu-8gbram|8vcpu-16gbram|16vcpu-32gbram)') "
-    r"\|\| '[a-z0-9][a-z0-9.-]*' \}\}$"
+    rf"\|\| '{HOSTED}' \}}\}}$"
 )
 
 
@@ -179,7 +181,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(list(route["on"]), ["workflow_call"])
         self.assertEqual(route["permissions"], {})
         self.assertEqual(route["jobs"]["route"]["permissions"], {})
-        self.assertNotIn("self-hosted", str(route["jobs"]["route"]["runs-on"]))
+        self.assertEqual(route["jobs"]["route"]["runs-on"], "ubuntu-24.04")
 
     def test_only_the_listed_read_only_jobs_use_the_route(self) -> None:
         found: dict[str, set[str]] = {}
@@ -192,13 +194,18 @@ class WorkflowRoutingTest(unittest.TestCase):
                     self.assertEqual(job_id, "route", name)
                     self.assertEqual(job["uses"], "./.github/workflows/ci-route.yml", name)
                     self.assertIn(job["with"]["evergreen"], EVERGREEN_FLAVORS, name)
+                    self.assertRegex(job["with"]["hosted"], f"^{HOSTED}$", name)
                     continue
                 runs_on = job.get("runs-on", "")
                 text = yaml.safe_dump(runs_on)
                 if "route" not in text:
-                    # A fixed label is never Evergreen or self-hosted.
-                    self.assertNotIn("self-hosted", text, f"{name}: {job_id}")
-                    self.assertNotIn("evergreen-ci", text, f"{name}: {job_id}")
+                    # Every other job names a GitHub-hosted label, never an expression.
+                    if "uses" not in job:
+                        self.assertIn(
+                            runs_on,
+                            ("ubuntu-latest", "ubuntu-24.04", "windows-2025"),
+                            f"{name}: {job_id}",
+                        )
                     continue
                 found.setdefault(name, set()).add(job_id)
                 if runs_on != ROUTED_RUNS_ON:
@@ -237,8 +244,8 @@ class WorkflowRoutingTest(unittest.TestCase):
             re.findall(r"tests/\S+", run),
             ["tests/test_file_lock.py", "tests/test_credentials_lock.py"],
         )
-        # A pull request runs it for a change to these tests, the workflow, or a module
-        # that takes the lock; every push runs it.
+        # A pull request runs it for a change to these tests, the workflow, a module that
+        # takes the lock or that the tests import; every push runs it.
         paths = set(workflow["on"]["pull_request"]["paths"])
         self.assertEqual([path for path in paths if not (ROOT / path).is_file()], [])
         lock = "src/nest/file_lock.py"
@@ -249,8 +256,16 @@ class WorkflowRoutingTest(unittest.TestCase):
         }
         self.assertIn("src/nest/login.py", users)
         tests = {"tests/test_file_lock.py", "tests/test_credentials_lock.py"}
-        workflow_file = ".github/workflows/windows-locks.yml"
-        self.assertLessEqual({lock, workflow_file, *users, *tests}, paths)
+        imported = set()
+        for test in tests:
+            for node in ast.walk(ast.parse((ROOT / test).read_text())):
+                if isinstance(node, ast.ImportFrom) and node.module == "nest":
+                    imported |= {f"src/nest/{name.name}.py" for name in node.names}
+                elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("nest."):
+                    imported.add(f"src/{(node.module or '').replace('.', '/')}.py")
+        self.assertIn("src/nest/cli.py", imported)
+        shared = {"tests/conftest.py", "uv.lock", ".github/workflows/windows-locks.yml"}
+        self.assertLessEqual({lock, *users, *tests, *imported, *shared}, paths)
         self.assertNotIn("paths", workflow["on"]["push"])
         self.assertIn("dev", workflow["on"]["push"]["branches"])
 

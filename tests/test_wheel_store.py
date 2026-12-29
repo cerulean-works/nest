@@ -1356,7 +1356,7 @@ def test_wrong_calls_of_the_cleanup_never_reach_the_store(cleaned):
     calls = len(cleaned.shell.timeouts)
     file = _file(f"wheels/{A}")
     for call in (
-        lambda: cleaned.store.survey("builds"),
+        lambda: cleaned.store.survey("environments"),
         lambda: cleaned.store.survey("wheels", limit=501),
         lambda: cleaned.store.set_aside([file, _file(f"lists/{A}")], TOKEN),
         lambda: cleaned.store.set_aside([file] * 21, TOKEN),

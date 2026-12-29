@@ -102,9 +102,9 @@ set (852 tests) with coverage:
 | 12      | 84 s      |
 
 Many more workers than cores leave timing-sensitive tests short of CPU. Trusted CI runs
-are one job on an 8-vCPU Evergreen runner, with 12 workers. Measured there with the whole
-suite (8,713 tests) and coverage (12 workers: mean of three runs; 16: of two; the others
-ran once):
+are one job on an 8-vCPU [Evergreen runner](#where-ci-runs), with 12 workers. Measured
+there with the whole suite (8,713 tests) and coverage (12 workers: mean of three runs;
+16: of two; the others ran once):
 
 | Runner  | Workers | Test time | Whole job | vCPU-minutes |
 | ------- | ------- | --------- | --------- | ------------ |
@@ -135,9 +135,8 @@ run. A stale file only unbalances the shards; it never changes which tests run.
 
 Each pull request runs these workflows concurrently. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
-never cancelled. In each workflow a `route` job first decides whether its jobs run on
-GitHub-hosted runners or, for trusted events, on Evergreen
-(`.github/workflows/ci-route.yml`).
+never cancelled. In each workflow a `route` job first decides
+[where its jobs run](#where-ci-runs).
 
 - **Tests**: on Evergreen one job, `test (3.14, shard 1/1)`; on GitHub-hosted runners four
   parallel shards and a `coverage` job. Each test job has PostgreSQL 17, a TLS PostgreSQL
@@ -147,8 +146,8 @@ GitHub-hosted runners or, for trusted events, on Evergreen
   test can land in any shard. The one job reports its own coverage; the `coverage` job
   combines the shards' and merges their durations.
 - **Windows locks**: only the tests of the stored login's lock, on Windows; it fails if one
-  is skipped. A pull request runs it only when it changes the lock, the stored login or
-  those tests; every push to `dev` or `main` runs it.
+  is skipped. A pull request runs it only when it changes the lock, the stored login,
+  those tests or what they import; every push to `dev` or `main` runs it.
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,
@@ -181,6 +180,32 @@ Controller and database run independently, and the documented backup and restore
 commands work. `bash tests/smoke_compose_postgres_upgrade.sh` runs the documented
 PostgreSQL 17 to 18 upgrade and its rollback, and checks that records and the
 schema history survive both.
+
+### Where CI runs
+
+Pushes to `dev`, `main` and `release`, pull requests from a branch of this repository
+and manual runs use Evergreen CI (`evergreen-ci-*`). Pull requests from forks, tags and
+every job that publishes stay on GitHub-hosted runners. The repository variable
+`NEST_CI_EVERGREEN` changes that for the trusted events:
+
+| `NEST_CI_EVERGREEN` | Trusted events run on |
+| --- | --- |
+| unset or `true` | Evergreen |
+| `dispatch` | Evergreen for manual runs, GitHub-hosted runners for the rest |
+| `false` | GitHub-hosted runners |
+
+**To fall back** when Evergreen is down:
+
+1. Run `gh variable set NEST_CI_EVERGREEN --repo cerulean-works/nest --body false`.
+2. Cancel the runs that wait for Evergreen.
+3. Re-run **all** their jobs. Re-running only the failed ones keeps the earlier choice of
+   runner.
+
+**Approving a fork's CI run.** A fork can edit the workflows and ask for Evergreen itself,
+so the maintainer's approval is what keeps its code off those machines. Read the whole
+diff first, check the latest commit again after every push, and never approve a fork's
+change to `.github/`. The full rule is in
+[Evergreen's docs](https://docs.cerulean.works/infra/main/guide/github-runners/#public).
 
 ## Develop the Console
 

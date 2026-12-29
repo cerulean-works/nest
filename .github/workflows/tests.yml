@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -104,7 +104,7 @@ jobs:
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
       # outside Azure sometimes get 403 from; see the script for what it removes.
-      # Evergreen's runner image has these packages.
+      # Evergreen's runner image lacks that source and has these packages already.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -125,16 +125,17 @@ jobs:
             echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin"
           } >> "$GITHUB_ENV"
       # The Slurm submission command is tested under dash, bash and zsh login shells.
-      # Evergreen's runner image clears apt lists and does not preinstall zsh.
-      - name: Install zsh for the submission shell tests
-        # Only the index of the one archive component that has it: all of them take 15 s.
+      # The Tailnet SSH template's tests need nc, and are skipped without it.
+      # Evergreen's runner image clears apt lists and preinstalls neither.
+      - name: Install zsh and nc for the submission shell and Tailnet SSH tests
+        # Only the index of the one archive component that has them: all of them take 15 s.
         run: |
-          if ! command -v zsh; then
+          if ! command -v zsh || ! command -v nc; then
             . /etc/os-release
-            echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME main" > "$RUNNER_TEMP/zsh.list"
-            only=(-o "Dir::Etc::sourcelist=$RUNNER_TEMP/zsh.list" -o Dir::Etc::sourceparts=-)
+            echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME main" > "$RUNNER_TEMP/main.list"
+            only=(-o "Dir::Etc::sourcelist=$RUNNER_TEMP/main.list" -o Dir::Etc::sourceparts=-)
             sudo apt-get "${only[@]}" update
-            sudo apt-get "${only[@]}" install -y --no-install-recommends zsh
+            sudo apt-get "${only[@]}" install -y --no-install-recommends zsh netcat-openbsd
           fi
       # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
@@ -182,8 +183,8 @@ jobs:
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
-      # The tests launch headless Chromium, which runs the headless shell only. The
-      # Evergreen's runner image has Chromium's system libraries already.
+      # The tests launch headless Chromium, which runs the headless shell only. Evergreen's
+      # runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}

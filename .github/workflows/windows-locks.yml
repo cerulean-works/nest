@@ -2,9 +2,9 @@ name: Windows locks
 
 # Windows has file locks of its own and refuses to replace a file that is open, so the
 # tests of the stored login's lock run there too (#509). Only those tests, on a hosted
-# runner, never the self-hosted pool. A pull request runs them only when it changes what
-# they test: the lock, the stored login that takes it, or the tests
-# (tests/test_ci_routing.py checks the list). Every push runs them.
+# runner, never on Evergreen. A pull request runs them only when it changes what
+# they test: the lock, the stored login that takes it, the modules the tests import, or
+# the tests (tests/test_ci_routing.py checks the list). Every push runs them.
 on:
   push:
     branches: [main, dev]
@@ -12,12 +12,16 @@ on:
   pull_request:
     branches: [main, dev]
     paths:
+      - src/nest/cli.py
+      - src/nest/config.py
       - src/nest/file_lock.py
       - src/nest/login.py
       - src/nest/login_notice.py
       - src/nest/no_redirect.py
+      - tests/conftest.py
       - tests/test_file_lock.py
       - tests/test_credentials_lock.py
+      - uv.lock
       - .github/workflows/windows-locks.yml
   workflow_dispatch:
 

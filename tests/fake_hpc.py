@@ -1290,7 +1290,7 @@ def _compile_once(directory: Path, name: str, source_text: str, purpose: str) ->
     """`_compile`, run once per process for the same source; `directory` gets its own copy."""
     digest = hashlib.sha256(source_text.encode()).hexdigest()
     built = _shared() / f"{name}-{digest[:16]}"
-    if not built.exists():
+    if not (built / f"{name}.so.1").exists():
         _compile(built, name, source_text, purpose)
     shutil.copytree(built, directory, dirs_exist_ok=True)
     return directory / f"{name}.so.1"
