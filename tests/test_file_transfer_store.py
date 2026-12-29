@@ -40,7 +40,7 @@ from nest.errors import (
     FileTransferError,
     InvalidManifestError,
 )
-from nest.file_set_calls import FileLink, _Act
+from nest.file_set_calls import FileLink, FileRecord, _Act
 from nest.files import FileBucketClient
 
 BUCKET = "nest-files-test"
@@ -1432,3 +1432,91 @@ def test_a_link_that_is_not_one_of_the_walk_ends_the_send_before_a_file_is_opene
     assert opened == []
     assert held_bodies(store) == []
     assert names_of(served)[-1] == "GetFileSetUploadLinks"
+
+
+def half_sent(store, served, tmp_path, monkeypatch) -> Path:
+    """A folder of four files in one page whose first send ended after two of
+    them were sent: the set is `uploading` and the store has the files at the
+    places 0 and 1."""
+    where = folder(tmp_path, *((f"f{number}", b"faces") for number in range(4)))
+    real = file_transfer.send_file
+
+    def noted(link, path, **kwargs):
+        if link.place == 2:
+            raise ConnectionError("The connection to the Controller was lost.")
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+    with pytest.raises(ConnectionError):
+        file_set_calls.send_files(where, jobs=1)
+    monkeypatch.setattr(file_transfer, "send_file", real)
+    assert held_bodies(store) == [b"faces"] * 2
+    return where
+
+
+def test_a_page_half_sent_is_taken_up_and_only_its_missing_files_are_sent(
+    store, served, tmp_path, monkeypatch
+):
+    """The service gives a link for every record of the page, also for a file the
+    store has got. When the send is taken up again, only the files that the
+    answer of the files missing names are sent."""
+    where = half_sent(store, served, tmp_path, monkeypatch)
+    real, sent = file_transfer.send_file, []
+
+    def noted(link, path, **kwargs):
+        sent.append(link.place)
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+    with _Act() as act:
+        absent = file_set_calls.missing(act, IDENT, 0)
+        links, after = file_set_calls.upload_links(act, IDENT, 0)
+
+    assert [record.place for record in absent] == [2, 3]
+    assert [link.place for link in links] == [0, 1, 2, 3] and after is None
+
+    sent_set = file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert (sent_set.state, sent_set.files) == ("ready", 4)
+    assert sorted(sent) == [2, 3]
+    assert held_bodies(store) == [b"faces"] * 4
+
+
+def test_a_link_of_a_file_the_store_has_got_is_answered_412_and_counts_as_sent(
+    store, served, tmp_path, monkeypatch
+):
+    """The answer of the files missing names a file the store has got already,
+    as one may that was read before the file arrived. Its link is sent: the
+    store answers 412, the file counts as sent and the set is sealed."""
+    where = half_sent(store, served, tmp_path, monkeypatch)
+    real, made = file_set_calls.missing, store.made
+    every = (
+        FileRecord(place, f"f{place}", 5, hashlib.sha256(b"faces").hexdigest())
+        for place in range(4)
+    )
+
+    def stale(act, ident, number):
+        return real(act, ident, number) or tuple(every)
+
+    monkeypatch.setattr(file_set_calls, "missing", stale)
+    sent_set = file_set_calls.send_files(where, file_set_id=IDENT, jobs=1)
+
+    assert (sent_set.state, sent_set.files) == ("ready", 4)
+    # Two objects more were made: the two files the store had were not stored again.
+    assert store.made == made + 2
+    assert held_bodies(store) == [b"faces"] * 4
+
+
+def test_send_file_answers_the_size_and_the_sha256_of_a_link_the_store_answers_412(store, tmp_path):
+    """A file is sent through its link, and then again through a new link for
+    the same file: the store answers 412 and `send_file` answers as after a send."""
+    body = body_of(BLOCK + 10)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+
+    assert file_transfer.send_file(link, where) == (len(body), link.sha256)
+    again = link_for(store, body)
+
+    assert file_transfer.send_file(again, where) == (len(body), again.sha256)
+    assert versions_at(store, link) == [body]

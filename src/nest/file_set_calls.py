@@ -1362,18 +1362,28 @@ def _sent(
 
 
 def _files_sent(
-    act: _Act, ident: str, number: int, root: Path, jobs: int, entries: Sequence[manifest.Entry]
+    act: _Act,
+    ident: str,
+    number: int,
+    absent: Iterable[FileRecord],
+    root: Path,
+    jobs: int,
+    entries: Sequence[manifest.Entry],
 ) -> None:
-    """Sends the files of page `number` the store has not got, through the links
-    the Controller gives for them. A file whose link the store refused gets a new
-    link after the round of its page, at most [`LINK_TRIES`] links in all. The
-    links are checked against `entries`, the files of the folder as they were
-    walked, before a file is opened."""
+    """Sends the files of page `number` that `absent`, the answer of the files
+    missing, names, through the links the Controller gives for the page, which
+    are a link for every file of it. A file whose link the store refused gets a
+    new link after the round of its page, at most [`LINK_TRIES`] links in all.
+    The links are checked against `entries`, the files of the folder as they
+    were walked, before a file is opened."""
+    places = {record.place for record in absent}
     tries: dict[int, int] = {}
     again = []
     links, after = upload_links(act, ident, number)
     while True:
-        again += _sent(links, root, jobs, tries, entries)
+        # The Controller gives a link for each record of the page: a file the
+        # store has got already is not sent again.
+        again += _sent([link for link in links if link.place in places], root, jobs, tries, entries)
         if after is None:
             break
         links, after = upload_links(act, ident, number, after=after)
@@ -1400,8 +1410,9 @@ def _finished(
     its links only when it has a file missing."""
     _put_pages(act, ident, made, first)
     for number in range(len(made)):
-        if missing(act, ident, number):
-            _files_sent(act, ident, number, root, jobs, entries)
+        absent = missing(act, ident, number)
+        if absent:
+            _files_sent(act, ident, number, absent, root, jobs, entries)
     whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
     return seal(act, ident, whole)
 

@@ -495,8 +495,9 @@ def send_file(
             `_Stopped`; what went to the store before is not kept there.
 
     Returns:
-        `tuple[int, str]`: The size and the SHA-256 of the bytes that were sent.
-
+        `tuple[int, str]`: The size and the SHA-256 of the bytes that were sent,
+        or that the store had already: its answer 412 says the file is there,
+        as the link lets no file be replaced and is signed for both.
     Raises:
         [`errors.InvalidManifestError`]: The file is a link, is not a regular
             file or cannot be opened. Nothing was sent.
@@ -550,6 +551,11 @@ def send_file(
             )
         if status in (401, 403):
             raise _refused(link, 1)
+        if status == 412:
+            # The link does not let its file be replaced, and is signed for the
+            # size and the SHA-256: the store has this file already. It counts as
+            # sent.
+            return link.size, link.sha256
         if status is None or not 200 <= status < 300:
             raise FileTransferError(
                 f"{place}: the file store answered HTTP {status}.", link.path, link.place, status

@@ -214,9 +214,12 @@ except nest.errors.FileTransferError as error:
 
 **How the send goes.** The SDK makes a file set, puts the pages of the
 manifest in it one by one, asks each page which of its files the file store
-has not got and, for a page with a file missing, asks for a link for each
-one. It sends the files through their links, at most `jobs` at a time (from 1
-to 16, 4 by default), and seals the set. Its calls are paced as
+has not got and, for a page with a file missing, asks for its links. The
+Controller gives a link for every file of the page; the SDK sends only the
+files the store has not got. Should the store answer 412 for a file, it has
+that file already and the file counts as sent. The files go through their
+links, at most `jobs` at a time (from 1
+to 16, 4 by default), and then the set is sealed. Its calls are paced as
 [The rate of the calls](#the-rate-of-the-calls) says. At every step before the
 seal the set stays in the state `uploading` and keeps what was accepted; the
 SDK never asks for its deletion by itself.

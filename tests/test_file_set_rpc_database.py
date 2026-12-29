@@ -13,10 +13,12 @@ the resource.
 import json
 import logging
 import secrets
+import tempfile
 import unittest.mock
 import urllib.request
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 from unittest import mock
 
@@ -37,7 +39,7 @@ from test_file_set_access import (
     page_of,
 )
 
-from nest import file_set_rpc, manifest
+from nest import file_set_rpc, file_transfer, manifest
 from nest.audit import AuditLog
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
 from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
@@ -55,6 +57,7 @@ from nest.db import (
 )
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import FileSetObjects
+from nest.file_set_calls import FileLink
 from nest.file_set_rpc import (
     COUNT_METADATA,
     FAILED_MESSAGE,
@@ -377,6 +380,53 @@ class CallsTests(_Base):
         self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
         self.assertEqual(len(self.call("GetFileSetMissingFiles", request).files), 0)
         self.assertEqual([row[0] for row in self.events()[before:]], ["file_set.links.issued"])
+
+    def test_a_page_half_sent_is_taken_up_with_a_link_for_each_file_and_a_412(self):
+        """A page of two files is half sent: the store has the first. The files
+        missing name the second only, while the links answer names both, as the
+        service does. The first file, sent again through its new link, is
+        answered 412 and counts as sent; the second is sent and the set seals."""
+        ident = self.create().file_set_id
+        other = "b.txt"
+        data = page_of(0, FILE, other)
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        root = Path(files.name)
+        for path in (FILE, other):
+            (root / path).write_bytes(body_of(path))
+        self.call(
+            "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+        )
+
+        def links_of() -> list:
+            asked = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+            return [
+                FileLink._read(link) for link in self.call("GetFileSetUploadLinks", asked).links
+            ]
+
+        [first, second] = links_of()
+        self.assertEqual((first.place, second.place), (0, 1))
+        file_transfer.send_file(first, root / FILE)
+        self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
+
+        asked = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident, number=0)
+        self.assertEqual(
+            [record.place for record in self.call("GetFileSetMissingFiles", asked).files], [1]
+        )
+        [first, second] = links_of()
+        self.assertEqual(
+            file_transfer.send_file(first, root / FILE), (len(body_of()), first.sha256)
+        )
+        file_transfer.send_file(second, root / other)
+        self.assertEqual(self.objects.listed(ident), {0: len(body_of()), 1: len(body_of(other))})
+        sealed = self.call(
+            "SealFileSet",
+            execution_pb2.SealFileSetRequest(
+                file_set_id=ident,
+                manifest_sha256=manifest.manifest_hash([manifest.page_hash(data)]),
+            ),
+        )
+        self.assertEqual((sealed.state, sealed.files), ("ready", 2))
 
     def test_seal_file_set_answers_the_sealed_set_and_records_the_seal(self):
         ident = self.create().file_set_id

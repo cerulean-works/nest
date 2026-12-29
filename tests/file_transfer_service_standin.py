@@ -129,8 +129,12 @@ class TransferService(FileSetServiceStandIn):
     def upload_links(self, principal: Any, file_set_id: Any, number: int) -> Any:
         self._kept("upload_links", principal, file_set_id, number)
         set_id = str(file_set_id)
-        absent = {miss.place for miss in self._missing(set_id, number)}
-        placed = [(place, entry) for place, entry in enumerate(self.entries) if place in absent]
+        first, last = number * manifest.PAGE_FILES, (number + 1) * manifest.PAGE_FILES
+        # As the service does: a link for each record of the page, also for a
+        # file that the store has got already. The SDK sends the missing ones.
+        placed = [
+            (place, entry) for place, entry in enumerate(self.entries) if first <= place < last
+        ]
         return self.objects_kept.upload_links(set_id, placed)
 
     def seal(
