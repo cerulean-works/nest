@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ from admin_fixture import owned_project
 from browser_fixture import BrowserTestCase, PlaywrightError
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, Account, FakeGoogle
 from test_authz import _Base, browser
-from test_google_auth import Browser, start_on_free_port
+from test_google_auth import Browser, free_port, start_on_free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
@@ -106,6 +107,7 @@ class _ConsoleBase(_Base):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
+        eligibility, email = self.eligibility(), self.email_service()
 
         def start(port: int):
             base = f"http://127.0.0.1:{port}"
@@ -127,8 +129,8 @@ class _ConsoleBase(_Base):
                 self.db,
                 sign_in=sign_in,
                 provider_policy=self.provider_policy,
-                eligibility=self.eligibility(),
-                email=self.email_service(),
+                eligibility=eligibility,
+                email=email,
             )
 
         port, self.http = start_on_free_port(start)
@@ -175,6 +177,42 @@ class _ConsoleBase(_Base):
             body = {}
         status, _, text = self.request(method, path, cookie=cookie, headers=headers, body=body)
         return status, json.loads(text or "{}")
+
+
+class ListenerPortRetryTests(_ConsoleBase):
+    """A listener setup retries a lost port without repeating one-time work."""
+
+    def eligibility(self) -> ExecutionAccess | None:
+        self.platforms = PlatformStore(self.db)
+        self.nano = self.platforms.create_platform("nano", "Nano", **OPS)
+        return ExecutionAccess(
+            self.db,
+            DatabaseProviderApprovals(self.db),
+            provider_id="nano",
+            platform_id=self.nano.id,
+        )
+
+    def setUp(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            chosen: list[int] = []
+
+            def chosen_port() -> int:
+                if not chosen:
+                    chosen.append(occupied.getsockname()[1])
+                else:
+                    chosen.append(free_port())
+                return chosen[-1]
+
+            with mock.patch("test_google_auth.free_port", side_effect=chosen_port):
+                super().setUp()
+            self.chosen_ports = chosen
+
+    def test_setup_retries_without_repeating_eligibility(self):
+        self.assertEqual(len(self.chosen_ports), 2)
+        self.assertEqual(self.base, f"http://127.0.0.1:{self.chosen_ports[1]}")
+        self.assertEqual([p.slug for p in self.platforms.list_platforms()], ["nano"])
 
 
 UUID_EXAMPLE = "0b8f1c9e-3f43-4c1a-9a57-5d1f0f7c2e11"
