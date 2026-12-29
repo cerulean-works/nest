@@ -406,9 +406,10 @@ class UsageTests(_TokenBase):
         )
         [platform] = self.rows(value, group_by="platform")
         self.assertEqual((platform["platform"]["slug"], platform["cpu_hours"]), ("nano", 58.0))
-        self.assertAlmostEqual(
-            sum(r["cpu_hours"] for r in self.rows(value, group_by="day")), 58.0, places=6
-        )
+        days = self.rows(value, group_by="day")
+        self.assertEqual(sum(r["cpu_seconds"] for r in days), 208800)
+        for r in days:
+            self.assertEqual(r["cpu_hours"], round(r["cpu_seconds"] / 3600, 3))
         [nano] = self.rows(value, platform="nano")
         self.assertEqual((nano["cpu_hours"], nano["cpu_attempts_pending"]), (58.0, 1))
         # The CPU-hours are never grouped or filtered by GPU type: no figure there,
