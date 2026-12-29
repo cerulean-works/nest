@@ -2755,10 +2755,12 @@ def compose_failure(
     """What a failed `docker compose config` says, without its text: Compose quotes the
     env file's content in a syntax error, and with it a secret (#494). A line number is
     reported with the env file of the call and no command only when the message starts
-    with Compose's `failed to read <env_file>: line N:` text; any other failure names the
-    command built from the call that failed and warns that its output can quote the env
-    file."""
-    line = re.match(rf"failed to read {re.escape(env_file)}: line (\d+):", message)
+    with Compose's `failed to read <absolute env_file>: line N:` text; any other failure
+    names the command built from the call that failed and warns that its output can quote
+    the env file."""
+    line = re.match(
+        rf"failed to read {re.escape(os.path.abspath(env_file))}: line ([0-9]+):", message
+    )
     if line:
         return command_failure(
             ["docker", "compose", "config"],
@@ -4041,8 +4043,13 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
         malformed = False
         if fresh is not None:
             fresh_state = fresh.get("State")
+            fresh_config = fresh.get("Config")
+            fresh_labels = fresh_config.get("Labels") if isinstance(fresh_config, dict) else None
             malformed = (
                 fresh.get("Id") != state.id
+                or not isinstance(fresh.get("Created"), str)
+                or not isinstance(fresh_config, dict)
+                or not isinstance(fresh_labels, dict)
                 or not isinstance(fresh_state, dict)
                 or not all(key in fresh_state for key in ("Status", "Pid", "StartedAt"))
                 or not isinstance(fresh_state.get("Status"), str)
