@@ -1071,6 +1071,29 @@ def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_as_given(t
         f"exclude took every file of the folder {escaped(root)}, so there is no file to send."
     )
 
+
+@pytest.mark.parametrize(
+    "name", ["a\nb", "a\x07b\x1bc\x7f"], ids=["line break", "bell, escape, del"]
+)
+def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_by_path(
+    tmp_path, as_windows, name
+):
+    """As on Windows, where no handle can be used: the folder is resolved by
+    its path, and the errors that name it as it was given write its name in
+    the same escaped form as where a handle is used."""
+    root = tree(tmp_path / name, "a.txt")
+    empty = tree(tmp_path / (name + "-empty"), "empty/")
+    missing = tmp_path / (name + "-missing")
+
+    for folder, said in [
+        (empty, "holds no file to send."),
+        (missing, "is not a folder."),
+        (root / "a.txt", "is not a folder."),
+    ]:
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(folder)
+        assert str(refused.value) == f"The folder {escaped(folder)} {said}"
+
     closed = tree(tmp_path / (name + "-closed"), "a.txt")
     closed.chmod(0o000)
     try:
