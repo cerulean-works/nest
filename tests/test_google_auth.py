@@ -7,6 +7,7 @@ over real HTTP and store Users and sessions in a real PostgreSQL (see
 """
 
 import base64
+import errno
 import json
 import logging
 import os
@@ -335,6 +336,24 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def start_on_free_port(start):
+    """Calls `start(port)` with a free loopback port, retrying a lost port race.
+
+    The port is free when picked but another test process can bind it before
+    `start` does. `start` raises `OSError` with `EADDRINUSE` in that case, so a
+    fresh port is tried; other errors, or repeated failure, propagate.
+
+    Returns the chosen port and `start`'s result."""
+    for attempt in range(10):
+        port = free_port()
+        try:
+            return port, start(port)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE or attempt == 9:
+                raise
+    raise AssertionError("unreachable")
+
+
 class GoogleSignInFlowTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
@@ -344,21 +363,32 @@ class GoogleSignInFlowTests(PostgresTestCase):
         self.addCleanup(self.db.close)
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            redirect_url = f"{base}/auth/google/callback"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": redirect_url,
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return (
+                redirect_url,
+                config,
+                sign_in,
+                start_auth_service(config, self.db, sign_in=sign_in),
+            )
+
+        port, (self.redirect_url, self.config, self.sign_in, self.service) = start_on_free_port(
+            start
+        )
         self.base = f"http://127.0.0.1:{port}"
-        self.redirect_url = f"{self.base}/auth/google/callback"
-        self.config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": self.redirect_url,
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-            }
-        ).google
-        assert self.config is not None
-        self.sign_in = GoogleSignIn(self.config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.service = start_auth_service(self.config, self.db, sign_in=self.sign_in)
         self.addCleanup(self.service.stop)
         self.identities = IdentityStore(self.db)
 

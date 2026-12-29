@@ -99,10 +99,10 @@ class _LimitsBase(_Base):
         # The owner of `alpha` also submits, to share the Project's limits.
         self.token_owner = self.token(self.owner)
 
-    def limited_admission(self, db=None, limits=None) -> RegistryAdmission:
+    def limited_admission(self, db=None, limits=None, backend=None) -> RegistryAdmission:
         return RegistryAdmission(
             db or self.db,
-            self.backend,
+            backend or self.backend,
             self.profile,
             self.platform_id,
             audit=self.audit,
@@ -371,8 +371,6 @@ class OutageTests(_LimitsBase):
 
 
 class LifecycleTests(_LimitsBase):
-    ssh_timeout = 2.0
-
     def test_a_missing_outcome_keeps_its_reservation_until_the_sweep_decides(self):
         # The job completes, but its outcome record is not visible yet.
         original = SlurmBackend.wait_result
@@ -410,8 +408,12 @@ class LifecycleTests(_LimitsBase):
         )
 
     def test_unknown_outcome_keeps_its_reservation_until_reconciled(self):
+        # The hung submission needs a short SSH timeout; normal submissions keep
+        # the base timeout so load cannot turn a slow success into an unknown.
+        hung = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=2.0))
+        stub = self.serve(self.limited_admission(backend=hung), hung)
         self.hpc.hang_ssh("sbatch --parsable", after=True)
-        error = self.refused(self.batch)
+        error = self.refused(lambda: self.batch(stub=stub))
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()

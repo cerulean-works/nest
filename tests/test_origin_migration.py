@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
+from types import ModuleType
 from typing import ClassVar
 from unittest import mock
 
@@ -30,8 +31,8 @@ import psycopg
 from fake_oidc import CLIENT_ID, CLIENT_SECRET
 from test_authz import _Base
 from test_console import OPS, _ConsoleBase, settings_of
-from test_google_auth import free_port
 
+import nest.auth.console as auth_console
 from nest import config as nest_config
 from nest.audit import AuditLog
 from nest.auth.console import connect_payload, connection_profiles
@@ -415,24 +416,40 @@ class PilotCohortAPITests(_ConsoleBase):
     def setUp(self):
         # The fixture serves http://127.0.0.1:port; let that stand for the hosted
         # origin, as the deployment at https://nest.cerulean.works would be.
-        port = free_port()
-        base = f"http://127.0.0.1:{port}"
-        release = HostedDeployment("Release", (base,), (TAILNET,), ())
-        for target, value in (
-            ("nest.config.HOSTED_AUTH_URL", base),
-            ("nest.config.HOSTED_DEPLOYMENTS", (release,)),
-            ("nest.config.HOSTED_SESSION_ORIGINS", (base,)),
-            ("nest.auth.console.HOSTED_AUTH_URL", base),
-            ("nest.auth.console.HOSTED_SESSION_ORIGINS", (base,)),
-            ("nest.config.HOSTED_PROFILE_DEFAULT", self.hosted_default),
-        ):
-            patcher = mock.patch(target, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        with mock.patch("test_console.free_port", return_value=port):
-            super().setUp()
-        self.assertEqual(self.base, base)
+        self._saved_origin_settings: dict[tuple[ModuleType, str], object] = {
+            (nest_config, name): getattr(nest_config, name)
+            for name in (
+                "HOSTED_AUTH_URL",
+                "HOSTED_DEPLOYMENTS",
+                "HOSTED_SESSION_ORIGINS",
+                "HOSTED_PROFILE_DEFAULT",
+            )
+        }
+        self._saved_origin_settings.update(
+            {
+                (auth_console, name): getattr(auth_console, name)
+                for name in ("HOSTED_AUTH_URL", "HOSTED_SESSION_ORIGINS")
+            }
+        )
+        self.addCleanup(self._restore_origin_settings)
+        super().setUp()
         self.pilot = HostedPilotStore(self.db)
+
+    def prepare_listener_origin(self, base: str) -> None:
+        release = HostedDeployment("Release", (base,), (TAILNET,), ())
+        for module, name, value in (
+            (nest_config, "HOSTED_AUTH_URL", base),
+            (nest_config, "HOSTED_DEPLOYMENTS", (release,)),
+            (nest_config, "HOSTED_SESSION_ORIGINS", (base,)),
+            (auth_console, "HOSTED_AUTH_URL", base),
+            (auth_console, "HOSTED_SESSION_ORIGINS", (base,)),
+            (nest_config, "HOSTED_PROFILE_DEFAULT", self.hosted_default),
+        ):
+            setattr(module, name, value)
+
+    def _restore_origin_settings(self) -> None:
+        for (module, name), value in self._saved_origin_settings.items():
+            setattr(module, name, value)
 
     def profiles(self, user) -> list[str]:
         status, body = self.call("GET", "/api/connect", self.token(user))
