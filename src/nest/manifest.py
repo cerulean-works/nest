@@ -111,6 +111,22 @@ def has_control(text: str) -> bool:
     return _CONTROL.search(text) is not None
 
 
+def shown(path: str) -> str:
+    """`path` as text that can be told in an error. A control character, as a
+    line break, and a character that is no text, as the surrogate of a name
+    that is not UTF-8, are written as an escape; every other character stays
+    as it is."""
+    told = []
+    for char in path:
+        number = ord(char)
+        if has_control(char) or 0xD800 <= number <= 0xDFFF:
+            # As Python writes them: `\x01` under 256, `\u00e9` above.
+            told.append(f"\\x{number:02x}" if number < 0x100 else f"\\u{number:04x}")
+        else:
+            told.append(char)
+    return "".join(told)
+
+
 def check_path(path: str) -> str:
     """A path a manifest may hold: relative, `/` between names, no control character.
 
@@ -122,21 +138,22 @@ def check_path(path: str) -> str:
     """
     if not isinstance(path, str) or not path:
         raise ValueError("A path in a manifest is empty.")
+    told = shown(path)
     try:
         encoded = path.encode("utf-8")
     except UnicodeEncodeError:
-        raise ValueError("A path in a manifest is not UTF-8 text.") from None
+        raise ValueError(f"The path {told} is not UTF-8 text.") from None
     if len(encoded) > PATH_BYTES:
-        raise ValueError(f"The path {path} is over {PATH_BYTES} bytes.")
+        raise ValueError(f"The path {told} is over {PATH_BYTES} bytes.")
     if "\\" in path or path.startswith("/"):
-        raise ValueError(f"The path {path} does not lead from the root of the file set.")
+        raise ValueError(f"The path {told} does not lead from the root of the file set.")
     if has_control(path):
-        raise ValueError(f"The path {path} has a control character in it.")
+        raise ValueError(f"The path {told} has a control character in it.")
     for name in encoded.split(b"/"):
         if name in (b"", b".", b".."):
-            raise ValueError(f"The path {path} has an empty name, `.` or `..` in it.")
+            raise ValueError(f"The path {told} has an empty name, `.` or `..` in it.")
         if len(name) > NAME_BYTES:
-            raise ValueError(f"A name of the path {path} is over {NAME_BYTES} bytes.")
+            raise ValueError(f"A name of the path {told} is over {NAME_BYTES} bytes.")
     return path
 
 
@@ -310,9 +327,10 @@ def hash_file(path: Path, relative: str) -> Entry:
         check_path(relative)
     except ValueError as refused:
         raise ManifestRefused(str(refused)) from None
+    told = shown(relative)
 
     def link() -> ManifestRefused:
-        return ManifestRefused(f"The path {relative} is a symbolic link, which is not sent.")
+        return ManifestRefused(f"The path {told} is a symbolic link, which is not sent.")
 
     if os.path.islink(path):
         raise link()
@@ -324,10 +342,10 @@ def hash_file(path: Path, relative: str) -> Entry:
             raise link() from None
         raise
     try:
-        _settle(handle, relative)
+        _settle(handle, told)
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode):
-            raise ManifestRefused(f"The path {relative} is not a regular file.")
+            raise ManifestRefused(f"The path {told} is not a regular file.")
         source = os.fdopen(handle, "rb")
     except BaseException:
         os.close(handle)
@@ -336,14 +354,14 @@ def hash_file(path: Path, relative: str) -> Entry:
         try:
             count, part_size = cut(before.st_size)
         except ValueError as refused:
-            raise ManifestRefused(f"The path {relative}: {refused}") from None
+            raise ManifestRefused(f"The path {told}: {refused}") from None
         whole, part = hashlib.sha256(), hashlib.sha256()
         parts: list[str] = []
         in_part = total = 0
         for chunk in iter(lambda: source.read(_CHUNK), b""):
             if total + len(chunk) > before.st_size:
                 # No byte past the size read first is hashed, and the reading stops here.
-                raise ManifestRefused(f"The file {relative} changed while it was read.")
+                raise ManifestRefused(f"The file {told} changed while it was read.")
             whole.update(chunk)
             while chunk:
                 take = min(len(chunk), part_size - in_part)
@@ -366,7 +384,7 @@ def hash_file(path: Path, relative: str) -> Entry:
         or total != before.st_size
         or len(parts) != count
     ):
-        raise ManifestRefused(f"The file {relative} changed while it was read.")
+        raise ManifestRefused(f"The file {told} changed while it was read.")
     if count == 1:
         return Entry(relative, total, whole.hexdigest())
     return Entry(relative, total, whole.hexdigest(), part_size, tuple(parts))

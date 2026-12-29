@@ -1023,3 +1023,18 @@ def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeyp
         manifest.hash_file(path, "still.bin")
 
     assert clock.waits == [1.6]
+
+
+def test_a_name_that_is_no_utf_8_text_or_holds_a_line_break_is_named_in_an_escaped_form():
+    """A name that is not UTF-8 text, or that holds a line break, is named in
+    an error as an escape, so that the error stays one line and names the path."""
+    with pytest.raises(ValueError) as refused:
+        manifest.check_path("a\udcffb")
+
+    assert str(refused.value) == "The path a\\udcffb is not UTF-8 text."
+
+    with pytest.raises(ValueError) as refused:
+        manifest.check_path("a\nb")
+
+    assert str(refused.value) == "The path a\\x0ab has a control character in it."
+    assert manifest.shown("data/_faces.txt") == "data/_faces.txt"

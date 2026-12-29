@@ -549,3 +549,16 @@ def test_a_folder_that_is_left_out_is_not_opened(tmp_path, monkeypatch):
         file_transfer.walk(root)
 
     assert str(refused.value) == "The folder locked could not be read: permission denied."
+
+
+def test_a_link_whose_name_holds_a_line_break_is_named_in_an_escaped_form(tmp_path):
+    """The name of a link that holds a line break comes into the error as an
+    escape: the error stays one line and names the path."""
+    root = tmp_path / "folder"
+    root.mkdir()
+    os.symlink("target", root / "a\nb")
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+
+    assert str(refused.value) == ("The path a\\x0ab is a symbolic link, which is not sent.")

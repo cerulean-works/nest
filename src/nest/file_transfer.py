@@ -48,7 +48,8 @@ def _unread(what: str, path: str, error: OSError) -> str:
     """What an error of the system says about a path that could not be read: the
     reason of the system, and never the text of the error, which may hold more."""
     reason = error.strerror or type(error).__name__
-    return f"The {what} {path} could not be read: {reason[0].lower() + reason[1:]}."
+    told = manifest.shown(path)
+    return f"The {what} {told} could not be read: {reason[0].lower() + reason[1:]}."
 
 
 def _folder(directory) -> Path:
@@ -177,13 +178,14 @@ def _file(path: str, entry: os.DirEntry[str]) -> manifest.Entry:
         while it was hashed.
     """
     if entry.is_symlink():
-        raise InvalidManifestError(f"The path {path} is a symbolic link, which is not sent.")
+        told = manifest.shown(path)
+        raise InvalidManifestError(f"The path {told} is a symbolic link, which is not sent.")
     if not entry.is_file(follow_symlinks=False):
-        raise InvalidManifestError(f"The path {path} is not a regular file.")
+        raise InvalidManifestError(f"The path {manifest.shown(path)} is not a regular file.")
     try:
         if entry.stat(follow_symlinks=False).st_size > LARGEST_FILE_BYTES:
             raise InvalidManifestError(
-                f"The file {path} is over {LARGEST_FILE_BYTES // BLOCK} MiB."
+                f"The file {manifest.shown(path)} is over {LARGEST_FILE_BYTES // BLOCK} MiB."
             )
         return manifest.hash_file(Path(entry.path), path)
     except manifest.ManifestRefused as refused:
@@ -340,13 +342,14 @@ def _opened(where, path: str) -> tuple[IO[bytes], os.stat_result]:
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise InvalidManifestError(
-                f"The path {path} is a symbolic link, which is not sent."
+                f"The path {manifest.shown(path)} is a symbolic link, which is not sent."
             ) from None
         raise InvalidManifestError(_unread("file", path, error)) from None
     try:
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode):
-            raise InvalidManifestError(f"The path {path} is not a regular file.")
+            told = manifest.shown(path)
+            raise InvalidManifestError(f"The path {told} is not a regular file.")
         source = os.fdopen(handle, "rb")
     except BaseException:
         os.close(handle)
