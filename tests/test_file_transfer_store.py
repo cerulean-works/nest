@@ -1357,3 +1357,55 @@ def test_a_closed_stderr_does_not_stop_the_send(store, served, tmp_path, monkeyp
 
     assert (sent.file_set_id, sent.state) == (IDENT, "ready")
     assert held_bodies(store) == [b"faces"]
+
+
+NOT_OF_THE_WALK = {
+    "another place": {"place": 1},
+    "another path": {"path": "../outside.bin"},
+    "another size": {"size": 99},
+    "another SHA-256": {"sha256": "00" * 32},
+}
+"""How a link the Controller gives may differ from the file of the walk."""
+
+
+@pytest.mark.parametrize("changed", list(NOT_OF_THE_WALK))
+def test_a_link_that_is_not_one_of_the_walk_ends_the_send_before_a_file_is_opened(
+    store, served, tmp_path, monkeypatch, changed
+):
+    """The Controller gives a link that is not the link of the file at its place
+    in the walk. The send ends before any file is opened, and nothing reaches
+    the store."""
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b.bin", b"other bytes"))
+    real, opened = file_set_calls.upload_links, []
+    real_open = file_transfer._opened
+
+    def asked_wrong(*args, **kwargs):
+        links, after = real(*args, **kwargs)
+        wrong = dataclasses.replace(links[0], **NOT_OF_THE_WALK[changed])
+        return (wrong,), after
+
+    def seen_open(*args, **kwargs):
+        opened.append(args[0])
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(file_set_calls, "upload_links", asked_wrong)
+    monkeypatch.setattr(file_transfer, "_opened", seen_open)
+    first = FileLink(0, "a.bin", 5, hashlib.sha256(b"faces").hexdigest(), "never-shown", {})
+
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls.send_files(where)
+
+    told = dataclasses.replace(first, **NOT_OF_THE_WALK[changed])
+    expected = (
+        f"The link of the file {told.path} (place {told.place}) is not the link of the file at "
+        "that place in the folder as it was walked; nothing was sent through it."
+    )
+    assert str(refused.value).startswith(expected)
+    assert (refused.value.path, refused.value.place, refused.value.status) == (
+        told.path,
+        told.place,
+        None,
+    )
+    assert opened == []
+    assert held_bodies(store) == []
+    assert names_of(served)[-1] == "GetFileSetUploadLinks"

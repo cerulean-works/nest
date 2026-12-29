@@ -1279,7 +1279,11 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
 
 
 def _sent(
-    links: Iterable[FileLink], root: Path, jobs: int, tries: dict[int, int]
+    links: Iterable[FileLink],
+    root: Path,
+    jobs: int,
+    tries: dict[int, int],
+    entries: Sequence[manifest.Entry],
 ) -> tuple[FileLink, ...]:
     """Sends the files of `links` from `root`, at most `jobs` at a time, and
     answers the links the store refused whose file has a link left to try. The
@@ -1287,9 +1291,13 @@ def _sent(
     caller end the round: the files of the round that have not started are then
     dropped, the files being sent stop at their next read and nothing of them
     is kept by the store, and the error is raised then. Nothing of a dropped
-    file reaches the store."""
+    file reaches the store. A link that is not the link of the file at its
+    place in `entries`, the files of the folder as they were walked, ends the
+    send before any file is opened."""
     from . import file_transfer
 
+    for link in links:
+        file_transfer.checked(link, entries)
     refused = []
     failure: Exception | None = None
     stopped = Event()
@@ -1353,15 +1361,19 @@ def _sent(
     return tuple(refused)
 
 
-def _files_sent(act: _Act, ident: str, number: int, root: Path, jobs: int) -> None:
+def _files_sent(
+    act: _Act, ident: str, number: int, root: Path, jobs: int, entries: Sequence[manifest.Entry]
+) -> None:
     """Sends the files of page `number` the store has not got, through the links
     the Controller gives for them. A file whose link the store refused gets a new
-    link after the round of its page, at most [`LINK_TRIES`] links in all."""
+    link after the round of its page, at most [`LINK_TRIES`] links in all. The
+    links are checked against `entries`, the files of the folder as they were
+    walked, before a file is opened."""
     tries: dict[int, int] = {}
     again = []
     links, after = upload_links(act, ident, number)
     while True:
-        again += _sent(links, root, jobs, tries)
+        again += _sent(links, root, jobs, tries, entries)
         if after is None:
             break
         links, after = upload_links(act, ident, number, after=after)
@@ -1371,11 +1383,17 @@ def _files_sent(act: _Act, ident: str, number: int, root: Path, jobs: int) -> No
             new, _ = upload_links(act, ident, number, after=link.place)
             if new and new[0].place == link.place:
                 fresh.append(new[0])
-        again = _sent(fresh, root, jobs, tries)
+        again = _sent(fresh, root, jobs, tries, entries)
 
 
 def _finished(
-    act: _Act, ident: str, made: Sequence[bytes], first: int, root: Path, jobs: int
+    act: _Act,
+    ident: str,
+    made: Sequence[bytes],
+    first: int,
+    root: Path,
+    jobs: int,
+    entries: Sequence[manifest.Entry],
 ) -> FileSet:
     """Puts the pages of `made` in the file set from `first` on, sends the files
     the store has not got, page by page, and seals the set. A page is asked for
@@ -1383,7 +1401,7 @@ def _finished(
     _put_pages(act, ident, made, first)
     for number in range(len(made)):
         if missing(act, ident, number):
-            _files_sent(act, ident, number, root, jobs)
+            _files_sent(act, ident, number, root, jobs, entries)
     whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
     return seal(act, ident, whole)
 
@@ -1468,13 +1486,13 @@ def send_files(
                 made = create(act, label=name)
                 known = made.file_set_id
                 file_transfer.tell(walked, known)
-                return _finished(act, known, walked.pages, 0, root, count)
+                return _finished(act, known, walked.pages, 0, root, count, walked.entries)
             found = get(act, taken)
             known = taken
             ready = found.state == "ready"
             accepted = pages(act, taken)
             file_transfer.compare_pages(walked.pages, accepted)
-            return _finished(act, taken, walked.pages, len(accepted), root, count)
+            return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
         if known is not None and not ready:

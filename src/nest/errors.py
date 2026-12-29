@@ -1021,13 +1021,15 @@ class FileTransferError(OSError):
     """
     A file could not be sent to the file store through its link: the store
     answered another status than the one that takes the file, it could not be
-    reached, its answer could not be read, or the link is one that `urllib`
-    refuses. Nothing was changed in the file set by the error.
+    reached, its answer could not be read, the link is one that `urllib` refuses,
+    or the link is not the link of a file of the folder as it was walked.
+    Nothing was changed in the file set by the error.
 
-    The message names the file and its place in the file set, and says what the
-    store answered: its HTTP status, that it could not be reached, or that its
-    answer could not be read. It never holds a link, a header sent with it, or
-    what the store wrote in its answer.
+    The message names the file and its place in the file set, and says what
+    the store answered: its HTTP status, that it could not be reached, or that
+    its answer could not be read; or that the link is not one of the folder.
+    It never holds a link, a header sent with it, or what the store wrote in
+    its answer.
 
     Attributes:
         path (`str`): The path of the file as the caller gave it.

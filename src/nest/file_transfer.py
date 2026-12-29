@@ -329,6 +329,29 @@ def _changed(path: str) -> FileChangedError:
     )
 
 
+def checked(link: FileLink, entries: Sequence[manifest.Entry]) -> FileLink:
+    """`link` when it is the link of the file at its place in `entries`, the
+    files of the folder as they were walked: the path, the size and the SHA-256
+    are those of that file. Any other link, also one whose place is outside
+    the files of the walk, raises `FileTransferError` before a file is opened
+    for it. So a link that names another path, as one that leads out of the
+    folder, is never used."""
+    where = entries[link.place] if 0 <= link.place < len(entries) else None
+    if where is None or (where.path, where.size, where.sha256) != (
+        link.path,
+        link.size,
+        link.sha256,
+    ):
+        shown = manifest.shown(link.path)
+        raise FileTransferError(
+            f"The link of the file {shown} (place {link.place}) is not the link of the file "
+            "at that place in the folder as it was walked; nothing was sent through it.",
+            link.path,
+            link.place,
+        )
+    return link
+
+
 def _opened(where, path: str) -> tuple[IO[bytes], os.stat_result]:
     """The file at `where`, opened as `manifest.hash_file` opens one, and what
     `fstat` says of it then. What is not a regular file, or cannot be opened,

@@ -253,6 +253,14 @@ send ends with `FileTransferError`:
 > The file data/faces.bin (place 4) could not be sent: the file store answered
 > HTTP 503.
 
+The SDK compares each link the Controller gives with the file of the folder
+at its place, as the walk found it: the path, the size and the SHA-256. A
+link that differs ends the send with `FileTransferError` before a file is
+opened for it:
+
+> The link of the file ../outside.bin (place 0) is not the link of the file at
+> that place in the folder as it was walked; nothing was sent through it.
+
 **A file set taken up again.** A send that ends before the seal, by an error
 or by a lost connection, leaves its file set in the state `uploading` with the
 pages it accepted and the files it received. To go on, give the ID of the set
