@@ -127,7 +127,10 @@ meets the next point.
 
 The rate is one for the process. Calls made from several threads take their
 place in the same count, and so does the listing of Projects that each call
-makes first when `NEST_PROJECT_ID` is not set.
+makes first when `NEST_PROJECT_ID` is not set. A call takes its place before it
+waits for it, so a thread that wakes late sends outside its place; the
+Controller then refuses it for its rate when it is over the limit, and the SDK
+asks again.
 
 The Controller refuses a call over that limit before anything was run, with
 `RESOURCE_EXHAUSTED`. The SDK then waits and sends the same call again; nothing
