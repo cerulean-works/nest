@@ -5,9 +5,14 @@ A link is made as the Controller makes one, for one file."""
 import dataclasses
 import hashlib
 import http.client
+import json
 import logging
 import os
+import signal
 import socket
+import subprocess
+import sys
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -1148,3 +1153,139 @@ def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, ser
     assert "send_files" in nest.__all__
     assert (sent.file_set_id, sent.state) == (IDENT, "ready")
     assert held_bodies(store) == [b"faces"]
+
+
+CHILD_HEAD = '''"""The child of the test of Ctrl+C: it sends a folder of large files and tells
+what was left. The 300th read of each of the two bodies being read waits for a
+file the test makes, so that the interrupt falls in the middle of two files,
+and every read after that file is slow, so that the send does not end before
+the interrupt is handled."""
+import contextlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from file_store_standin import FileStore
+from file_transfer_service_standin import TransferServicer
+from test_project_limits_rpc import _serve
+
+from nest import file_set_calls, file_transfer
+
+folder, marker, gate = sys.argv[1:4]
+serve = contextlib.contextmanager(_serve)
+started, slow, waiting, bodies = [], [], [], {}
+real_read, real_send = file_transfer._Body.read, file_transfer.send_file
+
+
+'''
+CHILD = (
+    CHILD_HEAD
+    + """def read(self, size=-1):
+    read = bodies.get(self._link.path, 0) + 1
+    bodies[self._link.path] = read
+    # The 300th read of each of the two bodies waits for the file the test
+    # makes; the marker says that both wait.
+    if read == 300 and not slow:
+        waiting.append(1)
+        if len(waiting) == 2:
+            Path(marker).touch()
+        until = time.monotonic() + 60
+        while not os.path.exists(gate) and time.monotonic() < until:
+            time.sleep(0.01)
+        slow.append(1)
+    if slow:
+        time.sleep(0.02)
+    return real_read(self, size)
+
+
+def send(link, path, **kwargs):
+    started.append(path.name)
+    return real_send(link, path, **kwargs)
+
+
+file_transfer._Body.read = read
+file_transfer.send_file = send
+store = FileStore(bucket="nest-files-test", access_key_id="testing", secret_access_key="secret")
+with store, serve(TransferServicer(store)) as served:
+    try:
+        file_set_calls.send_files(folder, jobs=2)
+        ended = "ready"
+    except KeyboardInterrupt:
+        ended = "KeyboardInterrupt"
+    files = sorted(
+        version["key"].rsplit("/", 1)[-1]
+        for version in store.versions
+        if "/files/" in version["key"]
+    )
+    print(
+        json.dumps(
+            {"ended": ended, "files": files, "state": served.service.state, "started": started}
+        )
+    )
+"""
+)
+
+SIGINT_TEST_TIMEOUT = 90
+"""How long the child of the test of Ctrl+C may take to tell that a body is
+being read, and how long it may take to end after that."""
+
+
+def _child_sending(where: Path, marker: Path, gate: Path) -> subprocess.Popen:
+    """A child process that sends the folder `where`, two files at a time, with
+    the stand-ins of the tests. The 300th read of each of the two bodies
+    being read waits for the file `gate`, and the first of them makes the
+    file `marker` once both wait; the reads after that are slow."""
+    script = where.parent / "child.py"
+    script.write_text(CHILD)
+    return subprocess.Popen(
+        [sys.executable, str(script), str(where), str(marker), str(gate)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _sigint_then_go(child: subprocess.Popen, marker: Path, gate: Path) -> tuple[str, str]:
+    """Waits until the child reads the middle of two files, sends SIGINT to
+    it through the handle the test started, then makes the file the child
+    waits for. Answers what the child wrote to stdout and to stderr. A child
+    that does not end is stopped by the test, which started it."""
+    try:
+        until = time.monotonic() + SIGINT_TEST_TIMEOUT
+        while not marker.exists() and child.poll() is None and time.monotonic() < until:
+            time.sleep(0.05)
+        assert marker.exists(), "the child did not come to the middle of a file"
+        # The signal goes to that child alone.
+        child.send_signal(signal.SIGINT)
+        gate.touch()
+        return child.communicate(timeout=SIGINT_TEST_TIMEOUT)
+    finally:
+        if child.poll() is None:
+            child.send_signal(signal.SIGTERM)
+            child.communicate(timeout=30)
+
+
+def test_ctrl_c_ends_the_send_of_a_child_that_got_sigint_while_files_were_sent(tmp_path):
+    """A child process sends six files of four blocks, two at a time, and the
+    test sends SIGINT to it while two are being read. The child ends on
+    `KeyboardInterrupt`: the two files are not in the store, the four that did
+    not start were not sent, and stderr says how to take the send up again.
+    A send too fast for the interrupt cannot end here: both bodies wait for
+    the file the test makes after its signal, and each read after it waits
+    20 ms, longer than the interrupt takes to be handled."""
+    where = tmp_path / "folder"
+    where.mkdir()
+    for number in range(6):
+        (where / f"f{number}").write_bytes(bytes([number]) * (4 * BLOCK))
+    marker, gate = tmp_path / "waiting", tmp_path / "go"
+
+    child = _child_sending(where, marker, gate)
+    out, err = _sigint_then_go(child, marker, gate)
+    left = json.loads(out)
+
+    assert child.returncode == 0 and left["ended"] == "KeyboardInterrupt", err
+    assert left["files"] == [] and left["state"] == "uploading"
+    assert sorted(left["started"]) == ["f0", "f1"]

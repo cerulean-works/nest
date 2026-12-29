@@ -1299,35 +1299,39 @@ def _sent(
             raise
 
     sent: dict[Future[None], FileLink] = {}
+    pool = ThreadPoolExecutor(max_workers=jobs)
     try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            sent = {pool.submit(send, link): link for link in links}
-            for future in as_completed(sent):
-                if future.cancelled():
-                    continue
-                link = sent[future]
-                try:
-                    future.result()
-                except FileSetBusyError:
-                    tries[link.place] = tries.get(link.place, 0) + 1
-                    if tries[link.place] == LINK_TRIES:
-                        failure = failure or file_transfer._refused(link, LINK_TRIES)
-                    else:
-                        refused.append(link)
-                except (OSError, ValueError) as error:
-                    failure = failure or error
-                if failure is not None:
-                    stopped.set()
-                    for other in sent:
-                        other.cancel()
+        sent = {pool.submit(send, link): link for link in links}
+        for future in as_completed(sent):
+            if future.cancelled():
+                continue
+            link = sent[future]
+            try:
+                future.result()
+            except FileSetBusyError:
+                tries[link.place] = tries.get(link.place, 0) + 1
+                if tries[link.place] == LINK_TRIES:
+                    failure = failure or file_transfer._refused(link, LINK_TRIES)
+                else:
+                    refused.append(link)
+            except (OSError, ValueError) as error:
+                failure = failure or error
+            if failure is not None:
+                stopped.set()
+                for other in sent:
+                    other.cancel()
     except BaseException:
         # The error of the thread of the caller, as Ctrl+C: the files that have
-        # not started are dropped and the files being sent stop at their next
-        # read. The pool ends before the error goes on.
+        # not started are dropped, and the files being sent stop at their next
+        # read.
         stopped.set()
         for other in sent:
             other.cancel()
         raise
+    finally:
+        # The pool ends here, and not in a `with`: its end waits for the files
+        # being sent, which stop only once the round is told to stop.
+        pool.shutdown(wait=True, cancel_futures=True)
     if failure is not None:
         raise failure
     return tuple(refused)
