@@ -41,6 +41,75 @@ def running_controller(**settings):
 
 
 LISTENING = re.compile(r"Controller listening address=(\S+)")
+START_STOP_SIGNAL = r"""
+import os
+import signal
+import sys
+from unittest import mock
+
+from nest import controller
+
+mode = sys.argv[1]
+
+
+class StandInServer:
+    def __init__(self):
+        self.started = False
+        self.stopped_after_start = False
+
+    def add_insecure_port(self, bind):
+        return 50051
+
+    def add_generic_rpc_handlers(self, handlers):
+        pass
+
+    def add_registered_method_handlers(self, service_name, handlers):
+        pass
+
+    def start(self):
+        if mode == "during":
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.started = True
+
+    def stop(self, grace):
+        if self.started:
+            self.stopped_after_start = True
+
+    def wait_for_termination(self, timeout=None):
+        if not self.stopped_after_start:
+            raise RuntimeError("stop was lost before start")
+        return True
+
+
+server = StandInServer()
+recorded = []
+
+
+def add_port(server, config):
+    if mode == "before":
+        os.kill(os.getpid(), signal.SIGTERM)
+    return server.add_insecure_port(config.bind)
+
+
+def record_start(config, database):
+    recorded.append("record_start")
+
+
+with (
+    mock.patch.object(controller, "build_server", lambda config, guard: server),
+    mock.patch.object(controller, "ExecutionService", lambda *args, **kwargs: mock.Mock()),
+    mock.patch.object(controller, "_add_port", add_port),
+    mock.patch.object(controller, "record_start", record_start),
+):
+    controller.main()
+
+if mode == "before" and server.started:
+    raise SystemExit("server started after the signal")
+if mode == "during" and not server.stopped_after_start:
+    raise SystemExit("server was not stopped after start")
+if recorded:
+    raise SystemExit("startup continued after the stop signal")
+"""
 
 
 class _ControllerOutput:
@@ -190,6 +259,24 @@ class ControllerTests(unittest.TestCase):
                 process.terminate()
                 self.assertEqual(cloudpickle.loads(future.result().result), 42)
                 self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_sigterm_during_start_exits_cleanly_without_listening_log(self):
+        env = controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0")
+        for mode in ("before", "during"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-c", START_STOP_SIGNAL, mode],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("Controller stopping signal=15", output)
+                self.assertNotIn("Controller listening", output)
+                self.assertIn("Controller stopped", output)
 
     def test_slurm_requires_each_deployment_setting(self):
         settings = {

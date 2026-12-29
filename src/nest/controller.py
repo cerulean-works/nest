@@ -4807,8 +4807,11 @@ def main():
         server,
     )
 
+    stopping = threading.Event()
+
     def stop_server(signum, frame):
         """Stops accepting RPCs and gives active calls ten seconds to finish."""
+        stopping.set()
         logger.info("Controller stopping signal=%s", signum)
         if packages is not None:
             # First, so that calls that wait for packages end within the grace period.
@@ -4842,7 +4845,13 @@ def main():
             session_cleaner.start()
         if packages is not None:
             packages.start()
+        if stopping.is_set():
+            return
         server.start()
+        if stopping.is_set():
+            # The signal arrived before the server started, so the handler's stop had no effect.
+            server.stop(grace=0)
+            return
         record_start(config, database)
         auth = start_auth_service(
             config.google,
@@ -4878,6 +4887,8 @@ def main():
                 config.workload.audience,
                 config.workload.token_ttl,
             )
+        if stopping.is_set():
+            return
         logger.info(
             "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
             "database=%s email=%s google_sign_in=%s",
