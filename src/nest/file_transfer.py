@@ -395,10 +395,13 @@ SEND_SECONDS = 30.0
 the server."""
 
 LOOK_SECONDS = 1.0
-"""How many seconds at most the second look takes: the answer of the file store
-that is looked for after the body ran out of time. Bytes may wait on the
-connection that are no answer, as the tickets of a TLS 1.3 session, so that
-look ends soon by itself and a call takes no second `SEND_SECONDS`."""
+"""How many seconds at most each read of the second look takes: the answer of
+the file store that is looked for after the body ran out of time. The limit is
+on one read of the socket, not on the whole look: a read that gets nothing ends
+after it, so bytes that wait on the connection and are no answer, as the
+tickets of a TLS 1.3 session, do not make the call take a second
+`SEND_SECONDS`. A store that keeps sending bytes that are no answer keeps the
+look going."""
 
 
 def _waiting(sock: socket.socket) -> bool:
