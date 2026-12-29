@@ -1701,9 +1701,15 @@ LOST_WAYS = [
     ((grpc.StatusCode.UNAVAILABLE, "overloaded", ()), "UNAVAILABLE"),
     (UNMARKED, "RESOURCE_EXHAUSTED"),
     ((grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ()), "DEADLINE_EXCEEDED"),
+    (
+        (grpc.StatusCode.INTERNAL, "The Controller could not finish the call.", ()),
+        "INTERNAL",
+    ),
+    ((grpc.StatusCode.ABORTED, "aborted", ()), "ABORTED"),
 ]
-"""Three ways a call can end that do not say whether the Controller ran it: its
-answer is lost, it is refused with no kind, or it comes to its deadline."""
+"""Five ways a call can end that do not say whether the Controller ran it: its
+answer is lost, it is refused with no kind, it comes to its deadline, or the
+Controller could not finish the call (`INTERNAL`, `ABORTED`)."""
 
 
 STORE_OFF = (
