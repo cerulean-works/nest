@@ -163,3 +163,12 @@ defence: the file store refuses bytes of another hash.
 `FileSetBusyError` ends a send in a second case: when the file store refused
 the link of a file three times. Its message then names the file and its place
 in the file set, and no kind is given (`reason` and `status` are `None`).
+
+A third case ends a send when three rounds in a row over one page stored no
+file of it and no refusal of a link counted in them. A round asks for new
+links for the files of the page that still wait and sends their files with
+them. So a page is not asked for its links without end when its links run
+out before their files are sent, or the file store refuses them. The message
+names the page and says why
+([the example is with `nest.send_files()`](client#send-a-folder)), and no kind
+is given there either.
