@@ -66,12 +66,16 @@ days = nest.project_file_days()
 page = nest.file_sets()
 if page.next_after is not None:
     page = nest.file_sets(after=page.next_after)
-found = nest.file_set(page.file_sets[0].file_set_id)
+if page.file_sets:
+    found = nest.file_set(page.file_sets[0].file_set_id)
 ```
 
 In a session of the command line, `nest.file_set()` and `nest.file_sets()` need
 `projects:read`; `nest.project_file_days()` takes `jobs:run` or `projects:read`.
 Every member of the Project may read.
+
+The listing of the Projects names only those you may run in, so it names none
+for a viewer. A viewer sets `NEST_PROJECT_ID` to the Project they read.
 
 Each of the three calls waits 30 seconds for one call to the Controller, or
 the seconds of `NEST_RPC_TIMEOUT` when those are fewer. Then it raises

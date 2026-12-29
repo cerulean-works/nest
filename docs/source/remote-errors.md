@@ -239,7 +239,8 @@ says whether the Controller had sent its execution ID:
   failed send carried one.
 
 A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
-the same advice as a note on the `grpc.RpcError`.
+the same advice as a note on the `grpc.RpcError`. On a call on file sets, an `INTERNAL`
+of the Controller arrives as a plain `grpc.RpcError`, with no note.
 
 An `RpcTimeoutError` names the deadline of the request that failed. The capability
 check (`GetCapabilities`, 30 s), the Project listing (30 s at most), the three
