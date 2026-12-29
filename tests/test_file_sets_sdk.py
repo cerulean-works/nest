@@ -1181,7 +1181,7 @@ def test_delete_sends_the_set_and_answers_it_as_it_stands_after(refusing):
 
 
 def test_delete_with_the_names_sends_the_mark(refusing):
-    refusing.service.answers["remove_names"] = view()
+    refusing.service.answers["request_deletion"] = view()
 
     with _Act() as act:
         found = file_set_calls.delete(act, str(SET), remove_names=True)
@@ -1193,7 +1193,9 @@ def test_delete_with_the_names_sends_the_mark(refusing):
             execution_pb2.DeleteFileSetRequest(file_set_id=str(SET), remove_names=True),
         )
     ]
-    assert refusing.service.calls == [("remove_names", (PRINCIPAL, SET), {})]
+    assert refusing.service.calls == [
+        ("request_deletion", (PRINCIPAL, SET), {"remove_names": True})
+    ]
 
 
 CHANGES_NOT_SENT = [
