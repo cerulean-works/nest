@@ -1279,6 +1279,39 @@ def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypa
     assert waits == [2.0, 4.0, 8.0, 16.0][:lost] * 3
 
 
+def test_lost_answers_of_pages_that_were_taken_all_the_same_do_not_add_up(monkeypatch):
+    """Six pages in a row each lose the answer of their only call, and each was
+    taken all the same, as the pages read after the lost answer say. More
+    answers were lost than five, but never two for one page: no page is sent
+    again, no error is raised and the SDK waits two seconds after each lost
+    answer, never four or more. The puts and the pages read are stand-ins."""
+    entry = manifest.Entry("a.bin", 5, hashlib.sha256(b"faces").hexdigest())
+    made = [manifest.page([entry], number) for number in range(6)]
+    taken: set[int] = set()
+    tries: dict[int, int] = {}
+
+    def put(act, ident, data):
+        number = made.index(data)
+        tries[number] = tries.get(number, 0) + 1
+        taken.add(number)
+        raise FileSetUnknownError("The answer of the call was lost.")
+
+    def pages_of(act, ident):
+        return tuple(manifest.page_hash(made[number]) for number in sorted(taken))
+
+    waits = []
+    monkeypatch.setattr(file_set_calls, "put_page", put)
+    monkeypatch.setattr(file_set_calls, "pages", pages_of)
+    monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
+
+    with _Act() as act:
+        file_set_calls._put_pages(act, IDENT, made, 0)
+
+    assert taken == set(range(6))
+    assert tries == {number: 1 for number in range(6)}
+    assert waits == [2.0] * 6
+
+
 @pytest.mark.parametrize("jobs", [2, 4])
 def test_the_files_are_sent_at_most_jobs_at_a_time(store, served, tmp_path, monkeypatch, jobs):
     where = folder(tmp_path, *((f"f{number}", b"f") for number in range(2 * jobs)))
