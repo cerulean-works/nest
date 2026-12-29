@@ -9,6 +9,7 @@ import time
 import unittest
 import unittest.mock
 from contextlib import contextmanager
+from pathlib import Path
 
 import cloudpickle
 import grpc
@@ -56,6 +57,8 @@ class StandInServer:
     def __init__(self):
         self.started = False
         self.stopped_after_start = False
+        self.effective_graces = []
+        self.waited = False
 
     def add_insecure_port(self, bind):
         return 50051
@@ -74,8 +77,10 @@ class StandInServer:
     def stop(self, grace):
         if self.started:
             self.stopped_after_start = True
+            self.effective_graces.append(grace)
 
     def wait_for_termination(self, timeout=None):
+        self.waited = True
         if not self.stopped_after_start:
             raise RuntimeError("stop was lost before start")
         return True
@@ -107,8 +112,46 @@ if mode == "before" and server.started:
     raise SystemExit("server started after the signal")
 if mode == "during" and not server.stopped_after_start:
     raise SystemExit("server was not stopped after start")
+if mode == "during" and not server.waited:
+    raise SystemExit("server wait was not called after the stop")
+if mode == "during" and server.effective_graces[0] != 10:
+    raise SystemExit("stop after start did not keep the grace period")
 if recorded:
     raise SystemExit("startup continued after the stop signal")
+"""
+
+ACTIVE_CALL_SIGNAL = r"""
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+from nest import controller
+
+directory = Path(sys.argv[1])
+port_file = directory / "port"
+started = directory / "started"
+go = directory / "go"
+original_add_port = controller._add_port
+
+
+def add_port(server, config):
+    port = original_add_port(server, config)
+    port_file.write_text(str(port))
+    return port
+
+
+def record_start(config, database):
+    started.touch()
+    while not go.exists():
+        time.sleep(0.01)
+
+
+with (
+    mock.patch.object(controller, "_add_port", add_port),
+    mock.patch.object(controller, "record_start", record_start),
+):
+    controller.main()
 """
 
 
@@ -277,6 +320,79 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn("Controller stopping signal=15", output)
                 self.assertNotIn("Controller listening", output)
                 self.assertIn("Controller stopped", output)
+
+    def test_sigterm_after_start_before_listening_lets_an_active_call_finish(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            started = os.path.join(temporary, "started")
+            port_file = os.path.join(temporary, "port")
+            call_started = os.path.join(temporary, "call_started")
+            go = os.path.join(temporary, "go")
+
+            def slow_call():
+                import time
+                from pathlib import Path
+
+                Path(call_started).touch()
+                time.sleep(1)
+                return 42
+
+            env = controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0")
+            process = subprocess.Popen(
+                [sys.executable, "-c", ACTIVE_CALL_SIGNAL, temporary],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert process.stdout is not None
+            output = _ControllerOutput(process.stdout)
+            try:
+                deadline = time.monotonic() + 30
+                while (
+                    not os.path.exists(started)
+                    and process.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                self.assertTrue(os.path.exists(started), output.text())
+                port = int(Path(port_file).read_text().strip())
+                with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                    grpc.channel_ready_future(channel).result(timeout=5)
+                    stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+                    future = stub.Execute.future(
+                        execution_pb2.ExecuteRequest(
+                            payload=cloudpickle.dumps((slow_call, (), {}))
+                        ),
+                        timeout=8,
+                    )
+                    deadline = time.monotonic() + 5
+                    while not os.path.exists(call_started) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(os.path.exists(call_started), "Worker never started")
+                    process.terminate()
+                    deadline = time.monotonic() + 5
+                    while (
+                        "Controller stopping signal=15" not in output.text()
+                        and process.poll() is None
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                    self.assertIn("Controller stopping signal=15", output.text(), output.text())
+                    Path(go).touch()
+                    self.assertEqual(cloudpickle.loads(future.result().result), 42)
+                    self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                Path(go).touch()
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                output.join()
+            self.assertNotIn("Controller listening", output.text())
+            self.assertIn("Controller stopped", output.text())
 
     def test_slurm_requires_each_deployment_setting(self):
         settings = {

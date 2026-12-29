@@ -4850,7 +4850,8 @@ def main():
         server.start()
         if stopping.is_set():
             # The signal arrived before the server started, so the handler's stop had no effect.
-            server.stop(grace=0)
+            server.stop(grace=10)
+            server.wait_for_termination()
             return
         record_start(config, database)
         auth = start_auth_service(
@@ -4887,20 +4888,19 @@ def main():
                 config.workload.audience,
                 config.workload.token_ttl,
             )
-        if stopping.is_set():
-            return
-        logger.info(
-            "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
-            "database=%s email=%s google_sign_in=%s",
-            listening,
-            config.executor,
-            slurm_backend is not None,
-            config.tls is not None,
-            config.auth,
-            database.describe() if database else "none",
-            "enabled" if email.enabled else "disabled",
-            auth.address or "disabled",
-        )
+        if not stopping.is_set():
+            logger.info(
+                "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
+                "database=%s email=%s google_sign_in=%s",
+                listening,
+                config.executor,
+                slurm_backend is not None,
+                config.tls is not None,
+                config.auth,
+                database.describe() if database else "none",
+                "enabled" if email.enabled else "disabled",
+                auth.address or "disabled",
+            )
         server.wait_for_termination()
     except KeyboardInterrupt:
         logger.info("Controller interrupted")
