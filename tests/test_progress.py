@@ -1313,11 +1313,19 @@ def test_catch_up_waits_out_an_active_rate_limit_backoff(fast_polls):
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
     progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
-    deadline = time.monotonic() + 5
-    while polls.count < 1 and time.monotonic() < deadline:
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while polls.count < 1 and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    threading.Event().wait(0.05)  # the poller is now backing off for 60 s or more
-    assert polls.count == 1
+    assert polls.count == 1, (polls.count, poller.is_alive())
+    deadline = time.monotonic() + 30
+    while (
+        progress._not_before <= time.monotonic()
+        and poller.is_alive()
+        and time.monotonic() < deadline
+    ):
+        threading.Event().wait(0.01)
+    assert progress._not_before > time.monotonic(), (progress._not_before, poller.is_alive())
     progress.catch_up()
     assert polls.count == 1  # skipped: no GetExecution before the backoff ends
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
@@ -1333,10 +1341,11 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     progress, _ = plain()
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    deadline = time.monotonic() + 5
-    while not progress._lost and time.monotonic() < deadline:
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._lost
+    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
     assert polls.count == polling_module.MAX_REFUSALS + 1
     progress.close()
 

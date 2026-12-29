@@ -39,7 +39,7 @@ from fake_github_oidc import (
 )
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from postgres_fixture import PostgresTestCase, connect
-from test_google_auth import free_port
+from test_google_auth import start_on_free_port
 
 from nest.audit import AuditLog
 from nest.auth import (
@@ -1427,20 +1427,24 @@ class HTTPTests(_Base):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(config, self.db, sign_in=sign_in, workload=self.exchanger)
+
+        port, self.http = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.http = start_auth_service(config, self.db, sign_in=sign_in, workload=self.exchanger)
         self.addCleanup(self.http.stop)
         self.secrets: list[str] = []
 
@@ -1556,19 +1560,22 @@ class HTTPTests(_Base):
     def test_without_the_exchange_service_tokens_are_refused(self):
         _, issued = self.token_exchange()
         self.http.stop()
-        port = free_port()
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"http://127.0.0.1:{port}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        http = start_auth_service(config, self.db, sign_in=sign_in)
+
+        def start(port: int):
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"http://127.0.0.1:{port}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(config, self.db, sign_in=sign_in)
+
+        port, http = start_on_free_port(start)
         self.addCleanup(http.stop)
         self.base = f"http://127.0.0.1:{port}"
         status, _ = self.call("GET", "/api/workload/projects", bearer=issued["access_token"])

@@ -25,7 +25,7 @@ from unittest import mock
 import psycopg
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from postgres_fixture import PostgresTestCase, connect
-from test_google_auth import Browser, free_port
+from test_google_auth import Browser, start_on_free_port
 
 from nest import config_file
 from nest.auth import (
@@ -897,6 +897,23 @@ class PinnedDatabase(PausingDatabase):
             yield PinnedConnection(owned, self)
 
 
+class ReportingDatabase(Database):
+    """A [`db.Database`] whose connections report their backend pid to `state`."""
+
+    def __init__(self, database: Database, state: dict[str, int]):
+        self.database = database
+        self.state = state
+
+    def __getattr__(self, name):
+        return getattr(self.database, name)
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection]:
+        with self.database.connection() as connection:
+            self.state["pid"] = connection.info.backend_pid
+            yield connection
+
+
 class SessionCleanUpTests(_StoreBase):
     """The sessions of ended logins are deleted whole; a live login keeps them all (#508)."""
 
@@ -956,7 +973,7 @@ class SessionCleanUpTests(_StoreBase):
                 row[0]
                 for row in self.sql(
                     "SELECT query FROM pg_stat_activity WHERE datname = current_database() "
-                    "AND wait_event_type = 'Lock'"
+                    "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
                 )
             )
             if all(word in query for word in words)
@@ -1831,6 +1848,9 @@ class SessionCleanUpTests(_StoreBase):
 
 
 class SessionMigrationTests(PostgresTestCase):
+    LOCK_WAIT_SECONDS = 30.0
+    LOCK_TIMEOUT = "60s"  # Longer than LOCK_WAIT_SECONDS, so the wait fails first.
+
     def test_existing_sessions_become_their_own_family(self):
         url = self.database()
         migrations = load_migrations()
@@ -1932,11 +1952,13 @@ class SessionMigrationTests(PostgresTestCase):
         now = datetime.now(UTC).replace(microsecond=0)
         signed_in = threading.Event()
         failures = []
+        state: dict[str, int] = {}
 
         def sign_in_later():
             try:
                 with connect(url) as other:
-                    other.execute("SET lock_timeout = '30s'")
+                    state["pid"] = other.info.backend_pid
+                    other.execute(f"SET lock_timeout = '{self.LOCK_TIMEOUT}'")
                     other.execute(
                         "INSERT INTO user_sessions (user_id, kind, token_hash, expires_at, "
                         "created_at) VALUES (%s, 'browser', sha256('late'), %s, %s)",
@@ -1955,26 +1977,25 @@ class SessionMigrationTests(PostgresTestCase):
                 "created_at, last_used_at) VALUES (%s, 'browser', sha256('early'), %s, %s, %s)",
                 (user, now + 30 * day, now - 9 * day, now - 8 * day),
             )
-            threading.Thread(target=sign_in_later, daemon=True).start()
             with upgrading.transaction():
                 upgrading.execute(with_trigger.encode())
+                thread = threading.Thread(target=sign_in_later, daemon=True)
+                thread.start()
                 # The trigger locks user_sessions until the upgrade commits, so the
                 # sign-in of the other connection waits for a lock.
-                deadline = time.monotonic() + 5
-                waiting = 0
-                while time.monotonic() < deadline and not waiting:
-                    # A transaction keeps its first snapshot of the activity statistics.
-                    upgrading.execute("SELECT pg_stat_clear_snapshot()")
-                    [waiting] = upgrading.execute(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
-                    ).fetchone()
-                    time.sleep(0.05)
-                self.assertEqual(waiting, 1, (signed_in.is_set(), failures))
+                pid = self.wait_for_pid(state, thread, failures)
+                waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
+                self.assertEqual(
+                    waiting,
+                    1,
+                    (pid, thread.is_alive(), signed_in.is_set(), failures),
+                )
                 self.assertFalse(signed_in.is_set())
                 upgrading.execute(after_the_trigger.encode())
             # The upgrade committed: the sign-in goes through and the trigger records it.
-            self.assertTrue(signed_in.wait(30))
+            thread.join(timeout=self.LOCK_WAIT_SECONDS)
+            self.assertFalse(thread.is_alive(), (signed_in.is_set(), failures))
+            self.assertTrue(signed_in.is_set())
             self.assertEqual(failures, [])
             [stored] = upgrading.execute(
                 "SELECT last_active_at FROM user_last_active WHERE user_id = %s", (user,)
@@ -2125,20 +2146,36 @@ class SessionMigrationTests(PostgresTestCase):
                 )
         return user, now - 8 * day
 
-    def wait_for_lock_wait(self, conn):
-        """Waits until a connection of this database waits for a lock."""
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+    def wait_for_pid(self, state, thread, failures):
+        """Waits until `thread` reports its connection's backend pid."""
+        deadline = time.monotonic() + self.LOCK_WAIT_SECONDS
+        while (
+            "pid" not in state
+            and thread.is_alive()
+            and not failures
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        self.assertIn("pid", state, (thread.is_alive(), failures))
+        return state["pid"]
+
+    def wait_for_lock_wait(self, conn, pid, thread, failures):
+        """Waits until the connection `pid` waits for a lock, unless its thread ends or fails."""
+        deadline = time.monotonic() + self.LOCK_WAIT_SECONDS
+        waiting = 0
+        while time.monotonic() < deadline and thread.is_alive() and not failures:
             # A transaction keeps its first snapshot of the activity statistics.
             conn.execute("SELECT pg_stat_clear_snapshot()")
             [waiting] = conn.execute(
                 "SELECT count(*) FROM pg_stat_activity "
-                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                "AND pid = %s",
+                (pid,),
             ).fetchone()
             if waiting:
-                return
+                break
             time.sleep(0.05)
-        self.fail("no connection waited for a lock")
+        return waiting
 
     def wait_for(self, condition, seconds=30.0):
         deadline = time.monotonic() + seconds
@@ -2262,11 +2299,12 @@ class SessionMigrationTests(PostgresTestCase):
                 user, _ = self.user_with_sessions(url)
                 other = self.opened(url)
                 work, query, params, expected = self.transactions(other, user)[name]
-                results, failures = [], []
+                results, failures, state = [], [], {}
+                reporting = ReportingDatabase(other, state)
 
-                def run(work=work, other=other, results=results, failures=failures):
+                def run(work=work, reporting=reporting, results=results, failures=failures):
                     try:
-                        results.append(work(other))
+                        results.append(work(reporting))
                     except DatabaseError as exc:
                         failures.append(exc)
 
@@ -2276,7 +2314,9 @@ class SessionMigrationTests(PostgresTestCase):
                     thread.start()
                     # The transaction waits for its first lock: the lock of the
                     # sign-in cap or a lock on one of the three tables.
-                    self.wait_for_lock_wait(upgrading)
+                    pid = self.wait_for_pid(state, thread, failures)
+                    waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
+                    self.assertEqual(waiting, 1, (pid, thread.is_alive(), failures))
                     self.assertEqual(results, [])
                     upgrading.execute(after_the_locks.encode())
                 # The upgrade committed: the transaction goes through, and neither
@@ -2329,23 +2369,27 @@ class BrowserSessionHTTPTests(PostgresTestCase):
         self.addCleanup(self.db.close)
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                    "NEST_AUTH_ACCESS_TOKEN_TTL": "120",
+                    "NEST_AUTH_REFRESH_TTL": "3600",
+                    "NEST_AUTH_SESSION_MAX_LIFETIME": "7200",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(config, self.db, sign_in=sign_in)
+
+        port, self.service = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-                "NEST_AUTH_ACCESS_TOKEN_TTL": "120",
-                "NEST_AUTH_REFRESH_TTL": "3600",
-                "NEST_AUTH_SESSION_MAX_LIFETIME": "7200",
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.service = start_auth_service(config, self.db, sign_in=sign_in)
         self.addCleanup(self.service.stop)
         self.identities = IdentityStore(self.db)
 
