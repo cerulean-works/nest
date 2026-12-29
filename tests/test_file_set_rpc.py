@@ -438,9 +438,10 @@ def test_a_controller_with_no_database_or_with_authentication_off_takes_no_call(
     assert stand_in.calls == []
 
 
-def test_a_controller_started_with_no_database_refuses_the_six_calls_on_the_wire():
-    """A real Controller, started as the tests that need no database start it. The
-    refusal goes through gRPC: its status, its message and its kind reach the client."""
+def test_a_controller_started_with_no_database_refuses_every_call_on_the_wire():
+    """A real Controller, started as the tests that need no database start it. Every
+    call of `CALLS` is refused through gRPC: its status, its message and its kind
+    reach the client."""
     with controller_at_free_port(NEST_CONTROLLER_AUTH="none") as (_, stub, _):
         for name, act, make in CALLS:
             with pytest.raises(grpc.RpcError) as caught:

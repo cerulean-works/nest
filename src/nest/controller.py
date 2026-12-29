@@ -3195,16 +3195,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Lists the file sets of the Project of the metadata (x-nest-project-id),
         newest first, through [`file_set_rpc.FileSetRpc.list`] (#527). A service
         principal is refused."""
-        principal = self._authenticate_user(context, "ListFileSets")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "ListFileSets")
+        assert self.file_sets is not None
         return self.file_sets.list(principal, request, context)
 
     @_logged_rpc
     def GetFileSetPages(self, request, context):
         """Answers the hash of each page of the manifest of a file set, through
         [`file_set_rpc.FileSetRpc.pages`] (#527). A service principal is refused."""
-        principal = self._authenticate_user(context, "GetFileSetPages")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "GetFileSetPages")
+        assert self.file_sets is not None
         return self.file_sets.pages(principal, request, context)
 
     @_logged_rpc
@@ -3212,8 +3212,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Answers the records of one page of the file list of a file set that is ready,
         through [`file_set_rpc.FileSetRpc.files`] (#527). A service principal is
         refused."""
-        principal = self._authenticate_user(context, "GetFileSetFiles")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "GetFileSetFiles")
+        assert self.file_sets is not None
         return self.file_sets.files(principal, request, context)
 
     @_logged_rpc
@@ -3221,8 +3221,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Answers the links to download the files of one page of the file list of
         a file set that is ready, through [`file_set_rpc.FileSetRpc.download_links`]
         (#527). A service principal is refused."""
-        principal = self._authenticate_user(context, "GetFileSetDownloadLinks")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "GetFileSetDownloadLinks")
+        assert self.file_sets is not None
         return self.file_sets.download_links(principal, request, context)
 
     @_logged_rpc
@@ -3230,8 +3230,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Marks a file set kept or not kept and answers it, through
         [`file_set_rpc.FileSetRpc.set_kept`] (#527). A service principal is
         refused."""
-        principal = self._authenticate_user(context, "SetFileSetKept")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "SetFileSetKept")
+        assert self.file_sets is not None
         return self.file_sets.set_kept(principal, request, context)
 
     @_logged_rpc
@@ -3239,8 +3239,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Answers the days that apply to the file sets of the x-nest-project-id
         Project, through [`file_set_rpc.FileSetRpc.days`] (#527). A service
         principal is refused."""
-        principal = self._authenticate_user(context, "GetProjectFileDays")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "GetProjectFileDays")
+        assert self.file_sets is not None
         return self.file_sets.days(principal, request, context)
 
     @_logged_rpc
@@ -3248,8 +3248,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """Asks for the deletion of a file set, with its names when the request says so,
         and answers the file set, through [`file_set_rpc.FileSetRpc.delete`] (#527). A
         service principal is refused."""
-        principal = self._authenticate_user(context, "DeleteFileSet")
-        assert self.file_sets is not None and principal is not None
+        principal = self._file_set_caller(context, "DeleteFileSet")
+        assert self.file_sets is not None
         return self.file_sets.delete(principal, request, context)
 
     @_logged_rpc
