@@ -132,13 +132,28 @@ directory = Path(sys.argv[1])
 port_file = directory / "port"
 started = directory / "started"
 go = directory / "go"
+stop_file = directory / "stop_grace"
 original_add_port = controller._add_port
+original_build_server = controller.build_server
 
 
 def add_port(server, config):
     port = original_add_port(server, config)
     port_file.write_text(str(port))
     return port
+
+
+def build_server(config, guard=None):
+    server = original_build_server(config, guard)
+    stop = server.stop
+
+    def record_stop(grace):
+        event = stop(grace)
+        stop_file.write_text(str(grace))
+        return event
+
+    server.stop = record_stop
+    return server
 
 
 def record_start(config, database):
@@ -149,6 +164,7 @@ def record_start(config, database):
 
 with (
     mock.patch.object(controller, "_add_port", add_port),
+    mock.patch.object(controller, "build_server", build_server),
     mock.patch.object(controller, "record_start", record_start),
 ):
     controller.main()
@@ -353,6 +369,7 @@ class ControllerTests(unittest.TestCase):
             port_file = os.path.join(temporary, "port")
             call_started = os.path.join(temporary, "call_started")
             go = os.path.join(temporary, "go")
+            stop_file = os.path.join(temporary, "stop_grace")
 
             def slow_call():
                 import time
@@ -402,12 +419,13 @@ class ControllerTests(unittest.TestCase):
                     process.terminate()
                     deadline = time.monotonic() + 5
                     while (
-                        "Controller stopping signal=15" not in output.text()
+                        not os.path.exists(stop_file)
                         and process.poll() is None
                         and time.monotonic() < deadline
                     ):
                         time.sleep(0.02)
-                    self.assertIn("Controller stopping signal=15", output.text(), output.text())
+                    self.assertTrue(os.path.exists(stop_file), output.text())
+                    self.assertEqual(Path(stop_file).read_text().strip(), "10")
                     Path(go).touch()
                     self.assertEqual(cloudpickle.loads(future.result().result), 42)
                     self.assertEqual(process.wait(timeout=10), 0)
