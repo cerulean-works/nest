@@ -352,8 +352,11 @@ of a refused call is logged.
 ### The links in pieces
 
 An answer of `GetFileSetUploadLinks` or of `GetFileSetDownloadLinks` is cut
-when it would pass 3 MiB as gRPC encodes it. It then
-holds the links of the places from `after` on, up to the last that fits, and
+when it would pass 3 MiB as gRPC encodes it. The bound counts the links only,
+for uploads and downloads alike: `next_after` is not counted, so an answer
+can pass the bound by its few bytes. gRPC accepts a message of 4 MiB by
+default. It then holds the links of the places from `after` on, up to the
+last that fits, and
 `next_after`, the place of the first link not given. Ask again with that place
 as `after`, until `next_after` is absent; each place is given once. A link
 that is alone over the bound is answered alone, with `next_after` naming the

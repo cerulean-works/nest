@@ -685,7 +685,7 @@
   `GetFileSetPages` (the hash of each page of the manifest),
   `GetFileSetFiles` (the file list of a set that is `ready`, one page of the
   manifest at a time), `GetFileSetDownloadLinks` (the download links of one
-  page, in pieces of at most 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
+  page, cut when its links alone pass 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
   (the days that apply to a file set of the Project, for every member) and
   `DeleteFileSet` (with or without the names of the set). They run
   `nest.authz.FileSetService` under the rights of the parts before, and each
