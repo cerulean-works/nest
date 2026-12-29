@@ -1039,8 +1039,8 @@ FAULTS = [
         ((PLACES_METADATA, "12"), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
     ),
     (
-        FileSetFilesError("place", start_again=True),
-        ((PLACES_METADATA, ""), (COUNT_METADATA, "0"), (START_AGAIN_METADATA, "true")),
+        FileSetFilesError("place", start_again=True, count=1),
+        ((PLACES_METADATA, ""), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
     ),
     (
         FileSetFilesError("size", [3, 4], count=2, start_again=True),
@@ -1078,7 +1078,7 @@ def test_a_file_fault_answers_its_three_trailers_with_the_kind_of_the_fault(erro
         FileSetFilesError("page", [1], start_again=True),
         FileSetFilesError("size", [3, 4], count=2, start_again=True),
         FileSetFilesError("unknown", [12], start_again=True),
-        FileSetFilesError("place", start_again=True),
+        FileSetFilesError("place", start_again=True, count=1),
         FileSetFilesError("manifest", start_again=True, rule="path_order"),
     ],
     ids=["page", "size", "unknown", "place", "manifest"],
@@ -1120,7 +1120,7 @@ def test_the_five_faults_that_say_to_start_again_are_answered_as_they_are(error)
             ),
         ),
         (
-            FileSetFilesError("place", start_again=True),
+            FileSetFilesError("place", start_again=True, count=1),
             "The file store holds at least one object of the file set that is not at a place.",
         ),
     ],

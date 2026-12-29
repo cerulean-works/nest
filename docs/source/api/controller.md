@@ -327,8 +327,8 @@ metadata:
 
 | Key | Value |
 | --- | --- |
-| `nest-file-set-places` | The first places, in the file set, of the files the fault concerns: at most five, from 0, apart by a comma |
-| `nest-file-set-count` | How many files the fault concerns |
+| `nest-file-set-places` | The first places, in the file set, of the files the fault concerns: at most five, from 0, apart by a comma. It means one thing more for each kind. `missing`, `size` and `unknown`: the places of the files. `page`: the numbers of the pages that are wrong, not places of files. `place`: empty, as an object that is not at a place has none. `manifest`: empty, as no file is named |
+| `nest-file-set-count` | How many files the fault concerns. For `page` it is how many pages are wrong. For `place` it is 1, which means at least one: the listing stops at the first key that is not a place. For `manifest` it is 0 |
 | `nest-file-set-start-again` | `true` when sending the files again cannot help, so the file set is to be deleted and a new one started; `false` when it can |
 
 The message of the status says the same in words: which fault it is, how many
