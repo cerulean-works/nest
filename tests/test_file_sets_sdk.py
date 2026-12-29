@@ -1545,6 +1545,69 @@ def test_delete_with_the_names_sends_the_mark(refusing):
     ]
 
 
+def deadlines(act, name, given):
+    """Stands in for the call `name` on the act and keeps the deadline each of its
+    calls was given."""
+    real = getattr(act.stub, name)
+
+    def send(request, timeout=None, metadata=None):
+        given.append(timeout)
+        return real(request, timeout=timeout, metadata=metadata)
+
+    setattr(act.stub, name, send)
+
+
+READS = [
+    (file_set_calls.get, (str(SET),), "GetFileSet"),
+    (file_set_calls.list, (), "ListFileSets"),
+    (file_set_calls.days, (), "GetProjectFileDays"),
+]
+THE_READS = (
+    (lambda: nest.file_set(str(SET)), "GetFileSet"),
+    (nest.file_sets, "ListFileSets"),
+    (nest.project_file_days, "GetProjectFileDays"),
+)
+
+
+@pytest.mark.parametrize(("read", "args", "name"), READS)
+def test_a_read_waits_30_seconds_at_most_for_one_call(refusing, read, args, name):
+    """With the `rpc_timeout` by default, which is longer, one call that reads is
+    given 30 seconds."""
+    refusing.service.answers["get"] = view()
+    refusing.service.answers["list"] = []
+    refusing.service.answers["held_bytes"] = 0
+    refusing.service.answers["days"] = 7
+    given = []
+
+    with _Act() as act:
+        deadlines(act, name, given)
+        read(act, *args)
+
+    assert given == [30.0]
+
+
+@pytest.mark.parametrize(("seconds", "waited"), [(None, 30), ("7", 7), ("600", 30)])
+@pytest.mark.parametrize(("call", "name"), THE_READS)
+def test_the_deadline_of_a_read_is_30_seconds_or_the_one_of_the_config(
+    refusing, monkeypatch, call, name, seconds, waited
+):
+    """A read waits 30 seconds for one call, or the seconds of `NEST_RPC_TIMEOUT`
+    when those are shorter. The error of the deadline names that number."""
+    if seconds is not None:
+        monkeypatch.setenv("NEST_RPC_TIMEOUT", seconds)
+    refusing.service.answers["list"] = []
+    refusing.service.answers["held_bytes"] = 0
+    for called in ("GetFileSet", "ListFileSets", "GetProjectFileDays"):
+        refusing.endings[called] = [DEADLINE]
+
+    with pytest.raises(RpcTimeoutError) as raised:
+        call()
+
+    assert type(raised.value) is RpcTimeoutError
+    assert f"did not reply to a read-only request within {waited} seconds" in str(raised.value)
+    assert len(asked(refusing, name)) == 1
+
+
 CHANGES_NOT_SENT = [
     (
         file_set_calls.create,

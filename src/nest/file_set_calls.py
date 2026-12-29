@@ -99,6 +99,11 @@ wait: the SDK waits 2, 4 and 8 seconds."""
 SEAL_DEADLINE = 300.0
 """The deadline of one call of a seal, in seconds, as the ruling on the SDK names it."""
 
+READ_DEADLINE = 30.0
+"""The deadline of one call that only reads a file set, the file sets of a Project or
+the days of a Project, in seconds, as the ruling on the SDK names it. The
+`rpc_timeout` of the config is used instead when it is shorter."""
+
 SEAL_PATIENCE = 1200.0
 """How long in all, in seconds, the SDK asks for the same seal again from its first
 call, as the ruling on the SDK names it."""
@@ -451,6 +456,12 @@ class _Act:
             submits=False,  # listing Projects submits nothing
         )
 
+    def read(self, name: str, request: Any) -> Any:
+        """One call that only reads, sent as `send` sends it, with the deadline of a
+        read: [`READ_DEADLINE`] seconds, or less when the `rpc_timeout` of the config
+        is shorter. The call submits nothing, so it is safe to make it again."""
+        return self.send(name, request, timeout=min(READ_DEADLINE, self.config.rpc_timeout))
+
     def send(self, name: str, request: Any, *, timeout: float | None = None) -> Any:
         """One call of the protocol `name`, with the session as it stands when it is
         sent. The answer is the message of the protocol as it came."""
@@ -554,7 +565,7 @@ def get(act: _Act, file_set_id: str) -> FileSet:
     """The file set `file_set_id` as its caller may see it. Nothing is sent when
     `file_set_id` is no UUID (`ValueError`)."""
     asked = execution_pb2.GetFileSetRequest(file_set_id=str(_id(file_set_id)))
-    return FileSet._read(act.send("GetFileSet", asked))
+    return FileSet._read(act.read("GetFileSet", asked))
 
 
 def pages(act: _Act, file_set_id: str) -> tuple[str, ...]:
@@ -582,13 +593,13 @@ def list(act: _Act, *, after: str | None = None) -> FileSetPage:
     asked = execution_pb2.ListFileSetsRequest()
     if after is not None:
         asked.after = str(_list_after(after))
-    return FileSetPage._read(act.send("ListFileSets", asked))
+    return FileSetPage._read(act.read("ListFileSets", asked))
 
 
 def days(act: _Act) -> ProjectFileDays:
     """The days a file set of the Project that is not kept is kept."""
     return ProjectFileDays._read(
-        act.send("GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest())
+        act.read("GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest())
     )
 
 

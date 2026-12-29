@@ -73,6 +73,10 @@ In a session of the command line, `nest.file_set()` and `nest.file_sets()` need
 `projects:read`; `nest.project_file_days()` takes `jobs:run` or `projects:read`.
 Every member of the Project may read.
 
+Each of the three calls waits 30 seconds for one call to the Controller, or
+the seconds of `NEST_RPC_TIMEOUT` when those are fewer. Then it raises
+`RpcTimeoutError`. A read submits nothing, so it is safe to make it again.
+
 [[autodoc]] file_set_calls.file_set
 
 [[autodoc]] file_set_calls.file_sets

@@ -242,9 +242,11 @@ A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, car
 the same advice as a note on the `grpc.RpcError`.
 
 An `RpcTimeoutError` names the deadline of the request that failed. The capability
-check (`GetCapabilities`, 30 s), the Project listing (30 s at most) and status or
+check (`GetCapabilities`, 30 s), the Project listing (30 s at most), the three
+reads on file sets (30 s, or fewer when `NEST_RPC_TIMEOUT` is) and status or
 log reads (60 s) have their own deadlines, which `NEST_RPC_TIMEOUT` does not
-raise. A failed capability check or Project listing submitted nothing.
+raise beyond them. A failed capability check, Project listing or read on file
+sets submitted nothing.
 
 ## Access and onboarding errors
 
