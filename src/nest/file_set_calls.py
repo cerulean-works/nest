@@ -90,8 +90,10 @@ PACE_BURST = 20
 """How many calls the SDK sends in a process before its calls are paced."""
 
 PACE_CALLS_A_SECOND = 4
-"""How many calls the SDK makes in a second after the first `PACE_BURST`, in a
-process. The rate is one for every act, as `_Rate` says."""
+"""How many calls a second the SDK makes on average after its first `PACE_BURST`
+calls: it sends `PACE_BURST` calls at once, then `PACE_BURST` more at once every
+`PACE_BURST / PACE_CALLS_A_SECOND` seconds. The rate is one for the process, as
+`_Rate` says."""
 
 UNMARKED_TRIES = 3
 """How many times a call refused with `RESOURCE_EXHAUSTED` and no kind of the Controller

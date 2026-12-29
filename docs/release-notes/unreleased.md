@@ -723,8 +723,9 @@
   stays. Each needs a session of a User and names the Project of the call. A
   call on a file set that the Controller refuses raises one of eight classes
   under `nest.errors.FileSetError`, with the message of the Controller as it
-  was sent; a link to a file is written to no log. The SDK makes at most 4
-  calls a second on file sets after its first 20. It sends the same call again
+  was sent; a link to a file is written to no log. On file sets the SDK sends
+  20 calls at once, then 20 more at once every 5 seconds (4 calls a second on
+  average), at one rate for the process. It sends the same call again
   after the Controller refused it for its rate: at most 8 times with the kind
   `rate_limited`, at most 3 times with no kind, and each count is for one
   call alone. A seal has a deadline of 300

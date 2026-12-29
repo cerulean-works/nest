@@ -118,10 +118,15 @@ and sends nothing.
 
 ### The rate of the calls
 
-A sender makes hundreds of calls on file sets, so the SDK makes at most 4 calls
-a second after its first 20, and stays under the limit of the Controller by
-default (300 calls a minute, in a burst of 30). An operator who lowers that
-limit meets the next point.
+A sender makes hundreds of calls on file sets, so the SDK paces its calls: it
+sends 20 at once, then 20 more at once every 5 seconds, which is 4 calls a
+second on average. So it stays under the limit of the Controller by default
+(300 calls a minute, in a burst of 30). An operator who lowers that limit
+meets the next point.
+
+The rate is one for the process. Calls made from several threads take their
+place in the same count, and so does the listing of Projects that each call
+makes first when `NEST_PROJECT_ID` is not set.
 
 The Controller refuses a call over that limit before anything was run, with
 `RESOURCE_EXHAUSTED`. The SDK then waits and sends the same call again; nothing
