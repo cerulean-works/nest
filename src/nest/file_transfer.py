@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import fnmatch
 import hashlib
+import http.client
 import os
 import stat
 import sys
@@ -411,7 +412,8 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
             for. The store got no last block of it.
         [`errors.FileSetBusyError`]: The store refused the link.
         [`errors.FileTransferError`]: The store answered another status, or
-            could not be reached.
+            could not be reached; or its answer could not be read, or the link
+            is one that `urllib` refuses.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
     source, before = _opened(path, link.path)
@@ -419,15 +421,27 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
         if before.st_size != link.size:
             raise _changed(link.path)
         body = _Body(source, before, link)
-        request = urllib.request.Request(link.url, data=body, headers=link.headers, method="PUT")
         status, failed = None, False
         try:
+            # Made here: a link that urllib refuses raises ValueError, with the link
+            # in the text of that error.
+            request = urllib.request.Request(
+                link.url, data=body, headers=link.headers, method="PUT"
+            )
             ask = opener if opener is not None else no_redirect.opener()
             with ask.open(request, timeout=SEND_SECONDS) as answer:
                 status = answer.status
+        except FileChangedError:
+            # That error says what it is and names the file: it is not an error of
+            # the store.
+            raise
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
+        except http.client.HTTPException, ValueError:
+            # An answer of the store with a bad status line raises HTTPException,
+            # and its text holds the line the store wrote.
+            failed = True
         except OSError:
             failed = True
         # The errors are made here and not in the blocks above: an error of

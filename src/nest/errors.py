@@ -1014,12 +1014,14 @@ class FileChangedError(ValueError):
 class FileTransferError(OSError):
     """
     A file could not be sent to the file store through its link: the store
-    answered another status than the one that takes the file, or it could not be
-    reached. Nothing was changed in the file set by the error.
+    answered another status than the one that takes the file, it could not be
+    reached, its answer could not be read, or the link is one that `urllib`
+    refuses. Nothing was changed in the file set by the error.
 
     The message names the file and its place in the file set, and says what the
-    store answered: its HTTP status, or that it could not be reached. It never
-    holds a link, a header sent with it, or what the store wrote in its answer.
+    store answered: its HTTP status, that it could not be reached, or that its
+    answer could not be read. It never holds a link, a header sent with it, or
+    what the store wrote in its answer.
 
     Attributes:
         path (`str`): The path of the file as the caller gave it.

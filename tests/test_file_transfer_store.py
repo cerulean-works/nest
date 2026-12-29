@@ -2,11 +2,13 @@
 store and the client of the bucket, as `tests/test_file_objects.py` uses them.
 A link is made as the Controller makes one, for one file."""
 
+import dataclasses
 import hashlib
 import http.client
 import logging
 import os
 import socket
+import traceback
 import urllib.error
 import urllib.request
 from collections import deque
@@ -230,6 +232,84 @@ def test_a_store_that_cannot_be_reached_is_an_os_error_that_names_the_file(store
     )
     assert (error.path, error.place, error.status) == ("a.bin", 0, None)
     assert error.__cause__ is None and error.__context__ is None
+
+
+STORE_SAID = b"STORE-CANARY-6d1e4b\r\n"
+"""What the store wrote in the place of a status line."""
+
+
+def _answered(said: bytes) -> socket.socket:
+    """One end of a pair of sockets, with `said` waiting to be read at its other
+    end, which is closed: what reads it gets that and then the end."""
+    mine, theirs = socket.socketpair()
+    with theirs:
+        theirs.sendall(said)
+    return mine
+
+
+class _Garbled(urllib.request.HTTPHandler):
+    """An opener whose answer of the store is no HTTP answer: a status line that
+    holds text of the store."""
+
+    def http_open(self, req):
+        answer = http.client.HTTPResponse(_answered(STORE_SAID))
+        answer.begin()
+        return answer
+
+
+def everything_of(error: BaseException) -> str:
+    """All that a user can read of `error`: its text, its arguments, its
+    attributes, its repr and its traceback, as text."""
+    said = [str(error), repr(error), repr(error.args), repr(vars(error))]
+    return "\n".join([*said, "".join(traceback.format_exception(error))])
+
+
+def test_an_answer_of_the_store_that_is_no_http_answer_names_the_file_and_nothing_else(
+    store, tmp_path
+):
+    """The answer of the store ends where its status line should begin. Its error
+    is neither of `urllib` nor of the system, and holds the text of the store."""
+    body = body_of(10)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(link, where, opener=urllib.request.build_opener(_Garbled()))
+
+    error = failed.value
+    assert str(error) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (error.path, error.place, error.status) == ("a.bin", 0, None)
+    shown = everything_of(error)
+    assert STORE_SAID.strip() not in shown.encode()
+    for part in parts_of(link):
+        assert part not in shown
+    assert error.__cause__ is None and error.__context__ is None
+    assert store.made == 0
+
+
+def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_path):
+    """A link with no scheme is refused by `urllib` before any byte is sent. Its
+    error holds the link itself."""
+    body = body_of(10)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = dataclasses.replace(link_for(store, body), url="canary-in-the-link")
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(link, where)
+
+    error = failed.value
+    assert str(error) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (error.path, error.place, error.status) == ("a.bin", 0, None)
+    shown = everything_of(error)
+    assert "canary-in-the-link" not in shown
+    assert error.__cause__ is None and error.__context__ is None
+    assert store.made == 0
 
 
 @pytest.mark.parametrize("kind", ["link", "fifo", "missing"])
