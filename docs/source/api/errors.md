@@ -152,6 +152,14 @@ by its path, and none holds a link to the file store.
 
 [[autodoc]] errors.FileTransferError
 
+The SDK waits until a file is two seconds old before it hashes it, so that a
+rewrite inside the second of its last change is seen on a file system that
+keeps whole seconds. Two changes are not seen by that wait: a write made
+through a memory mapping, which moves no time of the file, and a write from
+another NFS client hidden by the attributes this machine has cached. For
+both, the SHA-256 signed for each file on its upload is the second line of
+defence: the file store refuses bytes of another hash.
+
 `FileSetBusyError` ends a send in a second case: when the file store refused
 the link of a file three times. Its message then names the file and its place
 in the file set, and no kind is given (`reason` and `status` are `None`).

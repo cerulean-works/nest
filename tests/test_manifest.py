@@ -686,6 +686,176 @@ def test_hash_file_stops_reading_when_the_file_grows_during_the_read(tmp_path, m
     assert path.read_bytes() == b"abcde"
 
 
+NANOS = 1_000_000_000
+
+
+class Clock:
+    """A stand-in for the clock of the machine and for the wait of `hash_file`:
+    a wait moves the clock on and is kept in `waits`."""
+
+    def __init__(self, monkeypatch, start):
+        self.at = start
+        self.waits = []
+        self.after_wait = None
+        """Called at the end of each wait, as a write during the wait would be."""
+        monkeypatch.setattr(manifest, "_now", lambda: self.at)
+        monkeypatch.setattr(manifest, "_sleep", self.sleep)
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.at += round(seconds * NANOS)
+        if self.after_wait is not None:
+            self.after_wait()
+
+
+class WholeSeconds:
+    """A stand-in for what `fstat` says of the two times of a file: both are the
+    second in which the file was last changed, as some file systems keep them,
+    with no fraction. `rewrite` moves them to the second of the clock."""
+
+    def __init__(self, monkeypatch, changed):
+        self.changed = changed
+        real = os.fstat
+
+        def fstat(handle):
+            found = real(handle)
+            return SimpleNamespace(
+                st_mode=found.st_mode,
+                st_size=found.st_size,
+                st_mtime_ns=self.changed,
+                st_ctime_ns=self.changed,
+            )
+
+        monkeypatch.setattr(manifest.os, "fstat", fstat)
+
+    def rewrite(self, clock):
+        self.changed = clock.at // NANOS * NANOS
+
+
+real_fdopen = os.fdopen
+
+
+class Reading:
+    """A stand-in for the reading of the file: the clock is kept at each read,
+    and `change` is called after the first block was read."""
+
+    def __init__(self, handle, clock, change=None):
+        self.handle = real_fdopen(handle, "rb")
+        self.clock, self.change, self.reads_at = clock, change, []
+
+    def read(self, count):
+        self.reads_at.append(self.clock.at)
+        data = self.handle.read(count)
+        if len(self.reads_at) == 1 and self.change is not None:
+            self.change()
+        return data
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def __enter__(self):
+        self.handle.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.handle.__exit__(*args)
+
+
+def read_with(monkeypatch, clock, change=None):
+    """From now on a file is read through `Reading`. The list of the readings
+    made is answered: the first is the one `hash_file` made."""
+    reading = []
+
+    def fdopen(handle, mode):
+        reading.append(Reading(handle, clock, change))
+        return reading[-1]
+
+    monkeypatch.setattr(manifest.os, "fdopen", fdopen)
+    return reading
+
+
+def test_a_rewrite_inside_the_second_of_a_change_is_seen_on_whole_second_times(
+    tmp_path, monkeypatch
+):
+    # The file changed inside the fifth second and is looked at 0.4 s later, as a
+    # folder sent right after it was written is. The same number of bytes is
+    # written over the file in the middle of the read: with the two times in
+    # whole seconds, that rewrite leaves the size and the times as they were.
+    # The first look waits for the file to be two seconds old, so the rewrite
+    # lands in another second and is seen.
+    path = tmp_path / "rewritten.bin"
+    data = b"first bytes"
+    path.write_bytes(data)
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+
+    def rewrite():
+        with open(path, "r+b") as writer:
+            writer.write(b"x" * len(data))
+        times.rewrite(clock)
+
+    reading = read_with(monkeypatch, clock, rewrite)
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
+        manifest.hash_file(path, "rewritten.bin")
+    assert clock.waits == [1.6]
+    assert path.read_bytes() == b"x" * len(data)
+    assert reading[0].reads_at == [7 * NANOS] * 2  # the bytes, then the end of the file
+
+
+def test_no_byte_is_read_during_the_wait(tmp_path, monkeypatch):
+    path = tmp_path / "fresh.txt"
+    path.write_bytes(b"fresh")
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    WholeSeconds(monkeypatch, changed=5 * NANOS)
+    reading = read_with(monkeypatch, clock)
+
+    assert manifest.hash_file(path, "fresh.txt").sha256 == hashlib.sha256(b"fresh").hexdigest()
+
+    assert clock.waits == [1.6]
+    # The bytes, then the end of the file: both were asked for once the wait ended.
+    assert reading[0].reads_at == [7 * NANOS, 7 * NANOS]
+
+
+def test_a_file_two_seconds_old_is_not_waited_for_and_one_younger_is(tmp_path, monkeypatch):
+    path = tmp_path / "old.txt"
+    path.write_bytes(b"old")
+    entry = manifest.Entry("old.txt", 3, hashlib.sha256(b"old").hexdigest())
+    changed = 8 * NANOS
+
+    clock = Clock(monkeypatch, changed + 2 * NANOS)
+    WholeSeconds(monkeypatch, changed=changed)
+    assert manifest.hash_file(path, "old.txt") == entry
+    assert clock.waits == []
+
+    clock = Clock(monkeypatch, changed + 2 * NANOS - 1)
+    WholeSeconds(monkeypatch, changed=changed)
+    assert manifest.hash_file(path, "old.txt") == entry
+    assert clock.waits == [1e-9]
+
+
+def test_a_wait_longer_than_three_seconds_ends_with_the_file_refused(tmp_path, monkeypatch):
+    path = tmp_path / "still.bin"
+    path.write_bytes(b"still")
+    refused = "changed less than 2 seconds ago. Send it again later"
+
+    # The change time of the file is an hour ahead of the clock: the wait would
+    # stand for an hour, and none stands.
+    clock = Clock(monkeypatch, 10 * NANOS)
+    WholeSeconds(monkeypatch, changed=(10 + 3600) * NANOS)
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path, "still.bin")
+    assert clock.waits == []
+
+    # The file is written again during its wait: the wait that follows would
+    # stand past the bound. The first wait stood and is the only one.
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+    clock.after_wait = lambda: times.rewrite(clock)
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path, "still.bin")
+    assert clock.waits == [1.6]
+
+
 def test_a_page_of_deep_paths_is_read_and_the_rule_of_a_file_and_its_folder_holds():
     # The page of the first review: 100 paths of 500 folders each. The Controller
     # reads it within the limits of the format. This test checks what is read,

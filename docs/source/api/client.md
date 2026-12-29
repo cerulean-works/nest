@@ -139,6 +139,18 @@ that cannot be read, for a file over 64 MiB and for a file that changed while
 it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
 says what each class means.
 
+**A file changed just before the send.** Some file systems keep the times of a
+file in whole seconds, so a rewrite of the same size inside the second of the
+last change cannot be told from the file that was looked at first. The SDK
+therefore waits until a file is two seconds old before it reads it the first
+time: at most three seconds for one file, and no wait for an older file. A
+file that is still too new then ends the send with `InvalidManifestError`, as
+a file that changed while it was hashed does. The wait does not close every
+case: a write made through a memory mapping moves no time of the file, and a
+write from another NFS client can be hidden by the attributes this machine
+has cached. For both, the SHA-256 that the link of each file is signed for is
+the second line of defence: the file store refuses an upload with other bytes.
+
 **What is left out.** Every regular file under the folder is sent, also a file
 whose name starts with a dot, such as `.env`. `exclude=` takes patterns on the
 whole path of a file, from the folder given, with `/` between its names; `*`

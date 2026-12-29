@@ -15,6 +15,7 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,10 @@ NAME_BYTES = 255
 MiB = 1024 * 1024
 
 _CHUNK = MiB
+SETTLE_NS = 2 * 1_000_000_000
+"""How old the change time of a file is when it is looked at the first time."""
+SETTLE_MOST_NS = 3 * 1_000_000_000
+"""The most one file is waited for: `SETTLE_NS` and one second of margin."""
 _NOT_BYTES = "A page of the manifest is bytes and nothing else."
 _PAGE_KEYS = frozenset({"files", "page", "version"})
 _RECORD_KEYS = frozenset({"path", "sha256", "size"})
@@ -250,13 +255,48 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
     return iter(made)
 
 
+def _settle(handle: int, relative: str) -> None:
+    """Waits until the change time of the open file is `SETTLE_NS` old.
+
+    Some file systems keep the times of a file in whole seconds. A rewrite of
+    the same size inside the second of the last change then leaves the size and
+    the two times as they were, and `hash_file` would not see that its read
+    caught the file in the middle of that rewrite. Two seconds after the
+    second of the change time began, every write lands in another second. So a
+    file changed less than two seconds ago is waited for before the first look
+    at it; an older file is not. Nothing is read from the file during the wait.
+
+    The change time is read and not the modification time: a rewrite that puts
+    the old modification time back still moves the change time.
+
+    The wait is at most `SETTLE_MOST_NS`. A file whose change time is still too
+    new at the end, because it was written again or because its time is ahead of
+    the clock of this machine, raises `ManifestRefused`, naming `relative`.
+    """
+    end = _now() + SETTLE_MOST_NS
+    while (left := os.fstat(handle).st_ctime_ns + SETTLE_NS - _now()) > 0:
+        if left > end - _now():
+            raise ManifestRefused(
+                f"The file {relative} changed less than {SETTLE_NS // 1_000_000_000} seconds ago. "
+                "Send it again later."
+            )
+        _sleep(left / 1_000_000_000)
+
+
+_now = time.time_ns
+"""The clock the change time of a file is read against; a test stands in for it."""
+_sleep = time.sleep
+
+
 def hash_file(path: Path, relative: str) -> Entry:
     """The entry of one regular file, read once, without following a link.
 
     The whole file and every part are hashed in that one pass. Raises
     `ManifestRefused`, naming `relative`, for a path the manifest allows no, a
     symbolic link, a file that is not a regular file, a file over the largest
-    size and a file that changes while it is read.
+    size and a file that changes while it is read. A file changed less than two
+    seconds ago is waited for before it is read. One that is still too new after
+    that wait is refused.
 
     The entry describes the file as it was opened. A file put under the same
     path during the read is not seen here. The caller sends the bytes of the same
@@ -280,6 +320,7 @@ def hash_file(path: Path, relative: str) -> Entry:
             raise link() from None
         raise
     try:
+        _settle(handle, relative)
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode):
             raise ManifestRefused(f"The path {relative} is not a regular file.")

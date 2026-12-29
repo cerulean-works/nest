@@ -754,6 +754,13 @@
   No command of the command line sends a folder before the next parts. No
   migration. See *Send a folder* on the page of the SDK and *Errors made on
   your machine* on the page of the errors.
+- **File transfer, part 4b-2b: the wait for a new file (#527).** Before a file
+  is hashed, the SDK now waits until it is two seconds old, at most three
+  seconds for one file and none for an older file, so that a rewrite of the
+  same size inside the second of its last change is seen on a file system that
+  keeps whole seconds. A file that is still too new then ends the send with
+  `InvalidManifestError`. The wait does not close every case: see *A file
+  changed just before the send* on the page of the SDK. No migration.
 
 ## Run archive
 
