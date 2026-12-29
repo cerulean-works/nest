@@ -1500,9 +1500,20 @@ class HotReloadTests(PostgresTestCase):
         with connect(self.url) as conn:
             row = conn.execute(
                 "SELECT count(*) FROM pg_stat_activity "
-                "WHERE datname = current_database() AND query ILIKE '%LISTEN nest_config_changed%'"
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                "AND state = 'idle' AND query ILIKE '%LISTEN nest_config_changed%'"
             ).fetchone()
         return bool(row and row[0])
+
+    def test_listening_ignores_its_own_query_and_unfinished_listens(self):
+        self.assertFalse(self.listening())
+        with connect(self.url) as conn:
+            conn.execute("BEGIN")
+            conn.execute("LISTEN nest_config_changed")
+            self.assertFalse(self.listening())
+            conn.execute("COMMIT")
+            conn.execute("LISTEN nest_config_changed")
+            self.wait_for(self.listening, "the finished LISTEN was not seen")
 
     def test_a_replica_applies_a_change_notified_by_postgresql_without_restart(self):
         env = signed_in(
