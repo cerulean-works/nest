@@ -73,10 +73,12 @@ jobs:
       - name: Test Main and Release side by side
         run: scripts/run-parallel.sh tests/run_deployment_smoke.sh two-environments
       # One smoke per vCPU at a time, the longest first, even if the one above failed.
+      # public-grpc-networks stops itself after 615 s and, if Docker has stalled, can take
+      # 420 s more to clean up, so the limit is above both.
       - name: Run the other deployment smokes
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: >-
-          scripts/run-parallel.sh --jobs "$(nproc)" tests/run_deployment_smoke.sh
+          scripts/run-parallel.sh --jobs "$(nproc)" --timeout 1100 tests/run_deployment_smoke.sh
           public-grpc-networks postgres-tls postgres-upgrade postgres
           postgres-internal-ca env-only redeploy-reclone tailnet-ssh
       # The scripts remove their own Compose projects; this removes the image tag.

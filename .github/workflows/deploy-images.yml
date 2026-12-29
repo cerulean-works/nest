@@ -19,6 +19,8 @@ on:
       - .dockerignore
       - pyproject.toml
       - uv.lock
+      - README.md
+      - LICENSE
       - docker/**
       - deploy/postgres-tls/**
       - deploy/public-grpc/**
@@ -28,6 +30,8 @@ on:
       - scripts/build-deploy-image.sh
       - scripts/run-parallel.sh
       - scripts/build-worker-bundle.sh
+      - scripts/worker.sbatch
+      - scripts/environment-smoke.sbatch
       - scripts/runtime_image_manifest.py
       - scripts/publish-runtime-tag.sh
       - .github/workflows/deploy-images.yml

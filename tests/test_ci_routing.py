@@ -195,6 +195,7 @@ class WorkflowRoutingTest(unittest.TestCase):
                 match = ROUTE_RE.fullmatch(str(job["runs-on"]))
                 assert match, f"{where}: runs-on is not ROUTE: {job['runs-on']}"
                 self.assertIn(match["evergreen"], EVERGREEN_FLAVORS, where)
+                self.assertIn(match["hosted"], HOSTED_LABELS, where)
                 self.assertFalse(grants_write(job.get("permissions")), where)
                 self.assertFalse(grants_write(workflow.get("permissions")), where)
                 self.assertNotIn("environment", job, where)
