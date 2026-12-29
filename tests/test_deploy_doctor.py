@@ -307,6 +307,34 @@ class MigrateStatusTests(unittest.TestCase):
                         if expected == 3:
                             self.assertIn("Recover with:", out)
 
+    def test_a_non_utf8_log_byte_is_replaced_and_the_report_kept(self):
+        failed = container("nest-migrate-1", "exited", exit_code=3, started="2026-11-26T08:00:00Z")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "docker"
+            program.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                f"ps) printf '%s\\n' '{failed['Id']}' ;;\n"
+                "container) cat <<'JSON'\n"
+                f"{json.dumps([failed])}\n"
+                "JSON\n"
+                " ;;\n"
+                "logs) printf 'before\\377after\\n' ;;\n"
+                "esac\n"
+            )
+            program.chmod(0o755)
+            out = io.StringIO()
+            with (
+                mock.patch.dict("os.environ", {"PATH": f"{root}:/usr/bin:/bin"}),
+                redirect_stdout(out),
+            ):
+                code = doctor.main(["migrate-status", "--logs", "2"], environ={})
+        text = out.getvalue()
+        self.assertEqual(code, 4, text)
+        self.assertIn(failed["Id"][:12], text)
+        self.assertIn("before\ufffdafter", text)
+
 
 class RecoverMigrateTests(unittest.TestCase):
     def test_dry_run_changes_nothing(self):
@@ -357,6 +385,66 @@ class RecoverMigrateTests(unittest.TestCase):
         self.assertNotIn("docker rm", output)
         self.assertNotIn(canary, output)
         self.assertNotIn("Error:", output)
+
+    def test_a_removal_that_times_out_suggests_status_and_recovery_not_a_raw_removal(self):
+        done, stuck = incident_containers()
+        fake = FakeDocker([done, stuck])
+        original = fake.__call__
+
+        def timing_out(argv):
+            if list(argv[:2]) == ["docker", "rm"]:
+                fake.calls.append(list(argv))
+                raise doctor.DockerError("no answer in 30 s", reason="no answer in 30 s")
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=timing_out),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn("removing the stuck migrate container failed: no answer in 30 s", output)
+        self.assertIn("migrate-status", output)
+        self.assertIn("recover-migrate", output)
+        self.assertNotIn("docker rm", output)
+
+    def test_a_failed_reread_stops_before_removal_with_status_advice(self):
+        done, stuck = incident_containers()
+        canary = "reread-canary-47c1"
+        fake = FakeDocker([done, stuck])
+        original = fake.__call__
+        reread = ["docker", "container", "inspect", stuck["Id"]]
+
+        def failing_reread(argv):
+            if list(argv) == reread:
+                fake.calls.append(list(argv))
+                return doctor.Result(7, canary, f"Error: {canary}")
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=failing_reread),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn(f"could not re-read {stuck['Name'].lstrip('/')} before removing it", output)
+        self.assertIn("docker container inspect failed: exit code 7", output)
+        self.assertIn(
+            f"run it by hand to see why: docker container inspect {stuck['Id']} >/dev/null",
+            output,
+        )
+        self.assertIn("run migrate-status, then recover-migrate again", output)
+        self.assertNotIn("changed since it was listed", output)
+        self.assertNotIn("Deploy again", output)
+        self.assertNotIn("docker rm", output)
+        self.assertNotIn(canary, output)
+        self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "rm"]])
 
     def test_apply_refuses_completed_failed_and_running_containers(self):
         for state in (
@@ -1509,6 +1597,42 @@ class PreflightTests(unittest.TestCase):
         code, checks = self.preflight(self.gateway_env(), networks=self.gateway_networks())
         self.assertEqual(code, 1)
         self.assertTrue(checks["edge_proxy"].startswith("FAIL"))
+        self.assertIn("no container dokploy-traefik", checks["edge_proxy"])
+        self.assertIn("docker container inspect failed: exit code 1", checks["edge_proxy"])
+        self.assertIn(
+            "run it by hand to see why: docker container inspect dokploy-traefik >/dev/null",
+            checks["edge_proxy"],
+        )
+
+    def test_a_failed_traefik_inspect_reports_step_exit_code_and_safe_command(self):
+        canary = "traefik-inspect-canary-3e5a"
+        fake = FakeDocker(networks=self.gateway_networks(), traefik=self.traefik())
+        original = fake.__call__
+
+        def failing(argv):
+            if list(argv) == ["docker", "container", "inspect", "dokploy-traefik"]:
+                fake.calls.append(list(argv))
+                return doctor.Result(7, canary, f"Error: {canary}")
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = doctor.main(
+                ["preflight", "--project", "nest", "--allow-unpinned-images"],
+                docker=doctor.Docker(run=failing),
+                environ={**PINNED_IMAGES, **self.gateway_env()},
+            )
+        text = out.getvalue()
+        self.assertEqual(code, 1, text)
+        line = next(l for l in text.splitlines() if " edge_proxy: " in l)
+        self.assertIn("no container dokploy-traefik", line)
+        self.assertIn("docker container inspect failed: exit code 7", line)
+        self.assertIn(
+            "run it by hand to see why: docker container inspect dokploy-traefik >/dev/null",
+            line,
+        )
+        self.assertIn("pass --traefik-container", line)
+        self.assertNotIn(canary, text)
 
     def test_traefik_file_follows_the_version(self):
         expected = {
@@ -2539,7 +2663,7 @@ class ComposeVersionTests(unittest.TestCase):
         self.assertEqual(self.check("5.8.1", code=1).status, "FAIL")
 
         def missing(argv):
-            raise doctor.DockerError("docker is not installed")
+            raise doctor.DockerError("docker is not installed", reason="docker is not installed")
 
         docker = doctor.Docker(run=missing)
         check = doctor.compose_version_check(docker, True)
@@ -3736,6 +3860,28 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("PASS origin_address", out)
         self.assertIn("PASS origin_range", out)
+
+    def test_a_failed_origin_network_inspect_reports_step_exit_code_and_safe_command(self):
+        canary = "origin-inspect-canary-91d7"
+        controller, gateway = self.deployment()
+        fake = self.healthy(controller, gateway)
+        original = fake.__call__
+
+        def failing(argv):
+            if list(argv) == ["docker", "network", "inspect", ORIGIN]:
+                fake.calls.append(list(argv))
+                return doctor.Result(7, canary, f"Error: {canary}")
+            return original(argv)
+
+        code, out = self.run_runtime(failing)
+        self.assertEqual(code, 1, out)
+        line = next(l for l in out.splitlines() if " origin_range: " in l)
+        self.assertIn(f"cannot inspect {ORIGIN}", line)
+        self.assertIn("docker network inspect failed: exit code 7", line)
+        self.assertIn(
+            f"run it by hand to see why: docker network inspect {ORIGIN} >/dev/null", line
+        )
+        self.assertNotIn(canary, out)
 
     @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
     def test_the_controller_and_the_gateway_carry_the_subnet_and_range(self):

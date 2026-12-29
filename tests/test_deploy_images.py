@@ -692,7 +692,9 @@ class ComposeConfigCheckTests(unittest.TestCase):
     ):
         def run(argv):
             if missing:
-                raise self.doctor.DockerError("docker is not installed")
+                raise self.doctor.DockerError(
+                    "docker is not installed", reason="docker is not installed"
+                )
             self.calls.append(argv)
             self.assertIn("--env-file", argv)
             rendered = {
@@ -852,7 +854,9 @@ class ComposeConfigCheckTests(unittest.TestCase):
         canary = "compose-run-canary-" + "8" * 12
 
         def missing(argv):
-            raise self.doctor.DockerError("docker is not installed")
+            raise self.doctor.DockerError(
+                "docker is not installed", reason="docker is not installed"
+            )
 
         check = self.check(self.doctor.Docker(run=missing))
         self.assertEqual(check.status, "FAIL")
@@ -878,6 +882,23 @@ class ComposeConfigCheckTests(unittest.TestCase):
         self.assertIn("run it by hand to see why: printf ", check.detail)
         self.assertNotIn(canary, check.detail)
 
+    def test_exit_126_means_docker_cannot_run_and_127_means_not_installed(self):
+        canary = "compose-exit-canary-" + "9" * 12
+        for code, reason, wrong in (
+            (126, "docker cannot be run", "docker is not installed"),
+            (127, "docker is not installed", "docker cannot be run"),
+        ):
+            with self.subTest(code=code):
+                check = self.check(self.stub(returncode=code, stderr=canary))
+                self.assertEqual(check.status, "FAIL")
+                self.assertIn(f"docker compose config failed: exit code {code};", check.detail)
+                self.assertIn(reason, check.detail)
+                self.assertNotIn(wrong, check.detail)
+                self.assertIn("its message is not shown", check.detail)
+                self.assertIn("can quote the env file and must not be shared", check.detail)
+                self.assertIn("run it by hand to see why: printf ", check.detail)
+                self.assertNotIn(canary, check.detail)
+
     def test_a_hint_keeps_a_path_and_project_name_with_shell_characters(self):
         tricky = "nest dir ;$'\"quoted"
         directory = self.dir / tricky
@@ -886,13 +907,23 @@ class ComposeConfigCheckTests(unittest.TestCase):
         env_file = directory / ".env"
         env_file.write_text("")
         project = "proj ;$'\"quoted"
+        check = self.doctor.compose_config_check(
+            dict(REVISION_IMAGES),
+            "main",
+            str(env_file),
+            project,
+            self.doctor.Docker(run=lambda argv: self.doctor.Result(1, "", "failed")),
+            True,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL")
+        prefix = "run it by hand to see why: "
+        self.assertIn(prefix, check.detail)
+        hint = check.detail.split(prefix, 1)[1]
         with tempfile.TemporaryDirectory() as bin_dir:
             program = Path(bin_dir) / "docker"
             program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
             program.chmod(0o755)
-            hint = self.doctor.compose_hint(
-                str(env_file), project, {}, every_profile=True, range_config=True
-            )
             done = subprocess.run(
                 hint,
                 shell=True,
@@ -916,49 +947,56 @@ class ComposeConfigCheckTests(unittest.TestCase):
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
-        """The hand-run hint is the call that failed: with no
-        NEST_GRPC_ORIGIN_IP_RANGE in the env file, it has the doctor call's exit
-        status, for profiles that include public-grpc as well as none."""
+        """The hand-run hint printed after a failed config is the call that failed:
+        with no NEST_GRPC_ORIGIN_IP_RANGE in the env file, it has the doctor call's
+        exit status, for profiles that include public-grpc as well as none, and a
+        shell-only range is unset by both."""
         self.env_file.write_text(
             "NEST_DEPLOY_CHANNEL=main\n" + "".join(f"{k}={v}\n" for k, v in REVISION_IMAGES.items())
         )
-        for label, profile_line in (
-            ("no profiles", ""),
-            ("public-grpc", "COMPOSE_PROFILES=public-grpc\n"),
-        ):
+        base = self.env_file.read_text()
+        cases = (
+            ("no profiles", "", {}),
+            ("public-grpc", "COMPOSE_PROFILES=public-grpc\n", {}),
+            (
+                "a shell-only range",
+                "",
+                {"NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29"},
+            ),
+        )
+        for label, profile_line, shell in cases:
             with self.subTest(label):
-                original = self.env_file.read_text()
-                self.env_file.write_text(original + profile_line)
-                codes = []
+                self.env_file.write_text(base + profile_line)
+                with mock.patch.dict(os.environ, shell, clear=False):
+                    if not shell:
+                        os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
+                    codes = []
 
-                def run(argv, codes=codes):
-                    result = self.doctor.run_command(argv)
-                    codes.append(result.returncode)
-                    return result
+                    def run(argv, codes=codes):
+                        result = self.doctor.run_command(argv)
+                        codes.append(result.returncode)
+                        # Make the doctor print the hint the failed call would print.
+                        return self.doctor.Result(1, "", "failed")
 
-                check = self.doctor.compose_config_check(
-                    dict(REVISION_IMAGES),
-                    "main",
-                    str(self.env_file),
-                    "nest",
-                    self.doctor.Docker(run=run),
-                    True,
-                    {},
-                )
-                self.assertEqual(codes[0], 0, check.detail)
-                hint = self.doctor.compose_hand_run(
-                    self.doctor.compose_argv(
+                    check = self.doctor.compose_config_check(
+                        dict(REVISION_IMAGES),
+                        "main",
                         str(self.env_file),
                         "nest",
-                        Path("/nonexistent/override.yaml"),
-                        self.doctor.shell_settings({}),
+                        self.doctor.Docker(run=run),
                         True,
-                    ),
-                    range_config=True,
-                )
-                done = subprocess.run(hint, shell=True, capture_output=True, text=True, check=False)
-                self.assertEqual(done.returncode, codes[0], hint + "\n" + done.stderr)
-                self.env_file.write_text(original)
+                        shell,
+                    )
+                    self.assertEqual(codes[0], 0, check.detail)
+                    self.assertIn("run it by hand to see why: printf ", check.detail)
+                    hint = check.detail.split("run it by hand to see why: ", 1)[1]
+                    if shell:
+                        self.assertIn("env -u", hint)
+                        self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
+                    done = subprocess.run(
+                        hint, shell=True, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(done.returncode, codes[0], hint + "\n" + done.stderr)
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_catches_a_value_the_doctor_reads_differently(self):
@@ -1112,6 +1150,38 @@ class ImageRevisionCheckTests(unittest.TestCase):
                 self.assertEqual(check.status, "FAIL", check.detail)
         detail = self.check(self.first, declared="release", channels=main_on_main).detail
         self.assertIn("NEST_CONTROLLER_IMAGE was built for main, not for this release", detail)
+
+    def test_unreadable_labels_report_both_inspect_calls_without_docker_text(self):
+        canary = "labels-inspect-canary-b41e"
+        image = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        self.declare("release")
+
+        def failing(argv):
+            return self.doctor.Result(7, canary, f"Error: {canary}")
+
+        check = self.doctor.image_revision_check(
+            dict(REVISION_IMAGES),
+            self.doctor.Docker(run=failing),
+            self.env_file,
+            False,
+            None,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("could not read its labels", check.detail)
+        self.assertIn("docker image inspect failed: exit code 7", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker image inspect --format '{{json .Config.Labels}}' "
+            f"{image} >/dev/null",
+            check.detail,
+        )
+        self.assertIn("docker buildx imagetools failed: exit code 7", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker buildx imagetools inspect "
+            f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+            check.detail,
+        )
+        self.assertNotIn(canary, check.detail)
 
     def test_the_deployment_declares_its_channel(self):
         """Review of #469 (P2): the channel comes from the deployment's own

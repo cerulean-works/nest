@@ -353,11 +353,10 @@ SAFE_REASON = re.compile(
 def docker_error_reason(error: DockerError) -> str | None:
     """The safe reason a command could not run, if the error carries one; never its
     arbitrary text."""
-    reason = getattr(error, "reason", None)
+    reason = error.reason
     if isinstance(reason, str) and SAFE_REASON.fullmatch(reason):
         return reason
-    text = str(error)
-    return text if SAFE_REASON.fullmatch(text) else None
+    return None
 
 
 def safe_command(argv: Sequence[str]) -> str | None:
@@ -441,18 +440,15 @@ def command_failure(
     return message
 
 
-def probe_failure(
-    argv: Sequence[str], returncode: int | None = None, *, reason: str | None = None
-) -> str:
-    """The report of a failed probe script inside a container: step and exit code, no
-    command (the script is not something to run by hand)."""
-    return command_failure(argv, returncode, command="", reason=reason)
-
-
 def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
     try:
         done = subprocess.run(
-            list(argv), capture_output=True, text=True, timeout=timeout, check=False
+            list(argv),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except FileNotFoundError as error:
         reason = f"{argv[0]} is not installed"
@@ -491,19 +487,26 @@ class Docker:
             return []
         return json.loads(self._ok(["docker", "network", "inspect", *ids]))
 
-    def network(self, reference: str) -> dict | None:
-        """One network by ID or name, or None when Docker cannot inspect it."""
-        result = self.run(["docker", "network", "inspect", reference])
+    def network(self, reference: str) -> tuple[dict | None, str | None]:
+        """One network by ID or name, and the safe failure when Docker cannot answer.
+        `None` means Docker answered without that network."""
+        argv = ["docker", "network", "inspect", reference]
+        result = self.run(argv)
         if result.returncode != 0:
-            return None
+            return None, command_failure(argv, result.returncode)
         try:
             found = json.loads(result.stdout)
-        except ValueError:
-            return None
-        return next(
+        except (TypeError, ValueError):
+            return None, command_failure(argv, 1)
+        if not isinstance(found, list):
+            found = [found]
+        match = next(
             (n for n in found if isinstance(n, dict) and reference in (n.get("Id"), n.get("Name"))),
             None,
         )
+        if match is None:
+            return None, command_failure(argv, 1)
+        return match, None
 
     def containers(self, project: str, service: str) -> list[dict]:
         ids = self._ok(
@@ -523,12 +526,20 @@ class Docker:
             return []
         return json.loads(self._ok(["docker", "container", "inspect", *ids]))
 
-    def container(self, name: str) -> dict | None:
-        result = self.run(["docker", "container", "inspect", name])
+    def container(self, name: str) -> tuple[dict | None, str | None]:
+        """One container by ID or name, and the safe failure when Docker cannot answer.
+        `None` means Docker answered without that container."""
+        argv = ["docker", "container", "inspect", name]
+        result = self.run(argv)
         if result.returncode != 0:
-            return None
-        found = json.loads(result.stdout)
-        return found[0] if found else None
+            return None, command_failure(argv, result.returncode)
+        try:
+            found = json.loads(result.stdout)
+        except (TypeError, ValueError):
+            return None, command_failure(argv, 1)
+        if not isinstance(found, list) or not found:
+            return None, command_failure(argv, 1)
+        return found[0], None
 
     def logs(self, container_id: str, lines: int) -> str:
         argv = ["docker", "logs", "--tail", str(lines), container_id]
@@ -1304,14 +1315,14 @@ def check_gateway(
             checks.append(Check("allowed_peers", "PASS", ",".join(str(p) for p in peers)))
 
     edge_network = values.get("NEST_GRPC_EDGE_NETWORK", DEFAULT_EDGE_NETWORK)
-    traefik = docker.container(traefik_container)
+    traefik, traefik_failure = docker.container(traefik_container)
     edge_text = values.get("NEST_GRPC_EDGE_PROXY", "")
     if traefik is None:
-        checks.append(
-            Check(
-                "edge_proxy", "FAIL", f"no container {traefik_container}; pass --traefik-container"
-            )
-        )
+        detail = f"no container {traefik_container}"
+        if traefik_failure:
+            detail += f"; {traefik_failure}"
+        detail += "; pass --traefik-container"
+        checks.append(Check("edge_proxy", "FAIL", detail))
     else:
         attached = ((traefik.get("NetworkSettings") or {}).get("Networks") or {}).get(
             edge_network
@@ -1647,15 +1658,21 @@ def network_attachments(docker: Docker, network: dict | None) -> tuple[list[dict
     except DockerError:
         pass
     reference = network.get("Id") or network.get("Name") or ""
-    fresh = docker.network(reference) if reference else None
+    fresh, fresh_failure = docker.network(reference) if reference else (None, None)
     if fresh is None:
-        return [], [*problems, f"could not read network {network.get('Name', '?')} again"]
+        detail = f"could not read network {network.get('Name', '?')} again"
+        if fresh_failure:
+            detail += f"; {fresh_failure}"
+        return [], [*problems, detail]
     ids, problems = _endpoint_ids(fresh)
     containers = []
     for container_id in ids:
-        found = docker.container(container_id)
+        found, found_failure = docker.container(container_id)
         if found is None:
-            problems.append(f"container {container_id[:12]} is attached but cannot be inspected")
+            detail = f"container {container_id[:12]} is attached but cannot be inspected"
+            if found_failure:
+                detail += f"; {found_failure}"
+            problems.append(detail)
         else:
             containers.append(found)
     return containers, problems
@@ -2193,29 +2210,44 @@ def git_output(checkout: str, *args: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
-def image_labels(docker: Docker, reference: str) -> dict[str, str] | None:
+def image_labels(docker: Docker, reference: str) -> tuple[dict[str, str] | None, str | None]:
     """The labels of an image: from the host's copy, else read from the registry
-    with `docker buildx imagetools` (linux/amd64). None when neither can read it."""
-    result = docker.run(
-        ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", reference]
-    )
+    with `docker buildx imagetools` (linux/amd64). None and the safe failures when
+    neither can read it."""
+    host_argv = ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", reference]
+    result = docker.run(host_argv)
+    failures = []
     if result.returncode == 0:
         try:
-            return json.loads(result.stdout or "null") or {}
+            return json.loads(result.stdout or "null") or {}, None
         except ValueError:
-            return None
-    result = docker.run(
-        ["docker", "buildx", "imagetools", "inspect", reference, "--format", "{{json .Image}}"]
-    )
+            pass
+    else:
+        failures.append(command_failure(host_argv, result.returncode))
+    registry_argv = [
+        "docker",
+        "buildx",
+        "imagetools",
+        "inspect",
+        reference,
+        "--format",
+        "{{json .Image}}",
+    ]
+    result = docker.run(registry_argv)
     if result.returncode != 0:
-        return None
+        failures.append(command_failure(registry_argv, result.returncode))
+        return None, "; ".join(failures)
     try:
         image = json.loads(result.stdout or "null") or {}
     except ValueError:
-        return None
+        return None, "; ".join(failures) or None
+    if not isinstance(image, dict):
+        return None, "; ".join(failures) or None
     if "config" not in image:
         image = image.get("linux/amd64") or {}
-    return (image.get("config") or {}).get("Labels") or {}
+    if not isinstance(image, dict):
+        return None, "; ".join(failures) or None
+    return (image.get("config") or {}).get("Labels") or {}, None
 
 
 def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
@@ -2543,26 +2575,6 @@ def compose_hand_run(argv: Sequence[str], *, range_config: bool = False) -> str:
     return command
 
 
-def compose_hint(
-    env_file: str,
-    project: str,
-    environ: Mapping[str, str] | None,
-    *,
-    every_profile: bool,
-    range_config: bool,
-) -> str:
-    """The hand-run hint for a Compose call this doctor builds, without needing its
-    temporary override file."""
-    argv = compose_argv(
-        env_file,
-        project,
-        Path("/nonexistent/nest-doctor-override.yaml"),
-        shell_settings(environ),
-        every_profile,
-    )
-    return compose_hand_run(argv, range_config=range_config)
-
-
 def compose_failure(
     returncode: int | None,
     message: str,
@@ -2687,14 +2699,17 @@ def compose_config_check(
             )
     if result.returncode != 0:
         if argv[:1] == ["env"] and result.returncode in (126, 127):
+            reason = (
+                "docker is not installed" if result.returncode == 127 else "docker cannot be run"
+            )
             return Check(
                 "compose_config",
                 bad,
                 compose_failure(
-                    None,
+                    result.returncode,
                     "",
                     hint=hint,
-                    reason="docker is not installed",
+                    reason=reason,
                 ),
             )
         return Check(
@@ -2867,12 +2882,15 @@ def image_revision_check(
         if not DIGEST_REFERENCE.fullmatch(image) or image.startswith(UNSET_IMAGE_REGISTRY + "/"):
             problems.append(f"{name} is not pinned by digest")
             continue
-        found = image_labels(docker, image)
+        found, labels_failure = image_labels(docker, image)
         if found is None:
-            problems.append(
+            detail = (
                 f"{name}: could not read its labels (not on this host, and the registry was "
                 "not readable)"
             )
+            if labels_failure:
+                detail += f"; {labels_failure}"
+            problems.append(detail)
             continue
         built_for = str(found.get(CHANNEL_LABEL) or "").split()
         if not built_for:
@@ -3832,7 +3850,12 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
     for state in stuck:
         # Re-read just before acting: the container must still be the same,
         # never-started migrate container of this project, still stuck.
-        fresh = docker.container(state.id)
+        fresh, fresh_failure = docker.container(state.id)
+        if fresh_failure:
+            raise DockerError(
+                f"could not re-read {state.name} before removing it: {fresh_failure}; "
+                "run migrate-status, then recover-migrate again"
+            )
         labels = ((fresh or {}).get("Config") or {}).get("Labels") or {}
         if (
             fresh is None
@@ -4034,7 +4057,7 @@ def _read_sockets(
     argv = ["docker", "exec", container_id, *command]
     result = docker.exec(container_id, command)
     if result.returncode != 0:
-        return None, probe_failure(argv, result.returncode)
+        return None, command_failure(argv, result.returncode)
     if "local_address" not in result.stdout:
         return None, None
     inodes = set()
@@ -4083,7 +4106,7 @@ def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controlle
         else Check("origin_address", "PASS", f"the gateway has its fixed address {fixed}")
     )
 
-    network = docker.network(origin_name)
+    network, network_failure = docker.network(origin_name)
     ranges = [
         ipaddress.ip_network(config["IPRange"])
         for config in ((network or {}).get("IPAM") or {}).get("Config") or []
@@ -4094,6 +4117,8 @@ def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controlle
     reserved = ipaddress.ip_address(fixed) if fixed else None
     if network is None:
         problem = f"cannot inspect {origin_name}"
+        if network_failure:
+            problem += f"; {network_failure}"
     elif not ranges:
         problem = (
             f"{origin_name} has no address range, so Docker can give the gateway's "
@@ -4133,8 +4158,14 @@ def gateway_address_clash(docker: Docker, project: str) -> Check | None:
     address its configuration asks for."""
     origin_name = f"{project}_grpc-origin"
     gateways = docker.containers(project, "grpc-gateway")
-    network = docker.network(origin_name)
+    network, network_failure = docker.network(origin_name)
     if network is None:
+        if network_failure:
+            return Check(
+                "origin_gateway_free",
+                "FAIL",
+                f"could not inspect {origin_name}; {network_failure}",
+            )
         return None
     own = {c["Id"] for c in gateways}
     for gateway in gateways:
@@ -4187,7 +4218,7 @@ def private_path(
             "private_path",
             "FAIL",
             "could not start the probe in the gateway (needs bash); "
-            f"{probe_failure(argv, launched.returncode)}",
+            f"{command_failure(argv, launched.returncode)}",
         )
     probe = mirror = None
     outgoing: list[tuple] = []
@@ -4399,7 +4430,7 @@ def _edge_peers_result(
     argv = ["docker", "exec", gateway_id, *command]
     result = docker.exec(gateway_id, command)
     if result.returncode != 0:
-        return None, probe_failure(argv, result.returncode)
+        return None, command_failure(argv, result.returncode)
     body = http_body(result.stdout)
     if body is None:
         return None, None
@@ -4927,7 +4958,7 @@ def database_tls_runtime(args, docker: Docker) -> int:
         if found.returncode == 0 and "=" in found.stdout:
             served = found.stdout.strip().split("=", 1)[1]
         elif found.returncode != 0:
-            served_failure = probe_failure(fingerprint_argv, found.returncode)
+            served_failure = command_failure(fingerprint_argv, found.returncode)
     checks = internal_ca_checks(status, served, served_failure)
     emit(checks, args.json)
     return 1 if any(c.status == "FAIL" for c in checks) else 0
@@ -5044,7 +5075,7 @@ def step_output(
 ) -> bytes:
     captured = capture(argv)
     if captured.output is None:
-        command = hand_run if hand_run is not None else (safe_command(argv) or command_line(argv))
+        command = hand_run if hand_run is not None else safe_command(argv)
         parts = [f"{name} failed: {captured.failure}"]
         if warning:
             parts.append(warning)
@@ -5072,18 +5103,21 @@ def configured_secrets(
         )
         argv = compose_argv(env_file, project, override, shell_settings(environ), False)
         hint = compose_hand_run(argv, range_config=False)
-        rendered = json.loads(
-            step_output(
-                capture,
-                COMPOSE_STEP,
-                argv,
-                hand_run=hint,
-                warning=COMPOSE_OUTPUT_WARNING,
+        with secret_step(COMPOSE_STEP, hint, warning=COMPOSE_OUTPUT_WARNING):
+            rendered = json.loads(
+                step_output(
+                    capture,
+                    COMPOSE_STEP,
+                    argv,
+                    hand_run=hint,
+                    warning=COMPOSE_OUTPUT_WARNING,
+                )
             )
-        )
-    values, services = rendered["x-nest-secrets"], rendered["services"]
-    if not isinstance(services, dict) or not all(isinstance(values[name], str) for name in names):
-        raise ValueError
+            values, services = rendered["x-nest-secrets"], rendered["services"]
+            if not isinstance(services, dict) or not all(
+                isinstance(values[name], str) for name in names
+            ):
+                raise ValueError
     # `config` writes every `$` as `$$`.
     return set(services), {name: values[name].replace("$$", "$") for name in names}
 
@@ -5106,14 +5140,14 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
     filters = (f"project={project}", f"service={service}")
     argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
     argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
-    hint = safe_command(argv) or command_line(argv)
+    hint = safe_command(argv)
     with secret_step("docker ps", hint):
         ids = step_output(capture, "docker ps", argv).decode().split()
     if not ids:
         return []
     step = "docker container inspect"
     inspect_argv = ["docker", "container", "inspect", *ids]
-    inspect_hint = safe_command(inspect_argv) or command_line(inspect_argv)
+    inspect_hint = safe_command(inspect_argv)
     with secret_step(step, inspect_hint):
         found = json.loads(step_output(capture, step, inspect_argv))
         return [
@@ -5127,35 +5161,28 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
 def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
     """The file's content; empty when it is absent or holds the placeholder `unset`."""
     argv = ["docker", "exec", container, "cat", target]
-    hint = safe_command(argv) or command_line(argv)
+    hint = safe_command(argv)
     with secret_step("docker exec", hint):
         read = capture(argv)
         if read.failure.startswith("exit code"):
             # Compose v5 mounts no file for an empty secret. An image without `test`,
             # like one without `cat`, stays "not checked".
             absent_argv = ["docker", "exec", container, "test", "!", "-e", target]
-            absent_hint = safe_command(absent_argv) or command_line(absent_argv)
+            absent_hint = safe_command(absent_argv)
             with secret_step("docker exec", absent_hint):
                 absent = capture(absent_argv)
             if absent.output is not None:
                 return b""
         if read.output is None:
-            raise SecretStepError(
-                f"docker exec failed: {read.failure}; run it by hand to see why: {hint}"
-            )
+            detail = f"docker exec failed: {read.failure}"
+            if hint:
+                detail += f"; run it by hand to see why: {hint}"
+            raise SecretStepError(detail)
         return b"" if read.output == unset.encode() else read.output
 
 
 def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Check]:
-    hint = compose_hint(
-        args.env_file,
-        args.project,
-        environ,
-        every_profile=False,
-        range_config=False,
-    )
-    with secret_step(COMPOSE_STEP, hint, warning=COMPOSE_OUTPUT_WARNING):
-        enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
+    enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
     wanted: list[tuple[str, str, str | None, str]] = [*MOUNTED_SECRETS]
     wanted += [("controller", name, None, "") for name in ENVIRONMENT_SECRETS]
     checks: list[Check] = []

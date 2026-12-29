@@ -627,13 +627,22 @@ class ComposeFileTests(unittest.TestCase):
             env_file = root / ".env"
             env_file.write_text("")
             project = "proj ;$'\"quoted"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = doctor.main(
+                    ["secrets-runtime", "--project", project, "--env-file", str(env_file)],
+                    environ={},
+                    capture=lambda argv: doctor.Captured(None, "exit code 1"),
+                )
+            self.assertEqual(code, 1)
+            text = out.getvalue()
+            marker = "run it by hand to see why: "
+            self.assertIn(marker, text)
+            hint = text.split(marker, 1)[1].split("; run preflight", 1)[0].strip()
             with tempfile.TemporaryDirectory() as bin_dir:
                 program = Path(bin_dir) / "docker"
                 program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
                 program.chmod(0o755)
-                hint = doctor.compose_hint(
-                    str(env_file), project, {}, every_profile=False, range_config=False
-                )
                 done = subprocess.run(
                     hint,
                     shell=True,
@@ -653,59 +662,67 @@ class ComposeFileTests(unittest.TestCase):
 
     @unittest.skipUnless(compose_available(), "needs the docker compose CLI")
     def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
-        """The hint is built from the doctor's own call: with no
-        NEST_GRPC_ORIGIN_IP_RANGE in the env file, both exit 0, and a shell-only
-        range is unset by both."""
+        """The hint printed after a failed secrets-runtime Compose call is the
+        call that failed: with no NEST_GRPC_ORIGIN_IP_RANGE in the env file, both
+        exit as the doctor call did, and a shell-only range is unset by both."""
         with tempfile.TemporaryDirectory() as directory:
             shutil.copy(COMPOSE, Path(directory) / "compose.dokploy.yaml")
             env_file = Path(directory) / ".env"
-            env_file.write_text("")
-            for shell_range in (None, "10.253.250.8/29"):
-                environ = {} if shell_range is None else {"NEST_GRPC_ORIGIN_IP_RANGE": shell_range}
-                with (
-                    self.subTest(shell_range=shell_range),
-                    mock.patch.dict(os.environ, environ, clear=False),
-                ):
-                    if shell_range is None:
-                        os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
-                    try:
-                        doctor.configured_secrets(
-                            str(env_file), "nest", environ, doctor.capture_bytes
+            cases = (
+                ("no profiles", "", None, 0),
+                ("no profiles with a shell-only range", "", "10.253.250.8/29", 0),
+                ("public-grpc without a range", "COMPOSE_PROFILES=public-grpc\n", None, 1),
+                (
+                    "public-grpc with a shell-only range",
+                    "COMPOSE_PROFILES=public-grpc\n",
+                    "10.253.250.8/29",
+                    1,
+                ),
+            )
+            for label, env_text, shell_range, expected in cases:
+                with self.subTest(label):
+                    env_file.write_text(env_text)
+                    environ = (
+                        {} if shell_range is None else {"NEST_GRPC_ORIGIN_IP_RANGE": shell_range}
+                    )
+                    with mock.patch.dict(os.environ, environ, clear=False):
+                        if shell_range is None:
+                            os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
+                        real_codes = []
+
+                        def capture(argv, real_codes=real_codes):
+                            real = doctor.run_command(argv)
+                            real_codes.append(real.returncode)
+                            # Make the doctor report the call as failed so it prints
+                            # the same hint a failed call prints.
+                            return doctor.Captured(None, "exit code 1")
+
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            code = doctor.main(
+                                [
+                                    "secrets-runtime",
+                                    "--project",
+                                    "nest",
+                                    "--env-file",
+                                    str(env_file),
+                                ],
+                                environ=environ,
+                                capture=capture,
+                            )
+                        text = out.getvalue()
+                        self.assertEqual(code, 1, text)
+                        self.assertEqual(real_codes, [expected], text)
+                        marker = "run it by hand to see why: "
+                        self.assertIn(marker, text)
+                        hint = text.split(marker, 1)[1].split("; run preflight", 1)[0].strip()
+                        if shell_range is not None:
+                            self.assertIn("env -u", hint)
+                            self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
+                        done = subprocess.run(
+                            hint, shell=True, capture_output=True, text=True, check=False
                         )
-                        doctor_code = 0
-                    except doctor.SecretStepError:
-                        doctor_code = 1
-                    hint = doctor.compose_hint(
-                        str(env_file),
-                        "nest",
-                        environ,
-                        every_profile=False,
-                        range_config=False,
-                    )
-                    done = subprocess.run(
-                        hint, shell=True, capture_output=True, text=True, check=False
-                    )
-                    self.assertEqual(doctor_code, 0)
-                    self.assertEqual(done.returncode, doctor_code, hint + "\n" + done.stderr)
-            # public-grpc without a range fails in both, and a shell-only range does not
-            # make the hint pass where the doctor unsets it.
-            env_file.write_text("COMPOSE_PROFILES=public-grpc\n")
-            environ = {"NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29"}
-            with mock.patch.dict(os.environ, environ, clear=False):
-                try:
-                    doctor.configured_secrets(str(env_file), "nest", environ, doctor.capture_bytes)
-                    doctor_code = 0
-                except doctor.SecretStepError as error:
-                    doctor_code = 1
-                    self.assertIn("exit code 1", str(error))
-                hint = doctor.compose_hint(
-                    str(env_file), "nest", environ, every_profile=False, range_config=False
-                )
-                done = subprocess.run(hint, shell=True, capture_output=True, text=True, check=False)
-            self.assertEqual(doctor_code, 1)
-            self.assertEqual(done.returncode, doctor_code, hint + "\n" + done.stderr)
-            self.assertIn("env -u", hint)
-            self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
+                        self.assertEqual(done.returncode, real_codes[0], hint + "\n" + done.stderr)
 
 
 if __name__ == "__main__":
