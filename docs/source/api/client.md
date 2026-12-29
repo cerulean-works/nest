@@ -157,8 +157,9 @@ way is not sent again by the SDK.
 When a call that changes something ends in any other way, because its answer
 was lost, it came to its deadline, or a refusal came that does not say whether
 anything ran, the SDK raises `FileSetUnknownError`. The SDK writes that text
-itself: it names the change and the read that says whether it was made, and
-holds nothing of the call that ended.
+itself. It names the change, and a read to look with first when the SDK has one;
+it says that the answer of that read is no proof of what the call did. It asks
+for no call to be made again, and holds nothing of the call that ended.
 
 ### The seal
 

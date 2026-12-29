@@ -975,13 +975,13 @@ class FileSetUnknownError(FileSetError):
 
     The other classes under [`errors.FileSetError`] carry the message of the
     Controller. This one carries a text written by the SDK, as the answer that
-    would say what happened did not arrive. The text names the change and the
-    read that answers whether it was made. Nothing of the call that ended is
-    kept with the error, so nothing from the wire reaches the one who catches
-    it: `reason` is `None`, and that call is not the cause of this error.
+    would say what happened did not arrive. The text names the change and a read
+    to look with first, and says that the answer of that read is no proof of what
+    the call did. Nothing of the call that ended is kept with the error, so
+    nothing from the wire reaches the one who catches it: `reason` is `None`, and
+    that call is not the cause of this error.
 
-    Do not make the same call again before that read, unless the text says it is
-    safe to: a file set made twice is two file sets.
+    No text asks for the same call again. A file set made twice is two file sets.
     """
 
 

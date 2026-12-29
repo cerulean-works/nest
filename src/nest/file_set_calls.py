@@ -862,7 +862,7 @@ def create(act: _Act, *, label: str = "") -> FileSet:
     """A new file set of inputs in the Project of the act, in the state
     `uploading`, named `label`. Nothing is sent when a field is over its bound
     (`ValueError`). When the call ends and the SDK cannot say whether the set was
-    made, `FileSetUnknownError` says which read answers that."""
+    made, `FileSetUnknownError` names a read to look with first."""
     asked = execution_pb2.CreateFileSetRequest(kind="inputs", label=_label(label))
     named = NAMED_BY.format(label=label) if label else NAMED_BY_NO_LABEL
     return FileSet._read(act.change("CreateFileSet", asked, CREATED_OR_NOT.format(named=named)))
@@ -871,13 +871,16 @@ def create(act: _Act, *, label: str = "") -> FileSet:
 CREATED_OR_NOT = (
     "Nest cannot say whether the file set was made: the call that makes it ended "
     "without an answer that says. Read the file sets of the Project with "
-    "`nest.file_sets()`: the set this call made is the newest one there {named}. "
-    "When no set is new there, none was made."
+    "`nest.file_sets()` and look for a set that is new there {named}. The answer of "
+    "that read is no proof of what this call did."
 )
-"""What the SDK says when it cannot say whether a file set was made. Do not make
-the call again before that read: made twice, there are two file sets."""
+"""What the SDK says when it cannot say whether a file set was made. Made twice,
+there are two file sets."""
 
-NAMED_BY = "that has the label {label}"
+NAMED_BY = (
+    "with the label {label}; the label is a way to find the set, as another sender "
+    "may have made a set with that label"
+)
 NAMED_BY_NO_LABEL = "with no name"
 """How the text above says which set to look for. The SDK names the label it asked
 for, as another sender may have made a newer set in the same Project."""
@@ -887,7 +890,8 @@ def put_page(act: _Act, file_set_id: str, data: bytes) -> FileSet:
     """The next page of the manifest of the file set, `data`; the file set is
     answered as it stands after the page was accepted. Nothing is sent when a field
     is over its bound (`ValueError`). When the call ends and the SDK cannot say
-    whether the page was put, `FileSetUnknownError` says which read answers that."""
+    whether the page was put, `FileSetUnknownError` names a read to look with
+    first."""
     asked = execution_pb2.PutFileSetPageRequest(file_set_id=str(_id(file_set_id)), data=_page(data))
     return FileSet._read(
         act.change("PutFileSetPage", asked, PAGE_OR_NOT.format(file_set_id=str(_id(file_set_id))))
@@ -898,7 +902,8 @@ PAGE_OR_NOT = (
     "Nest cannot say whether the page was added to the manifest of the file set "
     "{file_set_id}: the call that sends it ended without an answer that says. Read "
     "the set with `nest.file_set({file_set_id})`: its `pages` says how many pages of "
-    "its manifest were accepted."
+    "its manifest were accepted. The answer of that read is no proof of what this "
+    "call did."
 )
 """What the SDK says when it cannot say whether a page was accepted."""
 
@@ -939,8 +944,8 @@ def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
     """Marks a file set that is ready kept, so that it does not expire, or not
     kept; the file set is answered as it stands after. Nothing is sent when a
     field is over its bound (`ValueError`). When the call ends and the SDK cannot
-    say whether the mark was set, `FileSetUnknownError` says which read answers
-    that."""
+    say whether the mark was set, `FileSetUnknownError` says that no read of the
+    SDK names the mark."""
     asked = execution_pb2.SetFileSetKeptRequest(
         file_set_id=str(_id(file_set_id)), kept=_flag("kept", kept)
     )
@@ -952,34 +957,36 @@ def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
 KEPT_OR_NOT = (
     "Nest cannot say whether the file set {file_set_id} was marked kept or not kept: "
     "the call that marks it ended without an answer that says. No read of the SDK "
-    "names that mark. Ask for the same mark again: it changes nothing on a file set "
-    "that has it already."
+    "names that mark, and someone else may have changed it since."
 )
-"""What the SDK says when it cannot say whether the mark `kept` was changed. The
-Controller answers the mark a set has already as it answers the call that set it."""
+"""What the SDK says when it cannot say whether the mark `kept` was changed. No read
+of the SDK says what the mark is, so the text names none and asks for no call."""
 
 
 def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSet:
     """Asks for the deletion of the file set and answers it as it stands after.
     With `remove_names`, the names of the set go with its deletion. Nothing is
     sent when a field is over its bound (`ValueError`). When the call ends and the
-    SDK cannot say whether the deletion was asked for, `FileSetUnknownError` says
-    which read answers that."""
+    SDK cannot say whether the deletion was asked for, `FileSetUnknownError` names
+    a read to look with first."""
     asked = execution_pb2.DeleteFileSetRequest(
         file_set_id=str(_id(file_set_id)), remove_names=_flag("remove_names", remove_names)
     )
-    return FileSet._read(
-        act.change("DeleteFileSet", asked, GONE_OR_NOT.format(file_set_id=str(_id(file_set_id))))
-    )
+    names = NAMES_OR_NOT if remove_names else ""
+    gone = GONE_OR_NOT.format(file_set_id=str(_id(file_set_id)), names=names)
+    return FileSet._read(act.change("DeleteFileSet", asked, gone))
 
 
 GONE_OR_NOT = (
     "Nest cannot say whether the deletion of the file set {file_set_id} was asked for: "
     "the call that asks for it ended without an answer that says. Read the set with "
     "`nest.file_set({file_set_id})`: its state says whether the deletion was asked "
-    "for."
+    "for. The answer of that read is no proof of what this call did.{names}"
 )
 """What the SDK says when it cannot say whether a deletion was asked for."""
+
+NAMES_OR_NOT = " The state of a file set does not say whether its names are gone."
+"""The sentence the text above adds when the names were to go with the set."""
 
 
 SEAL_UNSURE = (

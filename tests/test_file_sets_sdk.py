@@ -1694,7 +1694,7 @@ THE_WRITES = [
         (str(SET),),
         {},
         "DeleteFileSet",
-        file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET)),
+        file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=""),
     ),
 ]
 LOST_WAYS = [
@@ -2060,8 +2060,8 @@ def test_nothing_of_a_listing_that_ended_badly_reaches_its_error(listing, status
 @pytest.mark.parametrize(
     ("label", "named"),
     [
-        ("names of a test", "that has the label names of a test"),
-        ("a {label}", "that has the label a {label}"),
+        ("names of a test", file_set_calls.NAMED_BY.format(label="names of a test")),
+        ("a {label}", file_set_calls.NAMED_BY.format(label="a {label}")),
         ("", "with no name"),
     ],
 )
@@ -2079,7 +2079,7 @@ def test_the_text_of_a_creation_whose_outcome_is_not_known_names_the_label(
     said = file_set_calls.CREATED_OR_NOT.format(named=named)
     assert str(raised.value) == said
     assert label in said or named in said
-    assert "the newest one there " + named in said
+    assert "a set that is new there " + named in said
 
 
 @pytest.mark.parametrize(
@@ -2289,6 +2289,75 @@ def test_the_time_a_new_token_takes_is_taken_off_what_a_call_may_take(controller
 
     assert clock.calls == [(7.0, 3.0)]
     assert len(controller.service.calls) == 1
+
+
+NO_PROOF = "The answer of that read is no proof of what this call did."
+NAMES_GONE_OR_NOT = " The state of a file set does not say whether its names are gone."
+THE_TEXTS = [
+    (
+        file_set_calls.CREATED_OR_NOT.format(named=file_set_calls.NAMED_BY_NO_LABEL),
+        ("with no name", "`nest.file_sets()`"),
+    ),
+    (
+        file_set_calls.CREATED_OR_NOT.format(
+            named=file_set_calls.NAMED_BY.format(label="inputs of a test")
+        ),
+        (
+            "with the label inputs of a test",
+            "another sender may have made a set with that label",
+            "`nest.file_sets()`",
+        ),
+    ),
+    (
+        file_set_calls.PAGE_OR_NOT.format(file_set_id=str(SET)),
+        (f"`nest.file_set({SET})`", "its `pages` says"),
+    ),
+    (
+        file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET)),
+        ("No read of the SDK names that mark", "someone else may have changed it since"),
+    ),
+    (
+        file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=""),
+        (f"`nest.file_set({SET})`", "its state says whether the deletion was asked for"),
+    ),
+]
+
+
+@pytest.mark.parametrize(("text", "sentences"), THE_TEXTS)
+def test_a_text_for_an_outcome_that_is_not_known_names_a_read_and_says_it_is_no_proof(
+    text, sentences
+):
+    """Each text names the read to look with, says that its answer is no proof of what
+    the call did, and asks for no call to be made again."""
+    for sentence in sentences:
+        assert sentence in text, sentence
+    # A text that names a read says that its answer is no proof; a text that names
+    # no read says that too.
+    assert (NO_PROOF in text) == ("`nest." in text)
+    assert "again" not in text.lower()
+    assert NAMES_GONE_OR_NOT not in text
+
+
+def test_the_text_for_a_mark_whose_outcome_is_not_known_names_no_read():
+    """No read of the SDK shows the mark `kept`, so its text names none and says so."""
+    text = file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET))
+
+    assert "No read of the SDK names that mark" in text
+    assert NO_PROOF not in text and "`nest." not in text
+
+
+@pytest.mark.parametrize("names", [False, True])
+def test_the_text_of_a_deletion_whose_outcome_is_not_known_says_it_for_the_names(refusing, names):
+    """With `remove_names`, the text says that the state of a file set does not say
+    whether its names are gone; without it, the text has no such sentence."""
+    refusing.endings["DeleteFileSet"] = [LOST]
+    said = NAMES_GONE_OR_NOT if names else ""
+
+    with _Act() as act, pytest.raises(FileSetUnknownError) as raised:
+        file_set_calls.delete(act, str(SET), remove_names=names)
+
+    assert str(raised.value) == file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=said)
+    assert (NAMES_GONE_OR_NOT in str(raised.value)) is names
 
 
 def deadlines(act, name, given):
