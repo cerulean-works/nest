@@ -27,6 +27,7 @@ from psycopg.pq import TransactionStatus
 from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of
 
 from nest import manifest
+from nest.audit import AuditLog
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService
 from nest.config import load_database_config
 from nest.controller import ExecutionService
@@ -507,6 +508,24 @@ class CallsTests(_Base):
         )
         for hidden in (FILE, "http", "Amz", "secret", "Signature"):
             self.assertNotIn(hidden, text)
+
+    def test_the_row_of_an_allowed_act_is_sealed_once_the_act_has_ended(self):
+        """An allowed act writes the lines of its events and then seals, as every
+        allowed act must: when the act has ended, its row has its place on the
+        chain, no row of the audit log is left unsealed, and the chain verifies."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.call(
+            "GetFileSetUploadLinks", execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        )
+
+        [row] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.links.issued'"
+        ).fetchall()
+        self.assertIsNotNone(row[0])
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
 
     def test_an_act_whose_commit_fails_leaves_no_row_and_logs_no_line(self):
         """The line is written after the commit. A commit that fails leaves neither the
