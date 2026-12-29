@@ -267,8 +267,7 @@ def test_explicit_build_gpus_are_refused_before_staging_on_a_platform_without_gp
             shape=JobShapePolicy(no_gpus=True, gpu_free=True),
         )
     )
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0"\n')
-    (tmp_path / "uv.lock").write_text("version = 1\n")
+    missing_dir = tmp_path / "missing"
     with (
         mock.patch.object(backend, "stage_environment_bytes") as stage,
         mock.patch.object(backend, "environment_ready") as ready,
@@ -276,7 +275,7 @@ def test_explicit_build_gpus_are_refused_before_staging_on_a_platform_without_gp
         pytest.raises(ValueError, match="without GPUs"),
     ):
         if entry == "prepare_environment":
-            backend.prepare_environment(str(tmp_path), gpu=1)
+            backend.prepare_environment(str(missing_dir), gpu=1)
         else:
             backend.prepare_environment_bytes(pyproject_toml=b"x", uv_lock=b"y", gpu=1)
     stage.assert_not_called()
