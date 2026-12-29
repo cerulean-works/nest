@@ -514,17 +514,30 @@ def test_a_block_already_sent_that_is_written_again_with_the_same_bytes_ends_the
     link still, and only its times moved. The send ends before the last block:
     `fstat` says that the file is no longer the one that was opened.
 
-    """
+    The times of a file move in steps, which are as long as the clock of the
+    file system makes them, and a file written again within one step keeps its
+    times. So the time of the file is moved for certain after it was written
+    again: the change is seen on any file system."""
     body = body_of(3 * BLOCK)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
+    opened = where.stat().st_mtime_ns
     keeping = _Keeping()
-    keeping.change = partial(where.write_bytes, body)
+    later = opened + 1_000_000_000
+
+    def write_again() -> None:
+        where.write_bytes(body)
+        os.utime(where, ns=(later, later))
+
+    keeping.change = write_again
 
     with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
         file_transfer.send_file(
             link_for(store, body), where.parent, opener=cast(urllib.request.OpenerDirector, keeping)
         )
+
+    # The file has its size and its bytes still; only its time of modification moved.
+    assert where.read_bytes() == body and where.stat().st_mtime_ns == later
 
     # What the store got is the file itself, but its last block is held back.
     assert 0 < len(keeping.kept) < len(body)
