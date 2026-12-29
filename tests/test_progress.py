@@ -569,11 +569,14 @@ def test_a_poll_that_cannot_renew_the_login_does_not_affect_the_call(fast_polls)
     deadline = time.monotonic() + 30
     while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
-    assert progress._text == "Waiting (last seen: queued on Slurm)"
-    progress.finished()
-    assert polls.count == 2
-    assert lines(stream)[1:] == ["nest: Queued on Slurm (job 4)", "nest: Finished in 0s"]
+    try:
+        assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
+        assert progress._text == "Waiting (last seen: queued on Slurm)"
+        progress.finished()
+        assert polls.count == 2
+        assert lines(stream)[1:] == ["nest: Queued on Slurm (job 4)", "nest: Finished in 0s"]
+    finally:
+        progress.close()
 
 
 def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_polls):
@@ -587,15 +590,18 @@ def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_pol
     deadline = time.monotonic() + 30
     while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
-    assert progress._text == "Waiting (last seen: queued on Slurm)"
-    clock.advance(3720)
-    progress.failed(ConnectionError("gone"))
-    assert lines(stream)[-1] == (
-        "nest: Failed after 1h 02m (last seen: queued on Slurm). "
-        "Error: ConnectionError: gone. "
-        f"See `nest execution status {EXECUTION_ID}`."
-    )
+    try:
+        assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
+        assert progress._text == "Waiting (last seen: queued on Slurm)"
+        clock.advance(3720)
+        progress.failed(ConnectionError("gone"))
+        assert lines(stream)[-1] == (
+            "nest: Failed after 1h 02m (last seen: queued on Slurm). "
+            "Error: ConnectionError: gone. "
+            f"See `nest execution status {EXECUTION_ID}`."
+        )
+    finally:
+        progress.close()
 
 
 def test_polling_ends_once_the_call_runs(fast_polls):
