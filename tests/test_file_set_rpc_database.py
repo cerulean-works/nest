@@ -428,6 +428,45 @@ class CallsTests(_Base):
         )
         self.assertEqual((sealed.state, sealed.files), ("ready", 2))
 
+    def test_a_set_that_is_ready_answers_the_pages_of_its_folder_and_no_file_missing(self):
+        """A folder is sent and its file set is sealed. When the folder is sent
+        again with the ID of that set, the calls the SDK makes are answered as the
+        service answers them for a set that is `ready`: the pages are those of the
+        folder, so the comparison of the SDK passes; no file is missing; and the
+        seal, asked with the hash the SDK gives, answers the set as it stands."""
+        ident = self.create().file_set_id
+        data = page_of(0, FILE)
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        (Path(files.name) / FILE).write_bytes(body_of())
+        self.call(
+            "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+        )
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+        asked = execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=SEALED)
+        sealed = self.call("SealFileSet", asked)
+        self.assertEqual(sealed.state, "ready")
+        before = len(self.events())
+
+        found = self.call("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=ident))
+        pages = self.call(
+            "GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+        ).page_sha256
+        absent = self.call(
+            "GetFileSetMissingFiles", execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident)
+        ).files
+        again = self.call("SealFileSet", asked)
+
+        self.assertEqual(found.state, "ready")
+        self.assertEqual(list(pages), [manifest.page_hash(data)])
+        file_transfer.compare_pages(file_transfer.walk(Path(files.name)).pages, list(pages))
+        self.assertEqual(len(absent), 0)
+        self.assertEqual(
+            (again.state, again.file_set_id, again.created_at), ("ready", ident, sealed.created_at)
+        )
+        # A seal asked again on a set that is ready makes no second event.
+        self.assertEqual(len(self.events()), before)
+
     def test_seal_file_set_answers_the_sealed_set_and_records_the_seal(self):
         ident = self.create().file_set_id
         self.send_page(ident)
