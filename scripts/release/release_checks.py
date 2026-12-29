@@ -32,6 +32,7 @@ from pathlib import Path
 
 REQUIRED_WORKFLOWS = (
     "Tests",
+    "Windows locks",
     "Code Quality",
     "Console",
     "Docs",

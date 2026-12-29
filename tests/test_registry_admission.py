@@ -71,7 +71,6 @@ from nest.db import (
     SlurmAccountStore,
     hash_token,
     sync_platforms,
-    upgrade,
 )
 from nest.db.cli import main as nest_db
 from nest.outcome import SCRIPT_PROTOCOL
@@ -93,9 +92,7 @@ class _Base(PostgresTestCase):
 
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = self.open_database()
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
@@ -1853,9 +1850,7 @@ class ControllerProcessTests(PostgresTestCase):
     def test_controller_admits_both_rpcs_through_the_registry_and_recovers(self):
         from test_controller import controller_at_free_port
 
-        url = self.database()
-        with connect(url) as conn:
-            upgrade(conn)
+        url = self.migrated_database()
         db = Database(load_database_config({"NEST_DATABASE_URL": url}))
         db.open()
         self.addCleanup(db.close)

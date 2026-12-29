@@ -58,7 +58,7 @@ platform role history in `platform_audit_events` (see
 | `file_set.see` | Controller | A refused read of a file set's ID, kind, state, totals or time of creation, or a refused listing of the sets of a Project (outcome `denied`), with the reason `not_a_member` or `scope` (a CLI session without `projects:read`). |
 | `project.file_settings.updated` | Controller | A change of the days of a Project, made through [`authz.FileSetService.set_days`] in a browser session by an Owner or an Admin. The row is written in the transaction of the change and holds the days after it (`retention_days`) and the days before it (`was`); the word `"default"` stands for the days of the deployment, as a row holds no null value. The resource is the Project, and no ID of a file set is held. Asking for the days the Project already has changes nothing and writes no row. |
 | `file_set.listed` | Controller | `GetFileSetFiles`, which reads the file list of one file set that is `ready`, one page of the manifest at a time (see [File sets](projects#file-sets)), made through [`authz.FileSetService`]. The row is written in the transaction of the call and holds the number of the `page` and how many `files` it lists. No row holds a path. Three calls of the protocol on file sets write no row when they are allowed: `ListFileSets`, since listing the sets of a Project shows no file name; `GetFileSetPages`, since the hash of a page holds no name either; and `GetProjectFileDays`, since reading the days of a Project changes nothing. |
-| `file_set.links.issued` | Controller | A call that gives links for a page of a file set that the Controller accepted (see [File sets](projects#file-sets)), made through [`authz.FileSetService`]. The row is written in the transaction of the call and holds `direction`, the number of the `page`, how many `links` were given and the `bytes` of their files together. No row holds a link, a key or the path of a file. `upload` is for upload links, given while the file set is `uploading`; that call marks activity on the file set. `download` is for download links, given by `GetFileSetDownloadLinks` while the file set is `ready`; that call marks no activity. |
+| `file_set.links.issued` | Controller | A call that gives links for a page of a file set that the Controller accepted (see [File sets](projects#file-sets)), made through [`authz.FileSetService`]. The row is written in the transaction of the call and holds `direction`, the number of the `page`, how many links were signed for the page, and the `bytes` of their files together. The row counts those links on each call: a page answered in two pieces, or from a place on, is recorded in full each time. No row holds a link, a key or the path of a file. `upload` is for upload links, given while the file set is `uploading`; that call marks activity on the file set. `download` is for download links, given by `GetFileSetDownloadLinks` while the file set is `ready`; that call marks no activity. |
 | `file_set.used` | Not written yet | Nothing writes it: no run uses a file set today. Part 6 of #527 writes it and removes this mark. |
 | `file_set.artifacts_retried` | Not written yet | Nothing writes it: no collection of artifacts starts again today. Part 7 of #527 writes it and removes this mark. |
 | `file_set.deleted` | Not written yet | Nothing writes it: no sweep deletes a file set today. Part 9 of #527 writes it and removes this mark. |
@@ -67,9 +67,12 @@ An allowed act on a file set also says where its call came from, as a refusal
 does. Over gRPC its row holds `grpc` in `interface`, the ID of the request and,
 in its details, the address of the client. An act the Controller does on its own
 says `controller` without anything more. The line on `nest.audit` is written
-after the transaction of the act commits, never when the act is rolled back. That
-holds for a connection that `Database.connection` lent, or one in autocommit mode: a
-connection that is neither writes no line.
+after the transaction of the act commits, never when the act is rolled back. The
+act writes it itself once its transaction has ended without an error, whatever
+connection the transaction ran on. An act whose transaction is not open when its
+block ends, because a statement failed and the error was caught, because the
+transaction was rolled back by hand or because the connection was lost, ends with an
+error: nothing of it is committed and no line is written.
 
 The days of a Project (`project_file_settings.retention_days`) are not recorded
 when they are changed with plain SQL: only a change made through the service of

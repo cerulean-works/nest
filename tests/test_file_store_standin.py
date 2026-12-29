@@ -50,6 +50,25 @@ def store():
         yield held
 
 
+@pytest.fixture(autouse=True)
+def nest_logs_reach_the_root():
+    """The records of the loggers of Nest reach the root logger for a test, and
+    what was found at the start is put back after it.
+
+    A test that calls the real `configure_logging()` and ran before in the same
+    process leaves two things on the `nest` logger: `propagate` at `False`, and
+    a level of its own (INFO unless `NEST_LOG_LEVEL` says otherwise) that stops
+    a DEBUG record. The tests here that hold every record on the root logger
+    would then miss their own."""
+    logger = logging.getLogger("nest")
+    was = logger.propagate, logger.level
+    logger.propagate, logger.level = True, logging.NOTSET
+    try:
+        yield
+    finally:
+        logger.propagate, logger.level = was
+
+
 def client(store, **changes):
     settings = {
         "bucket": BUCKET,
@@ -688,8 +707,11 @@ def test_no_debug_record_of_the_sdk_holds_a_link_or_an_answer_during_the_checks(
             with mock.patch.object(product, "upload_link", noting):
                 assert product.check_store() == (PASSED, "")
             signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-            # Six links; three are for the same file, so they can share a signature.
-            assert len(made) == 6 and len(signatures) == 4
+            # Six links; three are for the same file. A link carries a time in
+            # whole seconds, and a link made in another second has a signature
+            # of its own, so those three share a signature only when no whole
+            # second passes between them: there are four to six signatures.
+            assert len(made) == 6 and 4 <= len(signatures) <= 6
             logging.getLogger("nest.probe").debug(
                 "a link, to show that the hold sees it: %s", made[0]
             )
@@ -748,7 +770,11 @@ def test_a_root_logger_set_to_debug_after_the_client_is_made_does_not_bring_the_
             with mock.patch.object(product, "upload_link", noting):
                 assert product.check_store() == (PASSED, "")
             signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-            assert len(made) == 6 and len(signatures) == 4
+            # Six links; three are for the same file. A link carries a time in
+            # whole seconds, and a link made in another second has a signature
+            # of its own, so those three share a signature only when no whole
+            # second passes between them: there are four to six signatures.
+            assert len(made) == 6 and 4 <= len(signatures) <= 6
             logging.getLogger("nest.probe").debug(
                 "a link, to show that the hold sees it: %s", made[0]
             )

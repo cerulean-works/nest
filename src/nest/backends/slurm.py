@@ -978,10 +978,14 @@ def environment_build_allocation(
     `ENV_BUILD_GPUS` (default `0`: no GPU flag, so the job holds no GPU) and
     `ENV_BUILD_CPUS` (default 4). The Platform's `ENV_BUILD_PARTITION`, when set,
     replaces `partition` (the call's); otherwise `partition` is kept. Admission
-    reserves exactly this allocation.
+    reserves exactly this allocation. A Platform without GPUs refuses an allocation
+    that asks for GPUs.
     """
+    gpus = gpu or policy.env_build_gpus
+    if policy.no_gpus and gpus > 0:
+        raise ValueError("A Platform without GPUs cannot build an environment with GPUs")
     return (
-        gpu or policy.env_build_gpus,
+        gpus,
         cpu or policy.env_build_cpus,
         policy.env_build_partition or partition,
     )
@@ -2482,8 +2486,9 @@ class SlurmBackend:
 
         Raises:
             `TypeError`: If `script_args` is a string.
-            `ValueError`: If the GPU or CPU count is negative, or `job_name` is not a
-                valid job name.
+            `ValueError`: If the GPU or CPU count is negative, `job_name` is not a
+                valid job name, or a Platform without GPUs is asked for GPUs or a
+                GPU type.
             [`errors.SubmissionUnknownError`]: If SSH times out during submission,
                 disconnects after `sbatch` started, or `sbatch` succeeds without a
                 decimal job ID. A job may exist.
@@ -2499,6 +2504,9 @@ class SlurmBackend:
 
         if cpu < 0:
             raise ValueError("CPU count cannot be negative")
+
+        if self.config.shape.no_gpus and (gpu > 0 or gpu_enforcement is not None):
+            raise ValueError("A Platform without GPUs cannot request GPUs or a GPU type")
 
         if isinstance(allocation_options, str) or not all(
             map(is_allocation_flag, allocation_options)
@@ -5099,7 +5107,8 @@ class SlurmBackend:
 
         Raises:
             `ValueError`: If `worker_workdir` is missing, the directory or its ID is
-                invalid, or a resource count is negative.
+                invalid, a resource count is negative, or a Platform without GPUs is
+                asked for GPUs.
             [`errors.SubmissionUnknownError`]: If a build job may have been submitted.
             [`errors.InfrastructureError`]: If submission fails over SSH.
         """
@@ -5866,11 +5875,13 @@ class SlurmBackend:
 
         Raises:
             `OSError`: If either local environment file cannot be read.
-            `ValueError`: If configuration or environment files are invalid, or a
-                required build receives a negative resource count.
+            `ValueError`: If configuration or environment files are invalid, a
+                required build receives a negative resource count, or a Platform
+                without GPUs is asked for GPUs.
             [`errors.InfrastructureError`]: If staging, building, or readiness
                 verification fails, including the timeout subclasses.
         """
+        environment_build_allocation(self.config.shape, gpu, cpu)
         project = Path(project_dir)
 
         return self.prepare_environment_bytes(
@@ -5931,12 +5942,14 @@ class SlurmBackend:
             `str`: Remote environment directory after its runtime is ready.
 
         Raises:
-            `ValueError`: If configuration or files are invalid, or a required build
-                receives a negative resource count.
+            `ValueError`: If configuration or files are invalid, a required build
+                receives a negative resource count, or a Platform without GPUs is
+                asked for GPUs.
             [`errors.InfrastructureError`]: If staging or building fails, or a
                 completed build does not leave a ready runtime. Timeouts raise the
                 [`errors.NestTimeoutError`] subclasses.
         """
+        environment_build_allocation(self.config.shape, gpu, cpu, partition)
         env_dir = self.stage_environment_bytes(
             pyproject_toml=pyproject_toml,
             uv_lock=uv_lock,

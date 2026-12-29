@@ -462,15 +462,19 @@ class FileSetStore:
             ).fetchall()
         return [_file_set(row) for row in rows]
 
-    def held_bytes(self, project_id: UUID | str) -> int:
+    def held_bytes(self, project_id: UUID | str, *, conn: psycopg.Connection | None = None) -> int:
         """
         The bytes the file sets of a Project hold together: the files and the
         pages of their manifests, of every file set that is not `deleted`. A
         file set whose deletion was asked still counts: its files can be in the
         store until it is `deleted`.
+
+        Args:
+            project_id: The Project.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
         """
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "read the bytes a Project holds") as cursor:
+        with transaction(self.database, conn, "read the bytes a Project holds") as cursor:
             return self._held(cursor, pid)
 
     def create(
@@ -492,7 +496,8 @@ class FileSetStore:
                 written from `user_id` and never from a field a caller sent.
             kind (`str`): `inputs` or `artifacts`.
             limits ([`db.FileLimits`]): What the Project may hold.
-            label (`str`, *optional*): A label of at most 200 characters.
+            label (`str`, *optional*): A label of at most 200 characters, with no
+                control character (U+0000 to U+001F and U+007F to U+009F).
             conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises:
@@ -501,6 +506,8 @@ class FileSetStore:
                 `uploading` as `limits.open_sets` allows and this one would be the
                 next; `reason` is `sets`. A set of artifacts is `pending` and is
                 not refused.
+            `ValueError`: `kind` is neither of the two, the label is over 200
+                characters or it holds a control character.
         """
         pid = as_uuid(project_id, "project_id")
         uid = as_uuid(user_id, "user_id")
@@ -508,6 +515,12 @@ class FileSetStore:
             raise ValueError("kind must be inputs or artifacts")
         if len(label) > 200:
             raise ValueError("A label has at most 200 characters")
+        # The rule of a path in a manifest. It is imported here, in the function:
+        # `nest.manifest` imports this package's neighbours at its own import.
+        from ..manifest import has_control
+
+        if has_control(label):
+            raise ValueError("A label has no control character")
         ident = uuid4()
         with transaction(self.database, conn, "make a file set") as cursor:
             self._require_project(cursor, pid)
@@ -820,7 +833,9 @@ class FileSetStore:
     ) -> FileSet:
         """
         Marks a ready file set kept, so that it does not expire, or not kept, so
-        that it expires `retention_days` days after it was sealed.
+        that it expires `retention_days` days after it was sealed. A call that
+        asks for the mark the file set has already changes nothing: its row is
+        answered as it stands, with its time of expiry.
 
         Raises [`db.FileSetStateError`]: The file set is not `ready`.
         """
@@ -833,6 +848,8 @@ class FileSetStore:
                 raise FileSetStateError(
                     f"A file set that is {row['state']} is not marked kept: it is not ready"
                 )
+            if row["kept"] == kept:
+                return _file_set(row)
             cursor.execute(
                 "UPDATE file_sets SET kept = %s, expires_at = CASE "
                 "WHEN %s THEN NULL ELSE sealed_at + make_interval(days => %s) END, "

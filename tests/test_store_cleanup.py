@@ -7,7 +7,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import shutil
-import tempfile
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+from fine_timestamps import fine_directory
 from postgres_fixture import connect
 from test_package_registry import ENV, _PackagesBase
 from test_reliability import backend
@@ -75,8 +75,8 @@ class _Away:
 class _CleanupBase(_PackagesBase):
     def setUp(self):
         super().setUp()
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root, True)
+        # The store sees from the times of its directories that names changed.
+        root = self.enterContext(fine_directory(executable=True))
         (root / "fs").mkdir()
         (root / "tools").mkdir()
         self.root, self.path = root, root / "fs/store"

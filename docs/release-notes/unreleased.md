@@ -685,15 +685,19 @@
   `GetFileSetPages` (the hash of each page of the manifest),
   `GetFileSetFiles` (the file list of a set that is `ready`, one page of the
   manifest at a time), `GetFileSetDownloadLinks` (the download links of one
-  page, in pieces of at most 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
+  page, cut when its links alone pass 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
   (the days that apply to a file set of the Project, for every member) and
   `DeleteFileSet` (with or without the names of the set). They run
   `nest.authz.FileSetService` under the rights of the parts before, and each
-  refusal sets `nest-error-kind`. `ListFileSets` and `GetProjectFileDays`
-  write no row in the audit log when they are allowed, and `GetFileSetPages`
-  writes none either, since its answer holds no name of a file; the other
-  four write the rows the parts before named, with where the call came
-  from. No migration.
+  refusal sets `nest-error-kind`. As the six calls before them, the seven
+  end with `FAILED_PRECONDITION` and the kind `file_sets_unavailable` on a
+  Controller that has no database or has authentication off, and an error
+  the Controller did not expect ends them with `INTERNAL` and one fixed
+  sentence. `ListFileSets` and `GetProjectFileDays` write no row in the audit
+  log when they are allowed, and `GetFileSetPages` writes none either, since
+  its answer holds no name of a file; the other four write the rows the parts
+  before named, with where the call came from, and their lines are written
+  after the transaction of the act. No migration.
 - **File transfer, part 4b-1b: a deletion asked again (#527).** `DeleteFileSet`
   on a file set whose deletion was asked answers the set as it stands and writes
   no row in the audit log, as nothing changed. With `remove_names`, when the
@@ -701,6 +705,11 @@
   are removed and `file_set.names_removed` is written alone. A file set that is
   `deleted` is not deleted again, unless the call removes names that are still
   there. The right is checked first in every case. No migration.
+- **File transfer, part 4b-1b: a kept mark asked for again (#527).** A call
+  of `SetFileSetKept` that asks for the mark the file set has already changes
+  nothing: the file set is answered as it stands, its row does not change and
+  no row is written in the audit log. The time of expiry is set from the days
+  of the Project only when a kept file set stops being kept. No migration.
 - **File transfer, part 4b-1b: the kind `file_store_off` (#527).** On a Controller
   that has the file store off, a call that needs the file store answers
   `UNAVAILABLE` with the kind `file_store_off` and the message "This Controller
@@ -855,6 +864,7 @@
     reached the Controller cannot be audited; the listing of environments
     stops at 20,000 names without saying so; and `environments/.gc-trash` can
     be replaced after its check.
+- **The S3 settings are handled like the other credentials.** No setting changes.
 
 ## Platforms
 

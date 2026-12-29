@@ -28,7 +28,7 @@ from test_controller import controller_environment
 from nest._logging import _RedactingFormatter
 from nest.authz.email_test import render_test_email
 from nest.config import ConfigError, DatabaseConfig, EmailConfig, load_controller_config
-from nest.db import Database, DatabaseError, DeliveryStatus, EmailOutbox, upgrade
+from nest.db import Database, DatabaseError, DeliveryStatus, EmailOutbox
 from nest.db.outbox import message_id_for, normalize_recipient
 from nest.mail import (
     DeliveryError,
@@ -541,9 +541,8 @@ CREATE TABLE test_invitations (
 class OutboxTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
+        self.url = self.migrated_database()
         with connect(self.url) as conn:
-            upgrade(conn)
             conn.execute(INVITATIONS_TABLE)
         self.db = Database(database_config(self.url, NEST_DATABASE_POOL_MIN_SIZE="0"))
         self.db.open()
@@ -947,9 +946,7 @@ class ControllerDeliveryTests(PostgresTestCase, ControllerProcess):
     """The Controller with email enabled and a migrated database."""
 
     def test_unreachable_smtp_does_not_block_startup(self):
-        url = self.database()
-        with connect(url) as conn:
-            upgrade(conn)
+        url = self.migrated_database()
         output = self.run_until_listening(
             self.environment(
                 **email_settings(
@@ -961,9 +958,7 @@ class ControllerDeliveryTests(PostgresTestCase, ControllerProcess):
         self.assertIn("email=enabled", output)
 
     def test_controller_delivers_a_queued_invitation(self):
-        url = self.database()
-        with connect(url) as conn:
-            upgrade(conn)
+        url = self.migrated_database()
         database = Database(database_config(url))
         with database:
             EmailOutbox(database, "example.com").enqueue(

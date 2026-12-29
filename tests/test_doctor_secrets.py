@@ -6,6 +6,7 @@ import base64
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import unittest
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -315,6 +316,93 @@ class SecretsRuntimeTests(unittest.TestCase):
                     self.assertIn(f"not checked, docker exec failed: {failure}", out)
                     self.assertEqual(probes, [])
 
+    def test_an_unreadable_compose_answer_keeps_the_hint_and_warning(self):
+        values = fakes("a")
+        deployment = Deployment(values, values)
+        deployment.rendering = f"not json {values[NAMES[0]]}".encode()
+        code, out, err = deployment.check()
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(
+            "FAIL secret_current: not checked, docker compose config failed: unusable answer",
+            out,
+        )
+        self.assertNotIn("unexpected answer", out)
+        self.assertIn("the output can quote the env file and must not be shared", out)
+        self.assertIn("run it by hand to see why: ", out)
+        self.assertIn("docker compose -p nest", out)
+        self.assertNotIn("exit code", out)
+        self.assertNotIn("unexpected error or answer", out)
+        self.assert_no_leak(values.values(), out, err)
+
+    def test_inspect_missing_failure_and_unusable_are_classified_without_leaking(self):
+        """#501 round 4: a batch with two objects and one gone stops with the safe
+        failure (never an empty list), and a failed or unusable answer is reported
+        safely, with the step, exit code (or none) and safe command."""
+        canary = "inspect-secret-canary-5a91"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "docker"
+            program.write_text(
+                f"""#!/bin/sh
+if [ "$1" = ps ]; then
+    echo "id-x id-y"
+    exit 0
+fi
+if [ "$1" = container ] && [ "$2" = inspect ]; then
+    case "$FAKE_MODE" in
+    missing)
+        echo '[{{"Id":"id-x","Config":{{"Env":[],"Labels":{{}}}}}}]'
+        echo "Error response from daemon: No such container: id-y" >&2
+        exit 1
+        ;;
+    unreachable)
+        echo "{canary}"
+        echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running? {canary}" >&2
+        echo "{canary}" >&2
+        exit 1
+        ;;
+    unusable)
+        echo "not json {canary}"
+        exit 0
+        ;;
+    esac
+fi
+exit 1
+"""
+            )
+            program.chmod(0o755)
+            path = f"{root}:/usr/bin:/bin"
+            hints = "run it by hand to see why: docker container inspect id-x id-y >/dev/null"
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "missing"}):
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("docker container inspect failed: exit code 1", message)
+                self.assertIn(hints, message)
+                self.assertNotIn("No such container", message)
+                self.assertNotIn(canary, message)
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "unreachable"}):
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("docker container inspect failed: exit code 1", message)
+                self.assertIn(hints, message)
+                self.assertNotIn(canary, message)
+                self.assertNotIn("Cannot connect", message)
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "unusable"}):
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("docker container inspect failed: unusable answer", message)
+                self.assertNotIn("unexpected answer", message)
+                self.assertIn(hints, message)
+                self.assertNotIn("exit code", message)
+                self.assertNotIn(canary, message)
+                self.assertNotIn("not json", message)
+
     def test_unreadable_renderings_are_not_checked(self):
         values = fakes("a")
         good = json.loads(Deployment(values, values).rendering or b"")
@@ -428,7 +516,7 @@ class SecretsRuntimeTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             Deployment(values, values).check(capture=interrupted)
 
-    def test_a_failing_docker_program_is_named_by_step_and_exit_code_only(self):
+    def test_a_failing_docker_program_is_named_by_step_exit_code_and_command_only(self):
         """The real command with a `docker` on PATH that writes a canary to stdout and
         stderr and fails, or does not answer, at each step in turn."""
         canary = uuid.uuid4().hex
@@ -493,10 +581,19 @@ esac
                         with self.subTest(step, code=code, extra=extra):
                             out = run(step, code, extra, path)
                             self.assertIn(f"{name} failed: {reason}", out)
-                            if step == "exec":
+                            self.assertIn("run it by hand to see why: ", out)
+                            self.assertNotIn(canary[:6], out)
+                            if step == "compose":
+                                self.assertIn(
+                                    "the output can quote the env file and must not be shared", out
+                                )
+                            elif step == "exec":
                                 self.assertIn(f"{service} has the configured", out)
+                                self.assertIn("cat ", out)
+                                self.assertIn(">/dev/null", out)
                             else:
                                 self.assertEqual(len(out.splitlines()), 1, out)
+                                self.assertIn(">/dev/null", out)
                 with self.subTest("not executable", extra=extra):
                     program.chmod(0o644)
                     # A PATH with `env` and no other `docker`.
@@ -599,8 +696,129 @@ class ComposeFileTests(unittest.TestCase):
                     {}, "main", str(env_file), "nest", doctor.Docker(), True, {}
                 )
                 self.assertEqual(check.status, "FAIL")
-                self.assertRegex(check.detail, r"cannot read the env file at line \d+")
+                self.assertRegex(
+                    check.detail, rf"cannot read {re.escape(str(env_file))} at line \d+"
+                )
+                self.assertNotIn("run it by hand", check.detail)
                 self.assertNotIn(token[:6], out.getvalue() + err.getvalue() + check.detail)
+                self.assertIn(
+                    "the output can quote the env file and must not be shared", out.getvalue()
+                )
+                # Compose prints the absolute path even with --env-file .env.
+                with chdir(directory):
+                    relative = doctor.compose_config_check(
+                        {}, "main", ".env", "nest", doctor.Docker(), True, {}
+                    )
+                self.assertEqual(relative.status, "FAIL")
+                self.assertRegex(relative.detail, r"cannot read \.env at line [0-9]+")
+                self.assertNotIn("run it by hand", relative.detail)
+                self.assertNotIn(token[:6], relative.detail)
+
+    def test_hint_keeps_a_path_and_project_name_with_shell_characters(self):
+        tricky = "secrets ;$'\"quoted"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / tricky
+            root.mkdir()
+            shutil.copy(COMPOSE, root / "compose.dokploy.yaml")
+            env_file = root / ".env"
+            env_file.write_text("")
+            project = "proj ;$'\"quoted"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = doctor.main(
+                    ["secrets-runtime", "--project", project, "--env-file", str(env_file)],
+                    environ={},
+                    capture=lambda argv: doctor.Captured(None, "exit code 1"),
+                )
+            self.assertEqual(code, 1)
+            text = out.getvalue()
+            marker = "run it by hand to see why: "
+            self.assertIn(marker, text)
+            hint = text.split(marker, 1)[1].split("; run preflight", 1)[0].strip()
+            with tempfile.TemporaryDirectory() as bin_dir:
+                program = Path(bin_dir) / "docker"
+                program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
+                program.chmod(0o755)
+                done = subprocess.run(
+                    hint,
+                    shell=True,
+                    executable="/bin/sh",
+                    env={**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = done.stdout.splitlines()
+        self.assertEqual(args[args.index("-p") + 1], project)
+        self.assertEqual(args[args.index("--env-file") + 1], str(env_file))
+        self.assertEqual(args[args.index("-f") + 1], str(root / "compose.dokploy.yaml"))
+        self.assertNotIn("--profile", args)
+        self.assertEqual(args[-2:], ["config", "--quiet"])
+
+    @unittest.skipUnless(compose_available(), "needs the docker compose CLI")
+    def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
+        """The hint printed after a failed secrets-runtime Compose call is the
+        call that failed: with no NEST_GRPC_ORIGIN_IP_RANGE in the env file, both
+        exit as the doctor call did, and a shell-only range is unset by both."""
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(COMPOSE, Path(directory) / "compose.dokploy.yaml")
+            env_file = Path(directory) / ".env"
+            cases = (
+                ("no profiles", "", None, 0),
+                ("no profiles with a shell-only range", "", "10.253.250.8/29", 0),
+                ("public-grpc without a range", "COMPOSE_PROFILES=public-grpc\n", None, 1),
+                (
+                    "public-grpc with a shell-only range",
+                    "COMPOSE_PROFILES=public-grpc\n",
+                    "10.253.250.8/29",
+                    1,
+                ),
+            )
+            for label, env_text, shell_range, expected in cases:
+                with self.subTest(label):
+                    env_file.write_text(env_text)
+                    environ = (
+                        {} if shell_range is None else {"NEST_GRPC_ORIGIN_IP_RANGE": shell_range}
+                    )
+                    with mock.patch.dict(os.environ, environ, clear=False):
+                        if shell_range is None:
+                            os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
+                        real_codes = []
+
+                        def capture(argv, real_codes=real_codes):
+                            real = doctor.run_command(argv)
+                            real_codes.append(real.returncode)
+                            # Make the doctor report the call as failed so it prints
+                            # the same hint a failed call prints.
+                            return doctor.Captured(None, "exit code 1")
+
+                        out = io.StringIO()
+                        with redirect_stdout(out):
+                            code = doctor.main(
+                                [
+                                    "secrets-runtime",
+                                    "--project",
+                                    "nest",
+                                    "--env-file",
+                                    str(env_file),
+                                ],
+                                environ=environ,
+                                capture=capture,
+                            )
+                        text = out.getvalue()
+                        self.assertEqual(code, 1, text)
+                        self.assertEqual(real_codes, [expected], text)
+                        marker = "run it by hand to see why: "
+                        self.assertIn(marker, text)
+                        hint = text.split(marker, 1)[1].split("; run preflight", 1)[0].strip()
+                        if shell_range is not None:
+                            self.assertIn("env -u", hint)
+                            self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
+                        done = subprocess.run(
+                            hint, shell=True, capture_output=True, text=True, check=False
+                        )
+                        self.assertEqual(done.returncode, real_codes[0], hint + "\n" + done.stderr)
 
 
 if __name__ == "__main__":

@@ -25,8 +25,9 @@ ERROR nest.controller pid=7 request_id=- Invalid Nest configuration:
 
 An empty value means unset. Error messages never repeat secret values
 (`NEST_DATABASE_PASSWORD`, `NEST_SSH_PRIVATE_KEY`, `NEST_TLS_KEY`,
-`NEST_DATABASE_SSLKEY_DATA`, `NEST_SMTP_PASSWORD`, `NEST_GOOGLE_CLIENT_SECRET`, the
-password and query of `NEST_DATABASE_URL`). The
+`NEST_DATABASE_SSLKEY_DATA`, `NEST_SMTP_PASSWORD`, `NEST_GOOGLE_CLIENT_SECRET`,
+`NEST_ARCHIVE_S3_SECRET_ACCESS_KEY`, `NEST_FILES_S3_SECRET_ACCESS_KEY`, the password
+and query of `NEST_DATABASE_URL`). The
 Controller logs a redacted `Controller configuration {...}` line at startup, and
 its log handler masks inline passwords and keys if any message ever contains them.
 

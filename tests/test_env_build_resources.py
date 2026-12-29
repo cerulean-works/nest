@@ -148,6 +148,17 @@ def test_allocation_takes_the_platform_values_and_explicit_overrides():
     assert environment_build_allocation(site) == (1, 12, "cpu")
 
 
+def test_a_platform_without_gpus_refuses_gpus_in_a_build_allocation():
+    shape = JobShapePolicy(no_gpus=True, gpu_free=True)
+    assert environment_build_allocation(shape, partition="cpu") == (0, 4, "cpu")
+    with pytest.raises(ValueError, match="without GPUs"):
+        environment_build_allocation(shape, gpu=1)
+    with pytest.raises(ValueError, match="without GPUs"):
+        environment_build_allocation(shape, gpu=2, partition="cpu")
+    with pytest.raises(ValueError, match="without GPUs"):
+        environment_build_allocation(JobShapePolicy(no_gpus=True, env_build_gpus=1))
+
+
 def _sbatch_args(shape: JobShapePolicy, compute_network: str = "full", **kwargs) -> list[str]:
     """The `sbatch` command line `build_environment` sends, via a fake transport."""
     return _build_command(shape, compute_network, **kwargs).split(" && ")[-1].split()
@@ -213,6 +224,63 @@ def test_site_build_sbatch_keeps_a_gpu_or_uses_its_partition():
     for flag in ("--account=proj", "--partition=cpu", "--gpus-per-node=1", "--cpus-per-task=12"):
         assert flag in args
     assert "--partition=h200_256gpu" not in args
+
+
+def test_an_explicit_gpu_build_on_a_gpu_platform_is_unchanged():
+    args = _sbatch_args(JobShapePolicy(), gpu=2)
+    assert "--gpus-per-node=2" in args
+
+
+def test_a_default_build_on_a_platform_without_gpus_has_no_gpu_flag():
+    args = _sbatch_args(JobShapePolicy(no_gpus=True, gpu_free=True))
+    assert not [arg for arg in args if arg.startswith(("--gpus", "--gres"))]
+
+
+def test_a_build_with_gpus_on_a_platform_without_gpus_is_refused():
+    backend = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="acct",
+            partition="h200_256gpu",
+            time="00:05:00",
+            worker_workdir=WORKDIR,
+            shape=JobShapePolicy(no_gpus=True, gpu_free=True),
+        )
+    )
+    with (
+        mock.patch.object(backend, "_require_session") as session,
+        mock.patch.object(backend.transport, "run") as run,
+        pytest.raises(ValueError, match="without GPUs"),
+    ):
+        backend.build_environment(f"{WORKDIR}/environments/{ENV_ID}", gpu=1)
+    session.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("entry", ["prepare_environment", "prepare_environment_bytes"])
+def test_explicit_build_gpus_are_refused_before_staging_on_a_platform_without_gpus(tmp_path, entry):
+    backend = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="acct",
+            worker_workdir=WORKDIR,
+            shape=JobShapePolicy(no_gpus=True, gpu_free=True),
+        )
+    )
+    missing_dir = tmp_path / "missing"
+    with (
+        mock.patch.object(backend, "stage_environment_bytes") as stage,
+        mock.patch.object(backend, "environment_ready") as ready,
+        mock.patch.object(backend.transport, "run") as run,
+        pytest.raises(ValueError, match="without GPUs"),
+    ):
+        if entry == "prepare_environment":
+            backend.prepare_environment(str(missing_dir), gpu=1)
+        else:
+            backend.prepare_environment_bytes(pyproject_toml=b"x", uv_lock=b"y", gpu=1)
+    stage.assert_not_called()
+    ready.assert_not_called()
+    run.assert_not_called()
 
 
 def test_negative_build_counts_are_refused_before_submission():

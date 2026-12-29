@@ -33,10 +33,11 @@ import urllib.request
 import uuid
 from datetime import UTC, datetime, timedelta
 from importlib.resources import files
-from typing import Any, ClassVar, NoReturn, cast
+from typing import Any, ClassVar, cast
 from unittest import mock
 
 from admin_fixture import owned_project
+from browser_fixture import BrowserTestCase, PlaywrightError
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, Account, FakeGoogle
 from test_authz import _Base, browser
 from test_google_auth import Browser, free_port
@@ -76,13 +77,6 @@ from nest.db import (
     hash_token,
 )
 
-try:
-    from playwright.sync_api import Error as PlaywrightError
-    from playwright.sync_api import sync_playwright
-except ImportError:  # pragma: no cover - depends on the environment
-    sync_playwright = None
-
-BROWSER_REQUIRED = os.environ.get("NEST_TEST_BROWSER_REQUIRED", "").strip() == "1"
 API_CSP = "default-src 'none'; frame-ancestors 'none'"
 EVIL = "https://evil.example"
 ASSETS = files("nest.auth").joinpath("console_assets")
@@ -645,27 +639,13 @@ WHO = Principal(uuid.uuid4(), "browser")
 """Any caller: the Provider authority decides per Project, not per User."""
 
 
-class _BrowserBase(_ConsoleBase):
+class _BrowserBase(BrowserTestCase, _ConsoleBase):
     """The Console in Chromium. Skipped without Playwright unless required (CI)."""
 
-    def unavailable(self, message: str) -> NoReturn:
-        if BROWSER_REQUIRED:
-            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
-        self.skipTest(message)
-
     def setUp(self):
-        if sync_playwright is None:
-            self.unavailable("playwright is not installed")
+        self.require_playwright()
         super().setUp()
-        manager = sync_playwright().start()
-        self.addCleanup(manager.stop)
-        executable = os.environ.get("NEST_TEST_CHROMIUM") or None
-        try:
-            chromium = manager.chromium.launch(executable_path=executable)
-        except PlaywrightError as exc:
-            self.unavailable(f"Chromium cannot be launched: {exc}")
-        self.addCleanup(chromium.close)
-        self.context = chromium.new_context()
+        self.context = self.shared_chromium().new_context()
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
         self.page.set_default_timeout(10_000)
