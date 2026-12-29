@@ -121,6 +121,7 @@ if recorded:
 """
 
 ACTIVE_CALL_SIGNAL = r"""
+import os
 import sys
 import time
 from pathlib import Path
@@ -152,7 +153,9 @@ def build_server(config, guard=None):
 
     def record_stop(grace):
         event = stop(grace)
-        stop_file.write_text(str(grace))
+        temporary = stop_file.with_name(stop_file.name + ".tmp")
+        temporary.write_text(str(grace))
+        os.replace(temporary, stop_file)
         return event
 
     def record_wait_for_termination(timeout=None):
