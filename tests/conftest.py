@@ -1,11 +1,17 @@
 import json
 import logging
 import os
+import socketserver
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 from sharding import group_durations, load_durations, parse_shard, select
+
+# `BaseServer.shutdown()` returns at the serving loop's next look at its flag, every half a
+# second by default. Most tests stop a server or two, so they would wait for that longer
+# than for anything else.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.02,)
 
 SHARD = pytest.StashKey[tuple[int, int] | None]()
 

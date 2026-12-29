@@ -137,12 +137,14 @@ class _Base(PostgresTestCase):
 
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
+        if self.UP_TO is None:
+            self.url = self.migrated_database()
+        else:
+            self.url = self.database()
             migrations = load_migrations()
-            if self.UP_TO is not None:
-                migrations = migrations[: [m.label for m in migrations].index(self.UP_TO) + 1]
-            upgrade(conn, migrations)
+            migrations = migrations[: [m.label for m in migrations].index(self.UP_TO) + 1]
+            with connect(self.url) as conn:
+                upgrade(conn, migrations)
         self.db = self.open_database()
         self.registry = ExecutionRegistry(self.db)
         identities = IdentityStore(self.db)

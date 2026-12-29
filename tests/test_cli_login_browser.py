@@ -12,45 +12,22 @@ with `uv run playwright install chromium`; without them they are skipped, unless
 `NEST_TEST_CHROMIUM` names another Chromium binary to use.
 """
 
-import os
 import re
 import threading
-from typing import NoReturn
 
+from browser_fixture import BrowserTestCase
 from test_cli_login import _Flow
 
 from nest import login as nest_login
 from nest.auth import CLI_APPROVE_PATH, CLI_SESSION_PATH, LOGIN_PATH
 from nest.login import LoginDeniedError, NestSession
 
-try:
-    from playwright.sync_api import Error as PlaywrightError
-    from playwright.sync_api import sync_playwright
-except ImportError:  # pragma: no cover - depends on the environment
-    sync_playwright = None
 
-REQUIRED = os.environ.get("NEST_TEST_BROWSER_REQUIRED", "").strip() == "1"
-
-
-class BrowserApprovalTests(_Flow):
-    def unavailable(self, message: str) -> NoReturn:
-        if REQUIRED:
-            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
-        self.skipTest(message)
-
+class BrowserApprovalTests(BrowserTestCase, _Flow):
     def setUp(self):
-        if sync_playwright is None:
-            self.unavailable("playwright is not installed")
+        self.require_playwright()
         super().setUp()
-        manager = sync_playwright().start()
-        self.addCleanup(manager.stop)
-        executable = os.environ.get("NEST_TEST_CHROMIUM") or None
-        try:
-            chromium = manager.chromium.launch(executable_path=executable)
-        except PlaywrightError as exc:
-            self.unavailable(f"Chromium cannot be launched: {exc}")
-        self.addCleanup(chromium.close)
-        context = chromium.new_context()
+        context = self.shared_chromium().new_context()
         self.addCleanup(context.close)
         self.page = context.new_page()
         # The approval POSTs exactly as the browser sent them.

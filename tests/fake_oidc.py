@@ -10,6 +10,7 @@ Google and no real credential is involved.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import secrets
@@ -35,6 +36,12 @@ DROP = object()
 
 def new_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@functools.cache
+def first_key() -> rsa.RSAPrivateKey:
+    """The key every fake provider of this process starts with: making one is slow."""
+    return new_key()
 
 
 @dataclass
@@ -68,7 +75,7 @@ class FakeGoogle:
     deny: bool = False
 
     def __post_init__(self):
-        self.key = new_key()
+        self.key = first_key()
         self.kid = "fake-key-1"
         self.authorizations: list[dict[str, str]] = []
         self.token_requests: list[dict[str, str]] = []

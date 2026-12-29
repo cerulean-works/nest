@@ -63,7 +63,6 @@ from nest.db import (
     IdentityStore,
     UserNotActiveError,
     hash_token,
-    upgrade,
 )
 from nest.login import (
     CredentialsFileError,
@@ -246,9 +245,7 @@ class _Flow(PostgresTestCase):
 
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(load_database_config({"NEST_DATABASE_URL": self.url}))
         self.db.open()
         self.addCleanup(self.db.close)

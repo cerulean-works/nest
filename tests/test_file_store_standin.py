@@ -707,8 +707,11 @@ def test_no_debug_record_of_the_sdk_holds_a_link_or_an_answer_during_the_checks(
             with mock.patch.object(product, "upload_link", noting):
                 assert product.check_store() == (PASSED, "")
             signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-            # Six links; three are for the same file, so they can share a signature.
-            assert len(made) == 6 and len(signatures) == 4
+            # Six links; three are for the same file. A link carries a time in
+            # whole seconds, and a link made in another second has a signature
+            # of its own, so those three share a signature only when no whole
+            # second passes between them: there are four to six signatures.
+            assert len(made) == 6 and 4 <= len(signatures) <= 6
             logging.getLogger("nest.probe").debug(
                 "a link, to show that the hold sees it: %s", made[0]
             )
@@ -767,7 +770,11 @@ def test_a_root_logger_set_to_debug_after_the_client_is_made_does_not_bring_the_
             with mock.patch.object(product, "upload_link", noting):
                 assert product.check_store() == (PASSED, "")
             signatures = {parse_qs(urlsplit(url).query)["X-Amz-Signature"][0] for url in made}
-            assert len(made) == 6 and len(signatures) == 4
+            # Six links; three are for the same file. A link carries a time in
+            # whole seconds, and a link made in another second has a signature
+            # of its own, so those three share a signature only when no whole
+            # second passes between them: there are four to six signatures.
+            assert len(made) == 6 and 4 <= len(signatures) <= 6
             logging.getLogger("nest.probe").debug(
                 "a link, to show that the hold sees it: %s", made[0]
             )

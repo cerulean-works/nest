@@ -46,7 +46,6 @@ from nest.db import (
     ProjectStore,
     SessionStore,
     hash_token,
-    upgrade,
 )
 from nest.db.projects import LIVE_MEMBERSHIP, LIVE_MEMBERSHIP_AT_READ
 
@@ -280,9 +279,7 @@ class AllowProviders:
 class _Base(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(
             load_database_config(
                 {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "8"}

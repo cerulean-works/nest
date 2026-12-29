@@ -35,7 +35,7 @@ from nest.config import (
     HOSTED_AUTH_URL,
     load_controller_config,
 )
-from nest.db import SUPPORTED_REQUIREMENTS, Database, DatabaseError, MigrationError, upgrade
+from nest.db import SUPPORTED_REQUIREMENTS, Database, DatabaseError, MigrationError
 from nest.db.config_versions import ConfigVersionStore, DriftReport
 from nest.runtime_settings import (
     CONSOLE,
@@ -662,9 +662,7 @@ class GuardTests(PostgresTestCase):
 
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
 
     def insert(self, conn, section="console", document=None, *, version=1, schema_version=1):
         conn.execute(
@@ -878,9 +876,7 @@ class GuardTests(PostgresTestCase):
 class StoreTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         config = load_controller_config({"NEST_DATABASE_URL": self.url}).database
         assert config is not None
         self.db = Database(config)

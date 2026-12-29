@@ -542,9 +542,7 @@ def _db_config(url: str, **settings: str):
 class StoreTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(_db_config(self.url, NEST_DATABASE_POOL_MAX_SIZE="2"))
         self.db.open()
         self.addCleanup(self.db.close)
@@ -776,9 +774,7 @@ class ControllerDatabaseTests(PostgresTestCase):
         """Returns a migrated database URL, a FakeHpc, and Controller settings."""
         from fake_hpc import FakeHpc
 
-        url = self.database()
-        with connect(url) as conn:
-            upgrade(conn)
+        url = self.migrated_database()
         root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
         hpc = FakeHpc(root)
@@ -1142,9 +1138,7 @@ class BackupRestoreTests(PostgresTestCase):
             self.skipTest(message)
 
     def test_dump_and_restore_preserve_records_and_schema(self):
-        source = self.database()
-        with connect(source) as conn:
-            upgrade(conn)
+        source = self.migrated_database()
         database = Database(_db_config(source))
         database.open()
         self.addCleanup(database.close)
