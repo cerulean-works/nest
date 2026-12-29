@@ -73,6 +73,23 @@ with "unavailable, try again". The Commander ruled on #527 that a Controller wit
 the file store off has its own kind, `file_store_off`, with a message that says
 to ask the operator: it comes with the part that tells the two cases apart."""
 
+FILE_SETS_UNAVAILABLE = "file_sets_unavailable"
+"""The kind of a call on file sets that this Controller takes in no setup: it has no
+database, or authentication is off. The Commander ruled on #559 that it is one kind
+for both setups, with `FAILED_PRECONDITION`; `file_store_off` stays for a Controller
+that has the file store off."""
+
+NO_DATABASE = (
+    "This Controller has no database, so it takes no call on file sets. Ask the "
+    "operator of this Controller."
+)
+AUTHENTICATION_OFF = (
+    "Authentication is off on this Controller, so it takes no call on file sets. Ask "
+    "the operator of this Controller."
+)
+"""What a call on file sets says when it ends with `FILE_SETS_UNAVAILABLE`: one
+sentence for each of the two setups, naming what the Controller lacks."""
+
 DATABASE_MESSAGE = (
     "The Controller database is unavailable, so the call was not run. Try again later."
 )

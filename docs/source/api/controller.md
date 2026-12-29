@@ -314,6 +314,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `UNAVAILABLE` | `busy` | Another seal is being checked in this Controller |
 | `UNAVAILABLE` | `file_store` | The file store is off for this Controller, cannot be reached or refuses. A Controller with the file store off gets its own kind, `file_store_off`, with a later part of #527 |
 | `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |
+| `FAILED_PRECONDITION` | `file_sets_unavailable` | This Controller has no database, or authentication is off on it, so it takes no call on file sets. With no database the message is "This Controller has no database, so it takes no call on file sets. Ask the operator of this Controller."; with authentication off it is "Authentication is off on this Controller, so it takes no call on file sets. Ask the operator of this Controller." |
 | `UNIMPLEMENTED` | None | The Controller predates these calls |
 
 ### The three trailers of a file fault

@@ -16,6 +16,7 @@ from uuid import UUID
 import grpc
 import pytest
 from file_set_service_standin import FileSetServiceStandIn
+from test_controller import controller_at_free_port
 
 from nest import file_set_rpc
 from nest.authz import FileSetService, FileSetView, Principal
@@ -46,10 +47,13 @@ from nest.file_objects import (
     Link,
 )
 from nest.file_set_rpc import (
+    AUTHENTICATION_OFF,
     COUNT_METADATA,
     DATABASE_MESSAGE,
+    FILE_SETS_UNAVAILABLE,
     FILE_STORE,
     MANIFEST_MESSAGE,
+    NO_DATABASE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
     FileSetRpc,
@@ -377,6 +381,46 @@ def test_a_service_principal_is_refused_before_the_service_is_asked(name, act, m
     assert (answer, context.status) == (None, grpc.StatusCode.PERMISSION_DENIED)
     assert context.trailers == ((ERROR_KIND_METADATA, HPC_AUTHORITY_REASON),)
     assert service.calls == []
+
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+@pytest.mark.parametrize(
+    "database, sentence",
+    [(False, NO_DATABASE), (True, AUTHENTICATION_OFF)],
+    ids=["no database", "authentication off"],
+)
+def test_a_controller_with_no_database_or_with_authentication_off_takes_no_call(
+    name, act, make, database, sentence
+):
+    """The check stands in the handler of the call, before any part of the request
+    is read: no service is asked in either setup."""
+    context = _Context(PROJECT_METADATA)
+    stand_in = FileSetServiceStandIn()
+    servicer = ExecutionService(
+        access=None if database else cast(ExecutionAccess, _Access()),
+        file_sets=FileSetRpc(cast(FileSetService, stand_in), LIMITS) if database else None,
+    )
+
+    with pytest.raises(_Aborted):
+        getattr(servicer, name)(make(), context)
+
+    assert (context.status, context.details()) == (grpc.StatusCode.FAILED_PRECONDITION, sentence)
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_SETS_UNAVAILABLE),)
+    assert stand_in.calls == []
+
+
+def test_a_controller_started_with_no_database_refuses_the_six_calls_on_the_wire():
+    """A real Controller, started as the tests that need no database start it. The
+    refusal goes through gRPC: its status, its message and its kind reach the client."""
+    with controller_at_free_port(NEST_CONTROLLER_AUTH="none") as (_, stub, _):
+        for name, act, make in CALLS:
+            with pytest.raises(grpc.RpcError) as caught:
+                getattr(stub, name)(make(), timeout=10)
+
+            error = caught.value
+            assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+            assert error.details() == NO_DATABASE
+            assert dict(error.trailing_metadata()) == {ERROR_KIND_METADATA: FILE_SETS_UNAVAILABLE}
 
 
 class _Kept(logging.Handler):
