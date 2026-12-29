@@ -1242,17 +1242,22 @@ class SevenCallsTests(_Base):
 
     def test_a_page_of_the_file_list_is_recorded_and_its_row_is_sealed(self):
         """The first review of #573: `GetFileSetFiles` writes the row of
-        `file_set.listed` and seals it, as every allowed act must: the row has
-        its place on the chain, no row of the audit log is left unsealed and
-        the chain verifies. When the act no longer seals its row, the row is
-        left without its place."""
+        `file_set.listed`, one line for it and then its seal, as every allowed
+        act must: the row has its place on the chain, no row of the audit log
+        is left unsealed and the chain verifies. When the act no longer writes
+        its line, no line is there; when it no longer seals its row, the row
+        is left without its place."""
         ident = self.sealed((FILE,))
         before = len(self.events())
         request = execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=0)
 
-        answer = self.call("GetFileSetFiles", request)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            answer = self.call("GetFileSetFiles", request)
 
         self.assertEqual([found.path for found in answer.files], [FILE])
+        # One line is written for the row, and then the row is sealed.
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("file_set.listed", logs.records[0].getMessage())
         [row, *more] = self.events("file_set.listed")
         self.assertEqual((more, len(self.events())), ([], before + 1))
         self.assertEqual((row[9]["page"], row[9]["files"]), (0, 1))

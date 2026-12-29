@@ -1184,7 +1184,7 @@ class FileSetService:
 
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: The file set is `deleted` and its names are
-            not asked for. No row is written.
+            not asked for, or are gone already. No row is written.
         """
         events: list[PendingEvent] = []
         with self._allowed(
