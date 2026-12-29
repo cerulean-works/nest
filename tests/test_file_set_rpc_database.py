@@ -421,10 +421,11 @@ class CallsTests(_Base):
         real = file_set_calls.missing
 
         def late(act, ident, number):
+            answer = real(act, ident, number)
             # Another sender puts the second file in the store after the
             # service said it was missing.
             self.bucket.put(f"sets/{ident}/files/000001", body_of(other))
-            return real(act, ident, number)
+            return answer
 
         with self.sdk_of(self.maker), mock.patch.object(file_set_calls, "missing", late):
             sent = nest.send_files(Path(self.folder.name), file_set_id=ident)
@@ -436,7 +437,8 @@ class CallsTests(_Base):
             [
                 row[0]
                 for row in self.events()[listings:]
-                if row[0] not in ("file_set.see", "file_set.read")
+                # The session of `sdk_of` writes its own row.
+                if row[0] not in ("session.created", "file_set.see", "file_set.read")
             ],
             ["file_set.links.issued", "file_set.sealed"],
         )
@@ -514,10 +516,11 @@ class CallsTests(_Base):
             sent = nest.send_files(Path(self.folder.name), file_set_id=ident)
 
         self.assertEqual((sent.file_set_id, sent.state), (ident, "ready"))
-        self.assertEqual(sent.created_at, sealed.created_at)
+        self.assertEqual(sent.created_at, datetime.fromisoformat(sealed.created_at))
         # Every row written by the send is that of a read.
         self.assertLessEqual(
-            {row[0] for row in self.events()[before:]}, {"file_set.see", "file_set.read"}
+            {row[0] for row in self.events()[before:]},
+            {"session.created", "file_set.see", "file_set.read"},
         )
         self.assertEqual(self.events("file_set.sealed")[sealed_rows:], [])
         self.assertEqual(self.events("file_set.links.issued"), [])
