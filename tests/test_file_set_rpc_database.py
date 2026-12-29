@@ -1,5 +1,5 @@
-"""The six calls on file sets of the protocol (#527, part 4b), served as the Controller
-serves them.
+"""The calls on file sets of the protocol (#527, parts 4b-1a and 4b-1b), served as the
+Controller serves them.
 
 The tests need a PostgreSQL server and run in CI. Each call goes to a real gRPC server
 of the test, which serves the real `ExecutionService` with session authentication, the
@@ -18,24 +18,36 @@ import urllib.request
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest import mock
 
 import grpc
 import psycopg
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
 from psycopg.pq import TransactionStatus
-from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of
+from test_file_set_access import (
+    FILE,
+    LABEL,
+    PAGE,
+    SEALED,
+    _AskedBucket,
+    body_of,
+    digest,
+    entry_of,
+    page_of,
+)
 
-from nest import manifest
+from nest import file_set_rpc, manifest
 from nest.audit import AuditLog
-from nest.authz import AllowedProjects, ExecutionAccess, FileSetService
-from nest.config import load_database_config
+from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
+from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
 from nest.controller import ExecutionService
 from nest.db import (
     Database,
     FileLimits,
     FileSetStore,
     IdentityStore,
+    Page,
     ProjectStore,
     SessionStore,
     hash_token,
@@ -105,9 +117,17 @@ class _Base(PostgresTestCase):
             )
         )
         self.limits = FileLimits(1_000_000, 30)
+        # The service the calls reach is kept: a test stands in for one of its acts.
+        self.service = FileSetService(self.db, objects=self.objects)
+        self.stub = self.serve(FileSetRpc(self.service, self.limits))
+        self.token_maker = self.token(self.maker)
+
+    def serve(self, file_sets) -> execution_pb2_grpc.ExecutionServiceStub:
+        """A server of the test on a port of its own, with `file_sets` as its calls on
+        file sets, with session authentication. Answers a stub that reaches it."""
         controller = ExecutionService(
             access=ExecutionAccess(self.db, AllowedProjects([str(self.lab)])),
-            file_sets=FileSetRpc(FileSetService(self.db, objects=self.objects), self.limits),
+            file_sets=file_sets,
         )
         server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=4), interceptors=[RpcGuard(RpcPolicy())]
@@ -118,8 +138,7 @@ class _Base(PostgresTestCase):
         self.addCleanup(server.stop, None)
         channel = grpc.insecure_channel(f"127.0.0.1:{port}")
         self.addCleanup(channel.close)
-        self.stub = execution_pb2_grpc.ExecutionServiceStub(channel)
-        self.token_maker = self.token(self.maker)
+        return execution_pb2_grpc.ExecutionServiceStub(channel)
 
     def token(self, user_id) -> str:
         """A token of a new CLI session of `user_id`, which has both scopes: `jobs:run`
@@ -697,3 +716,931 @@ class CallsTests(_Base):
             self.call("CreateFileSet", request)
         self.assertEqual(len(self.events("file_set.created")), 1)
         self.assertIn("file_set.created", logs.records[0].getMessage())
+
+
+class SevenCallsTests(_Base):
+    """The seven calls of part 4b-1b: `ListFileSets`, `GetFileSetPages`,
+    `GetFileSetFiles`, `GetFileSetDownloadLinks`, `SetFileSetKept`,
+    `GetProjectFileDays` and `DeleteFileSet`."""
+
+    def sealed(self, *paths_of_pages: tuple[str, ...]) -> str:
+        """A file set of inputs with a label, made by the maker through the calls: one
+        page of the manifest for each tuple of paths, each file in the store, sealed
+        and not kept. Answers the ID of the set."""
+        ident = self.create().file_set_id
+        pages = [page_of(number, *paths) for number, paths in enumerate(paths_of_pages)]
+        place = 0
+        for data in pages:
+            self.call(
+                "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+            )
+            for entry in manifest.read_page(data)[0]:
+                self.bucket.put(manifest.object_key(ident, place), body_of(entry.path))
+                place += 1
+        whole = manifest.manifest_hash(manifest.page_hash(data) for data in pages)
+        self.call(
+            "SealFileSet",
+            execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=whole),
+        )
+        return ident
+
+    def test_list_answers_the_sets_newest_first_with_the_label_for_one_who_may_read_it(self):
+        older = self.sealed((FILE,))
+        newer = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        token = self.token(self.member)
+        before = len(self.events())
+        answer = self.call("ListFileSets", execution_pb2.ListFileSetsRequest())
+        self.assertEqual([found.file_set_id for found in answer.file_sets], [newer, older])
+        for found in answer.file_sets:
+            stored = self.store.get(found.file_set_id)
+            self.assertEqual(
+                (found.project_id, found.kind, found.state, found.label),
+                (str(self.lab), "inputs", "ready", LABEL),
+            )
+            self.assertEqual(
+                (
+                    found.files,
+                    found.bytes,
+                    found.pages,
+                    found.manifest_bytes,
+                    found.created_at,
+                ),
+                (
+                    stored.files,
+                    stored.bytes,
+                    stored.pages,
+                    stored.manifest_bytes,
+                    stored.created_at.isoformat(),
+                ),
+            )
+        # A listing of the sets shows no file name and writes no row.
+        self.assertEqual(len(self.events()), before)
+        # A viewer who is not the maker lists the same sets, without their labels.
+        self.projects.set_role(self.lab, self.member, "viewer")
+        seen = self.call("ListFileSets", execution_pb2.ListFileSetsRequest(), token=token)
+        self.assertEqual([found.file_set_id for found in seen.file_sets], [newer, older])
+        self.assertFalse(any(found.HasField("label") for found in seen.file_sets))
+        self.assertEqual(len(self.events()), before)
+
+    def test_list_answers_the_first_page_with_a_pool_of_one_connection(self):
+        """The first review of #573: the bytes the Project holds were read on a
+        second connection while the act held one, so a database with a pool of
+        one connection ended the first page in `UNAVAILABLE`. The service of
+        this server has a pool of one connection, and the first page is
+        answered with the bytes held."""
+        one = Database(
+            load_database_config(
+                {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "1"}
+            )
+        )
+        one.open()
+        self.addCleanup(one.close)
+        ident = self.sealed((FILE,))
+        stub = self.serve(FileSetRpc(FileSetService(one, objects=self.objects), self.limits))
+        request = execution_pb2.ListFileSetsRequest()
+
+        page = stub.ListFileSets(request, timeout=30, metadata=self.metadata(self.token_maker))
+
+        self.assertEqual([found.file_set_id for found in page.file_sets], [ident])
+        self.assertGreater(page.held_bytes, 0)
+
+    def test_list_names_the_set_to_start_from_only_when_the_page_is_full(self):
+        """The page is made small here, so that a page holds two sets: the constant
+        apart, a page holds `LIST_ROWS` sets. A page that is not full is the last."""
+        made = [self.create().file_set_id for _ in range(5)]
+        self.assertEqual(file_set_rpc.LIST_ROWS, 100)
+        pages, after = [], ""
+        with mock.patch.object(file_set_rpc, "LIST_ROWS", 2):
+            while True:
+                page = self.call("ListFileSets", execution_pb2.ListFileSetsRequest(after=after))
+                pages.append(page)
+                if not page.HasField("next_after"):
+                    break
+                after = page.next_after
+        self.assertEqual(
+            [[found.file_set_id for found in page.file_sets] for page in pages],
+            [made[4:2:-1], made[2:0:-1], [made[0]]],
+        )
+        self.assertEqual([page.next_after for page in pages[:2]], [made[3], made[1]])
+        self.assertEqual(len({found.file_set_id for page in pages for found in page.file_sets}), 5)
+
+    def test_list_answers_what_the_project_holds_with_its_first_page_only(self):
+        self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        # The files and the pages of the manifest of every set that is not deleted.
+        files = sum(len(body_of(path)) for path in ("a.txt", "b.txt", "c.txt"))
+        held = files + len(page_of(0, "a.txt", "b.txt")) + len(page_of(1, "c.txt"))
+        first = self.call("ListFileSets", execution_pb2.ListFileSetsRequest())
+        self.assertEqual((first.held_bytes, len(first.file_sets)), (held, 1))
+        rest = self.call(
+            "ListFileSets", execution_pb2.ListFileSetsRequest(after=first.file_sets[0].file_set_id)
+        )
+        self.assertEqual((len(rest.file_sets), rest.HasField("held_bytes")), (0, False))
+
+    def test_list_answers_no_set_for_one_who_is_not_a_member_and_records_the_refusal(self):
+        self.sealed((FILE,))
+        error = self.refused(
+            "ListFileSets", execution_pb2.ListFileSetsRequest(), token=self.token(self.stranger)
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "not_found"})
+        # The refusal is recorded under the right to see a file set; it names no
+        # resource, so the caller learns that there is no such Project.
+        [row, *more] = self.events("file_set.see")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.see",
+                "denied",
+                "grpc",
+                self.stranger,
+                self.session_ids[self.stranger],
+                self.lab,
+                None,
+                None,
+                "not_a_member",
+            ),
+        )
+
+    def test_pages_answers_the_hash_of_each_page_and_writes_no_row(self):
+        """The answer holds the hash of each page in the order of its number: its place
+        in the answer is its number, and no total is sent. The pages of a manifest show
+        no name, so the call writes no row."""
+        ident = self.sealed((FILE,), ("b.txt",), ("c.txt",))
+        token = self.token(self.member)
+        before = len(self.events())
+        request = execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+        answer = self.call("GetFileSetPages", request)
+        pages = (page_of(0, FILE), page_of(1, "b.txt"), page_of(2, "c.txt"))
+        self.assertEqual(list(answer.page_sha256), [manifest.page_hash(data) for data in pages])
+        self.assertEqual(len(self.events()), before)
+        # A member who is not the maker may not read the names: the refusal is recorded.
+        self.projects.set_role(self.lab, self.member, "viewer")
+        error = self.refused("GetFileSetPages", request, token=token)
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.read",
+                "denied",
+                "grpc",
+                self.member,
+                self.session_ids[self.member],
+                self.lab,
+                None,
+                None,
+                "role",
+            ),
+        )
+
+    def test_pages_answers_no_more_than_set_pages_under_the_bound_of_a_message(self):
+        """The store is made to answer one page more than a manifest holds: the answer
+        is cut at `SET_PAGES`. The call has no trailer, and none is read."""
+        ident = self.sealed((FILE,))
+        more = [
+            Page(number, digest(number), 1, len(body_of()), 1, datetime(2026, 12, 1, tzinfo=UTC))
+            for number in range(manifest.SET_PAGES + 1)
+        ]
+        with mock.patch.object(self.service.store, "pages", return_value=more):
+            answer = self.call(
+                "GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+            )
+        self.assertEqual(
+            list(answer.page_sha256), [digest(number) for number in range(manifest.SET_PAGES)]
+        )
+        self.assertLess(answer.ByteSize(), DEFAULT_GRPC_MAX_MESSAGE_BYTES)
+
+    def test_files_answers_the_records_of_each_page_and_records_one_row_by_call(self):
+        ident = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        self.assertEqual(self.events("file_set.listed"), [])
+        first = self.call(
+            "GetFileSetFiles", execution_pb2.GetFileSetFilesRequest(file_set_id=ident)
+        )
+        self.assertEqual(
+            [(found.place, found.path, found.size, found.sha256) for found in first.files],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        self.assertEqual(first.next_number, 1)
+        # The last page is answered with no number of a page after it.
+        last = self.call(
+            "GetFileSetFiles",
+            execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=first.next_number),
+        )
+        entry = entry_of("c.txt")
+        self.assertEqual(
+            [(found.place, found.path, found.size, found.sha256) for found in last.files],
+            [(2, entry.path, entry.size, entry.sha256)],
+        )
+        self.assertFalse(last.HasField("next_number"))
+        # One row by call, with the page and a count: no path is written.
+        [first_row, last_row, *more] = self.events("file_set.listed")
+        self.assertEqual(more, [])
+        for row, page, files in ((first_row, 0, 2), (last_row, 1, 1)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.listed",
+                    "succeeded",
+                    "grpc",
+                    self.maker,
+                    self.session_ids[self.maker],
+                    self.lab,
+                    "file_set",
+                    ident,
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"page": page, "files": files, "client_address": "127.0.0.1"})
+        self.assertEqual(len(self.events()), before + 2)
+        for path in ("a.txt", "b.txt", "c.txt", LABEL):
+            self.assertNotIn(path, json.dumps([first_row[9], last_row[9]]))
+
+    def test_files_answers_no_more_than_page_files(self):
+        """The answer is made small here, so that it holds two records: the constant
+        apart, an answer holds `PAGE_FILES` records, as many as a page of the manifest."""
+        ident = self.sealed(("a.txt", "b.txt", "c.txt"))
+        self.assertEqual(file_set_rpc.PAGE_FILES, 1_000)
+        with mock.patch.object(file_set_rpc, "PAGE_FILES", 2):
+            answer = self.call(
+                "GetFileSetFiles", execution_pb2.GetFileSetFilesRequest(file_set_id=ident)
+            )
+        self.assertEqual([found.path for found in answer.files], ["a.txt", "b.txt"])
+        self.assertFalse(answer.HasField("next_number"))
+
+    def test_download_links_answers_one_link_by_file_and_records_the_links(self):
+        ident = self.sealed(("a.txt", "b.txt"), ("c.txt",))
+        before = len(self.events())
+        answer = self.call(
+            "GetFileSetDownloadLinks",
+            execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+        )
+        self.assertEqual(
+            [(link.place, link.path, link.size, link.sha256) for link in answer.links],
+            [
+                (place, entry.path, entry.size, entry.sha256)
+                for place, entry in enumerate((entry_of("a.txt"), entry_of("b.txt")))
+            ],
+        )
+        self.assertFalse(answer.HasField("next_after"))
+        # Each link is signed for its own file: it downloads the bytes of that file.
+        for link in answer.links:
+            with urllib.request.urlopen(link.url, timeout=30) as got:
+                self.assertEqual(got.read(), body_of(link.path))
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.links.issued",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+                None,
+            ),
+        )
+        # Counts only: no link, no key and no path is written.
+        self.assertEqual(
+            row[9],
+            {
+                "client_address": "127.0.0.1",
+                "direction": "download",
+                "page": 0,
+                "links": 2,
+                "bytes": 2 * len(body_of()),
+            },
+        )
+
+    def test_the_line_of_the_download_links_is_written_once_nothing_of_a_link_is_in_it(self):
+        ident = self.sealed(("a.txt", "b.txt"))
+        listener = _SeesTheRow(self.conn)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            logging.getLogger("nest.audit").addHandler(listener)
+            self.call(
+                "GetFileSetDownloadLinks",
+                execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+            )
+        [line] = logs.records
+        self.assertEqual(listener.rows_when_logged, [1])
+        text = line.getMessage()
+        [row] = self.events("file_set.links.issued")
+        self.assertEqual(json.loads(text.removeprefix("Audit "))["details"], row[9])
+        for hidden in ("a.txt", "b.txt", "http", "Amz", "secret", "Signature", "sets/"):
+            self.assertNotIn(hidden, text)
+
+    def test_download_links_refuses_a_set_that_is_not_ready_before_the_store_is_asked(self):
+        uploading = self.create().file_set_id
+        deleting = self.sealed((FILE,))
+        self.store.request_deletion(deleting)
+        before = len(self.events())
+        for ident in (uploading, deleting):
+            with (
+                self.subTest(ident=ident),
+                mock.patch.object(self.objects, "bucket", _AskedBucket()),
+            ):
+                error = self.refused(
+                    "GetFileSetDownloadLinks",
+                    execution_pb2.GetFileSetDownloadLinksRequest(file_set_id=ident),
+                )
+            self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"})
+            self.assertIn("gives no file list and no download link", error.details())
+        # A refusal that comes before the store is read changes nothing and writes no row.
+        self.assertEqual(self.events()[before:], [])
+        self.assertEqual(self.store.get(uploading).state, "uploading")
+
+    def test_kept_is_changed_by_the_maker_and_by_an_owner_who_is_not_the_maker(self):
+        ident = self.sealed((FILE,))
+        token = self.token(self.member)
+        before = len(self.events())
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        kept = self.call("SetFileSetKept", request)
+        self.assertEqual((kept.state, kept.label), ("ready", LABEL))
+        # A set that is kept has no time at which it expires.
+        stored = self.store.get(ident)
+        self.assertEqual((stored.kept, stored.expires_at), (True, None))
+        # The ownership moves to a member who is not the maker: the maker becomes an
+        # Admin. The new Owner marks the set no longer kept.
+        self.projects.transfer_ownership(
+            self.lab, actor_user_id=self.maker, new_owner_user_id=self.member
+        )
+        loose = self.call(
+            "SetFileSetKept",
+            execution_pb2.SetFileSetKeptRequest(file_set_id=ident),
+            token=token,
+        )
+        self.assertEqual((loose.state, loose.label), ("ready", LABEL))
+        stored = self.store.get(ident)
+        self.assertEqual(stored.kept, False)
+        assert stored.sealed_at is not None and stored.expires_at is not None
+        self.assertEqual(
+            stored.expires_at, stored.sealed_at + timedelta(days=self.limits.retention_days)
+        )
+        # One row by change, each with the mark after it.
+        [kept_row, loose_row, *more] = self.events("file_set.keep_changed")
+        self.assertEqual(more, [])
+        for row, who, mark in ((kept_row, self.maker, True), (loose_row, self.member, False)):
+            self.assertEqual(
+                row[:9],
+                (
+                    "file_set.keep_changed",
+                    "succeeded",
+                    "grpc",
+                    who,
+                    self.session_ids[who],
+                    self.lab,
+                    "file_set",
+                    ident,
+                    None,
+                ),
+            )
+            self.assertEqual(row[9], {"client_address": "127.0.0.1", "kept": mark})
+        self.assertEqual(len(self.events()), before + 2)
+
+    def test_kept_is_refused_for_a_viewer_who_is_not_the_maker_and_the_set_stays(self):
+        ident = self.sealed((FILE,))
+        self.projects.set_role(self.lab, self.member, "viewer")
+        unchanged = self.store.get(ident)
+        token = self.token(self.member)
+        before = len(self.events())
+        error = self.refused(
+            "SetFileSetKept",
+            execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True),
+            token=token,
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        [row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.keep",
+                "denied",
+                "grpc",
+                self.member,
+                self.session_ids[self.member],
+                self.lab,
+                None,
+                None,
+                "role",
+            ),
+        )
+        self.assertEqual(self.store.get(ident), unchanged)
+
+    def kept_mark_ends_the_act(self, stand_in) -> None:
+        """Runs the act of the kept mark with `stand_in` in place of its record. The
+        act ends with an error, the mark and the rows stay as they were and no line
+        is written. The call made after it changes the mark and writes its line."""
+        ident = self.sealed((FILE,))
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        before = len(self.events())
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", stand_in),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("SetFileSetKept", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual((self.store.get(ident).kept, len(self.events())), (False, before))
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("SetFileSetKept", request)
+        self.assertIs(self.store.get(ident).kept, True)
+        [row, *more] = self.events()[before:]
+        self.assertEqual((row[0], more), ("file_set.keep_changed", []))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("file_set.keep_changed", logs.records[0].getMessage())
+
+    def test_a_kept_mark_whose_later_statement_fails_leaves_no_row_and_no_line(self):
+        """The act of the kept mark: a statement fails after its row was written and the
+        block catches its error. The helper of the transaction sees that the
+        transaction is in error and raises: the call ends as one of a database that
+        is unavailable, the mark stays as it was and no line is written. The call
+        made after it changes the mark and writes its line."""
+        record = FileSetService._record
+
+        def catching(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            try:
+                args[0].execute("SELECT * FROM a_table_a_test_made_up")
+            except psycopg.errors.UndefinedTable:
+                pass
+            return event
+
+        self.kept_mark_ends_the_act(catching)
+
+    def test_a_kept_mark_whose_connection_is_lost_in_its_block_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The act of the kept mark: the server ends the connection of the act after
+        its row was written, and the block catches the error of the statement that
+        asked for it. The driver then knows no status of the transaction: it commits
+        nothing and raises nothing. The helper of the transaction sees that the
+        transaction is not open and raises: the call ends as one of a database that
+        is unavailable, the mark stays as it was and no line is written."""
+        record = FileSetService._record
+
+        def lost(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            for _ in range(2):
+                try:
+                    # The server ends the connection this statement runs on. The
+                    # statement after it finds the connection gone.
+                    args[0].execute("SELECT pg_terminate_backend(pg_backend_pid())")
+                except psycopg.Error:
+                    pass
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.UNKNOWN)
+            return event
+
+        self.kept_mark_ends_the_act(lost)
+
+    def test_a_kept_mark_rolled_back_by_hand_after_its_record_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The act of the kept mark: the transaction is rolled back by hand after its
+        row was written, and the block ends without an error. The connection is idle
+        then: the driver commits nothing and raises nothing. The helper of the
+        transaction sees that the transaction is not open and raises: the call ends
+        as one of a database that is unavailable, the mark stays as it was and no
+        line is written."""
+        record = FileSetService._record
+
+        def rolled_back(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            args[0].connection.rollback()
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.IDLE)
+            return event
+
+        self.kept_mark_ends_the_act(rolled_back)
+
+    def test_the_row_of_an_allowed_act_of_the_seven_is_sealed_once_the_act_has_ended(self):
+        """An allowed act of the seven calls writes the line of its event and then
+        seals, as every allowed act must: when the act has ended, its row has its
+        place on the chain, no row of the audit log is left unsealed, and the chain
+        verifies."""
+        ident = self.sealed((FILE,))
+        self.call(
+            "SetFileSetKept", execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        )
+
+        [row] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.keep_changed'"
+        ).fetchall()
+        self.assertIsNotNone(row[0])
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
+
+    def test_a_page_of_the_file_list_is_recorded_and_its_row_is_sealed(self):
+        """The first review of #573: `GetFileSetFiles` writes the row of
+        `file_set.listed` and seals it, as every allowed act must: the row has
+        its place on the chain, no row of the audit log is left unsealed and
+        the chain verifies. When the act no longer seals its row, the row is
+        left without its place."""
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        request = execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=0)
+
+        answer = self.call("GetFileSetFiles", request)
+
+        self.assertEqual([found.path for found in answer.files], [FILE])
+        [row, *more] = self.events("file_set.listed")
+        self.assertEqual((more, len(self.events())), ([], before + 1))
+        self.assertEqual((row[9]["page"], row[9]["files"]), (0, 1))
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
+        [listed] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.listed'"
+        ).fetchall()
+        self.assertIsNotNone(listed[0])
+
+    def test_days_are_read_by_a_cli_session_that_has_the_scope_of_jobs_only(self):
+        """The first review of #573: the days are read under `project.read`, which
+        a CLI session with `jobs:run` alone may do. The same session may not see
+        the file sets of the Project: that right asks for `projects:read`."""
+        session = self.identities.create_session(
+            self.maker,
+            kind="cli",
+            token_hash=hash_token(secrets.token_urlsafe()),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            scope="jobs:run",
+        )
+        token = secrets.token_urlsafe(32)
+        self.sessions.issue_access_token(session.id, token_hash=hash_token(token), ttl_seconds=600)
+        before = len(self.events())
+
+        answer = self.call(
+            "GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest(), token=token
+        )
+        self.assertEqual((answer.retention_days, answer.own), (self.limits.retention_days, False))
+        self.assertEqual(len(self.events()), before)
+        error = self.refused("ListFileSets", execution_pb2.ListFileSetsRequest(), token=token)
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "scope"})
+
+    def test_a_kept_mark_asked_for_again_changes_nothing_and_writes_no_row(self):
+        """The ruling quoted by the first review of #573: a call that does not
+        change the mark changes nothing. The second call with `kept: true`
+        answers the set as the first did: its row is the same, with no time of
+        expiry, and no row is written."""
+        ident = self.sealed((FILE,))
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        before = len(self.events())
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            first = self.call("SetFileSetKept", request)
+            row = self.store.get(ident)
+        self.assertIn("file_set.keep_changed", logs.records[0].getMessage())
+        self.assertEqual((row.kept, row.expires_at), (True, None))
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            again = self.call("SetFileSetKept", request)
+        self.assertEqual(again, first)
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual([event[0] for event in self.events()[before:]], ["file_set.keep_changed"])
+
+    def test_a_set_not_kept_keeps_its_time_of_expiry_when_the_project_lowers_its_days(self):
+        """A file set that is not kept expires at the time set when it was sealed,
+        from the days that applied then. After the Project lowers its days, a
+        call with `kept: false` does not change the mark: the time of expiry
+        stays and no row is written."""
+        ident = self.sealed((FILE,))
+        row = self.store.get(ident)
+        assert row.sealed_at is not None and row.expires_at is not None
+        self.assertEqual(row.expires_at, row.sealed_at + timedelta(days=self.limits.retention_days))
+        self.service.set_days(Principal(self.maker, "browser"), self.lab, 7)
+        before = len(self.events())
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            self.call("SetFileSetKept", execution_pb2.SetFileSetKeptRequest(file_set_id=ident))
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
+    def test_days_answers_the_days_of_the_deployment_until_the_project_sets_its_own(self):
+        """The days of a Project are changed by the act of the service `set_days`, in a
+        browser session: no call of the protocol changes them."""
+        self.assertIsNone(self.store.retention_days(self.lab))
+        before = len(self.events())
+        request = execution_pb2.GetProjectFileDaysRequest()
+        answer = self.call("GetProjectFileDays", request)
+        self.assertEqual((answer.retention_days, answer.own), (self.limits.retention_days, False))
+        self.service.set_days(Principal(self.maker, "browser"), self.lab, 7)
+        changed = len(self.events())
+        self.assertEqual(
+            self.events("project.file_settings.updated")[0][9],
+            {"retention_days": 7, "was": "default"},
+        )
+        answer = self.call("GetProjectFileDays", request)
+        self.assertEqual((answer.retention_days, answer.own), (7, True))
+        # Reading the days writes no row: the one row since the first read is the change.
+        self.assertEqual(len(self.events()), changed)
+        self.assertEqual(len(self.events()) - before, 1)
+
+    def test_days_answers_no_project_for_one_who_is_not_a_member_and_records_the_refusal(self):
+        error = self.refused(
+            "GetProjectFileDays",
+            execution_pb2.GetProjectFileDaysRequest(),
+            token=self.token(self.stranger),
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "not_found"})
+        [row, *more] = self.events("project.read")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "project.read",
+                "denied",
+                "grpc",
+                self.stranger,
+                self.session_ids[self.stranger],
+                self.lab,
+                None,
+                None,
+                "not_a_member",
+            ),
+        )
+
+    def totals(self) -> dict:
+        """What a row of the audit says a set of one file holds."""
+        return {
+            "kind": "inputs",
+            "files": 1,
+            "bytes": len(body_of()),
+            "pages": 1,
+            "manifest_bytes": len(PAGE),
+        }
+
+    def test_delete_asks_for_the_deletion_and_records_it(self):
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        answer = self.call("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+        self.assertEqual((answer.state, answer.label, answer.files), ("deleting", LABEL, 1))
+        # The names stay until the names are removed with the deletion or after it.
+        self.assertEqual(
+            (self.store.get(ident).label, self.store.get(ident).names_removed_at), (LABEL, None)
+        )
+        [row, *more] = self.events("file_set.delete_requested")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:9],
+            (
+                "file_set.delete_requested",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+                None,
+            ),
+        )
+        self.assertEqual(
+            row[9],
+            {
+                "client_address": "127.0.0.1",
+                "from_state": "ready",
+                "remove_names": False,
+                **self.totals(),
+            },
+        )
+        self.assertEqual(len(self.events()), before + 1)
+
+    def deleting_or_deleted(self, state: str) -> str:
+        """A file set sealed and asked for deletion, or marked deleted when `state` is
+        `deleted`. Its names are still there."""
+        ident = self.sealed((FILE,))
+        self.store.request_deletion(ident)
+        if state == "deleted":
+            self.store.mark_deleted(ident)
+        self.assertEqual(self.store.get(ident).state, state)
+        return ident
+
+    def names_row(self, state: str) -> dict:
+        """What the details of the one row of `file_set.names_removed` hold."""
+        return {"client_address": "127.0.0.1", "state": state, **self.totals()}
+
+    def test_delete_asked_again_on_a_deleting_set_answers_the_set_and_writes_no_row(self):
+        """The Commander ruled: "The set is answered, and nothing is written, since nothing
+        changed." The row of the set does not change either."""
+        ident = self.deleting_or_deleted("deleting")
+        before, row = len(self.events()), self.store.get(ident)
+
+        again = self.call("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+
+        self.assertEqual((again.state, again.label, again.files), ("deleting", LABEL, 1))
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
+    def test_delete_on_a_deleted_set_is_refused_and_writes_no_row_of_an_allowed_act(self):
+        """A set that is `deleted` is not deleted again, as before."""
+        ident = self.deleting_or_deleted("deleted")
+        before, row = len(self.events()), self.store.get(ident)
+
+        error = self.refused("DeleteFileSet", execution_pb2.DeleteFileSetRequest(file_set_id=ident))
+
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"})
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
+    def test_delete_with_the_names_on_a_deleting_or_a_deleted_set_removes_them_alone(self):
+        """With `remove_names`, on a set that is `deleting` or `deleted` whose names are
+        still there, the names are removed, and one row `file_set.names_removed` is written
+        alone."""
+        for state in ("deleting", "deleted"):
+            with self.subTest(state=state):
+                ident = self.deleting_or_deleted(state)
+                before = len(self.events())
+
+                answer = self.call(
+                    "DeleteFileSet",
+                    execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
+                )
+
+                self.assertEqual((answer.state, answer.label, answer.files), (state, "", 1))
+                stored = self.store.get(ident)
+                self.assertEqual((stored.label, stored.names_removed_at is not None), ("", True))
+                [names, *more] = self.events()[before:]
+                self.assertEqual(more, [])
+                self.assertEqual(
+                    names[:9],
+                    (
+                        "file_set.names_removed",
+                        "succeeded",
+                        "grpc",
+                        self.maker,
+                        self.session_ids[self.maker],
+                        self.lab,
+                        "file_set",
+                        ident,
+                        None,
+                    ),
+                )
+                self.assertEqual(names[9], self.names_row(state))
+                self.assertEqual(len(self.events()), before + 1)
+
+    def test_delete_with_the_names_on_a_set_whose_names_are_gone_answers_a_deleting_set_and_refuses_a_deleted_one(
+        self,
+    ):
+        """With `remove_names`, on a set whose names are gone: a set that is
+        `deleting` is answered, and one that is `deleted` is refused with
+        `FAILED_PRECONDITION` and the kind `state`. Nothing is written in either
+        case, and the row of the set does not change."""
+        for state, refused in (("deleting", False), ("deleted", True)):
+            with self.subTest(state=state):
+                ident = self.deleting_or_deleted(state)
+                self.store.request_deletion(ident, remove_names=True)
+                before, row = len(self.events()), self.store.get(ident)
+                request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True)
+
+                if refused:
+                    error = self.refused("DeleteFileSet", request)
+                    self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertEqual(
+                        dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "state"}
+                    )
+                else:
+                    answer = self.call("DeleteFileSet", request)
+                    self.assertEqual((answer.state, answer.label), (state, ""))
+
+                self.assertEqual(self.store.get(ident), row)
+                self.assertEqual(len(self.events()), before)
+
+    def test_delete_is_refused_for_one_who_may_not_ask_before_the_state_is_looked_at(self):
+        """The Commander ruled: "The right is checked first in every case." A viewer who
+        is not the maker is refused on a set that is `deleting` and on one that is
+        `deleted`, with and without the names; the names stay and no row of an
+        allowed act is written."""
+        self.projects.set_role(self.lab, self.member, "viewer")
+        token = self.token(self.member)
+        for state in ("deleting", "deleted"):
+            ident = self.deleting_or_deleted(state)
+            before, row = len(self.events()), self.store.get(ident)
+            for names in (False, True):
+                with self.subTest(state=state, remove_names=names):
+                    request = execution_pb2.DeleteFileSetRequest(
+                        file_set_id=ident, remove_names=names
+                    )
+
+                    error = self.refused("DeleteFileSet", request, token=token)
+
+                    self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+                    self.assertEqual(
+                        dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"}
+                    )
+            self.assertEqual(self.store.get(ident), row)
+            self.assertEqual(
+                (row.state, row.label, row.names_removed_at is None), (state, LABEL, True)
+            )
+            # One row by refusal, under the right that was refused, and no other.
+            rows = self.events()[before:]
+            self.assertEqual([row[0] for row in rows], ["file_set.delete", "file_set.names.remove"])
+            for refused in rows:
+                self.assertEqual(
+                    (refused[1], refused[3], refused[8]),
+                    ("denied", self.member, "role"),
+                )
+
+    def test_delete_with_the_names_removes_the_names_of_a_set_asked_for_deletion(self):
+        ident = self.sealed((FILE,))
+        self.store.request_deletion(ident)
+        before = len(self.events())
+        request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True)
+        answer = self.call("DeleteFileSet", request)
+        # The names are gone: the label is empty and the totals stay.
+        self.assertEqual((answer.state, answer.label, answer.files), ("deleting", "", 1))
+        stored = self.store.get(ident)
+        self.assertEqual((stored.label, stored.names_removed_at is not None), ("", True))
+        [row, *more] = self.events("file_set.names_removed")
+        self.assertEqual(more, [])
+        self.assertEqual(
+            row[:8],
+            (
+                "file_set.names_removed",
+                "succeeded",
+                "grpc",
+                self.maker,
+                self.session_ids[self.maker],
+                self.lab,
+                "file_set",
+                ident,
+            ),
+        )
+        self.assertEqual(
+            row[9], {"client_address": "127.0.0.1", "state": "deleting", **self.totals()}
+        )
+        # Asked again with the names, the set is answered as it stands and no row is written.
+        again = self.call("DeleteFileSet", request)
+        self.assertEqual((again.state, again.label), ("deleting", ""))
+        self.assertEqual(len(self.events()), before + 1)
+
+    def test_delete_with_the_names_on_a_ready_set_asks_once_for_the_deletion_with_the_names(self):
+        """The names of a set that is not asked for deletion are not removed by
+        themselves: the store refuses, and the deletion is asked with the names."""
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        with mock.patch.object(
+            self.service, "request_deletion", wraps=self.service.request_deletion
+        ) as asked:
+            answer = self.call(
+                "DeleteFileSet",
+                execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=True),
+            )
+        self.assertEqual((answer.state, answer.label), ("deleting", ""))
+        self.assertEqual((asked.call_count, asked.call_args.kwargs), (1, {"remove_names": True}))
+        [asked_row, names_row, *more] = self.events()[before:]
+        self.assertEqual(more, [])
+        self.assertEqual(asked_row[0], "file_set.delete_requested")
+        self.assertEqual(
+            asked_row[9],
+            {
+                "client_address": "127.0.0.1",
+                "from_state": "ready",
+                "remove_names": True,
+                **self.totals(),
+            },
+        )
+        self.assertEqual(names_row[0], "file_set.names_removed")
+        self.assertEqual(
+            names_row[9], {"client_address": "127.0.0.1", "state": "deleting", **self.totals()}
+        )
+
+    def test_delete_is_refused_for_a_viewer_who_is_not_the_maker_and_the_set_stays(self):
+        ident = self.sealed((FILE,))
+        self.projects.set_role(self.lab, self.member, "viewer")
+        unchanged = self.store.get(ident)
+        token = self.token(self.member)
+        before = len(self.events())
+        for names in (False, True):
+            request = execution_pb2.DeleteFileSetRequest(file_set_id=ident, remove_names=names)
+            error = self.refused("DeleteFileSet", request, token=token)
+            self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+            self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "role"})
+        # One row by refusal, each under the right that was refused.
+        rows = self.events()[before:]
+        self.assertEqual([row[0] for row in rows], ["file_set.delete", "file_set.names.remove"])
+        for row in rows:
+            self.assertEqual(
+                row[:9],
+                (
+                    row[0],
+                    "denied",
+                    "grpc",
+                    self.member,
+                    self.session_ids[self.member],
+                    self.lab,
+                    None,
+                    None,
+                    "role",
+                ),
+            )
+        self.assertEqual(self.store.get(ident), unchanged)

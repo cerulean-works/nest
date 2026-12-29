@@ -154,8 +154,8 @@ the inputs of runs, or the artifacts of one run (see
 checks each act on a file set and records it in the security audit log (see
 [Review the security audit log](audit-log)). Its rules follow the role, with one
 addition: some acts are for the User who made the file set, however their own
-role in the Project changes afterwards. The Controller serves six of these
-acts as calls of its protocol; see
+role in the Project changes afterwards. The Controller serves every act of this
+table but the last as a call of its protocol; see
 [File set calls](api/controller#file-set-calls).
 
 | Act on a file set | Maker of the set | Owner, Admin | Member | Viewer | Maker who is a Viewer now |
@@ -232,8 +232,10 @@ acts as calls of its protocol; see
   a former Member as for a User who never was one.
 - **Sessions.** A CLI session needs `jobs:run` to make, change or read the list
   of files of a file set and to ask for upload links or for the files that are
-  missing, and `projects:read` to see one or to list the sets of a Project. A
-  browser session needs nothing more.
+  missing, and `projects:read` to see one or to list the sets of a Project.
+  To mark a file set kept, to ask for its deletion or to remove its names, a
+  CLI session needs `jobs:run`; to read the days of the Project, `jobs:run`
+  or `projects:read`. A browser session needs nothing more.
 - **Days of a Project.** Only Owners and Admins, in a browser session, set how
   many days the file sets of their Project stay, from 1 to 90, or clear the number
   so that the days of the deployment apply (`project.file_settings.update`). Each
@@ -241,7 +243,10 @@ acts as calls of its protocol; see
   already has changes nothing and is not recorded. A lower number does not move
   the time of a file set that is sealed. A file set whose "kept" mark is taken
   away later gets its time from the days that apply then, counted from its seal,
-  so it can expire at once. No call of the SDK or command of the CLI does it yet.
+  so it can expire at once. No call of the SDK or command of the CLI does it
+  yet; `GetProjectFileDays`, a call of the protocol, only answers the days that
+  apply to every member of the Project (see
+  [File set calls](api/controller#file-set-calls)).
 
 ## Sessions and scopes
 

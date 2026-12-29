@@ -1281,6 +1281,16 @@ class GrpcTests(_Base):
                 execution_pb2.GetFileSetMissingFilesRequest,
             ),
             "SealFileSet": ("file_set.seal", execution_pb2.SealFileSetRequest),
+            "ListFileSets": ("file_set.see", execution_pb2.ListFileSetsRequest),
+            "GetFileSetPages": ("file_set.read", execution_pb2.GetFileSetPagesRequest),
+            "GetFileSetFiles": ("file_set.read", execution_pb2.GetFileSetFilesRequest),
+            "GetFileSetDownloadLinks": (
+                "file_set.read",
+                execution_pb2.GetFileSetDownloadLinksRequest,
+            ),
+            "SetFileSetKept": ("file_set.keep", execution_pb2.SetFileSetKeptRequest),
+            "GetProjectFileDays": ("project.read", execution_pb2.GetProjectFileDaysRequest),
+            "DeleteFileSet": ("file_set.delete", execution_pb2.DeleteFileSetRequest),
         }
         for rpc, (action, request) in asked.items():
             self.assertEqual(SERVICE_RPC_ACTIONS[rpc], action)
@@ -1297,16 +1307,13 @@ class GrpcTests(_Base):
                 "SELECT count(*) FROM security_audit_events WHERE reason = %s",
                 HPC_AUTHORITY_REASON,
             ),
-            [(6,)],
+            [(13,)],
         )
-        self.assertEqual([e.details["rpc"] for e in self.events("file_set.see")], ["GetFileSet"])
-        for action in (
-            "file_set.create",
-            "file_set.see",
-            "file_set.read",
-            "file_set.page.put",
-            "file_set.seal",
-        ):
+        self.assertEqual(
+            [e.details["rpc"] for e in self.events("file_set.see")],
+            ["GetFileSet", "ListFileSets"],
+        )
+        for action in sorted({action for action, _ in asked.values()}):
             for event in self.events(action):
                 self.assertEqual(event.reason, HPC_AUTHORITY_REASON)
                 self.assertIsNone(event.actor_user_id)
@@ -1314,6 +1321,10 @@ class GrpcTests(_Base):
         self.assertEqual(
             sorted(e.details["rpc"] for e in self.events("file_set.page.put")),
             ["GetFileSetMissingFiles", "GetFileSetUploadLinks", "PutFileSetPage"],
+        )
+        self.assertEqual(
+            sorted(e.details["rpc"] for e in self.events("file_set.read")),
+            ["GetFileSetDownloadLinks", "GetFileSetFiles", "GetFileSetPages"],
         )
         self.assertNotIn(token, self.audit_text())
 

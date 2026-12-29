@@ -100,6 +100,57 @@ service ExecutionService {
     rpc GetFileSetUploadLinks(GetFileSetUploadLinksRequest) returns (FileSetLinks);
     rpc GetFileSetMissingFiles(GetFileSetMissingFilesRequest) returns (FileSetFiles);
     rpc SealFileSet(SealFileSetRequest) returns (FileSet);
+
+    // Lists the file sets of the x-nest-project-id Project, newest first, at most
+    // 100 at a time, with what the file sets of the Project hold together in bytes
+    // on the first page. `after` is the file_set_id of the last file set of the
+    // page before. One who is not a member gets NOT_FOUND. A service principal is
+    // refused.
+    rpc ListFileSets(ListFileSetsRequest) returns (FileSetList);
+
+    // Returns the hash of each page of the manifest the Controller accepted, by
+    // number of page, for the maker of the file set, an Owner or an Admin of the
+    // Project. One who is not a member gets NOT_FOUND. A service principal is
+    // refused.
+    rpc GetFileSetPages(GetFileSetPagesRequest) returns (FileSetPages);
+
+    // Returns the records of page `number` of the manifest of a file set that is
+    // ready, each with its place in the file set, for the maker of the file set,
+    // an Owner or an Admin of the Project. `next_number` is the number of the
+    // page after, and is absent when this page is the last; the pages are read
+    // first, which records nothing. One who is not a member gets
+    // NOT_FOUND. A service principal is refused.
+    rpc GetFileSetFiles(GetFileSetFilesRequest) returns (FileSetFilesPage);
+
+    // Returns one link to download a file for each record of page `number` of
+    // the manifest of a file set that is ready, for the maker of the file set,
+    // an Owner or an Admin of the Project, from the place `after` on, as many
+    // as fit in a message. `next_after` is the place of the first link of the
+    // rest, and is absent when every link was given. Each call is recorded by
+    // counts. One who is not a member gets NOT_FOUND. A service principal is
+    // refused.
+    rpc GetFileSetDownloadLinks(GetFileSetDownloadLinksRequest) returns (FileSetLinks);
+
+    // Marks a file set that is ready kept, so that it does not expire, or not
+    // kept, and answers it as it stands after. Only the User who made the file
+    // set, an Owner or an Admin of the Project may. One who is not a member
+    // gets NOT_FOUND. A service principal is refused.
+    rpc SetFileSetKept(SetFileSetKeptRequest) returns (FileSet);
+
+    // Returns how many days a file set of the x-nest-project-id Project that is
+    // not kept stays: the days the Project set, or else those of the
+    // deployment (`own` is false then). Every member reads them. One who is
+    // not a member gets NOT_FOUND. A service principal is refused.
+    rpc GetProjectFileDays(GetProjectFileDaysRequest) returns (ProjectFileDays);
+
+    // Asks for the deletion of a file set and answers it as it stands after.
+    // Only the User who made the file set, an Owner or an Admin of the
+    // Project may. With remove_names, the names go with the deletion: on a
+    // set that is deleting or deleted already the names are removed and the
+    // set is answered; the deletion is not asked again. A set that is
+    // deleted is not deleted again (FAILED_PRECONDITION). One who is not a
+    // member gets NOT_FOUND. A service principal is refused.
+    rpc DeleteFileSet(DeleteFileSetRequest) returns (FileSet);
 }
 
 message CapabilitiesRequest {}
@@ -1036,4 +1087,68 @@ message SealFileSetRequest {
     // The hash of the manifest: 64 hex letters.
     string manifest_sha256 = 2;
     bool kept = 3;
+}
+
+// A page of the file sets of a Project, newest first, at most 100 of them. A page
+// of 100 names its last file set in `next_after`: a shorter page is the last.
+// `held_bytes` comes with the first page only.
+message FileSetList {
+    repeated FileSet file_sets = 1;
+    optional string next_after = 2;
+    optional int64 held_bytes = 3;
+}
+
+message ListFileSetsRequest {
+    // The file_set_id of the last file set of the page before; empty for the first.
+    string after = 1;
+}
+
+// The hash of each page of a manifest, by number of page, at most 1,000 of them.
+message FileSetPages {
+    repeated string page_sha256 = 1;
+}
+
+message GetFileSetPagesRequest {
+    string file_set_id = 1;
+}
+
+message GetFileSetDownloadLinksRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+    // The place in the file set of the first link wanted, from 0.
+    int32 after = 3;
+}
+
+message SetFileSetKeptRequest {
+    string file_set_id = 1;
+    bool kept = 2;
+}
+
+message GetProjectFileDaysRequest {}
+
+message ProjectFileDays {
+    // The days that apply: those of the Project, or those of the deployment.
+    int32 retention_days = 1;
+    // True when the Project set its own days.
+    bool own = 2;
+}
+
+message DeleteFileSetRequest {
+    string file_set_id = 1;
+    // The names of the file set go with its deletion.
+    bool remove_names = 2;
+}
+
+message GetFileSetFilesRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+}
+
+// The records of one page of the manifest, with the number of the page after it
+// when there is one.
+message FileSetFilesPage {
+    repeated FileRecord files = 1;
+    optional int32 next_number = 2;
 }

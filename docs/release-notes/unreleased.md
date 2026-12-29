@@ -676,6 +676,46 @@
   and the address of the client, and `controller` when the Controller does
   the act on its own. Before, it said `database`. The seven other calls,
   the SDK and the CLI come with the next parts. No migration.
+- **File transfer, part 4b-1b (#527).** Nothing changes for users of the SDK
+  or of the CLI yet: no call of the SDK and no command of the CLI reaches a
+  file set before the next parts. The Controller now serves the seven other
+  calls of its protocol on file sets, so a client that speaks gRPC can call
+  them: `ListFileSets` (the file sets of a Project, newest first, 100 at a
+  time, with what they hold together in bytes on the first page),
+  `GetFileSetPages` (the hash of each page of the manifest),
+  `GetFileSetFiles` (the file list of a set that is `ready`, one page of the
+  manifest at a time), `GetFileSetDownloadLinks` (the download links of one
+  page, cut when its links alone pass 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
+  (the days that apply to a file set of the Project, for every member) and
+  `DeleteFileSet` (with or without the names of the set). They run
+  `nest.authz.FileSetService` under the rights of the parts before, and each
+  refusal sets `nest-error-kind`. As the six calls before them, the seven
+  end with `FAILED_PRECONDITION` and the kind `file_sets_unavailable` on a
+  Controller that has no database or has authentication off, and an error
+  the Controller did not expect ends them with `INTERNAL` and one fixed
+  sentence. `ListFileSets` and `GetProjectFileDays` write no row in the audit
+  log when they are allowed, and `GetFileSetPages` writes none either, since
+  its answer holds no name of a file; the other four write the rows the parts
+  before named, with where the call came from, and their lines are written
+  after the transaction of the act. No migration.
+- **File transfer, part 4b-1b: a deletion asked again (#527).** `DeleteFileSet`
+  on a file set whose deletion was asked answers the set as it stands and writes
+  no row in the audit log, as nothing changed. With `remove_names`, when the
+  names are still there on a file set that is `deleting` or `deleted`, the names
+  are removed and `file_set.names_removed` is written alone. A file set that is
+  `deleted` is not deleted again, unless the call removes names that are still
+  there. The right is checked first in every case. No migration.
+- **File transfer, part 4b-1b: a kept mark asked for again (#527).** A call
+  of `SetFileSetKept` that asks for the mark the file set has already changes
+  nothing: the file set is answered as it stands, its row does not change and
+  no row is written in the audit log. The time of expiry is set from the days
+  of the Project only when a kept file set stops being kept. No migration.
+- **File transfer, part 4b-1b: the kind `file_store_off` (#527).** On a Controller
+  that has the file store off, a call that needs the file store answers
+  `UNAVAILABLE` with the kind `file_store_off` and the message "This Controller
+  has the file store off. Ask the operator to turn it on." A file store that is
+  set but cannot be reached or that refuses keeps the kind `file_store`, with
+  "unavailable, try again". No migration.
 
 ## Run archive
 

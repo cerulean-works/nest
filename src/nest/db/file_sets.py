@@ -462,15 +462,19 @@ class FileSetStore:
             ).fetchall()
         return [_file_set(row) for row in rows]
 
-    def held_bytes(self, project_id: UUID | str) -> int:
+    def held_bytes(self, project_id: UUID | str, *, conn: psycopg.Connection | None = None) -> int:
         """
         The bytes the file sets of a Project hold together: the files and the
         pages of their manifests, of every file set that is not `deleted`. A
         file set whose deletion was asked still counts: its files can be in the
         store until it is `deleted`.
+
+        Args:
+            project_id: The Project.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
         """
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "read the bytes a Project holds") as cursor:
+        with transaction(self.database, conn, "read the bytes a Project holds") as cursor:
             return self._held(cursor, pid)
 
     def create(
@@ -829,7 +833,9 @@ class FileSetStore:
     ) -> FileSet:
         """
         Marks a ready file set kept, so that it does not expire, or not kept, so
-        that it expires `retention_days` days after it was sealed.
+        that it expires `retention_days` days after it was sealed. A call that
+        asks for the mark the file set has already changes nothing: its row is
+        answered as it stands, with its time of expiry.
 
         Raises [`db.FileSetStateError`]: The file set is not `ready`.
         """
@@ -842,6 +848,8 @@ class FileSetStore:
                 raise FileSetStateError(
                     f"A file set that is {row['state']} is not marked kept: it is not ready"
                 )
+            if row["kept"] == kept:
+                return _file_set(row)
             cursor.execute(
                 "UPDATE file_sets SET kept = %s, expires_at = CASE "
                 "WHEN %s THEN NULL ELSE sealed_at + make_interval(days => %s) END, "
@@ -868,15 +876,34 @@ class FileSetStore:
         pages of the manifest from the store. The totals, the hash and the audit
         events stay.
 
-        Raises [`db.FileSetStateError`]: The file set is `deleted` already.
+        A set whose deletion was asked is answered as it stands: its row does not
+        change and no time of activity is marked, as nothing changed. If the names
+        are asked for again and are still there, they are removed; the same holds
+        for a set that is `deleted`. The Commander ruled on a deletion asked again:
+        "The set is answered, and nothing is written, since nothing changed."
+
+        Raises [`db.FileSetStateError`]: The file set is `deleted` and its names
+            are not asked for, or are gone already.
         """
         ident = as_uuid(file_set_id, "file_set_id")
         with transaction(self.database, conn, "ask for the deletion of a file set") as cursor:
             row = self._read(cursor, ident, lock=True)
-            if row["state"] == "deleted":
-                raise FileSetStateError("A file set that is deleted is not deleted again")
+            names_go = remove_names and row["names_removed_at"] is None
+            if row["state"] in ("deleting", "deleted"):
+                if row["state"] == "deleted" and not names_go:
+                    raise FileSetStateError("A file set that is deleted is not deleted again")
+                if names_go:
+                    row = self._change(
+                        cursor,
+                        ident,
+                        ("deleting", "deleted"),
+                        "is not changed",
+                        label="",
+                        names_removed_at=_NOW,
+                    )
+                return _file_set(row)
             changes: dict[str, object] = {"state": "deleting", "failure": None}
-            if remove_names and row["names_removed_at"] is None:
+            if names_go:
                 changes.update(label="", names_removed_at=_NOW)
             found = self._change(cursor, ident, _ALL_BUT_DELETED, "is not deleted again", **changes)
         return _file_set(found)
