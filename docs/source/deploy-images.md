@@ -62,10 +62,11 @@ save, and the [guard-first deploy command](#required-dokploy-deploy-command).
 `.github/workflows/deploy-images.yml` (`Deploy images`) runs on GitHub-hosted
 runners only:
 
-- **Every pull request** checks that the deploy Compose files contain no `build:`
-  key (`scripts/deploy-images.py check`), renders `compose.dokploy.yaml` alone and
-  with `compose.build.yaml`, and builds and smoke-tests every image. It has a
-  read-only token, no secrets, and publishes nothing.
+- **A pull request that changes what an image is built from**, and every push to
+  `dev`, renders `compose.dokploy.yaml` alone and with `compose.build.yaml`, and
+  builds and smoke-tests every image, all in one job. It has a read-only token, no
+  secrets, and publishes nothing. Every pull request checks that the deploy Compose
+  files contain no `build:` key (`tests/test_deploy_images.py`).
 - **A push to `main`** builds each image once as an OCI archive with an SBOM and
   provenance, on base images pinned to their current digests, smoke-tests that
   archive, and publishes exactly those bytes to GHCR. Each image gets the
@@ -367,8 +368,7 @@ from the checkout; they are not deploy files for a shared production host.
 
 ## Checks
 
-- `scripts/deploy-images.py check` (in the `Deploy images` workflow and
-  `tests/test_deploy_images.py`): no deploy Compose file has a `build:` key, a build
+- `scripts/deploy-images.py check` (in `tests/test_deploy_images.py`): no deploy Compose file has a `build:` key, a build
   pull policy, an `extends:` or an `include:` (or any unknown top-level key); each
   published service reads its image from its variable with the fail-closed
   default; `postgres` and `tailscale` default to digests; the `image-guard`
@@ -379,7 +379,7 @@ from the checkout; they are not deploy files for a shared production host.
 - `scripts/deploy-images.py check-rendered --require-digests` (in the workflow):
   `docker compose config` of every profile, with sample digests, builds nothing
   and names only digest references.
-- `tests/smoke_deploy_images.sh` (the `Deploy images` workflow's smoke job): on a host with no image cache, a deploy of
+- `tests/smoke_deploy_images.sh` (by hand; CI does not run it): on a host with no image cache, a deploy of
   `compose.dokploy.yaml` from a local registry only pulls; a tag pushed over with
   other content after the deploy does not change what a redeploy runs; an unset or
   empty variable fails at the pull and runs nothing, even with a stale `:local`
@@ -389,8 +389,8 @@ from the checkout; they are not deploy files for a shared production host.
   not run the check; and a refused redeploy over a running stack keeps the running
   container with the guard-first command, while a plain `up` runs nothing
   unpinned.
-- `tests/smoke_deploy_hardening.sh` (the same workflow, with Compose v2.26.0 and
-  v5.8.1): over a running stack of `main` before #494 and of v0.1.0b1, with stand-in
+- `tests/smoke_deploy_hardening.sh` (by hand; CI does not run it. Run it with Compose
+  v2.26.0 and v5.8.1 before changing the origin network or the deploy command): over a running stack of `main` before #494 and of v0.1.0b1, with stand-in
   containers and a TCP relay for the gateway, a missing or wrong range touches nothing,
   a range or subnet change and a rollback keep the gateway's address, the traffic and
   PostgreSQL's data, and `secrets-runtime` tells a rotated secret from a stale one.

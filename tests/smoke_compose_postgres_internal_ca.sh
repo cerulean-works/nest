@@ -29,6 +29,8 @@ fixture=$(mktemp -d)
 . tests/smoke_isolation.sh
 export COMPOSE_PROJECT_NAME=$(smoke_name nest-postgres-internal-ca-smoke)
 export NEST_CONTROLLER_IMAGE=${NEST_CONTROLLER_IMAGE:-nest-controller:test}
+# Not the default origin network, which smoke_compose_env.sh uses: they can run side by side.
+export NEST_GRPC_ORIGIN_SUBNET=10.253.246.0/28 NEST_GRPC_GATEWAY_ADDRESS=10.253.246.2
 compose=(docker compose -f compose.dokploy.yaml -f compose.build.yaml --env-file "$fixture/.env" --profile local-db --profile migrate)
 lifetime=120 # seconds: reissued after 80, looked at every 10
 

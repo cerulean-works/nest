@@ -133,10 +133,11 @@ run. A stale file only unbalances the shards; it never changes which tests run.
 
 ### CI topology
 
-Each pull request runs these workflows concurrently. A new commit cancels the pull
+Each pull request runs the workflows its files can affect; a push to `dev` or `main`
+runs every one of them, except that `Docs` skips `dev`. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
-never cancelled. In each workflow a `route` job first decides
-[where its jobs run](#where-ci-runs).
+never cancelled. Each job's `runs-on` holds the rule for [where it runs](#where-ci-runs),
+and `tests/test_ci_routing.py` checks that every copy is the same.
 
 - **Tests**: on Evergreen one job, `test (3.14, shard 1/1)`; on GitHub-hosted runners four
   parallel shards and a `coverage` job. Each test job has PostgreSQL 17, a TLS PostgreSQL
@@ -149,14 +150,24 @@ never cancelled. In each workflow a `route` job first decides
   is skipped. A pull request runs it only when it changes the lock, the stored login,
   those tests or what they import; every push to `dev` or `main` runs it.
 - **Code Quality**: ruff lint, ruff format and ty.
-- **Controller container**: eight parallel `smoke (...)` jobs, each on its own
-  runner with its own Controller image build: `controller` (Compose file validation,
-  the in-image unittest suite, wheel selection with the image's own uv,
-  `smoke_compose.sh`), `postgres`, `env-only`,
-  `postgres-upgrade`, `postgres-tls`, `tailnet-ssh`, `public-grpc-networks` and
-  `two-environments`. The `test` job keeps the workflow's single check and fails
-  unless every smoke job succeeded. Their PostgreSQL keeps the deployment's own
-  Compose settings, durable commits included: these jobs test that deployment.
+- **Controller container** (`smoke (controller)`): Compose file validation, the
+  in-image unittest suite, wheel selection with the image's own uv, and
+  `smoke_compose.sh`. It skips pull requests that change only `docs/` or `console/`.
+- **Deployment smokes**: nine smoke tests of the Compose and Dokploy deployments, in one
+  job on one Controller image (`tests/run_deployment_smoke.sh` lists them): first
+  `two-environments`, whose doctor checks look at the whole host, then the others side
+  by side. Pull requests run them when they change a deployment file, the database, the
+  configuration or how the Controller serves gRPC (the workflow's `paths`). A failed
+  one never stops the others, and each has its own log group. They share a Docker
+  daemon, so each needs its own names (`tests/smoke_isolation.sh`) and fixed subnets.
+  Their PostgreSQL keeps the deployment's own Compose settings, durable commits
+  included: they test that deployment.
+- **Console**: type check, lint, unit tests and the committed build, on pull requests
+  that change `console/` or that build.
+- **Deploy images**: builds and checks all five deploy images side by side in one job,
+  on pull requests that change what they are built from; see
+  [Deploy prebuilt images](deploy-images).
+- **Docs**: one job builds the Release text and, on pull requests, the Main rendering.
 - **HPC runtime image**: builds the `hpc-runtime` target once as an OCI archive,
   runs `smoke_hpc_runtime.sh` against that exact image and records its manifest.
   Only pushes to `main` and release tags publish to GHCR, from separate jobs; see
@@ -198,8 +209,7 @@ every job that publishes stay on GitHub-hosted runners. The repository variable
 
 1. Run `gh variable set NEST_CI_EVERGREEN --repo cerulean-works/nest --body false`.
 2. Cancel the runs that wait for Evergreen.
-3. Re-run **all** their jobs. Re-running only the failed ones keeps the earlier choice of
-   runner.
+3. Re-run **all** their jobs, so that every job gets a new runner.
 
 **Approving a fork's CI run.** A fork can edit the workflows and ask for Evergreen itself,
 so the maintainer's approval is what keeps its code off those machines. Read the whole

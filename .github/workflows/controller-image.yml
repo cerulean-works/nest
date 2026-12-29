@@ -1,7 +1,13 @@
 name: Controller container
 
+# The Controller image and its smoke test, on every pull request that can change it. The
+# other smoke tests need a deployment, database, configuration or gRPC change to break:
+# deployment-smokes.yml.
 on:
   pull_request:
+    paths-ignore:
+      - docs/**
+      - console/**
   push:
     branches: [main, dev]
   workflow_dispatch:
@@ -16,151 +22,79 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted for forks, Evergreen CI for trusted events.
-  route:
-    uses: ./.github/workflows/ci-route.yml
-    with:
-      hosted: ubuntu-24.04
-      evergreen: evergreen-ci-2vcpu-4gbram
-
-  # The smoke groups are independent, so each runs on its own runner with its own
-  # image build (about 10 seconds). On GitHub-hosted runners and Evergreen Kata VMs
-  # each job has a Docker daemon of its own, and NEST_SMOKE_ID still gives every
-  # Compose project, network, container and image tag a name of this run and group.
-  # Groups are sized to their memory and container concurrency needs on Evergreen.
   smoke:
-    needs: route
-    name: smoke (${{ matrix.group }})
-    runs-on: ${{ needs.route.outputs.self-hosted == 'true' && matrix.evergreen || 'ubuntu-24.04' }}
+    name: smoke (controller)
+    # Evergreen CI for trusted events, GitHub-hosted for forks (tests/test_ci_routing.py).
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-4vcpu-8gbram' || 'ubuntu-24.04' }}
     timeout-minutes: 20
+    # Every Compose project, network, container and image tag has this run's name.
     env:
-      NEST_SMOKE_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
-      NEST_CONTROLLER_IMAGE: nest-controller:ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: controller
-            evergreen: evergreen-ci-4vcpu-8gbram
-            title: Validate Compose files; test Controller RPCs and Compose SSH credentials
-            script: |
-              docker compose -f compose.tailscale.yaml config --quiet
-              docker compose -f compose.tailscale-shared.yaml config --quiet
-              NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml config --quiet
-              python tests/check_shared_compose.py
-              # The image records the commit it was built from, and its entrypoint
-              # exports it for the Console's install command (#395).
-              test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" sh -c 'echo "$NEST_BUILD_REVISION"')" \
-                = "$(git rev-parse HEAD)"
-              # The release channel records itself and derives the install ref from
-              # the package version with no pin set (#424); the default stays `main`.
-              test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" cat /opt/nest/CHANNEL)" = main
-              release_image="$NEST_CONTROLLER_IMAGE-release"
-              docker build --build-arg NEST_BUILD_CHANNEL=release -t "$release_image" .
-              test "$(docker run --rm "$release_image" sh -c 'echo "$NEST_BUILD_CHANNEL"')" \
-                = release
-              derived=$(docker run --rm "$release_image" python -c \
-                'from nest.config import _image_install_ref as f; print(f("", "release"))')
-              version=$(docker run --rm "$release_image" python -c \
-                'import nest; print(nest.__version__)')
-              case "$version" in
-              *[!0-9.abrc]*) test "$derived" = main ;;
-              *) test "$derived" = "v$version" ;;
-              esac
-              # The image has no test runner (pytest is a development dependency), so
-              # the run installs the locked `test` group, hash-checked, outside its venv.
-              uv export --frozen --only-group test --no-emit-project \
-                --output-file "$RUNNER_TEMP/test-requirements.txt"
-              docker run --rm --volume "$PWD/tests:/tests:ro" \
-                --volume "$PWD/docker:/docker:ro" \
-                --volume "$PWD/scripts:/scripts:ro" \
-                --volume "$PWD/poc:/poc:ro" \
-                --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
-                --entrypoint sh "$NEST_CONTROLLER_IMAGE" -c '
-                  /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
-                    --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
-                  PYTHONPATH=/tmp/test-deps exec python -m unittest discover -s /tests -v'
-              # Wheel selection (#435) with the image's own uv, as the Controller's user
-              # and as root, to which Linux doesn't apply the process limit.
-              test "$(docker run --rm --entrypoint uv "$NEST_CONTROLLER_IMAGE" --version | cut -d' ' -f2)" \
-                = "$(sed -nE 's|^COPY --from=ghcr.io/astral-sh/uv:([0-9.]+)@.*|\1|p' Dockerfile)"
-              for user in nest root; do
-                docker run --rm --init --user "$user" --env HOME=/tmp \
-                  --volume "$PWD/tests:/tests:ro" \
-                  --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
-                  --entrypoint sh "$NEST_CONTROLLER_IMAGE" -c '
-                    /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
-                      --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
-                    cd /tmp && PYTHONPATH=/tmp/test-deps exec python -m pytest -rs \
-                      -p no:cacheprovider /tests/test_wheel_selection.py /tests/test_selection_child.py'
-              done
-              bash tests/smoke_compose.sh
-              # The HPC runtime image is built and smoke-tested once, as the exact
-              # image it publishes, in hpc-runtime-image.yml.
-          - group: postgres
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test Compose default and local-db PostgreSQL deployments, persistence, and backups
-            script: bash tests/smoke_compose_postgres.sh
-          - group: env-only
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test the environment-only (Dokploy) deployment without mounted credentials
-            script: bash tests/smoke_compose_env.sh
-          - group: postgres-upgrade
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test the documented PostgreSQL 17 to 18 upgrade and rollback
-            script: bash tests/smoke_compose_postgres_upgrade.sh
-          - group: postgres-tls
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test the operator certificate override of the local-db PostgreSQL TLS (#127, #432)
-            script: bash tests/smoke_compose_postgres_tls.sh
-          - group: postgres-internal-ca
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test the local-db internal CA, leaf and CA rotation without downtime (#432)
-            script: bash tests/smoke_compose_postgres_internal_ca.sh
-          - group: tailnet-ssh
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test Controller-to-Login-Node SSH through the Tailnet proxy path
-            script: bash tests/smoke_tailnet_ssh.sh
-          - group: public-grpc-networks
-            evergreen: evergreen-ci-4vcpu-8gbram
-            title: Test the public gRPC gateway on a Dokploy-like multi-network host (#109)
-            script: bash tests/smoke_public_grpc_networks.sh
-          - group: two-environments
-            evergreen: evergreen-ci-4vcpu-8gbram
-            title: Test Main and Release side by side behind one real Traefik (#118)
-            script: bash tests/smoke_two_environments.sh
-          - group: redeploy-reclone
-            evergreen: evergreen-ci-2vcpu-4gbram
-            title: Test that a re-cloned checkout leaves the running gRPC services intact (#246)
-            script: bash tests/smoke_redeploy_reclone.sh
+      NEST_SMOKE_ID: ${{ github.run_id }}-${{ github.run_attempt }}-controller
+      NEST_CONTROLLER_IMAGE: nest-controller:ci-${{ github.run_id }}-${{ github.run_attempt }}-controller
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv
-        if: matrix.group == 'controller'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Build the Controller image with Compose
         run: docker compose build --pull controller
-      - name: ${{ matrix.title }}
+      - name: Validate Compose files; test Controller RPCs and Compose SSH credentials
         run: |
           set -euo pipefail
-          ${{ matrix.script }}
+          docker compose -f compose.tailscale.yaml config --quiet
+          docker compose -f compose.tailscale-shared.yaml config --quiet
+          NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml config --quiet
+          python tests/check_shared_compose.py
+          # The image records the commit it was built from, and its entrypoint
+          # exports it for the Console's install command (#395).
+          test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" sh -c 'echo "$NEST_BUILD_REVISION"')" \
+            = "$(git rev-parse HEAD)"
+          # The release channel records itself and derives the install ref from
+          # the package version with no pin set (#424); the default stays `main`.
+          test "$(docker run --rm "$NEST_CONTROLLER_IMAGE" cat /opt/nest/CHANNEL)" = main
+          release_image="$NEST_CONTROLLER_IMAGE-release"
+          docker build --build-arg NEST_BUILD_CHANNEL=release -t "$release_image" .
+          test "$(docker run --rm "$release_image" sh -c 'echo "$NEST_BUILD_CHANNEL"')" \
+            = release
+          derived=$(docker run --rm "$release_image" python -c \
+            'from nest.config import _image_install_ref as f; print(f("", "release"))')
+          version=$(docker run --rm "$release_image" python -c \
+            'import nest; print(nest.__version__)')
+          case "$version" in
+          *[!0-9.abrc]*) test "$derived" = main ;;
+          *) test "$derived" = "v$version" ;;
+          esac
+          # The image has no test runner (pytest is a development dependency), so
+          # the run installs the locked `test` group, hash-checked, outside its venv.
+          uv export --frozen --only-group test --no-emit-project \
+            --output-file "$RUNNER_TEMP/test-requirements.txt"
+          docker run --rm --volume "$PWD/tests:/tests:ro" \
+            --volume "$PWD/docker:/docker:ro" \
+            --volume "$PWD/scripts:/scripts:ro" \
+            --volume "$PWD/poc:/poc:ro" \
+            --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
+            --entrypoint sh "$NEST_CONTROLLER_IMAGE" -c '
+              /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
+                --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
+              PYTHONPATH=/tmp/test-deps exec python -m unittest discover -s /tests -v'
+          # Wheel selection (#435) with the image's own uv, as the Controller's user
+          # and as root, to which Linux doesn't apply the process limit.
+          test "$(docker run --rm --entrypoint uv "$NEST_CONTROLLER_IMAGE" --version | cut -d' ' -f2)" \
+            = "$(sed -nE 's|^COPY --from=ghcr.io/astral-sh/uv:([0-9.]+)@.*|\1|p' Dockerfile)"
+          for user in nest root; do
+            docker run --rm --init --user "$user" --env HOME=/tmp \
+              --volume "$PWD/tests:/tests:ro" \
+              --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
+              --entrypoint sh "$NEST_CONTROLLER_IMAGE" -c '
+                /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
+                  --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
+                cd /tmp && PYTHONPATH=/tmp/test-deps exec python -m pytest -rs \
+                  -p no:cacheprovider /tests/test_wheel_selection.py /tests/test_selection_child.py'
+          done
+          bash tests/smoke_compose.sh
+          # The HPC runtime image is built and smoke-tested once, as the exact
+          # image it publishes, in hpc-runtime-image.yml.
       # The scripts remove their own Compose projects; this removes the image tags.
       - name: Remove this job's images
         if: always()
         run: |
           docker image rm "$NEST_CONTROLLER_IMAGE" "$NEST_CONTROLLER_IMAGE-release" >/dev/null 2>&1 || true
-
-  # Keeps the single `test` check this workflow always reported. It fails unless every
-  # smoke group succeeded, including when a group failed, was cancelled or never ran.
-  test:
-    if: always()
-    needs: [route, smoke]
-    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
-    timeout-minutes: 5
-    steps:
-      - name: Require every smoke group to pass
-        env:
-          RESULT: ${{ needs.smoke.result }}
-        run: |
-          echo "smoke groups: $RESULT"
-          test "$RESULT" = success
