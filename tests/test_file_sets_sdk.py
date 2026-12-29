@@ -34,6 +34,7 @@ from nest.db import DatabaseError
 from nest.errors import (
     AUTHORIZATION_METADATA,
     ERROR_KIND_METADATA,
+    INFRASTRUCTURE_ERRORS,
     PROJECT_METADATA,
     AuthenticationRequiredError,
     ControllerRefusalError,
@@ -2543,6 +2544,41 @@ def test_the_hint_of_a_sign_in_or_a_timeout_carries_nothing_of_the_wire(
             file_set_calls.create(act)
         else:
             act.read("GetFileSet", ASKED)
+
+    error = raised.value
+    assert type(error) is cls
+    for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        for canary in THE_CANARIES:
+            assert canary not in text, canary
+
+
+@pytest.mark.parametrize("kind", [kind for _, kind, _ in OUTSIDE_THE_LIST])
+def test_a_kind_outside_the_list_is_one_of_the_infrastructure_errors(kind):
+    """Why the kinds of `OUTSIDE_THE_LIST` were chosen: `client._controller_error`
+    answers a kind of the infrastructure errors with the raw message before it looks
+    at the status, so such a kind is the one that could carry the wire into a hint."""
+    assert kind in INFRASTRUCTURE_ERRORS
+    assert kind not in file_set_calls.CONTROLLER_KINDS
+
+
+@pytest.mark.parametrize(("status", "kind", "cls"), OUTSIDE_THE_LIST)
+def test_the_hint_of_a_sign_in_or_a_timeout_on_the_listing_carries_nothing_of_the_wire(
+    listing, status, kind, cls
+):
+    """The call that lists the Projects ends `UNAUTHENTICATED` or `DEADLINE_EXCEEDED`
+    with a kind outside `CONTROLLER_KINDS`, a signed link and a bearer in its
+    details, and a trailer more. Its error is the hint Nest writes for that status,
+    and nothing of the wire is in it."""
+    listing.endings["ListEligibleProjects"] = [
+        (
+            status,
+            f"{THE_CANARIES[0]} bearer {THE_CANARIES[1]}",
+            ((ERROR_KIND_METADATA, kind), (client.JOB_ID_METADATA, THE_CANARIES[2])),
+        )
+    ]
+
+    with pytest.raises(cls) as raised:
+        nest.file_set(str(SET))
 
     error = raised.value
     assert type(error) is cls
