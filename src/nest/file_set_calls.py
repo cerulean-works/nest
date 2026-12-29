@@ -514,11 +514,11 @@ class _Act:
         sent again after a refusal for the rate, with the same bounds."""
         if self.config.project_id is not None or self.session is None:
             return None
+        tries = _Tries()
         while True:
             wait = _rate.pace()
             if wait > 0:
                 _sleep(wait)
-            tries = _Tries()
             try:
                 choice = select_project(
                     self.config,

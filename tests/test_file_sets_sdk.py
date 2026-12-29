@@ -2129,6 +2129,53 @@ def test_a_kind_no_row_of_the_sdk_names_ends_its_message_once(refusing, marked):
     )
 
 
+def test_a_listing_always_refused_for_its_rate_raises_the_refusal_at_the_ninth_try(
+    listing, monkeypatch
+):
+    """`ListEligibleProjects` is refused with the kind `rate_limited` on every try.
+    As a call of `send` is, the listing is sent at most nine times in a row: then
+    the refusal is raised, `ControllerRefusalError` with the message of the
+    Controller and the kind as its reason, and no call on the file set is sent."""
+    listing.endings["ListEligibleProjects"] = [RATE_LIMITED] * 9
+    waits = waits_of(monkeypatch)
+
+    with pytest.raises(ControllerRefusalError) as raised:
+        nest.file_set(str(SET))
+
+    error = raised.value
+    said = ("RESOURCE_EXHAUSTED", TOO_MANY, "rate_limited")
+    assert (type(error), error.status, error.message, error.reason) == (
+        ControllerRefusalError,
+        *said,
+    )
+    assert len(asked(listing, "ListEligibleProjects")) == 9
+    assert len(waits) == 8 and listing.service.calls == []
+
+
+def test_a_listing_always_refused_with_no_kind_raises_the_refusal_at_the_fourth_try(
+    listing, monkeypatch
+):
+    """`ListEligibleProjects` is refused with `RESOURCE_EXHAUSTED` and no kind on
+    every try. As a call of `send` is, the listing is sent at most four times: then
+    the refusal is raised, with the text Nest writes as no kind came, and no call
+    on the file set is sent."""
+    listing.endings["ListEligibleProjects"] = [UNMARKED] * 4
+    waits = waits_of(monkeypatch)
+
+    with pytest.raises(ControllerRefusalError) as raised:
+        nest.file_set(str(SET))
+
+    error = raised.value
+    assert (type(error), error.status, error.reason) == (
+        ControllerRefusalError,
+        "RESOURCE_EXHAUSTED",
+        None,
+    )
+    assert error.message == file_set_calls._UNNAMED.format(status="RESOURCE_EXHAUSTED")
+    assert len(asked(listing, "ListEligibleProjects")) == 4
+    assert waits == [2, 4, 8] and listing.service.calls == []
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""
