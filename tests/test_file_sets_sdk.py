@@ -1,9 +1,12 @@
 """The errors of the SDK on file sets and the frame of its calls, as the SDK meets
 them on a stand-in Controller."""
 
+import json
 import logging
 import os
 import re
+import subprocess
+import sys
 from datetime import UTC, datetime
 from typing import cast
 from unittest import mock
@@ -48,7 +51,7 @@ from nest.file_set_rpc import (
     START_AGAIN_METADATA,
     STORE_OFF_MESSAGE,
 )
-from nest.manifest import PAGE_BYTES
+from nest.manifest import PAGE_BYTES, SET_PAGES
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 NOT_FOUND = "No file set with that ID"
@@ -74,6 +77,30 @@ def test_the_error_holds_none_where_no_kind_and_no_status_are_given():
     error = FileSetNotFoundError(NOT_FOUND)
     assert error.reason is None
     assert error.status is None
+
+
+def test_a_fresh_import_of_nest_loads_no_module_of_the_controller():
+    """`import nest` is how a script that uses the SDK starts: it loads neither the
+    modules of the database of the Controller nor the driver of the database. Those
+    need not be where the SDK runs, and they are loaded by the calls that need them."""
+    asked = (
+        "import json, sys, nest, nest.file_set_calls; "
+        "print(json.dumps(sorted(m for m in sys.modules if m == 'psycopg' "
+        "or m.startswith(('psycopg.', 'nest.db')))))"
+    )
+
+    loaded = subprocess.run(
+        [sys.executable, "-c", asked], check=False, capture_output=True, text=True, timeout=120
+    )
+
+    assert (loaded.returncode, loaded.stderr) == (0, "")
+    assert json.loads(loaded.stdout) == []
+
+
+def test_the_bounds_of_a_page_are_those_the_controller_names():
+    """The SDK names the bounds of a page in its own module and loads no module of the
+    Controller: the two must say the same numbers."""
+    assert (file_set_calls.PAGE_BYTES, file_set_calls.SET_PAGES) == (PAGE_BYTES, SET_PAGES)
 
 
 STATE = "A file set that is uploading gives no file list and no download link"

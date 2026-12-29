@@ -42,7 +42,6 @@ from .errors import (
     UnsupportedFeatureError,
     rpc_context,
 )
-from .manifest import PAGE_BYTES, SET_PAGES
 from .polling import Pacer, is_rate_limited
 from .project_selection import is_interactive
 from .proto import execution_pb2, execution_pb2_grpc
@@ -79,6 +78,15 @@ _FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown", "manife
 
 LABEL_CHARACTERS = 200
 """The most characters the name of a file set holds."""
+
+PAGE_BYTES = 1024 * 1024
+"""The most bytes one page of a manifest holds. The Controller names the same bound in its
+module `manifest`; the SDK names its own and does not import that module, as `import nest`
+loads no module of the Controller. A test reads that the two are equal."""
+
+SET_PAGES = 1_000
+"""The most pages a manifest holds. As `PAGE_BYTES`: the same bound as the Controller names,
+named here by the SDK."""
 
 _HEX = "0123456789abcdef"
 """The letters of a hash as the Controller takes it: lowercase."""
@@ -292,7 +300,7 @@ def _hash(text: str) -> str:
 
 
 def _number(number: int) -> int:
-    """`number` as the number of a page, from 0 to [`manifest.SET_PAGES`] minus one,
+    """`number` as the number of a page, from 0 to [`SET_PAGES`] minus one,
     or `ValueError`."""
     if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number < SET_PAGES:
         raise ValueError(f"The number of a page is a whole number from 0 to {SET_PAGES - 1}.")
@@ -314,7 +322,7 @@ def _label(text: str) -> str:
 
 
 def _page(data: bytes) -> bytes:
-    """`data` as one page of the manifest: at most [`manifest.PAGE_BYTES`], or
+    """`data` as one page of the manifest: at most [`PAGE_BYTES`], or
     `ValueError`."""
     if not isinstance(data, bytes) or len(data) > PAGE_BYTES:
         raise ValueError(f"A page of the manifest is over {PAGE_BYTES} bytes.")
