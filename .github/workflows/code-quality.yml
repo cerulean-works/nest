@@ -5,7 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -16,11 +16,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-2vcpu-4gbram
 
   lint:
     needs: route

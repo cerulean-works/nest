@@ -476,8 +476,9 @@ class CredentialTests(_Base):
 
     def setUp(self):
         super().setUp()
+        self.clock = [0.0]
         self.policy = RpcPolicy(user_rate=6)
-        self.guard = RpcGuard(self.policy)
+        self.guard = RpcGuard(self.policy, clock=lambda: self.clock[0])
         service = ExecutionService(
             self.backend,
             executor="slurm",

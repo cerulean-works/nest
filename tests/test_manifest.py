@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from fine_timestamps import fine_directory
 
 from nest import archive, manifest
 
@@ -589,13 +590,20 @@ def test_a_file_of_one_part_with_a_list_of_parts_is_refused(size):
             read(data)
 
 
-def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(tmp_path, monkeypatch):
+@pytest.fixture
+def fine_path(tmp_path):
+    """The change time must differ between two writes in the same second."""
+    with fine_directory(tmp_path) as directory:
+        yield directory
+
+
+def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(fine_path, monkeypatch):
     # A stand-in for the reading of the file acts in the middle of the read, where
     # the test itself cannot: after the first block of 1 MiB was read, it writes
     # other bytes over the first MiB of the file and puts the old modification time
     # back. Nothing else is replaced: the file, its size, the opening and the two
     # looks at the file are the module's own.
-    path = tmp_path / "rewritten.bin"
+    path = fine_path / "rewritten.bin"
     path.write_bytes(bytes(2 * MIB + 5))
     before = path.stat()
     real_fdopen = os.fdopen

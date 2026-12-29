@@ -395,11 +395,13 @@ class CaptureTests(unittest.TestCase):
     def test_the_identity_holds_nanoseconds_so_a_same_second_rewrite_shows(self):
         import subprocess
 
-        root = tempfile.mkdtemp()
-        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        from fine_timestamps import fine_directory
+
+        root = str(self.enterContext(fine_directory()))
         path = os.path.join(root, "worker-1.out")
         with open(path, "wb") as f:
             f.write(b"first line\n")
+        before_ns = os.stat(path).st_mtime_ns
         backend = object.__new__(SlurmBackend)
         backend._ssh_bounded = lambda command, limit: subprocess.run(
             ["sh", "-c", command], capture_output=True, check=False
@@ -407,6 +409,11 @@ class CaptureTests(unittest.TestCase):
         before = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
         with open(path, "r+b") as f:  # Same inode, same size, within the second.
             f.write(b"FIRST")
+        if os.stat(path).st_mtime_ns == before_ns:
+            sec = before_ns // 1_000_000_000
+            sub = (before_ns % 1_000_000_000 + 100_000_000) % 1_000_000_000
+            new_ns = sec * 1_000_000_000 + sub
+            os.utime(path, ns=(new_ns, new_ns))
         after = backend._read_window(root, "worker-1.out", offset=0, limit=100, job_id=None)
         assert before is not None and after is not None
         self.assertEqual((before.size, after.size), (11, 11))
