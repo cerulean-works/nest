@@ -537,6 +537,46 @@ def test_a_folder_of_the_path_that_is_a_link_or_a_file_is_refused_by_its_path(
     assert ("notes.txt" in opened) is (not by_handle)
 
 
+def test_a_link_two_levels_under_the_root_is_refused_by_its_path_where_no_handle_can_be_used(
+    tmp_path, monkeypatch
+):
+    """By path, each folder of the path is looked at for a link, not the first
+    one only. A folder two levels under the root, with a folder under it, is
+    changed into a link to a folder outside: it is refused by its path, and
+    the link is not followed to the folder under it. The error names the
+    folder in the folder and nothing of the place the link points to."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", False)
+    root = tmp_path / "folder"
+    (root / "data" / "more" / "leaf").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "leaf" / "notes.txt").parent.mkdir(parents=True)
+    (outside / "leaf" / "notes.txt").write_bytes(b"outside")
+    leaf = os.fspath(root / "data" / "more" / "leaf")
+    assert manifest.open_folder(root, "data/more/leaf") == leaf
+    looked: list[str] = []
+    real = os.stat
+
+    def stating(path, *args, **kwargs):
+        looked.append(os.path.basename(os.fspath(path)))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stating)
+    (root / "data" / "more").rename(tmp_path / "moved")
+    (root / "data" / "more").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data/more is a symbolic link"
+    ) as refused:
+        manifest.open_folder(root, "data/more/leaf")
+
+    assert "outside" not in str(refused.value)
+    # The folder under the link is not looked for through the link.
+    assert "leaf" not in looked and leaf not in looked
+    with pytest.raises(manifest.ManifestRefused, match="^The folder data/more is a symbolic link"):
+        manifest.hash_file(root, "data/more/leaf/notes.txt")
+    # The folder above the link is still opened by its path.
+    assert manifest.open_folder(root, "data") == os.fspath(root / "data")
+
+
 @pytest.mark.parametrize("by_handle", [True, False], ids=["by handle", "by path"])
 def test_a_folder_is_opened_through_a_handle_by_which_its_entries_are_listed(
     tmp_path, monkeypatch, by_handle
