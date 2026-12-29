@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -704,6 +704,15 @@ class ComposeFileTests(unittest.TestCase):
                 self.assertIn(
                     "the output can quote the env file and must not be shared", out.getvalue()
                 )
+                # Compose prints the absolute path even with --env-file .env.
+                with chdir(directory):
+                    relative = doctor.compose_config_check(
+                        {}, "main", ".env", "nest", doctor.Docker(), True, {}
+                    )
+                self.assertEqual(relative.status, "FAIL")
+                self.assertRegex(relative.detail, r"cannot read \.env at line [0-9]+")
+                self.assertNotIn("run it by hand", relative.detail)
+                self.assertNotIn(token[:6], relative.detail)
 
     def test_hint_keeps_a_path_and_project_name_with_shell_characters(self):
         tricky = "secrets ;$'\"quoted"

@@ -1,6 +1,7 @@
 """Prebuilt, digest-pinned deploy images (#467): scripts/deploy-images.py, the
 Deploy images workflow and the deployment doctor's image_pinning check."""
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -707,11 +708,11 @@ class ComposeConfigCheckTests(unittest.TestCase):
         self.calls = []
         return self.doctor.Docker(run=run)
 
-    def check(self, docker, deploy=True, images=None):
+    def check(self, docker, deploy=True, images=None, env_file=None):
         return self.doctor.compose_config_check(
             dict(REVISION_IMAGES) if images is None else images,
             "main",
-            str(self.env_file),
+            str(self.env_file) if env_file is None else env_file,
             "nest",
             docker,
             deploy,
@@ -872,6 +873,10 @@ class ComposeConfigCheckTests(unittest.TestCase):
                 "prefix before failed to read",
                 f"validating config: failed to read {self.env_file}: line 7: BAD={canary}\n",
             ),
+            (
+                "quoted diagnostic with a canary",
+                f'quotes "failed to read {canary}: line 7:" here\n',
+            ),
         ):
             with self.subTest(label):
                 hidden = self.check(self.stub(returncode=1, stderr=stderr))
@@ -882,6 +887,22 @@ class ComposeConfigCheckTests(unittest.TestCase):
                 self.assertIn("its message is not shown", hidden.detail)
                 self.assertIn("can quote the env file and must not be shared", hidden.detail)
                 self.assertIn("run it by hand to see why: printf ", hidden.detail)
+
+    def test_a_relative_env_file_still_reports_the_line_without_composes_text(self):
+        canary = "compose-relative-canary-" + "5" * 12
+        with contextlib.chdir(self.dir):
+            line = self.check(
+                self.stub(
+                    returncode=1,
+                    stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+                ),
+                env_file=".env",
+            )
+        self.assertEqual(line.status, "FAIL")
+        self.assertIn("cannot read .env at line 2", line.detail)
+        self.assertNotIn(str(self.env_file), line.detail)
+        self.assertNotIn(canary, line.detail)
+        self.assertNotIn("run it by hand", line.detail)
 
     def test_hand_run_cuts_only_the_config_format_json_ending(self):
         hint = self.doctor.compose_hand_run(

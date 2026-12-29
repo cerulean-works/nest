@@ -643,7 +643,14 @@ class RecoverMigrateTests(unittest.TestCase):
             "missing Pid": variant(lambda r: r["State"].pop("Pid")),
             "missing StartedAt": variant(lambda r: r["State"].pop("StartedAt")),
             "wrong Pid type": variant(lambda r: r["State"].update(Pid="0")),
+            "Pid: false": variant(lambda r: r["State"].update(Pid=False)),
             "empty StartedAt": variant(lambda r: r["State"].update(StartedAt="")),
+            "missing Config": variant(lambda r: r.pop("Config")),
+            "Config not an object": variant(lambda r: r.update(Config=[])),
+            "missing Labels": variant(lambda r: r["Config"].pop("Labels")),
+            "Labels not an object": variant(lambda r: r["Config"].update(Labels=[])),
+            "missing Created": variant(lambda r: r.pop("Created")),
+            "Created not text": variant(lambda r: r.update(Created=0)),
         }
         for case, answer in failed_cases.items():
             with self.subTest(case=case):
