@@ -1662,7 +1662,13 @@ def test_delete_with_the_names_sends_the_mark(refusing):
 
 
 THE_WRITES = [
-    (file_set_calls.create, (), {}, "CreateFileSet", file_set_calls.CREATED_OR_NOT),
+    (
+        file_set_calls.create,
+        (),
+        {},
+        "CreateFileSet",
+        file_set_calls.CREATED_OR_NOT.format(named=file_set_calls.NAMED_BY_NO_LABEL),
+    ),
     (
         file_set_calls.put_page,
         (str(SET), b"{}"),
@@ -1927,6 +1933,31 @@ def test_nothing_of_a_listing_that_ended_badly_reaches_its_error(listing, status
         assert "abc.def.ghi" not in written
         assert "abc123" not in written
     assert (error.__cause__, error.__suppress_context__) == (None, True)
+
+
+@pytest.mark.parametrize(
+    ("label", "named"),
+    [
+        ("names of a test", "that has the label names of a test"),
+        ("a {label}", "that has the label a {label}"),
+        ("", "with no name"),
+    ],
+)
+def test_the_text_of_a_creation_whose_outcome_is_not_known_names_the_label(
+    refusing, monkeypatch, label, named
+):
+    """Another sender may make a newer set in the same Project, so the text says
+    which set to look for by the label the SDK asked for, or by its having no
+    name."""
+    refusing.endings["CreateFileSet"] = [LOST]
+
+    with _Act() as act, pytest.raises(FileSetUnknownError) as raised:
+        file_set_calls.create(act, label=label)
+
+    said = file_set_calls.CREATED_OR_NOT.format(named=named)
+    assert str(raised.value) == said
+    assert label in said or named in said
+    assert "the newest one there " + named in said
 
 
 def deadlines(act, name, given):

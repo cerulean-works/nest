@@ -873,17 +873,23 @@ def create(act: _Act, *, label: str = "") -> FileSet:
     (`ValueError`). When the call ends and the SDK cannot say whether the set was
     made, `FileSetUnknownError` says which read answers that."""
     asked = execution_pb2.CreateFileSetRequest(kind="inputs", label=_label(label))
-    return FileSet._read(act.change("CreateFileSet", asked, CREATED_OR_NOT))
+    named = NAMED_BY.format(label=label) if label else NAMED_BY_NO_LABEL
+    return FileSet._read(act.change("CreateFileSet", asked, CREATED_OR_NOT.format(named=named)))
 
 
 CREATED_OR_NOT = (
     "Nest cannot say whether the file set was made: the call that makes it ended "
     "without an answer that says. Read the file sets of the Project with "
-    "`nest.file_sets()`: a set this call made is the newest one there. When no "
-    "set is new there, none was made."
+    "`nest.file_sets()`: the set this call made is the newest one there {named}. "
+    "When no set is new there, none was made."
 )
 """What the SDK says when it cannot say whether a file set was made. Do not make
 the call again before that read: made twice, there are two file sets."""
+
+NAMED_BY = "that has the label {label}"
+NAMED_BY_NO_LABEL = "with no name"
+"""How the text above says which set to look for. The SDK names the label it asked
+for, as another sender may have made a newer set in the same Project."""
 
 
 def put_page(act: _Act, file_set_id: str, data: bytes) -> FileSet:
