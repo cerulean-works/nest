@@ -18,6 +18,7 @@ on:
       - src/nest/login.py
       - src/nest/login_notice.py
       - src/nest/no_redirect.py
+      - pyproject.toml
       - tests/conftest.py
       - tests/test_file_lock.py
       - tests/test_credentials_lock.py
