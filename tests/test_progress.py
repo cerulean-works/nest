@@ -565,10 +565,11 @@ def test_a_poll_that_cannot_renew_the_login_does_not_affect_the_call(fast_polls)
     progress, stream = plain()
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    for _ in range(100):
-        if progress._lost:
-            break
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
+    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
     assert progress._text == "Waiting (last seen: queued on Slurm)"
     progress.finished()
     assert polls.count == 2
@@ -582,10 +583,11 @@ def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_pol
     progress, stream = plain(clock)
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    for _ in range(100):
-        if progress._lost:
-            break
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
+    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
     assert progress._text == "Waiting (last seen: queued on Slurm)"
     clock.advance(3720)
     progress.failed(ConnectionError("gone"))

@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar
+from unittest import mock
 
 from test_console import _evidence
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
@@ -24,6 +25,7 @@ from test_registry_admission import browser
 
 from nest.auth import INSECURE_SESSION_COOKIE
 from nest.authz import AdminService
+from nest.authz.usage import parse_range
 
 SLURM_TIME = "%Y-%m-%dT%H:%M:%S"
 
@@ -1175,11 +1177,18 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
     def setUp(self):
         super().setUp()
         # The runs are from the days before this month: `Last 30 days` holds them, `This
-        # month` holds nothing, so the figures of the two ranges differ. The browser's clock
-        # is on a day after them; Nest is never asked for a range that lies in the future.
+        # month` holds nothing, so the figures of the two ranges differ. Both clocks are on
+        # a fixed day after them, so the test does not depend on the day it runs; Nest is
+        # never asked for a range that lies in the future.
+        self.clock_time = datetime(2026, 12, 28, 5, tzinfo=UTC)
+        patcher = mock.patch(
+            "nest.auth.usage_api.parse_range",
+            lambda start, end: parse_range(start, end, now=self.clock_time),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.ran_late()
         self.scenario()
-        self.clock_time = datetime(2026, 12, 28, 5, tzinfo=UTC)
 
     def ran_late(self):
         self.start = datetime(2026, 11, 29, 12, tzinfo=UTC)
@@ -1222,6 +1231,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
 
     def test_a_malformed_answer_shows_the_error_and_a_retry_reads_the_figures(self):
         page = self.open_as(self.member)
+        page.clock.install(time=self.clock_time)
         page.set_viewport_size({"width": 360, "height": 800})
         asked: list[str] = []
 
@@ -1261,7 +1271,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.set_viewport_size({"width": 360, "height": 800})
         asked: list[str] = []
         held = self.holds(page, asked)
-        page.clock.install()
+        page.clock.install(time=self.clock_time)
         # The page is not waited for: its first read is the one never answered.
         page.goto(f"{self.base}/console#/usage")
         self.wait_for_reads(page, asked, 1)
