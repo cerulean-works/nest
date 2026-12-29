@@ -22,7 +22,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1267,10 +1267,11 @@ def _sent(
 ) -> tuple[FileLink, ...]:
     """Sends the files of `links` from `root`, at most `jobs` at a time, and
     answers the links the store refused whose file has a link left to try. The
-    third refusal of a file, and any other error, end the round: the files of
-    the round that have not started are then dropped, the files being sent end
-    first, and the error is raised then. Nothing of a dropped file reaches the
-    store."""
+    third refusal of a file, any other error, and Ctrl+C in the thread of the
+    caller end the round: the files of the round that have not started are then
+    dropped, the files being sent stop at their next read and nothing of them
+    is kept by the store, and the error is raised then. Nothing of a dropped
+    file reaches the store."""
     from . import file_transfer
 
     refused = []
@@ -1279,11 +1280,15 @@ def _sent(
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
 
     def send(link: FileLink) -> None:
-        """Sends one file, unless the round failed before it started."""
+        """Sends one file, unless the round stopped before it started."""
         if stopped.is_set():
             return
         try:
-            file_transfer.send_file(link, root / link.path)
+            file_transfer.send_file(link, root / link.path, stop=stopped.is_set)
+        except file_transfer._Stopped:
+            # The round stopped, as another file failed or Ctrl+C came: the error
+            # of that ends the send, and this file is not one that was sent.
+            return
         except FileSetBusyError:
             # A link refused once more ends the send: no other file is to start.
             if link.place in last:
@@ -1293,26 +1298,36 @@ def _sent(
             stopped.set()
             raise
 
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        sent = {pool.submit(send, link): link for link in links}
-        for future in as_completed(sent):
-            if future.cancelled():
-                continue
-            link = sent[future]
-            try:
-                future.result()
-            except FileSetBusyError:
-                tries[link.place] = tries.get(link.place, 0) + 1
-                if tries[link.place] == LINK_TRIES:
-                    failure = failure or file_transfer._refused(link, LINK_TRIES)
-                else:
-                    refused.append(link)
-            except (OSError, ValueError) as error:
-                failure = failure or error
-            if failure is not None:
-                stopped.set()
-                for other in sent:
-                    other.cancel()
+    sent: dict[Future[None], FileLink] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            sent = {pool.submit(send, link): link for link in links}
+            for future in as_completed(sent):
+                if future.cancelled():
+                    continue
+                link = sent[future]
+                try:
+                    future.result()
+                except FileSetBusyError:
+                    tries[link.place] = tries.get(link.place, 0) + 1
+                    if tries[link.place] == LINK_TRIES:
+                        failure = failure or file_transfer._refused(link, LINK_TRIES)
+                    else:
+                        refused.append(link)
+                except (OSError, ValueError) as error:
+                    failure = failure or error
+                if failure is not None:
+                    stopped.set()
+                    for other in sent:
+                        other.cancel()
+    except BaseException:
+        # The error of the thread of the caller, as Ctrl+C: the files that have
+        # not started are dropped and the files being sent stop at their next
+        # read. The pool ends before the error goes on.
+        stopped.set()
+        for other in sent:
+            other.cancel()
+        raise
     if failure is not None:
         raise failure
     return tuple(refused)
@@ -1385,6 +1400,9 @@ def send_files(
             file changed while the files were sent: the send ends before the
             seal, and the files sent before and those being sent then stay in
             the file store; send the folder again with `file_set_id`.
+        `KeyboardInterrupt`: When Ctrl+C ends the send. The files being sent
+            stop at their next block and the files of that round that have not
+            started are not sent; the set is not sealed.
         [`errors.FileSetError`]: If the Controller refused a call; the class
             says which. [`errors.FileSetBusyError`] also ends the send when the
             file store refused the link of a file three times.

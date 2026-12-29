@@ -313,6 +313,29 @@ def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_p
     assert store.made == 0
 
 
+def test_a_file_whose_round_stops_ends_between_two_reads_and_the_store_holds_nothing(
+    store, tmp_path
+):
+    """The round says stop after 300 reads of the body: about two blocks of the
+    three went to the store. The body stops there, and the store keeps nothing
+    of what it got: a body shorter than the length of its link is refused."""
+    body = body_of(3 * BLOCK)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    reads = []
+
+    def stop():
+        reads.append(1)
+        return len(reads) == 300
+
+    with pytest.raises(file_transfer._Stopped):
+        file_transfer.send_file(link, where, stop=stop)
+
+    assert len(reads) == 300
+    assert versions_at(store, link) == [] and store.made == 0
+
+
 @pytest.mark.parametrize("kind", ["link", "fifo", "missing"])
 def test_what_cannot_be_opened_as_a_regular_file_is_refused_and_nothing_is_sent(
     store, tmp_path, kind
@@ -640,9 +663,9 @@ def test_a_file_missing_at_the_seal_ends_the_send_and_a_send_taken_up_again_seal
     where = folder(tmp_path, ("a.bin", b"faces"), ("b/c.txt", b"of the test"))
     real = file_transfer.send_file
 
-    def sent(link, path):
+    def sent(link, path, **kwargs):
         # The store has not got the second file when the seal is asked.
-        return None if link.path == "b/c.txt" else real(link, path)
+        return None if link.path == "b/c.txt" else real(link, path, **kwargs)
 
     monkeypatch.setattr(file_transfer, "send_file", sent)
     with pytest.raises(FileSetFilesError) as fault:
@@ -811,13 +834,14 @@ def test_a_file_changed_after_its_links_were_asked_ends_the_send_before_the_seal
     assert held_bodies(store) == []
 
 
-def test_the_file_being_sent_when_the_round_failed_ends_first_and_a_send_taken_up_again_sends_the_rest(
+def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_again_sends_all(
     store, served, tmp_path, monkeypatch
 ):
     """Two files are sent at a time. The first ends the round with an error
-    while the second is being sent: that one ends before the error is raised,
-    the two others have not started and are dropped. A send that takes the set
-    up again sends them and seals the set."""
+    while the second waits to be read: that one stops before any of it is
+    read, the two others have not started and are dropped, and nothing is in
+    the store. A send that takes the set up again sends the four files and
+    seals the set."""
     where = folder(tmp_path, *((f"f{number}", b"f") for number in range(4)))
     real = file_transfer.send_file
     started, let_go = Event(), Event()
@@ -838,7 +862,7 @@ def test_the_file_being_sent_when_the_round_failed_ends_first_and_a_send_taken_u
     with pytest.raises(FileChangedError, match="f0 changed"):
         file_set_calls.send_files(where, jobs=2)
 
-    assert held_bodies(store) == [b"f"]
+    assert held_bodies(store) == []
     assert "SealFileSet" not in names_of(served)
 
     monkeypatch.setattr(file_transfer, "send_file", real)

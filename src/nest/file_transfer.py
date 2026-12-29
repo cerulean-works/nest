@@ -22,7 +22,7 @@ import stat
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -320,6 +320,14 @@ def _opened(where, path: str) -> tuple[IO[bytes], os.stat_result]:
     return source, before
 
 
+class _Stopped(Exception):
+    """The body of a file stopped between two of its reads, because the round
+    that sends it was stopped. What went to the store before is a part of the
+    file with its last block left out, and the store keeps nothing of a body
+    shorter than the length of its link. Only the round that stopped catches
+    it."""
+
+
 class _Body:
     """The body of the `PUT` that sends a file: the bytes of the open file,
     read by blocks of `BLOCK`. The SHA-256 is made as the bytes pass, and the
@@ -327,12 +335,24 @@ class _Body:
     the file agree with what the link was made for. So the store never gets a
     whole body of a file that changed: it lacks the last block.
 
+    When `stop` is given and says so, `read` stops between two of its reads
+    and raises `_Stopped`: what was read to then went to the store, and no
+    last block did.
+
     Raises [`errors.FileChangedError`]: from `read`, when the file is not the
         one the link was made for. The store then gets no last block.
     """
 
-    def __init__(self, source: IO[bytes], before: os.stat_result, link: FileLink) -> None:
+    def __init__(
+        self,
+        source: IO[bytes],
+        before: os.stat_result,
+        link: FileLink,
+        stop: Callable[[], bool] | None = None,
+    ) -> None:
         self._source = source
+        self._stop = stop
+        """Says whether the body is to stop; never asked when unset."""
         self._before = (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
         self._link = link
         self._whole = hashlib.sha256()
@@ -374,7 +394,10 @@ class _Body:
 
     def read(self, size: int = -1) -> bytes:
         """The next bytes, at most `size` of them when `size` is not negative,
-        and `b""` after the last byte."""
+        and `b""` after the last byte. Raises `_Stopped` between two reads
+        when `stop` says so."""
+        if self._stop is not None and self._stop():
+            raise _Stopped
         self._fill()
         take = self._block if size is None or size < 0 else self._block[:size]
         self._block = self._block[len(take) :]
@@ -391,7 +414,13 @@ def _refused(link: FileLink, times: int) -> FileSetBusyError:
     )
 
 
-def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> tuple[int, str]:
+def send_file(
+    link: FileLink,
+    path,
+    *,
+    opener: OpenerDirector | None = None,
+    stop: Callable[[], bool] | None = None,
+) -> tuple[int, str]:
     """Send the file at `path` through `link`, with its last block held back
     until the file is still the one the link was made for. Nothing here asks
     for a new link: the one given is used once.
@@ -401,6 +430,9 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
         path: Where the file is on this machine.
         opener (`OpenerDirector`, *optional*): What makes the `PUT`; the one
             that follows no redirect when unset.
+        stop (`Callable[[], bool]`, *optional*): Says whether the send is to
+            stop. The body then stops between two of its reads and raises
+            `_Stopped`; what went to the store before is not kept there.
 
     Returns:
         `tuple[int, str]`: The size and the SHA-256 of the bytes that were sent.
@@ -420,8 +452,8 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
     with source:
         if before.st_size != link.size:
             raise _changed(link.path)
-        body = _Body(source, before, link)
-        status, failed = None, False
+        body = _Body(source, before, link, stop)
+        status, failed, stopped = None, False, False
         try:
             # Made here: a link that urllib refuses raises ValueError, with the link
             # in the text of that error.
@@ -435,6 +467,10 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
             # That error says what it is and names the file: it is not an error of
             # the store.
             raise
+        except _Stopped:
+            # Raised again below, outside this block: its frames keep the
+            # connection to the store open until they are gone.
+            stopped = True
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
@@ -446,6 +482,8 @@ def send_file(link: FileLink, path, *, opener: OpenerDirector | None = None) -> 
             failed = True
         # The errors are made here and not in the blocks above: an error of
         # `urllib` holds the link, and no error of the SDK may keep it.
+        if stopped:
+            raise _Stopped
         if failed:
             raise FileTransferError(
                 f"{place}: the file store could not be reached.", link.path, link.place

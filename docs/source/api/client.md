@@ -208,10 +208,11 @@ walk ends the send with `FileChangedError`, and the seal is not asked:
 > The file data/faces.bin changed while the folder was sent. Send the folder
 > again.
 
-When a file ends the send with an error, the files that are being sent end
-first; the files of that round that have not started are not sent, so nothing
-half sent is left in the file store. A send that takes the file set up again
-sends them then.
+When a file ends the send with an error, or you press Ctrl+C while the files
+are sent, the files being sent stop at their next block and the files of
+that round that have not started are not sent, so nothing half sent is left
+in the file store. A send that takes the file set up again sends them then.
+Ctrl+C ends the send with `KeyboardInterrupt`.
 
 **A link the file store refused.** The file store may refuse the link of a
 file, as a link runs out. The SDK then asks for a new link for that file and
