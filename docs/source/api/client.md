@@ -178,18 +178,21 @@ When `exclude` takes every file of the folder, no call is made either:
 
 > exclude took every file of the folder data, so there is no file to send.
 
-**The line before the first call.** After the folder was walked and its
-pages made, and before the first call, the SDK writes one line to stderr:
+**The line once the file set is made.** After the folder was walked and its
+pages made, the SDK makes the file set and then writes one line to stderr:
+how many files are sent and their bytes together, the ID of the file set, and
+how a send that ends before the seal is taken up again. The line comes before
+any page or file is sent:
 
 ```text
-nest: sending 12 files (4.1 MiB).
+nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
 ```
 
 When some files have a name, or are in a folder, that starts with a dot, the
-line says how many, and goes on:
+line says how many between the two sentences:
 
 ```text
-nest: sending 12 files (4.1 MiB). 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out.
+nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
 ```
 
 **How the send goes.** The SDK makes a file set, puts the pages of the
@@ -212,7 +215,12 @@ When a file ends the send with an error, or you press Ctrl+C while the files
 are sent, the files being sent stop at their next block and the files of
 that round that have not started are not sent, so nothing half sent is left
 in the file store. A send that takes the file set up again sends them then.
-Ctrl+C ends the send with `KeyboardInterrupt`.
+Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
+to stderr, which names the file set and says how to take the send up again:
+
+> nest: the send of the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12 stopped
+> before the seal. Take it up again with
+> file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
 
 **A link the file store refused.** The file store may refuse the link of a
 file, as a link runs out. The SDK then asks for a new link for that file and

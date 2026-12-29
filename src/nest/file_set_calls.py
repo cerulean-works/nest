@@ -1423,13 +1423,23 @@ def send_files(
     if not 1 <= count <= LARGEST_JOBS:
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
     walked = file_transfer.walk(directory, exclude=exclude)
-    file_transfer.tell(walked)
     root = walked.root
-    with _Act() as act:
-        if taken is None:
-            made = create(act, label=name)
-            return _finished(act, made.file_set_id, walked.pages, 0, root, count)
-        get(act, taken)
-        accepted = pages(act, taken)
-        file_transfer.compare_pages(walked.pages, accepted)
-        return _finished(act, taken, walked.pages, len(accepted), root, count)
+    # The set whose send may end before its seal, or `None` while it is not
+    # known: a set that is ready already is not one to take up again.
+    open_set: str | None = None
+    try:
+        with _Act() as act:
+            if taken is None:
+                made = create(act, label=name)
+                open_set = made.file_set_id
+                file_transfer.tell(walked, open_set)
+                return _finished(act, open_set, walked.pages, 0, root, count)
+            found = get(act, taken)
+            open_set = None if found.state == "ready" else taken
+            accepted = pages(act, taken)
+            file_transfer.compare_pages(walked.pages, accepted)
+            return _finished(act, taken, walked.pages, len(accepted), root, count)
+    except KeyboardInterrupt:
+        if open_set is not None:
+            file_transfer.tell_stopped(open_set)
+        raise

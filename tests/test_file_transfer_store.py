@@ -582,7 +582,10 @@ def test_a_folder_is_sent_to_a_file_set_that_is_ready(store, served, tmp_path, c
         "SealFileSet",
     ]
     assert held_bodies(store) == sorted([b"", b"faces", b"of the test"])
-    assert capsys.readouterr().err == "nest: sending 3 files (16 bytes).\n"
+    assert capsys.readouterr().err == (
+        f"nest: sending 3 files (16 bytes) as the file set {IDENT}. A send that ends before "
+        f'the seal is taken up again with file_set_id="{IDENT}".\n'
+    )
 
 
 def _sealing(served, monkeypatch, before: Callable[[], None]) -> None:
@@ -1289,3 +1292,25 @@ def test_ctrl_c_ends_the_send_of_a_child_that_got_sigint_while_files_were_sent(t
     assert child.returncode == 0 and left["ended"] == "KeyboardInterrupt", err
     assert left["files"] == [] and left["state"] == "uploading"
     assert sorted(left["started"]) == ["f0", "f1"]
+    assert (
+        f"nest: sending 6 files (24 MiB) as the file set {IDENT}. A send that ends before "
+        f'the seal is taken up again with file_set_id="{IDENT}".' in err
+    )
+    assert (
+        f'nest: the send of the file set {IDENT} stopped before the seal. Take it up again with file_set_id="{IDENT}".'
+        in err
+    )
+
+
+def test_a_closed_stderr_does_not_stop_the_send(store, served, tmp_path, monkeypatch):
+    """The lines are told to a stream that is closed: nothing is written, and
+    the send goes on to its seal."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    with open(os.devnull) as stream:
+        stream.close()
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    sent = file_set_calls.send_files(where)
+
+    assert (sent.file_set_id, sent.state) == (IDENT, "ready")
+    assert held_bodies(store) == [b"faces"]

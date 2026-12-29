@@ -261,22 +261,49 @@ def _size_text(size: int) -> str:
     return f"{shown} {unit}"
 
 
-def tell(walked: Walked) -> None:
-    """Write the line told once before the first call of a send to `sys.stderr`:
-    how many files are sent and their bytes together, then, when some have a
-    name, or are in a folder, that starts with a dot, how many, and that
-    `exclude=` leaves them out. With no such file the second sentence is
-    left out."""
+def _tell(line: str) -> None:
+    """Writes one line to `sys.stderr`. A stderr that is closed, or that has
+    no descriptor, does not end the send."""
+    try:
+        print(line, file=sys.stderr)
+    except OSError, ValueError:
+        # The stream is closed or its descriptor is gone: nothing can be told.
+        pass
+
+
+def tell(walked: Walked, ident: str) -> None:
+    """Write the line told once the Controller made the file set `ident` of a
+    send, before any page of the folder is sent, to `sys.stderr`: how many
+    files are sent and their bytes together, the ID of the file set, then,
+    when some files have a name, or are in a folder, that starts with a dot,
+    how many, and that `exclude=` leaves them out, and at the end how a send
+    that ends before the seal is taken up again. With no such file the
+    sentence on the files left out is left out."""
     count = len(walked.entries)
-    second = (
+    dotted = (
         f" {walked.dotted} of them have a name, or are in a folder, that starts"
         " with a dot; exclude= leaves them out."
         if walked.dotted
         else ""
     )
-    print(
-        f"nest: sending {count:,} file{'s' if count != 1 else ''} ({_size_text(walked.size)}).{second}",
-        file=sys.stderr,
+    _tell(
+        f"nest: sending {count:,} file{'s' if count != 1 else ''} "
+        f"({_size_text(walked.size)}) as the file set {ident}.{dotted} "
+        f"A send that ends before the seal is taken up again with "
+        f"{TAKE_UP.format(ident=ident)}."
+    )
+
+
+TAKE_UP = 'file_set_id="{ident}"'
+"""How a send that ended before the seal is taken up again, in the lines told."""
+
+
+def tell_stopped(ident: str) -> None:
+    """Write one line to `sys.stderr` when Ctrl+C ends the send of the file set
+    `ident` before its seal: how the send is taken up again."""
+    _tell(
+        f"nest: the send of the file set {ident} stopped before the seal. Take it "
+        f"up again with {TAKE_UP.format(ident=ident)}."
     )
 
 

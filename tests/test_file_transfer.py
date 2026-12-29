@@ -394,26 +394,40 @@ def test_a_number_of_bytes_is_told_as_a_whole_number_with_its_unit(size, text):
     assert file_transfer._size_text(size) == text
 
 
+TOLD = "00000000-0000-4000-8000-000000000003"
+"""The ID of the file set in the lines told by the tests of the line."""
+
+
+def _told(count: str, dotted: str = "") -> str:
+    """The line told once the file set `TOLD` was made, with its sentence on
+    the files left out when `dotted` says how many."""
+    return (
+        f"nest: sending {count} as the file set {TOLD}.{dotted} A send that ends "
+        f'before the seal is taken up again with file_set_id="{TOLD}".\n'
+    )
+
+
 def test_the_line_is_written_once_to_stderr_with_its_second_sentence(tmp_path, capfd):
     root = tree(tmp_path / "folder", ".env", "a.txt", "docs/.hidden/y")
-    file_transfer.tell(file_transfer.walk(root))
+    file_transfer.tell(file_transfer.walk(root), TOLD)
 
     out, err = capfd.readouterr()
     assert out == ""
-    assert err == (
-        "nest: sending 3 files (23 bytes). 2 of them have a name, or are in a folder,"
-        " that starts with a dot; exclude= leaves them out.\n"
+    assert err == _told(
+        "3 files (23 bytes)",
+        " 2 of them have a name, or are in a folder, that starts with a dot;"
+        " exclude= leaves them out.",
     )
 
 
 def test_the_line_leaves_out_its_second_sentence_when_no_file_starts_with_a_dot(tmp_path, capfd):
     root = tree(tmp_path / "folder", "a.txt", "docs/readme.md")
 
-    file_transfer.tell(file_transfer.walk(root, exclude=["docs"]))
-    file_transfer.tell(file_transfer.walk(root))
+    file_transfer.tell(file_transfer.walk(root, exclude=["docs"]), TOLD)
+    file_transfer.tell(file_transfer.walk(root), TOLD)
 
     _, err = capfd.readouterr()
-    assert err == ("nest: sending 1 file (5 bytes).\nnest: sending 2 files (19 bytes).\n")
+    assert err == _told("1 file (5 bytes)") + _told("2 files (19 bytes)")
 
 
 def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
@@ -425,12 +439,13 @@ def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
     walked = file_transfer.Walked(entries, (b"",), 9, Path("."))
 
     assert walked.size == total
-    file_transfer.tell(walked)
+    file_transfer.tell(walked, TOLD)
 
     _, err = capfd.readouterr()
-    assert err == (
-        "nest: sending 2,401 files (4.1 GiB). 9 of them have a name, or are in a folder,"
-        " that starts with a dot; exclude= leaves them out.\n"
+    assert err == _told(
+        "2,401 files (4.1 GiB)",
+        " 9 of them have a name, or are in a folder, that starts with a dot;"
+        " exclude= leaves them out.",
     )
 
 
