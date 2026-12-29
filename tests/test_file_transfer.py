@@ -1032,3 +1032,52 @@ def test_a_root_that_is_closed_raises_and_nothing_is_opened_by_its_path(tmp_path
     with pytest.raises(manifest.ManifestRefused, match="handle of the root is closed"):
         manifest.hash_file(kept, "a.txt")
     assert opened == [os.fspath(root)]
+
+
+NAMED = {"\n": "\\x0a", "\x07": "\\x07", "\x1b": "\\x1b", "\x7f": "\\x7f"}
+
+
+def escaped(path) -> str:
+    """The path as an error names it: each control character of it as an escape."""
+    told = str(path)
+    for raw, code in NAMED.items():
+        told = told.replace(raw, code)
+    return told
+
+
+@pytest.mark.parametrize(
+    "name", ["a\nb", "a\x07b\x1bc\x7f"], ids=["line break", "bell, escape, del"]
+)
+def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_as_given(tmp_path, name):
+    """The name of the folder holds a control character. Each error of the walk
+    and of the send that names the folder as it was given writes it in an
+    escaped form: the error stays one line and changes no terminal."""
+    root = tree(tmp_path / name, "a.txt")
+    empty = tree(tmp_path / (name + "-empty"), "empty/")
+    missing = tmp_path / (name + "-missing")
+
+    for folder, said in [
+        (empty, "holds no file to send."),
+        (missing, "is not a folder."),
+        (root / "a.txt", "is not a folder."),
+    ]:
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(folder)
+        assert str(refused.value) == f"The folder {escaped(folder)} {said}"
+
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(root, exclude=["*"])
+    assert str(refused.value) == (
+        f"exclude took every file of the folder {escaped(root)}, so there is no file to send."
+    )
+
+    closed = tree(tmp_path / (name + "-closed"), "a.txt")
+    closed.chmod(0o000)
+    try:
+        with pytest.raises(errors.InvalidManifestError) as refused:
+            nest.send_files(closed)
+    finally:
+        closed.chmod(0o700)
+    assert str(refused.value) == (
+        f"The folder {escaped(closed)} could not be read: permission denied."
+    )

@@ -64,7 +64,7 @@ def _folder(directory) -> Path:
     raises `ValueError`, naming the folder as it was given."""
     real = os.path.realpath(os.fspath(directory))
     if not os.path.isdir(real):
-        raise ValueError(f"The folder {_shown(directory)} is not a folder.")
+        raise ValueError(f"The folder {manifest.shown(_shown(directory))} is not a folder.")
     return Path(real)
 
 
@@ -94,7 +94,7 @@ def open_root(directory) -> manifest.Root:
         return manifest.Root(_folder(directory), shown)
     except OSError as error:
         if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-            raise ValueError(f"The folder {shown} is not a folder.") from None
+            raise ValueError(f"The folder {manifest.shown(shown)} is not a folder.") from None
         raise InvalidManifestError(_unread("folder", shown, error)) from None
 
 
@@ -293,8 +293,10 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     given = isinstance(directory, manifest.Root)
     root = directory if given else open_root(directory)
     try:
-        # A root a send keeps says what the caller gave: an error names that.
-        shown = directory.given if given else _shown(directory)
+        # A root a send keeps says what the caller gave: an error names that,
+        # in the escaped form of `manifest.shown` when the name holds a
+        # control character.
+        shown = manifest.shown(directory.given if given else _shown(directory))
         patterns = _patterns(exclude)
         leaving = _Leaving(patterns) if patterns else None
         entries: list[manifest.Entry] = []

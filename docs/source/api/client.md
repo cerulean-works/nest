@@ -143,6 +143,12 @@ call is made:
 
 > The path .venv/bin/python is a symbolic link, which is not sent.
 
+An error names the folder as you gave it, and a file by its path in the
+folder. A control character in that name, as a line break, is written as an
+escape, so that the error stays one line:
+
+> The folder a\x0ab holds no file to send.
+
 The same holds for a file that is not a regular file, for a file or a folder
 that cannot be read, for a file over 64 MiB and for a file that changed while
 it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
