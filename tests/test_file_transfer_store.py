@@ -443,6 +443,29 @@ def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_
     assert len(keeping.kept) < len(body) and keeping.kept not in (body, other)
 
 
+def test_a_block_already_sent_that_is_written_again_with_the_same_bytes_ends_the_send(
+    store, tmp_path
+):
+    """A block that the store got already is written again after the first block
+    was read, with the same bytes: the file has the size and the SHA-256 of its
+    link still, and only its times moved. The send ends before the last block:
+    `fstat` says that the file is no longer the one that was opened."""
+    body = body_of(3 * BLOCK)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    keeping = _Keeping()
+    keeping.change = partial(where.write_bytes, body)
+
+    with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
+        file_transfer.send_file(
+            link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+        )
+
+    # What the store got is the file itself, but its last block is held back.
+    assert 0 < len(keeping.kept) < len(body)
+    assert keeping.kept == body[: len(keeping.kept)]
+
+
 def test_what_send_file_answers_when_the_store_refuses_before_it_reads_the_body(store, tmp_path):
     """A store that answers the refusal of a link at once and closes, with the
     body of 40 MiB not read: the SDK still reads its answer."""
