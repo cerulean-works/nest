@@ -1364,11 +1364,16 @@ def send_files(
         `TypeError`: If `label`, `file_set_id`, `jobs` or `exclude` is of a wrong
             type; nothing was sent then.
         `ValueError`: If a field is over its bound, `directory` is no folder, no
-            file is left to send, the folder has changed since the pages the
-            file set accepted, or a file changed while it was sent. Nothing was
-            sent to the store then.
+            file is left to send, or the folder has changed since the pages the
+            file set accepted. Nothing was sent to the store then. Also when a
+            file changed while the files were sent: the send ends before the
+            seal, and the files sent before and those being sent then stay in
+            the file store; send the folder again with `file_set_id`.
         [`errors.FileSetError`]: If the Controller refused a call; the class
-            says which.
+            says which. [`errors.FileSetBusyError`] also ends the send when the
+            file store refused the link of a file three times.
+        [`errors.FileTransferError`]: If the file store answered another status
+            than the one that takes the file, or could not be reached.
         `ConnectionError`: If the Controller cannot be reached.
     """
 
