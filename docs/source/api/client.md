@@ -320,14 +320,17 @@ refusal was raised, before counts for nothing, in the thread that made it and
 in any other.
 
 Then the call raises `ControllerRefusalError`. A call that ended in any other
-way is not sent again by the SDK.
+way is not sent again by the SDK. A read that comes to its deadline raises
+`RpcTimeoutError`, and its text names the call that did not answer.
 
 When a call that changes something ends in any other way, because its answer
 was lost, it came to its deadline, or a refusal came that does not say whether
 anything ran, the SDK raises `FileSetUnknownError`. The SDK writes that text
 itself. It names the change, and a read to look with first when the SDK has one;
 it says that the answer of that read is no proof of what the call did. It asks
-for no call to be made again, and holds nothing of the call that ended.
+for no call to be made again, and holds nothing of the call that ended. When
+gRPC reports that no connection was made, nothing was sent, and the SDK raises
+`ConnectionError` instead.
 
 ### The seal
 
