@@ -1183,6 +1183,41 @@ class ImageRevisionCheckTests(unittest.TestCase):
         )
         self.assertNotIn(canary, check.detail)
 
+    def test_unusable_exit_zero_answers_report_both_calls_without_an_exit_code(self):
+        canary = "labels-unusable-canary-6f3c"
+        image = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        self.declare("release")
+
+        def unusable(argv):
+            return self.doctor.Result(0, f"not json {canary}", canary)
+
+        check = self.doctor.image_revision_check(
+            dict(REVISION_IMAGES),
+            self.doctor.Docker(run=unusable),
+            self.env_file,
+            False,
+            None,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("could not read its labels", check.detail)
+        self.assertIn("docker image inspect failed: unusable answer", check.detail)
+        self.assertIn("docker buildx imagetools failed: unusable answer", check.detail)
+        self.assertIn("unexpected answer", check.detail)
+        self.assertNotIn("exit code", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker image inspect --format '{{json .Config.Labels}}' "
+            f"{image} >/dev/null",
+            check.detail,
+        )
+        self.assertIn(
+            "run it by hand to see why: docker buildx imagetools inspect "
+            f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+            check.detail,
+        )
+        self.assertNotIn(canary, check.detail)
+        self.assertNotIn("not json", check.detail)
+
     def test_the_deployment_declares_its_channel(self):
         """Review of #469 (P2): the channel comes from the deployment's own
         environment, not only from the operator's flag."""

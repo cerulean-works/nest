@@ -143,13 +143,17 @@ class FakeDocker:
             return R(0, "\n".join(found))
         if argv[:3] == ["docker", "container", "inspect"]:
             found = []
+            missing = []
             for key in argv[3:]:
                 if key == "dokploy-traefik" and self.traefik is not None:
                     found.append(self.traefik)
                 elif key in self.containers:
                     found.append(self.containers[key])
-            if not found:
-                return R(1, "", "Error: No such container")
+                else:
+                    missing.append(key)
+            if missing:
+                error = f"Error response from daemon: No such container: {missing[0]}"
+                return R(1, json.dumps(found), error)
             return R(0, json.dumps(found))
         if argv[:2] == ["docker", "logs"]:
             target = argv[-1]
@@ -167,7 +171,8 @@ class FakeDocker:
             return R(0, argv[-1])
         if argv[:3] == ["docker", "volume", "inspect"]:
             found = argv[3] in self.volumes
-            return R(0 if found else 1, "[{}]" if found else "", "" if found else "no such volume")
+            error = "" if found else f"Error response from daemon: volume {argv[3]} not found"
+            return R(0 if found else 1, "[{}]" if found else "", error)
         if argv[:1] == ["ip"]:
             if self.routes is None:
                 return R(1, "", "no ip")
@@ -445,6 +450,113 @@ class RecoverMigrateTests(unittest.TestCase):
         self.assertNotIn("docker rm", output)
         self.assertNotIn(canary, output)
         self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "rm"]])
+
+    def test_a_gone_container_is_skipped_and_the_other_stuck_one_is_removed(self):
+        done, stuck = incident_containers()
+        other = container("nest-migrate-2", "created", created="2026-11-26T08:00:02Z")
+        fake = FakeDocker([done, stuck, other])
+        original = fake.__call__
+        reread = ["docker", "container", "inspect", stuck["Id"]]
+
+        def gone(argv):
+            if list(argv) == reread:
+                fake.calls.append(list(argv))
+                fake.containers.pop(stuck["Id"], None)
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=gone),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 0, output)
+        self.assertIn(
+            f"skipped {stuck['Name'].lstrip('/')}: it changed since it was listed", output
+        )
+        self.assertIn(f"removed {other['Name'].lstrip('/')}", output)
+        self.assertIn("Deploy again", output)
+        removals = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertEqual(removals, [["docker", "rm", other["Id"]]])
+        self.assertNotIn(other["Id"], fake.containers)
+
+    def test_an_unreadable_reread_leaves_that_one_and_removes_the_rest(self):
+        done, stuck = incident_containers()
+        other = container("nest-migrate-2", "created", created="2026-11-26T08:00:02Z")
+        canary = "recover-failure-canary-c827"
+        fake = FakeDocker([done, stuck, other])
+        original = fake.__call__
+        reread = ["docker", "container", "inspect", stuck["Id"]]
+
+        def failing(argv):
+            if list(argv) == reread:
+                fake.calls.append(list(argv))
+                return doctor.Result(
+                    1,
+                    canary,
+                    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                    f"Is the docker daemon running? {canary}",
+                )
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=failing),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn(f"could not re-read {stuck['Name'].lstrip('/')} before removing it", output)
+        self.assertIn("docker container inspect failed: exit code 1", output)
+        self.assertIn(
+            f"run it by hand to see why: docker container inspect {stuck['Id']} >/dev/null",
+            output,
+        )
+        self.assertIn("run migrate-status, then recover-migrate again", output)
+        self.assertIn(f"removed {other['Name'].lstrip('/')}", output)
+        self.assertNotIn("Deploy again", output)
+        self.assertNotIn(canary, output)
+        self.assertNotIn("Cannot connect", output)
+        removals = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertEqual(removals, [["docker", "rm", other["Id"]]])
+        self.assertIn(stuck["Id"], fake.containers)
+        self.assertNotIn(other["Id"], fake.containers)
+
+    def test_a_reread_that_times_out_leaves_that_one_and_removes_the_rest(self):
+        done, stuck = incident_containers()
+        other = container("nest-migrate-2", "created", created="2026-11-26T08:00:02Z")
+        fake = FakeDocker([done, stuck, other])
+        original = fake.__call__
+        reread = ["docker", "container", "inspect", stuck["Id"]]
+
+        def timing_out(argv):
+            if list(argv) == reread:
+                fake.calls.append(list(argv))
+                raise doctor.DockerError("no answer in 30 s", reason="no answer in 30 s")
+            return original(argv)
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            code = doctor.main(
+                ["recover-migrate", "--apply", "--settle", "0"],
+                docker=doctor.Docker(run=timing_out),
+                environ={},
+            )
+        output = out.getvalue()
+        self.assertEqual(code, 2, output)
+        self.assertIn(f"could not re-read {stuck['Name'].lstrip('/')} before removing it", output)
+        self.assertIn("no answer in 30 s", output)
+        self.assertIn("run migrate-status, then recover-migrate again", output)
+        self.assertIn(f"removed {other['Name'].lstrip('/')}", output)
+        self.assertNotIn("Deploy again", output)
+        removals = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertEqual(removals, [["docker", "rm", other["Id"]]])
+        self.assertIn(stuck["Id"], fake.containers)
+        self.assertNotIn(other["Id"], fake.containers)
 
     def test_apply_refuses_completed_failed_and_running_containers(self):
         for state in (
@@ -1597,12 +1709,10 @@ class PreflightTests(unittest.TestCase):
         code, checks = self.preflight(self.gateway_env(), networks=self.gateway_networks())
         self.assertEqual(code, 1)
         self.assertTrue(checks["edge_proxy"].startswith("FAIL"))
-        self.assertIn("no container dokploy-traefik", checks["edge_proxy"])
-        self.assertIn("docker container inspect failed: exit code 1", checks["edge_proxy"])
         self.assertIn(
-            "run it by hand to see why: docker container inspect dokploy-traefik >/dev/null",
-            checks["edge_proxy"],
+            "no container dokploy-traefik; pass --traefik-container", checks["edge_proxy"]
         )
+        self.assertNotIn("docker container inspect failed", checks["edge_proxy"])
 
     def test_a_failed_traefik_inspect_reports_step_exit_code_and_safe_command(self):
         canary = "traefik-inspect-canary-3e5a"
@@ -1625,7 +1735,8 @@ class PreflightTests(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(code, 1, text)
         line = next(l for l in text.splitlines() if " edge_proxy: " in l)
-        self.assertIn("no container dokploy-traefik", line)
+        self.assertIn("could not inspect dokploy-traefik", line)
+        self.assertNotIn("no container", line)
         self.assertIn("docker container inspect failed: exit code 7", line)
         self.assertIn(
             "run it by hand to see why: docker container inspect dokploy-traefik >/dev/null",
@@ -2628,6 +2739,420 @@ class DockerFailureTextTests(unittest.TestCase):
             )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stderr.splitlines(), ["exec", "cid", "cat", tricky])
+
+    def test_docker_file_that_cannot_be_executed_reports_reason_and_step(self):
+        with (
+            mock.patch.object(
+                doctor.subprocess,
+                "run",
+                side_effect=PermissionError(13, "Permission denied", "docker"),
+            ),
+            self.assertRaises(doctor.DockerError) as caught,
+        ):
+            doctor.run_command(["docker", "container", "inspect", "cid"])
+        message = str(caught.exception)
+        self.assertEqual(
+            message,
+            "docker container inspect failed: docker cannot be run; "
+            "run it by hand to see why: docker container inspect cid >/dev/null",
+        )
+        self.assertEqual(caught.exception.reason, "docker cannot be run")
+
+
+class InspectFailureTests(unittest.TestCase):
+    """#501 round 3: one helper decides what a failed inspect means. Only Docker's
+    no-such container/network/volume texts mean absent; everything else is a safe
+    failure, and an exit-0 unusable answer never invents an exit code."""
+
+    CANARY = "inspect-canary-7c2e"
+    UNREACHABLE = (
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+        "Is the docker daemon running?"
+    )
+    MISSING_CONTAINER = "Error response from daemon: No such container: gone"
+    MISSING_NETWORK = "Error response from daemon: network gone not found"
+    MISSING_VOLUME = "Error response from daemon: volume gone not found"
+
+    def test_only_the_listed_no_such_texts_mean_absent(self):
+        for argv, text in (
+            (["docker", "container", "inspect", "gone"], self.MISSING_CONTAINER),
+            (["docker", "network", "inspect", "gone"], self.MISSING_NETWORK),
+            (["docker", "volume", "inspect", "gone"], self.MISSING_VOLUME),
+            (["docker", "container", "inspect", "gone"], "Error: No such container: gone"),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(doctor.inspect_failure(argv, doctor.Result(1, "", text)))
+        for text in (
+            "Error response from daemon: No such image: img",
+            "Error response from daemon: No such network: gone",
+            "Error response from daemon: No such volume: gone",
+            "Error response from daemon: No such container but other",
+            f"{self.UNREACHABLE} {self.CANARY}",
+        ):
+            with self.subTest(text=text):
+                failure = doctor.inspect_failure(
+                    ["docker", "container", "inspect", "gone"],
+                    doctor.Result(1, self.CANARY, text),
+                )
+                assert failure is not None
+                self.assertIn("docker container inspect failed: exit code 1", failure)
+                self.assertIn(
+                    "run it by hand to see why: docker container inspect gone >/dev/null",
+                    failure,
+                )
+                self.assertNotIn(self.CANARY, failure)
+                self.assertNotIn("No such", failure)
+                self.assertNotIn("Cannot connect", failure)
+
+    def test_container_inspect_absent_failed_and_unusable(self):
+        docker = doctor.Docker(run=lambda argv: doctor.Result(1, "", self.MISSING_CONTAINER))
+        self.assertEqual(docker.container("gone"), (None, None))
+
+        docker = doctor.Docker(
+            run=lambda argv: doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}")
+        )
+        found, failure = docker.container("cid")
+        self.assertIsNone(found)
+        assert failure is not None
+        self.assertIn("docker container inspect failed: exit code 1", failure)
+        self.assertIn("run it by hand to see why: docker container inspect cid >/dev/null", failure)
+        self.assertNotIn(self.CANARY, failure)
+        self.assertNotIn("Cannot connect", failure)
+
+        for answer in ("not json", "[]", "{}", json.dumps([self.CANARY])):
+            with self.subTest(answer=answer):
+                docker = doctor.Docker(
+                    run=lambda argv, answer=answer: doctor.Result(0, answer, self.CANARY)
+                )
+                found, failure = docker.container("cid")
+                self.assertIsNone(found)
+                assert failure is not None
+                self.assertIn("unusable answer", failure)
+                self.assertIn("unexpected answer", failure)
+                self.assertNotIn("exit code", failure)
+                self.assertIn(
+                    "run it by hand to see why: docker container inspect cid >/dev/null",
+                    failure,
+                )
+                self.assertNotIn(self.CANARY, failure)
+
+    def test_network_inspect_absent_failed_and_unusable(self):
+        docker = doctor.Docker(run=lambda argv: doctor.Result(1, "", self.MISSING_NETWORK))
+        self.assertEqual(docker.network("gone"), (None, None))
+        for answer in ("[]", json.dumps([{"Id": "other", "Name": "other"}])):
+            with self.subTest(answer=answer):
+                docker = doctor.Docker(run=lambda argv, answer=answer: doctor.Result(0, answer))
+                self.assertEqual(docker.network("gone"), (None, None))
+        match = {"Id": "net-id", "Name": "nest_grpc-origin"}
+        docker = doctor.Docker(run=lambda argv: doctor.Result(0, json.dumps([match])))
+        self.assertEqual(docker.network("nest_grpc-origin"), (match, None))
+        docker = doctor.Docker(run=lambda argv: doctor.Result(0, json.dumps(match)))
+        self.assertEqual(docker.network("nest_grpc-origin"), (match, None))
+
+        docker = doctor.Docker(
+            run=lambda argv: doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}")
+        )
+        found, failure = docker.network("origin")
+        self.assertIsNone(found)
+        assert failure is not None
+        self.assertIn("docker network inspect failed: exit code 1", failure)
+        self.assertIn(
+            "run it by hand to see why: docker network inspect origin >/dev/null", failure
+        )
+        self.assertNotIn(self.CANARY, failure)
+        self.assertNotIn("Cannot connect", failure)
+
+        for answer in ("not json", "null", "42", json.dumps([self.CANARY])):
+            with self.subTest(answer=answer):
+                docker = doctor.Docker(
+                    run=lambda argv, answer=answer: doctor.Result(0, answer, self.CANARY)
+                )
+                found, failure = docker.network("origin")
+                self.assertIsNone(found)
+                assert failure is not None
+                self.assertIn("unusable answer", failure)
+                self.assertIn("unexpected answer", failure)
+                self.assertNotIn("exit code", failure)
+                self.assertIn(
+                    "run it by hand to see why: docker network inspect origin >/dev/null",
+                    failure,
+                )
+                self.assertNotIn(self.CANARY, failure)
+
+    def test_batch_and_service_inspect_calls_absent_failed_and_unusable(self):
+        cases = (
+            (
+                "networks",
+                lambda docker: docker.networks(),
+                "net-id\n",
+                self.MISSING_NETWORK,
+                list,
+                "docker network inspect",
+                "docker network inspect net-id >/dev/null",
+            ),
+            (
+                "containers",
+                lambda docker: docker.containers("nest", "controller"),
+                "cid\n",
+                self.MISSING_CONTAINER,
+                list,
+                "docker container inspect",
+                "docker container inspect cid >/dev/null",
+            ),
+            (
+                "service_containers",
+                lambda docker: docker.service_containers("controller"),
+                "cid\n",
+                self.MISSING_CONTAINER,
+                list,
+                "docker container inspect",
+                "docker container inspect cid >/dev/null",
+            ),
+            (
+                "inspect",
+                lambda docker: docker.inspect(["cid"]),
+                None,
+                self.MISSING_CONTAINER,
+                lambda: None,
+                "docker container inspect",
+                "docker container inspect cid >/dev/null",
+            ),
+            (
+                "project_containers",
+                lambda docker: docker.project_containers("nest"),
+                "cid\n",
+                self.MISSING_CONTAINER,
+                list,
+                "docker container inspect",
+                "docker container inspect cid >/dev/null",
+            ),
+        )
+        for name, call, pre, missing, absent_value, step, hint in cases:
+            with self.subTest(name, case="absent"):
+                docker = doctor.Docker(
+                    run=lambda argv, pre=pre, missing=missing: (
+                        doctor.Result(1, "[]", missing)
+                        if argv[:3]
+                        in (
+                            ["docker", "container", "inspect"],
+                            ["docker", "network", "inspect"],
+                        )
+                        else doctor.Result(0, pre or "")
+                    )
+                )
+                self.assertEqual(call(docker), absent_value())
+            with self.subTest(name, case="failed"):
+                docker = doctor.Docker(
+                    run=lambda argv, pre=pre: (
+                        doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}")
+                        if argv[:3]
+                        in (
+                            ["docker", "container", "inspect"],
+                            ["docker", "network", "inspect"],
+                        )
+                        else doctor.Result(0, pre or "")
+                    )
+                )
+                with self.assertRaises(doctor.DockerError) as caught:
+                    call(docker)
+                message = str(caught.exception)
+                self.assertIn(f"{step} failed: exit code 1", message)
+                self.assertIn(f"run it by hand to see why: {hint}", message)
+                self.assertNotIn(self.CANARY, message)
+                self.assertNotIn("Cannot connect", message)
+            with self.subTest(name, case="unusable"):
+                docker = doctor.Docker(
+                    run=lambda argv, pre=pre: (
+                        doctor.Result(0, "not json", self.CANARY)
+                        if argv[:3]
+                        in (
+                            ["docker", "container", "inspect"],
+                            ["docker", "network", "inspect"],
+                        )
+                        else doctor.Result(0, pre or "")
+                    )
+                )
+                with self.assertRaises(doctor.DockerError) as caught:
+                    call(docker)
+                message = str(caught.exception)
+                self.assertIn("unusable answer", message)
+                self.assertIn("unexpected answer", message)
+                self.assertNotIn("exit code", message)
+                self.assertIn(f"run it by hand to see why: {hint}", message)
+                self.assertNotIn(self.CANARY, message)
+
+    def test_network_attachments_batch_failure_is_not_swallowed_as_a_race(self):
+        ghost_id = "a" * 64
+        network = {
+            "Id": "net-id",
+            "Name": "nest_grpc-edge",
+            "Containers": {ghost_id: {"Name": "controller", "IPv4Address": "10.0.0.2/28"}},
+        }
+        calls = []
+
+        def unreachable(argv):
+            calls.append(list(argv))
+            return doctor.Result(
+                1,
+                self.CANARY,
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                f"Is the docker daemon running? {self.CANARY}",
+            )
+
+        attached, problems = doctor.network_attachments(doctor.Docker(run=unreachable), network)
+        self.assertEqual(attached, [])
+        assert len(problems) == 1
+        self.assertIn(
+            "could not inspect containers: docker container inspect failed: exit code 1",
+            problems[0],
+        )
+        self.assertIn(
+            f"run it by hand to see why: docker container inspect {ghost_id} >/dev/null",
+            problems[0],
+        )
+        self.assertNotIn(self.CANARY, problems[0])
+        self.assertNotIn("Cannot connect", problems[0])
+        # No fallback re-read of the network or single-container inspect: the daemon
+        # failure is reported, not mistaken for a container that left mid-check.
+        self.assertEqual(calls, [["docker", "container", "inspect", ghost_id]])
+
+        def missing_container(argv):
+            if list(argv[:3]) == ["docker", "network", "inspect"]:
+                return doctor.Result(0, json.dumps([network]))
+            return doctor.Result(
+                1, "", f"Error response from daemon: No such container: {ghost_id}"
+            )
+
+        attached, problems = doctor.network_attachments(
+            doctor.Docker(run=missing_container), network
+        )
+        self.assertEqual(attached, [])
+        self.assertEqual(
+            problems,
+            ["container aaaaaaaaaaaa is attached but cannot be inspected"],
+        )
+
+    def test_image_labels_quiet_local_miss_and_failures_without_docker_text(self):
+        image = "ghcr.io/cerulean-works/nest-controller@sha256:" + "a" * 64
+        host = ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image]
+        registry = [
+            "docker",
+            "buildx",
+            "imagetools",
+            "inspect",
+            image,
+            "--format",
+            "{{json .Image}}",
+        ]
+        labels = {"works.cerulean.nest.channel": "release"}
+
+        def docker(host_result, registry_result):
+            def run(argv):
+                if list(argv) == host:
+                    return host_result
+                if list(argv) == registry:
+                    return registry_result
+                raise AssertionError(argv)
+
+            return doctor.Docker(run=run)
+
+        missing = doctor.Result(1, "", "Error response from daemon: No such image: gone")
+        readable = doctor.Result(0, json.dumps({"config": {"Labels": labels}}))
+        self.assertEqual(doctor.image_labels(docker(missing, readable), image), (labels, None))
+        unusable_host = doctor.Result(0, "not json", "not json")
+        self.assertEqual(
+            doctor.image_labels(docker(unusable_host, readable), image), (labels, None)
+        )
+
+        for label, host_result, registry_result in (
+            (
+                "both missing",
+                missing,
+                doctor.Result(1, "", "Error response from daemon: No such image: gone"),
+            ),
+            (
+                "both unreachable",
+                doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}"),
+                doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}"),
+            ),
+        ):
+            with self.subTest(label):
+                found, failure = doctor.image_labels(docker(host_result, registry_result), image)
+                self.assertIsNone(found)
+                assert failure is not None
+                self.assertIn("docker image inspect failed: exit code 1", failure)
+                self.assertIn("docker buildx imagetools failed: exit code 1", failure)
+                self.assertIn(
+                    f"run it by hand to see why: docker image inspect --format "
+                    f"'{{{{json .Config.Labels}}}}' {image} >/dev/null",
+                    failure,
+                )
+                self.assertIn(
+                    f"run it by hand to see why: docker buildx imagetools inspect "
+                    f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+                    failure,
+                )
+                self.assertNotIn(self.CANARY, failure)
+                self.assertNotIn("Cannot connect", failure)
+                self.assertNotIn("No such image", failure)
+
+        unusable = doctor.Result(0, f"not json {self.CANARY}", self.CANARY)
+        found, failure = doctor.image_labels(docker(unusable, unusable), image)
+        self.assertIsNone(found)
+        assert failure is not None
+        self.assertIn("docker image inspect failed: unusable answer", failure)
+        self.assertIn("docker buildx imagetools failed: unusable answer", failure)
+        self.assertIn("unexpected answer", failure)
+        self.assertNotIn("exit code", failure)
+        self.assertIn(
+            f"run it by hand to see why: docker image inspect --format "
+            f"'{{{{json .Config.Labels}}}}' {image} >/dev/null",
+            failure,
+        )
+        self.assertIn(
+            f"run it by hand to see why: docker buildx imagetools inspect "
+            f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+            failure,
+        )
+        self.assertNotIn(self.CANARY, failure)
+
+    def test_stale_internal_ca_volume_missing_failed_and_unusable(self):
+        url = {"NEST_DATABASE_URL": "postgresql://nest@db.example.internal:5432/nest"}
+        volume = "app_postgres-tls-trust"
+
+        def check(result):
+            return doctor.stale_internal_ca_check(
+                url, {"migrate"}, "app", doctor.Docker(run=lambda argv: result)
+            )
+
+        self.assertIsNone(check(doctor.Result(1, "", self.MISSING_VOLUME)))
+
+        result = check(doctor.Result(1, self.CANARY, f"{self.UNREACHABLE} {self.CANARY}"))
+        assert result is not None
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn(f"could not inspect volume {volume}", result.detail)
+        self.assertIn("docker volume inspect failed: exit code 1", result.detail)
+        self.assertIn(
+            f"run it by hand to see why: docker volume inspect {volume} >/dev/null",
+            result.detail,
+        )
+        self.assertNotIn(self.CANARY, result.detail)
+        self.assertNotIn("Cannot connect", result.detail)
+
+        for answer in ("not json", "[]", "{}", "null"):
+            with self.subTest(answer=answer):
+                result = check(doctor.Result(0, f"{answer} {self.CANARY}", self.CANARY))
+                assert result is not None
+                self.assertEqual(result.status, "FAIL")
+                self.assertIn(f"could not inspect volume {volume}", result.detail)
+                self.assertIn("unusable answer", result.detail)
+                self.assertIn("unexpected answer", result.detail)
+                self.assertNotIn("exit code", result.detail)
+                self.assertIn(
+                    f"run it by hand to see why: docker volume inspect {volume} >/dev/null",
+                    result.detail,
+                )
+                self.assertNotIn(self.CANARY, result.detail)
 
 
 class ComposeVersionTests(unittest.TestCase):
@@ -3876,12 +4401,55 @@ class GatewayRuntimeTests(unittest.TestCase):
         code, out = self.run_runtime(failing)
         self.assertEqual(code, 1, out)
         line = next(l for l in out.splitlines() if " origin_range: " in l)
-        self.assertIn(f"cannot inspect {ORIGIN}", line)
+        self.assertIn(f"could not inspect {ORIGIN}", line)
         self.assertIn("docker network inspect failed: exit code 7", line)
         self.assertIn(
             f"run it by hand to see why: docker network inspect {ORIGIN} >/dev/null", line
         )
         self.assertNotIn(canary, out)
+
+    def test_origin_network_absent_or_unreadable_for_a_stopped_gateway(self):
+        controller, gateway = self.deployment()
+        gateway["State"]["Status"] = "created"
+        target = ["docker", "network", "inspect", ORIGIN]
+        canary = "gateway-network-canary-3e6a"
+        base = self.healthy(controller, gateway, networks=[edge_network(edge_proxy(), gateway)])
+
+        def wrapping(answer):
+            def run(argv):
+                if list(argv) == target:
+                    return answer
+                return base(argv)
+
+            return run
+
+        # Docker's real text for a missing network: no origin_gateway_free line.
+        absent = wrapping(
+            doctor.Result(1, "", f"Error response from daemon: network {ORIGIN} not found")
+        )
+        code, out = self.run_runtime(absent)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("origin_gateway_free", out)
+        self.assertNotIn("could not inspect", out)
+
+        unreachable = wrapping(
+            doctor.Result(
+                1,
+                canary,
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+                f"Is the docker daemon running? {canary}",
+            )
+        )
+        code, out = self.run_runtime(unreachable)
+        self.assertEqual(code, 1, out)
+        line = next(l for l in out.splitlines() if " origin_gateway_free: " in l)
+        self.assertIn(f"could not inspect {ORIGIN}", line)
+        self.assertIn("docker network inspect failed: exit code 1", line)
+        self.assertIn(
+            f"run it by hand to see why: docker network inspect {ORIGIN} >/dev/null", line
+        )
+        self.assertNotIn(canary, out)
+        self.assertNotIn("Cannot connect", out)
 
     @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
     def test_the_controller_and_the_gateway_carry_the_subnet_and_range(self):

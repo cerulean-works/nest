@@ -343,22 +343,6 @@ def command_line(argv: Sequence[str]) -> str:
     return shlex.join(str(arg) for arg in argv)
 
 
-# Safe reasons a command could not run at all; DockerError.reason carries these for
-# real run_command failures, and a hand-made DockerError may hold one as its text.
-SAFE_REASON = re.compile(
-    r"^(?:\S+ is not installed|no answer in \d+(?:\.\d+)? s|it could not be started)$"
-)
-
-
-def docker_error_reason(error: DockerError) -> str | None:
-    """The safe reason a command could not run, if the error carries one; never its
-    arbitrary text."""
-    reason = error.reason
-    if isinstance(reason, str) and SAFE_REASON.fullmatch(reason):
-        return reason
-    return None
-
-
 def safe_command(argv: Sequence[str]) -> str | None:
     """A command to run by hand that keeps the error and drops the data it would print
     to stdout (which can hold secrets). Scripts a probe runs inside a container get no
@@ -440,6 +424,96 @@ def command_failure(
     return message
 
 
+# The only Docker error texts that mean an inspect target simply does not exist,
+# each for its own inspect step. Image inspect and imagetools have no absent text.
+NO_SUCH_OBJECT = {
+    "docker container inspect": (re.compile(r"\bNo such container:(?:\s|$)"),),
+    "docker network inspect": (re.compile(r"\bnetwork \S+ not found\b"),),
+    "docker volume inspect": (re.compile(r"\bvolume \S+ not found\b"),),
+}
+UNUSABLE_ANSWER = "unusable answer (unexpected answer)"
+INSPECT_STEPS = {
+    "docker container inspect",
+    "docker network inspect",
+    "docker volume inspect",
+    "docker image inspect",
+    "docker buildx imagetools",
+}
+
+
+def is_inspect_argv(argv: Sequence[str]) -> bool:
+    return docker_step(argv) in INSPECT_STEPS
+
+
+def inspect_failure(argv: Sequence[str], result: Result) -> str | None:
+    """What a failed inspect means. Docker's error is read only to recognise the
+    no-such-container/network/volume texts; that text is never returned or printed.
+    None means the object is simply absent; otherwise the safe failure report names
+    the step, exit code and safe command."""
+    text = "\n".join(part for part in (result.stderr, result.stdout) if part)
+    if any(pattern.search(text) for pattern in NO_SUCH_OBJECT.get(docker_step(argv), ())):
+        return None
+    return command_failure(argv, result.returncode)
+
+
+def inspect_answer(
+    argv: Sequence[str], result: Result, parse: Callable[[str], object]
+) -> tuple[object | None, str | None]:
+    """(answer, None) for a usable exit-0 answer, (None, None) when Docker says the
+    object does not exist, and (None, failure) otherwise. An exit-0 answer that
+    cannot be parsed is reported as unusable without inventing an exit code."""
+    if result.returncode != 0:
+        return None, inspect_failure(argv, result)
+    try:
+        return parse(result.stdout), None
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None, command_failure(argv, reason=UNUSABLE_ANSWER)
+
+
+def parse_inspect_list(text: str) -> list[dict]:
+    found = json.loads(text)
+    if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+        raise ValueError
+    return found
+
+
+def parse_network_inspect(reference: str) -> Callable[[str], dict | None]:
+    def parse(text: str) -> dict | None:
+        found = json.loads(text)
+        if isinstance(found, dict):
+            entries = [found]
+        elif isinstance(found, list):
+            entries = found
+        else:
+            raise TypeError
+        if not all(isinstance(network, dict) for network in entries):
+            raise ValueError
+        return next(
+            (
+                network
+                for network in entries
+                if reference in (network.get("Id"), network.get("Name"))
+            ),
+            None,
+        )
+
+    return parse
+
+
+def parse_container_inspect(text: str) -> dict:
+    found = json.loads(text)
+    if not isinstance(found, list) or not found or not isinstance(found[0], dict):
+        raise ValueError
+    return found[0]
+
+
+def parse_volume_inspect(text: str) -> list[dict]:
+    found = json.loads(text)
+    if not isinstance(found, list) or not found or not all(isinstance(v, dict) for v in found):
+        raise ValueError
+    return found
+
+
 def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
     try:
         done = subprocess.run(
@@ -455,6 +529,14 @@ def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
         shown = safe_command(argv)
         hint = f"; the command is: {shown}" if shown else ""
         raise DockerError(f"{docker_step(argv)} failed: {reason}{hint}", reason=reason) from error
+    except PermissionError as error:
+        program = str(argv[0])
+        reason = (
+            "docker cannot be run"
+            if os.path.basename(program) == "docker"
+            else f"{program} cannot be run"
+        )
+        raise DockerError(command_failure(argv, reason=reason), reason=reason) from error
     except subprocess.TimeoutExpired as error:
         reason = f"no answer in {timeout:g} s"
         raise DockerError(command_failure(argv, reason=reason), reason=reason) from error
@@ -485,28 +567,18 @@ class Docker:
         ids = self._ok(["docker", "network", "ls", "--quiet", "--no-trunc"]).split()
         if not ids:
             return []
-        return json.loads(self._ok(["docker", "network", "inspect", *ids]))
+        argv = ["docker", "network", "inspect", *ids]
+        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
+        if failure:
+            raise DockerError(failure)
+        return answer or []
 
     def network(self, reference: str) -> tuple[dict | None, str | None]:
         """One network by ID or name, and the safe failure when Docker cannot answer.
-        `None` means Docker answered without that network."""
+        `None` with no failure means Docker says there is no such network."""
         argv = ["docker", "network", "inspect", reference]
-        result = self.run(argv)
-        if result.returncode != 0:
-            return None, command_failure(argv, result.returncode)
-        try:
-            found = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return None, command_failure(argv, 1)
-        if not isinstance(found, list):
-            found = [found]
-        match = next(
-            (n for n in found if isinstance(n, dict) and reference in (n.get("Id"), n.get("Name"))),
-            None,
-        )
-        if match is None:
-            return None, command_failure(argv, 1)
-        return match, None
+        answer, failure = inspect_answer(argv, self.run(argv), parse_network_inspect(reference))
+        return answer, failure
 
     def containers(self, project: str, service: str) -> list[dict]:
         ids = self._ok(
@@ -524,22 +596,18 @@ class Docker:
         ).split()
         if not ids:
             return []
-        return json.loads(self._ok(["docker", "container", "inspect", *ids]))
+        argv = ["docker", "container", "inspect", *ids]
+        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
+        if failure:
+            raise DockerError(failure)
+        return answer or []
 
     def container(self, name: str) -> tuple[dict | None, str | None]:
         """One container by ID or name, and the safe failure when Docker cannot answer.
-        `None` means Docker answered without that container."""
+        `None` with no failure means Docker says there is no such container."""
         argv = ["docker", "container", "inspect", name]
-        result = self.run(argv)
-        if result.returncode != 0:
-            return None, command_failure(argv, result.returncode)
-        try:
-            found = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return None, command_failure(argv, 1)
-        if not isinstance(found, list) or not found:
-            return None, command_failure(argv, 1)
-        return found[0], None
+        answer, failure = inspect_answer(argv, self.run(argv), parse_container_inspect)
+        return answer, failure
 
     def logs(self, container_id: str, lines: int) -> str:
         argv = ["docker", "logs", "--tail", str(lines), container_id]
@@ -565,12 +633,20 @@ class Docker:
         ).split()
         if not ids:
             return []
-        return json.loads(self._ok(["docker", "container", "inspect", *ids]))
+        argv = ["docker", "container", "inspect", *ids]
+        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
+        if failure:
+            raise DockerError(failure)
+        return answer or []
 
-    def inspect(self, ids: Sequence[str]) -> list[dict]:
+    def inspect(self, ids: Sequence[str]) -> list[dict] | None:
         if not ids:
             return []
-        return json.loads(self._ok(["docker", "container", "inspect", *ids]))
+        argv = ["docker", "container", "inspect", *ids]
+        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
+        if failure:
+            raise DockerError(failure)
+        return answer
 
     def project_containers(self, project: str) -> list[dict]:
         ids = self._ok(
@@ -586,7 +662,11 @@ class Docker:
         ).split()
         if not ids:
             return []
-        return json.loads(self._ok(["docker", "container", "inspect", *ids]))
+        argv = ["docker", "container", "inspect", *ids]
+        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
+        if failure:
+            raise DockerError(failure)
+        return answer or []
 
     def full_logs(self, container_id: str, since: str | None) -> str:
         """Every log line of a container, both streams; raises when Docker cannot
@@ -607,7 +687,7 @@ class Docker:
         try:
             result = self.run(argv)
         except DockerError as error:
-            reason = docker_error_reason(error)
+            reason = error.reason
             if reason:
                 raise DockerError(
                     "removing the stuck migrate container failed: "
@@ -1318,10 +1398,10 @@ def check_gateway(
     traefik, traefik_failure = docker.container(traefik_container)
     edge_text = values.get("NEST_GRPC_EDGE_PROXY", "")
     if traefik is None:
-        detail = f"no container {traefik_container}"
         if traefik_failure:
-            detail += f"; {traefik_failure}"
-        detail += "; pass --traefik-container"
+            detail = f"could not inspect {traefik_container}; {traefik_failure}; pass --traefik-container"
+        else:
+            detail = f"no container {traefik_container}; pass --traefik-container"
         checks.append(Check("edge_proxy", "FAIL", detail))
     else:
         attached = ((traefik.get("NetworkSettings") or {}).get("Networks") or {}).get(
@@ -1654,9 +1734,11 @@ def network_attachments(docker: Docker, network: dict | None) -> tuple[list[dict
         return [], []
     ids, problems = _endpoint_ids(network)
     try:
-        return docker.inspect(ids), problems
-    except DockerError:
-        pass
+        found = docker.inspect(ids)
+    except DockerError as error:
+        return [], [*problems, f"could not inspect containers: {error}"]
+    if found is not None:
+        return found, problems
     reference = network.get("Id") or network.get("Name") or ""
     fresh, fresh_failure = docker.network(reference) if reference else (None, None)
     if fresh is None:
@@ -1669,9 +1751,13 @@ def network_attachments(docker: Docker, network: dict | None) -> tuple[list[dict
     for container_id in ids:
         found, found_failure = docker.container(container_id)
         if found is None:
-            detail = f"container {container_id[:12]} is attached but cannot be inspected"
             if found_failure:
-                detail += f"; {found_failure}"
+                detail = (
+                    f"could not inspect container {container_id[:12]} attached to the network; "
+                    f"{found_failure}"
+                )
+            else:
+                detail = f"container {container_id[:12]} is attached but cannot be inspected"
             problems.append(detail)
         else:
             containers.append(found)
@@ -2051,7 +2137,15 @@ def stale_internal_ca_check(
     if "local-db" in profiles or not values.get("NEST_DATABASE_URL", "").strip():
         return None
     volume = f"{project}_postgres-tls-trust"
-    if docker.run(["docker", "volume", "inspect", volume]).returncode != 0:
+    argv = ["docker", "volume", "inspect", volume]
+    try:
+        result = docker.run(argv)
+    except DockerError as error:
+        return Check("internal_ca_stale", "FAIL", f"could not inspect volume {volume}; {error}")
+    answer, failure = inspect_answer(argv, result, parse_volume_inspect)
+    if failure:
+        return Check("internal_ca_stale", "FAIL", f"could not inspect volume {volume}; {failure}")
+    if answer is None:
         return None
     return Check(
         "internal_ca_stale",
@@ -2210,20 +2304,47 @@ def git_output(checkout: str, *args: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def parse_host_image_labels(text: str) -> dict:
+    labels = json.loads(text)
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        raise TypeError
+    return labels
+
+
+def parse_registry_image_labels(text: str) -> dict:
+    image = json.loads(text)
+    if image is None:
+        image = {}
+    if not isinstance(image, dict):
+        raise TypeError
+    if "config" not in image:
+        image = image.get("linux/amd64") or {}
+    if not isinstance(image, dict):
+        raise TypeError
+    config = image.get("config") or {}
+    if not isinstance(config, dict):
+        raise TypeError
+    labels = config.get("Labels") or {}
+    if not isinstance(labels, dict):
+        raise TypeError
+    return labels
+
+
 def image_labels(docker: Docker, reference: str) -> tuple[dict[str, str] | None, str | None]:
     """The labels of an image: from the host's copy, else read from the registry
     with `docker buildx imagetools` (linux/amd64). None and the safe failures when
     neither can read it."""
     host_argv = ["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", reference]
-    result = docker.run(host_argv)
+    host_labels, host_failure = inspect_answer(
+        host_argv, docker.run(host_argv), parse_host_image_labels
+    )
     failures = []
-    if result.returncode == 0:
-        try:
-            return json.loads(result.stdout or "null") or {}, None
-        except ValueError:
-            pass
-    else:
-        failures.append(command_failure(host_argv, result.returncode))
+    if host_failure:
+        failures.append(host_failure)
+    elif host_labels is not None:
+        return host_labels, None
     registry_argv = [
         "docker",
         "buildx",
@@ -2233,21 +2354,15 @@ def image_labels(docker: Docker, reference: str) -> tuple[dict[str, str] | None,
         "--format",
         "{{json .Image}}",
     ]
-    result = docker.run(registry_argv)
-    if result.returncode != 0:
-        failures.append(command_failure(registry_argv, result.returncode))
+    labels, registry_failure = inspect_answer(
+        registry_argv, docker.run(registry_argv), parse_registry_image_labels
+    )
+    if registry_failure:
+        failures.append(registry_failure)
         return None, "; ".join(failures)
-    try:
-        image = json.loads(result.stdout or "null") or {}
-    except ValueError:
+    if labels is None:
         return None, "; ".join(failures) or None
-    if not isinstance(image, dict):
-        return None, "; ".join(failures) or None
-    if "config" not in image:
-        image = image.get("linux/amd64") or {}
-    if not isinstance(image, dict):
-        return None, "; ".join(failures) or None
-    return (image.get("config") or {}).get("Labels") or {}, None
+    return labels, None
 
 
 def deploy_images(values: dict[str, str]) -> list[tuple[str, str]]:
@@ -2489,7 +2604,7 @@ def compose_version_check(docker: Docker, deploy: bool) -> Check:
         return Check(
             "compose_version",
             "FAIL" if deploy else "WARN",
-            f"{unreadable}; {command_failure(command, reason=docker_error_reason(error))}",
+            f"{unreadable}; {command_failure(command, reason=error.reason)}",
         )
     found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
     if result.returncode != 0:
@@ -2694,7 +2809,7 @@ def compose_config_check(
                     None,
                     "",
                     hint=hint,
-                    reason=docker_error_reason(error),
+                    reason=error.reason,
                 ),
             )
     if result.returncode != 0:
@@ -3847,15 +3962,22 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
     # Give Compose time to start it if PostgreSQL has only just become healthy.
     sleep(args.settle)
     dependency = dependency_health(docker, args.project)
+    failed_reads = 0
     for state in stuck:
         # Re-read just before acting: the container must still be the same,
         # never-started migrate container of this project, still stuck.
-        fresh, fresh_failure = docker.container(state.id)
+        try:
+            fresh, fresh_failure = docker.container(state.id)
+        except DockerError as error:
+            fresh, fresh_failure = None, str(error)
         if fresh_failure:
-            raise DockerError(
-                f"could not re-read {state.name} before removing it: {fresh_failure}; "
-                "run migrate-status, then recover-migrate again"
+            print(
+                f"nest-deploy-doctor: could not re-read {state.name} before removing it: "
+                f"{fresh_failure}; run migrate-status, then recover-migrate again",
+                file=sys.stderr,
             )
+            failed_reads += 1
+            continue
         labels = ((fresh or {}).get("Config") or {}).get("Labels") or {}
         if (
             fresh is None
@@ -3871,6 +3993,8 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
             continue
         docker.remove(state.id)
         print(f"removed {state.name} ({state.id[:12]}), which never started")
+    if failed_reads:
+        return 2
     if args.apply:
         print(
             "Deploy again (Dokploy: Deploy). Compose creates a new migrate container and the "
@@ -4116,9 +4240,10 @@ def origin_attachment(docker: Docker, origin_name: str, gateway: dict, controlle
     configured = dict(part.partition("=")[::2] for part in label.split()).get("range")
     reserved = ipaddress.ip_address(fixed) if fixed else None
     if network is None:
-        problem = f"cannot inspect {origin_name}"
         if network_failure:
-            problem += f"; {network_failure}"
+            problem = f"could not inspect {origin_name}; {network_failure}"
+        else:
+            problem = f"cannot inspect {origin_name}"
     elif not ranges:
         problem = (
             f"{origin_name} has no address range, so Docker can give the gateway's "
@@ -5014,10 +5139,12 @@ SECRET_STEP_TIMEOUT = 60.0
 @dataclass
 class Captured:
     """What a command that may print a secret wrote to stdout, or None and why it failed.
-    `failure` is one of our own texts, never the command's or an exception's."""
+    `failure` is one of our own texts, never the command's or an exception's. `absent`
+    is true only when the inspect helper recognised Docker's no-such-object text."""
 
     output: bytes | None
     failure: str = ""
+    absent: bool = False
 
 
 class SecretStepError(Exception):
@@ -5025,15 +5152,16 @@ class SecretStepError(Exception):
 
 
 def capture_bytes(argv: Sequence[str]) -> Captured:
-    """The exact output of a command that may print a secret. Of a failed one only the
-    exit code is kept: its output, its error text, or an exception that carries either,
-    could hold the value."""
+    """The exact output of a command that may print a secret. Of a failed command only
+    its exit code is kept: its output, its error text, or an exception that carries
+    either, could hold the value. For an inspect step the helper reads the error text
+    only to recognise a no-such-object answer, never keeping or returning that text."""
     try:
         done = subprocess.run(
             list(argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if is_inspect_argv(argv) else subprocess.DEVNULL,
             timeout=SECRET_STEP_TIMEOUT,
             check=False,
         )
@@ -5044,7 +5172,12 @@ def capture_bytes(argv: Sequence[str]) -> Captured:
     if argv[0] == "env" and done.returncode in (126, 127):  # `env` found no program to run
         return Captured(None, "it could not be started")
     if done.returncode != 0:
-        return Captured(None, f"exit code {done.returncode}")
+        absent = False
+        if is_inspect_argv(argv):
+            raw = done.stderr or b""
+            text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+            absent = inspect_failure(argv, Result(done.returncode, "", text)) is None
+        return Captured(None, f"exit code {done.returncode}", absent)
     return Captured(done.stdout)
 
 
@@ -5057,7 +5190,7 @@ def secret_step(name: str, command: str | None = None, *, warning: str | None = 
     except SecretStepError:
         raise
     except Exception:  # noqa: BLE001 - its text could hold a value
-        parts = [f"{name} failed: unexpected error or answer"]
+        parts = [f"{name} failed: {UNUSABLE_ANSWER}"]
         if warning:
             parts.append(warning)
         if command:
@@ -5149,13 +5282,31 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
     inspect_argv = ["docker", "container", "inspect", *ids]
     inspect_hint = safe_command(inspect_argv)
     with secret_step(step, inspect_hint):
-        found = json.loads(step_output(capture, step, inspect_argv))
-        return [
-            {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
-            for container in found
-            if _running(container)
-            and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff") != "True"
-        ]
+        captured = capture(inspect_argv)
+        if captured.output is None:
+            if captured.absent:
+                return []
+            failure = f"{step} failed"
+            if captured.failure:
+                failure += f": {captured.failure}"
+            parts = [f"could not inspect containers: {failure}"]
+            if inspect_hint:
+                parts.append(f"run it by hand to see why: {inspect_hint}")
+            raise SecretStepError("; ".join(parts))
+        try:
+            found = json.loads(captured.output)
+            return [
+                {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
+                for container in found
+                if _running(container)
+                and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff")
+                != "True"
+            ]
+        except (TypeError, ValueError, KeyError, AttributeError):
+            parts = [f"could not inspect containers: {step} failed: {UNUSABLE_ANSWER}"]
+            if inspect_hint:
+                parts.append(f"run it by hand to see why: {inspect_hint}")
+            raise SecretStepError("; ".join(parts)) from None
 
 
 def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:

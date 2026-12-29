@@ -1191,18 +1191,10 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertNotIn("lb-dokploy-network", self.inspected(fake))
 
     def test_fixture_reproduces_the_original_abort(self):
-        """The fake rejects the virtual endpoint exactly as the host did, and the
-        doctor names the step, exit code and command without Docker's text (#501)."""
+        """The fake rejects the virtual endpoint as Docker did; with a real no-such
+        container text the inspect helper reports it as absent (None)."""
         fake = FakeDocker(main_deployment(), [swarm_edge_network(*main_deployment())])
-        with self.assertRaises(doctor.DockerError) as caught:
-            doctor.Docker(run=fake).inspect(["lb-dokploy-network"])
-        message = str(caught.exception)
-        self.assertEqual(
-            message,
-            "docker container inspect failed: exit code 1; "
-            "run it by hand to see why: docker container inspect lb-dokploy-network >/dev/null",
-        )
-        self.assertNotIn("No such container", message)
+        self.assertIsNone(doctor.Docker(run=fake).inspect(["lb-dokploy-network"]))
 
     def test_lb_endpoint_contract_is_exact(self):
         network = {"Name": EDGE, "Driver": "overlay", "Scope": "swarm"}
@@ -1312,12 +1304,11 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertEqual(code, 1)
         for name in ("edge_alias", "database_host"):
             self.assertEqual(checks[name][0], "FAIL", checks[name][1])
-            self.assertIn(f"container {ghost['Id'][:12]} is attached", checks[name][1])
-            self.assertIn("docker container inspect failed: exit code 1", checks[name][1])
             self.assertIn(
-                f"run it by hand to see why: docker container inspect {ghost['Id']} >/dev/null",
+                f"container {ghost['Id'][:12]} is attached but cannot be inspected",
                 checks[name][1],
             )
+            self.assertNotIn("docker container inspect failed", checks[name][1])
             self.assertNotIn("No such container", checks[name][1])
         self.assert_lb_never_inspected(fake)
 
@@ -1471,11 +1462,7 @@ class SwarmEndpointTests(unittest.TestCase):
         result, _ = self.runtime(gateway, network=network)
         self.assertEqual(result.status, "FAIL")
         self.assertIn("cannot be inspected", result.detail)
-        self.assertIn("docker container inspect failed: exit code 1", result.detail)
-        self.assertIn(
-            f"run it by hand to see why: docker container inspect {ghost['Id']} >/dev/null",
-            result.detail,
-        )
+        self.assertNotIn("docker container inspect failed", result.detail)
         self.assertNotIn("No such container", result.detail)
 
 

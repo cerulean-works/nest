@@ -316,6 +316,90 @@ class SecretsRuntimeTests(unittest.TestCase):
                     self.assertIn(f"not checked, docker exec failed: {failure}", out)
                     self.assertEqual(probes, [])
 
+    def test_an_unreadable_compose_answer_keeps_the_hint_and_warning(self):
+        values = fakes("a")
+        deployment = Deployment(values, values)
+        deployment.rendering = f"not json {values[NAMES[0]]}".encode()
+        code, out, err = deployment.check()
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(
+            "FAIL secret_current: not checked, docker compose config failed: "
+            "unusable answer (unexpected answer)",
+            out,
+        )
+        self.assertIn("the output can quote the env file and must not be shared", out)
+        self.assertIn("run it by hand to see why: ", out)
+        self.assertIn("docker compose -p nest", out)
+        self.assertNotIn("exit code", out)
+        self.assertNotIn("unexpected error or answer", out)
+        self.assert_no_leak(values.values(), out, err)
+
+    def test_inspect_missing_failure_and_unusable_are_classified_without_leaking(self):
+        """#501 round 3: `docker container inspect` through the real capture path keeps
+        Docker's no-such-container text as absence only; a failed or unusable answer is
+        reported safely, with the step, exit code (or none) and safe command."""
+        canary = "inspect-secret-canary-5a91"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "docker"
+            program.write_text(
+                f"""#!/bin/sh
+if [ "$1" = ps ]; then
+    echo id-x
+    exit 0
+fi
+if [ "$1" = container ] && [ "$2" = inspect ]; then
+    case "$FAKE_MODE" in
+    missing)
+        echo "Error response from daemon: No such container: id-x" >&2
+        exit 1
+        ;;
+    unreachable)
+        echo "{canary}"
+        echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running? {canary}" >&2
+        echo "{canary}" >&2
+        exit 1
+        ;;
+    unusable)
+        echo "not json {canary}"
+        exit 0
+        ;;
+    esac
+fi
+exit 1
+"""
+            )
+            program.chmod(0o755)
+            path = f"{root}:/usr/bin:/bin"
+            hints = "run it by hand to see why: docker container inspect id-x >/dev/null"
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "missing"}):
+                self.assertEqual(
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes), []
+                )
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "unreachable"}):
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("could not inspect containers", message)
+                self.assertIn("docker container inspect failed: exit code 1", message)
+                self.assertIn(hints, message)
+                self.assertNotIn(canary, message)
+                self.assertNotIn("Cannot connect", message)
+
+            with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "unusable"}):
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("could not inspect containers", message)
+                self.assertIn("docker container inspect failed: unusable answer", message)
+                self.assertIn("unexpected answer", message)
+                self.assertIn(hints, message)
+                self.assertNotIn("exit code", message)
+                self.assertNotIn(canary, message)
+                self.assertNotIn("not json", message)
+
     def test_unreadable_renderings_are_not_checked(self):
         values = fakes("a")
         good = json.loads(Deployment(values, values).rendering or b"")
