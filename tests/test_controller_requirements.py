@@ -90,9 +90,7 @@ def _applied(migration):
 class GuardTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
 
     def require(self, requirement: str, version: str | None = None) -> None:
         with connect(self.url) as conn:

@@ -1,6 +1,7 @@
 """Prebuilt, digest-pinned deploy images (#467): scripts/deploy-images.py, the
 Deploy images workflow and the deployment doctor's image_pinning check."""
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -681,10 +682,20 @@ class ComposeConfigCheckTests(unittest.TestCase):
             ).items()
         }
 
-    def stub(self, settings=None, services=None, returncode=0, missing=False, body=None):
+    def stub(
+        self,
+        settings=None,
+        services=None,
+        returncode=0,
+        missing=False,
+        body=None,
+        stderr="config failed",
+    ):
         def run(argv):
             if missing:
-                raise self.doctor.DockerError("docker is not installed")
+                raise self.doctor.DockerError(
+                    "docker is not installed", reason="docker is not installed"
+                )
             self.calls.append(argv)
             self.assertIn("--env-file", argv)
             rendered = {
@@ -692,16 +703,16 @@ class ComposeConfigCheckTests(unittest.TestCase):
                 "services": self.services(settings) if services is None else services,
             }
             out = json.dumps(rendered) if body is None else body
-            return self.doctor.Result(returncode, out, "config failed")
+            return self.doctor.Result(returncode, out, stderr)
 
         self.calls = []
         return self.doctor.Docker(run=run)
 
-    def check(self, docker, deploy=True, images=None):
+    def check(self, docker, deploy=True, images=None, env_file=None):
         return self.doctor.compose_config_check(
             dict(REVISION_IMAGES) if images is None else images,
             "main",
-            str(self.env_file),
+            str(self.env_file) if env_file is None else env_file,
             "nest",
             docker,
             deploy,
@@ -814,6 +825,259 @@ class ComposeConfigCheckTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.check(docker).status, "FAIL")
                 self.assertEqual(self.check(docker, deploy=False).status, "WARN")
+
+    def test_a_failed_config_names_step_exit_code_and_safe_command(self):
+        canary = "compose-config-canary-" + "7" * 12
+        check = self.check(self.stub(returncode=7, stderr=f"error at line 2: {canary}\n"))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed: exit code 7;", check.detail)
+        self.assertIn("its message is not shown", check.detail)
+        self.assertIn("can quote the env file and must not be shared", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+        self.assertIn("-p nest ", check.detail)
+        self.assertIn(f"-f - --env-file {self.env_file}", check.detail)
+        self.assertIn("--profile '*' config --quiet", check.detail)
+        self.assertNotIn("nest-settings.yaml", check.detail)
+        self.assertNotIn(canary, check.detail)
+        # Compose's line number is kept with the file, and gives no command.
+        line = self.check(
+            self.stub(
+                returncode=1,
+                stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+            )
+        )
+        self.assertIn(f"cannot read {self.env_file} at line 2", line.detail)
+        self.assertIn("exit code 1", line.detail)
+        self.assertNotIn("run it by hand", line.detail)
+        self.assertNotIn(canary, line.detail)
+
+    def test_a_line_diagnostic_uses_only_the_env_file_path_of_the_call(self):
+        canary = "compose-line-canary-" + "6" * 12
+        line = self.check(
+            self.stub(
+                returncode=1,
+                stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+            )
+        )
+        self.assertIn(f"cannot read {self.env_file} at line 2", line.detail)
+        self.assertNotIn(canary, line.detail)
+
+        # Real Compose v5.8.1 starts the diagnostic with `failed to read ...`; a
+        # different or quoted file name, or any prefix, gets the general text.
+        for label, stderr in (
+            (
+                "another file name",
+                f"failed to read /srv/{canary}.env: line 7: BAD={canary}\n",
+            ),
+            (
+                "prefix before failed to read",
+                f"validating config: failed to read {self.env_file}: line 7: BAD={canary}\n",
+            ),
+            (
+                "quoted diagnostic with a canary",
+                f'quotes "failed to read {canary}: line 7:" here\n',
+            ),
+        ):
+            with self.subTest(label):
+                hidden = self.check(self.stub(returncode=1, stderr=stderr))
+                self.assertEqual(hidden.status, "FAIL")
+                self.assertNotIn(canary, hidden.detail)
+                self.assertNotIn("cannot read", hidden.detail)
+                self.assertNotIn("at line", hidden.detail)
+                self.assertIn("its message is not shown", hidden.detail)
+                self.assertIn("can quote the env file and must not be shared", hidden.detail)
+                self.assertIn("run it by hand to see why: printf ", hidden.detail)
+
+    def test_a_relative_env_file_still_reports_the_line_without_composes_text(self):
+        canary = "compose-relative-canary-" + "5" * 12
+        with contextlib.chdir(self.dir):
+            line = self.check(
+                self.stub(
+                    returncode=1,
+                    stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+                ),
+                env_file=".env",
+            )
+        self.assertEqual(line.status, "FAIL")
+        self.assertIn("cannot read .env at line 2", line.detail)
+        self.assertNotIn(str(self.env_file), line.detail)
+        self.assertNotIn(canary, line.detail)
+        self.assertNotIn("run it by hand", line.detail)
+
+    def test_hand_run_cuts_only_the_config_format_json_ending(self):
+        hint = self.doctor.compose_hand_run(
+            [
+                "env",
+                "-u",
+                "NEST_X",
+                "docker",
+                "compose",
+                "-p",
+                "config",
+                "-f",
+                "/srv/app/compose.dokploy.yaml",
+                "--env-file",
+                "config",
+                "--profile",
+                "*",
+                "config",
+                "--format",
+                "json",
+            ]
+        )
+        self.assertIn("-p config ", hint)
+        self.assertIn("--env-file config ", hint)
+        self.assertIn("--profile '*' config --quiet", hint)
+        self.assertNotIn("--format", hint)
+        self.assertNotIn("json", hint)
+
+    def test_a_config_that_could_not_run_names_the_safe_command(self):
+        canary = "compose-run-canary-" + "8" * 12
+
+        def missing(argv):
+            raise self.doctor.DockerError(
+                "docker is not installed", reason="docker is not installed"
+            )
+
+        check = self.check(self.doctor.Docker(run=missing))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed: docker is not installed;", check.detail)
+        self.assertIn("can quote the env file and must not be shared", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+        self.assertIn("config --quiet", check.detail)
+
+        def timeout(argv):
+            raise self.doctor.DockerError("no answer in 30 s", reason="no answer in 30 s")
+
+        check = self.check(self.doctor.Docker(run=timeout))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed: no answer in 30 s;", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+
+        def broken(argv):
+            raise self.doctor.DockerError(canary)
+
+        check = self.check(self.doctor.Docker(run=broken))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed;", check.detail)
+        self.assertIn("run it by hand to see why: printf ", check.detail)
+        self.assertNotIn(canary, check.detail)
+
+    def test_exit_126_means_docker_cannot_run_and_127_means_not_installed(self):
+        canary = "compose-exit-canary-" + "9" * 12
+        for code, reason, wrong in (
+            (126, "docker cannot be run", "docker is not installed"),
+            (127, "docker is not installed", "docker cannot be run"),
+        ):
+            with self.subTest(code=code):
+                check = self.check(self.stub(returncode=code, stderr=canary))
+                self.assertEqual(check.status, "FAIL")
+                self.assertIn(f"docker compose config failed: exit code {code};", check.detail)
+                self.assertIn(reason, check.detail)
+                self.assertNotIn(wrong, check.detail)
+                self.assertIn("its message is not shown", check.detail)
+                self.assertIn("can quote the env file and must not be shared", check.detail)
+                self.assertIn("run it by hand to see why: printf ", check.detail)
+                self.assertNotIn(canary, check.detail)
+
+    def test_a_hint_keeps_a_path_and_project_name_with_shell_characters(self):
+        tricky = "nest dir ;$'\"quoted"
+        directory = self.dir / tricky
+        directory.mkdir()
+        shutil.copy(ROOT / "compose.dokploy.yaml", directory / "compose.dokploy.yaml")
+        env_file = directory / ".env"
+        env_file.write_text("")
+        project = "proj ;$'\"quoted"
+        check = self.doctor.compose_config_check(
+            dict(REVISION_IMAGES),
+            "main",
+            str(env_file),
+            project,
+            self.doctor.Docker(run=lambda argv: self.doctor.Result(1, "", "failed")),
+            True,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL")
+        prefix = "run it by hand to see why: "
+        self.assertIn(prefix, check.detail)
+        hint = check.detail.split(prefix, 1)[1]
+        with tempfile.TemporaryDirectory() as bin_dir:
+            program = Path(bin_dir) / "docker"
+            program.write_text('#!/bin/sh\nfor arg in "$@"; do printf \'%s\\n\' "$arg"; done\n')
+            program.chmod(0o755)
+            done = subprocess.run(
+                hint,
+                shell=True,
+                executable="/bin/sh",
+                env={**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args = done.stdout.splitlines()
+        self.assertIn(project, args)
+        self.assertEqual(args[args.index("-p") + 1], project)
+        self.assertIn(str(env_file), args)
+        self.assertEqual(args[args.index("--env-file") + 1], str(env_file))
+        self.assertIn(str(directory / "compose.dokploy.yaml"), args)
+        self.assertIn("-f", args)
+        self.assertEqual(args[args.index("-f") + 1], str(directory / "compose.dokploy.yaml"))
+        self.assertIn("-", args)
+        self.assertTrue(hint.startswith("printf "))
+
+    @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
+    def test_real_compose_hint_matches_the_doctor_call_without_a_range(self):
+        """The hand-run hint printed after a failed config is the call that failed:
+        with no NEST_GRPC_ORIGIN_IP_RANGE in the env file, it has the doctor call's
+        exit status, for profiles that include public-grpc as well as none, and a
+        shell-only range is unset by both."""
+        self.env_file.write_text(
+            "NEST_DEPLOY_CHANNEL=main\n" + "".join(f"{k}={v}\n" for k, v in REVISION_IMAGES.items())
+        )
+        base = self.env_file.read_text()
+        cases = (
+            ("no profiles", "", {}),
+            ("public-grpc", "COMPOSE_PROFILES=public-grpc\n", {}),
+            (
+                "a shell-only range",
+                "",
+                {"NEST_GRPC_ORIGIN_IP_RANGE": "10.253.250.8/29"},
+            ),
+        )
+        for label, profile_line, shell in cases:
+            with self.subTest(label):
+                self.env_file.write_text(base + profile_line)
+                with mock.patch.dict(os.environ, shell, clear=False):
+                    if not shell:
+                        os.environ.pop("NEST_GRPC_ORIGIN_IP_RANGE", None)
+                    codes = []
+
+                    def run(argv, codes=codes):
+                        result = self.doctor.run_command(argv)
+                        codes.append(result.returncode)
+                        # Make the doctor print the hint the failed call would print.
+                        return self.doctor.Result(1, "", "failed")
+
+                    check = self.doctor.compose_config_check(
+                        dict(REVISION_IMAGES),
+                        "main",
+                        str(self.env_file),
+                        "nest",
+                        self.doctor.Docker(run=run),
+                        True,
+                        shell,
+                    )
+                    self.assertEqual(codes[0], 0, check.detail)
+                    self.assertIn("run it by hand to see why: printf ", check.detail)
+                    hint = check.detail.split("run it by hand to see why: ", 1)[1]
+                    if shell:
+                        self.assertIn("env -u", hint)
+                        self.assertIn("NEST_GRPC_ORIGIN_IP_RANGE", hint)
+                    done = subprocess.run(
+                        hint, shell=True, capture_output=True, text=True, check=False
+                    )
+                    self.assertEqual(done.returncode, codes[0], hint + "\n" + done.stderr)
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_catches_a_value_the_doctor_reads_differently(self):
@@ -967,6 +1231,73 @@ class ImageRevisionCheckTests(unittest.TestCase):
                 self.assertEqual(check.status, "FAIL", check.detail)
         detail = self.check(self.first, declared="release", channels=main_on_main).detail
         self.assertIn("NEST_CONTROLLER_IMAGE was built for main, not for this release", detail)
+
+    def test_unreadable_labels_report_both_inspect_calls_without_docker_text(self):
+        canary = "labels-inspect-canary-b41e"
+        image = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        self.declare("release")
+
+        def failing(argv):
+            return self.doctor.Result(7, canary, f"Error: {canary}")
+
+        check = self.doctor.image_revision_check(
+            dict(REVISION_IMAGES),
+            self.doctor.Docker(run=failing),
+            self.env_file,
+            False,
+            None,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("could not read its labels", check.detail)
+        self.assertIn("docker image inspect failed: exit code 7", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker image inspect --format '{{json .Config.Labels}}' "
+            f"{image} >/dev/null",
+            check.detail,
+        )
+        self.assertIn("docker buildx imagetools failed: exit code 7", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker buildx imagetools inspect "
+            f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+            check.detail,
+        )
+        self.assertNotIn(canary, check.detail)
+
+    def test_unusable_exit_zero_answers_report_both_calls_without_an_exit_code(self):
+        canary = "labels-unusable-canary-6f3c"
+        image = REVISION_IMAGES["NEST_CONTROLLER_IMAGE"]
+        self.declare("release")
+
+        def unusable(argv):
+            return self.doctor.Result(0, f"not json {canary}", canary)
+
+        check = self.doctor.image_revision_check(
+            dict(REVISION_IMAGES),
+            self.doctor.Docker(run=unusable),
+            self.env_file,
+            False,
+            None,
+            {},
+        )
+        self.assertEqual(check.status, "FAIL", check.detail)
+        self.assertIn("could not read its labels", check.detail)
+        self.assertIn("docker image inspect failed: unusable answer", check.detail)
+        self.assertIn("docker buildx imagetools failed: unusable answer", check.detail)
+        self.assertNotIn("unexpected answer", check.detail)
+        self.assertNotIn("exit code", check.detail)
+        self.assertIn(
+            "run it by hand to see why: docker image inspect --format '{{json .Config.Labels}}' "
+            f"{image} >/dev/null",
+            check.detail,
+        )
+        self.assertIn(
+            "run it by hand to see why: docker buildx imagetools inspect "
+            f"{image} --format '{{{{json .Image}}}}' >/dev/null",
+            check.detail,
+        )
+        self.assertNotIn(canary, check.detail)
+        self.assertNotIn("not json", check.detail)
 
     def test_the_deployment_declares_its_channel(self):
         """Review of #469 (P2): the channel comes from the deployment's own

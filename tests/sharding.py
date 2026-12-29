@@ -38,7 +38,8 @@ def parse_shard(value: str) -> tuple[int, int] | None:
 
 def group_key(nodeid: str) -> str:
     """The module and, if any, the class of a test node ID."""
-    parts = nodeid.split("::")
+    # A parameter's own text may have a `::`, such as an IPv6 address.
+    parts = nodeid.partition("[")[0].split("::")
     if len(parts) > 2:
         return "::".join(parts[:2])
     return parts[0]

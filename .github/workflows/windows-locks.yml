@@ -1,0 +1,66 @@
+name: Windows locks
+
+# Windows has file locks of its own and refuses to replace a file that is open, so the
+# tests of the stored login's lock run there too (#509). Only those tests, on a hosted
+# runner, never on Evergreen. A pull request runs them only when it changes what
+# they test: the lock, the stored login that takes it, the modules the tests import, or
+# the tests (tests/test_ci_routing.py checks the list). Every push runs them.
+on:
+  push:
+    branches: [main, dev]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, dev]
+    paths:
+      - src/nest/cli.py
+      - src/nest/config.py
+      - src/nest/file_lock.py
+      - src/nest/login.py
+      - src/nest/login_notice.py
+      - src/nest/no_redirect.py
+      - tests/conftest.py
+      - tests/test_file_lock.py
+      - tests/test_credentials_lock.py
+      - uv.lock
+      - .github/workflows/windows-locks.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-locks:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_FROZEN: "1"
+      UV_NO_DEFAULT_GROUPS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the latest version of uv and set the python version
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Test the stored login's lock
+        run: >-
+          uv run --group test python -m pytest -rs --durations 10 --junitxml=locks.xml
+          tests/test_file_lock.py tests/test_credentials_lock.py
+      - name: Fail if any of them was skipped
+        run: |
+          uv run --group test python - <<'EOF'
+          import xml.etree.ElementTree as ElementTree
+          suite = ElementTree.parse("locks.xml").find("testsuite")
+          print(suite.attrib)
+          if int(suite.get("skipped")) or not int(suite.get("tests")):
+              raise SystemExit("::error::the lock tests must all run on Windows")
+          EOF

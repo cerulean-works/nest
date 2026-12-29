@@ -56,7 +56,7 @@ from .archive import (
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
 from .auth.workload import WorkloadExchange
-from .authz import Action, AuthorityRefusedError, Principal, session_allows
+from .authz import Action, AuthorityRefusedError, FileSetService, Principal, session_allows
 from .authz.admin import ProviderPolicy
 from .authz.execution import (
     AllowedProjects,
@@ -110,6 +110,7 @@ from .config import (
 from .db import (
     Database,
     DatabaseError,
+    FileLimits,
     JobStore,
     PlatformStore,
     ProjectStore,
@@ -159,6 +160,12 @@ from .execution_search import (
     page_token,
 )
 from .executor import execute
+from .file_set_rpc import (
+    AUTHENTICATION_OFF,
+    FILE_SETS_UNAVAILABLE,
+    NO_DATABASE,
+    FileSetRpc,
+)
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
@@ -518,6 +525,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         local_execution: bool = True,
         detached: DetachedRunner | None = None,
         packages: PackageRuns | None = None,
+        file_sets: FileSetRpc | None = None,
     ):
         """
         Stores the optional Slurm backend and job store used by the RPC handlers.
@@ -547,6 +555,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 it `SubmitExecution` is refused (`detached_unavailable`).
             packages ([`package_runs.PackageRuns`], *optional*): Provides the packages
                 of calls with an environment on a Platform with a wheel store.
+            file_sets ([`file_set_rpc.FileSetRpc`], *optional*): Serves the calls of
+                the file sets (#527). Without it they are not served.
         """
         if admission is not None and access is None:
             raise ValueError("Registry-backed admission needs session authentication")
@@ -559,6 +569,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self.local_execution = local_execution
         self.detached = detached if admission is not None else None
         self.packages = packages if admission is not None else None
+        self.file_sets = file_sets
 
     def _guarded(self, context, call):
         """Runs an access check, turning a database failure into `UNAVAILABLE`."""
@@ -3109,6 +3120,76 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             gpu_types=listed,
         )
 
+    def _file_set_caller(self, context, rpc: str) -> Principal:
+        """The User who makes a call on file sets.
+
+        A Controller with no database, or with authentication off, takes none of
+        them: the call ends with `FAILED_PRECONDITION` and the kind
+        `file_sets_unavailable`, and its message says which of the two the
+        Controller lacks. The check comes before any part of a request is read.
+        """
+        principal = self._authenticate_user(context, rpc)
+        if self.file_sets is None:
+            missing = NO_DATABASE
+        elif principal is None:
+            missing = AUTHENTICATION_OFF
+        else:
+            return principal
+        context.set_trailing_metadata(((ERROR_KIND_METADATA, FILE_SETS_UNAVAILABLE),))
+        context.abort(grpc.StatusCode.FAILED_PRECONDITION, missing)
+        raise AssertionError("context.abort raises")
+
+    @_logged_rpc
+    def CreateFileSet(self, request, context):
+        """Makes a file set of inputs for the caller in the Project of the metadata
+        (x-nest-project-id), through [`file_set_rpc.FileSetRpc.create`] (#527).
+        A service principal is refused."""
+        principal = self._file_set_caller(context, "CreateFileSet")
+        assert self.file_sets is not None
+        return self.file_sets.create(principal, request, context)
+
+    @_logged_rpc
+    def GetFileSet(self, request, context):
+        """Returns a file set as its caller may see it, through
+        [`file_set_rpc.FileSetRpc.get`] (#527). A service principal is refused."""
+        principal = self._file_set_caller(context, "GetFileSet")
+        assert self.file_sets is not None
+        return self.file_sets.get(principal, request, context)
+
+    @_logged_rpc
+    def PutFileSetPage(self, request, context):
+        """Sends the next page of the manifest of a file set of inputs, through
+        [`file_set_rpc.FileSetRpc.put_page`] (#527). A service principal is refused."""
+        principal = self._file_set_caller(context, "PutFileSetPage")
+        assert self.file_sets is not None
+        return self.file_sets.put_page(principal, request, context)
+
+    @_logged_rpc
+    def GetFileSetUploadLinks(self, request, context):
+        """Gives a link for each file of a page of a file set of inputs, to send it
+        through, through [`file_set_rpc.FileSetRpc.upload_links`] (#527). A service
+        principal is refused."""
+        principal = self._file_set_caller(context, "GetFileSetUploadLinks")
+        assert self.file_sets is not None
+        return self.file_sets.upload_links(principal, request, context)
+
+    @_logged_rpc
+    def GetFileSetMissingFiles(self, request, context):
+        """Names the files of a page of a file set of inputs that are not in the
+        file store, through [`file_set_rpc.FileSetRpc.missing`] (#527). A service
+        principal is refused."""
+        principal = self._file_set_caller(context, "GetFileSetMissingFiles")
+        assert self.file_sets is not None
+        return self.file_sets.missing(principal, request, context)
+
+    @_logged_rpc
+    def SealFileSet(self, request, context):
+        """Seals a file set of inputs with the hash of its manifest, through
+        [`file_set_rpc.FileSetRpc.seal`] (#527). A service principal is refused."""
+        principal = self._file_set_caller(context, "SealFileSet")
+        assert self.file_sets is not None
+        return self.file_sets.seal(principal, request, context)
+
     @_logged_rpc
     def GetProjectLimits(self, request, context):
         """
@@ -4521,6 +4602,24 @@ def build_scratch(
     )
 
 
+def build_file_sets(config: ControllerConfig, database: Database | None) -> FileSetRpc | None:
+    """
+    The calls of the file sets (#527) on the database, with what a Project may hold
+    from `NEST_FILES_PROJECT_BYTES` and `NEST_FILES_RETENTION_DAYS`; `None` without a
+    database. The file store is off until a PR of #527 gives one: a call that needs it
+    answers "unavailable, try again".
+    """
+    if database is None:
+        return None
+    return FileSetRpc(
+        FileSetService(database),
+        FileLimits(
+            project_bytes=config.files_project_bytes,
+            retention_days=config.files_retention_days,
+        ),
+    )
+
+
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
     """
     The bounded gRPC server (H07): `max_workers` threads, at most
@@ -4703,6 +4802,7 @@ def main():
             local_execution=config.rpc.local_execution,
             detached=detached,
             packages=packages,
+            file_sets=build_file_sets(config, database),
         ),
         server,
     )

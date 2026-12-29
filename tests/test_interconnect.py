@@ -472,7 +472,8 @@ def test_fail_mode_refuses_a_node_without_rdma_devices_before_any_rank(start, hp
 
 def test_a_probe_that_runs_out_of_time_is_inconclusive(start, hpc):
     hpc.fabric(NANO4_HCAS, verbs=["mlx5_0"], verbs_hang=True)
-    start(NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT="2")
+    # The summary after the probe gets as long, and must start Python in it.
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT="5")
     assert _train_call().remote() == "4"
     report = _report(hpc, _worker(hpc))
     assert report["status"] == interconnect.INCONCLUSIVE
@@ -485,7 +486,7 @@ def test_a_probe_timeout_refuses_the_call_in_fail_mode(start, hpc):
     hpc.fabric(NANO4_HCAS, verbs=["mlx5_0"], verbs_hang=True)
     start(
         NEST_SLURM_INTERCONNECT_PREFLIGHT="fail",
-        NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT="2",
+        NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT="5",  # Also the limit of the summary, which must succeed.
     )
     with pytest.raises(RemoteExecutionError) as caught:
         _train_call().remote()

@@ -18,24 +18,20 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import os
 import re
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import TYPE_CHECKING, Literal
+
+from browser_fixture import BrowserTestCase
 
 from nest.auth import console, web
 from nest.auth.console import CONSOLE_STYLESHEET, PAGE_CSP, console_asset
 
-try:
-    from playwright.sync_api import ConsoleMessage, Request, sync_playwright
-    from playwright.sync_api import Error as PlaywrightError
-except ImportError:  # pragma: no cover - depends on the environment
-    sync_playwright = None
-
-REQUIRED = os.environ.get("NEST_TEST_BROWSER_REQUIRED", "").strip() == "1"
+if TYPE_CHECKING:
+    from playwright.sync_api import ConsoleMessage, Request
 
 ROOT = Path(__file__).resolve().parents[1]
 STYLESHEET = console_asset(CONSOLE_STYLESHEET.removeprefix("/console/"))
@@ -309,29 +305,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-class ListenerPagesInABrowser(unittest.TestCase):
-    def unavailable(self, message: str) -> NoReturn:
-        if REQUIRED:
-            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
-        self.skipTest(message)
-
+class ListenerPagesInABrowser(BrowserTestCase):
     def setUp(self):
-        if sync_playwright is None:
-            self.unavailable("playwright is not installed")
+        self.require_playwright()
         server = _Pages(("127.0.0.1", 0), _Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.base = f"http://127.0.0.1:{server.server_address[1]}"
-        manager = sync_playwright().start()
-        self.addCleanup(manager.stop)
-        try:
-            self.chromium = manager.chromium.launch(
-                executable_path=os.environ.get("NEST_TEST_CHROMIUM") or None
-            )
-        except PlaywrightError as exc:
-            self.unavailable(f"Chromium cannot be launched: {exc}")
-        self.addCleanup(self.chromium.close)
+        self.chromium = self.shared_chromium()
 
     def open(self, scheme: Literal["light", "dark"], width: int, height: int):
         context = self.chromium.new_context(

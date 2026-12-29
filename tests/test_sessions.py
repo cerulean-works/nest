@@ -188,9 +188,7 @@ class SessionPolicyConfigTests(unittest.TestCase):
 class _StoreBase(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(load_database_config({"NEST_DATABASE_URL": self.url}))
         self.db.open()
         self.addCleanup(self.db.close)
@@ -2325,9 +2323,7 @@ class SessionMigrationTests(PostgresTestCase):
 class BrowserSessionHTTPTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(load_database_config({"NEST_DATABASE_URL": self.url}))
         self.db.open()
         self.addCleanup(self.db.close)

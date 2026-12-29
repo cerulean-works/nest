@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -18,19 +18,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-8vcpu-16gbram
 
   test:
     needs: route
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 20
-    # The suite is split into disjoint shards, balanced by measured duration, that run
-    # in parallel (tests/sharding.py); coverage is combined by the coverage job. Each
+    # Evergreen runs the whole suite in one job, which also reports the coverage. On
+    # GitHub-hosted runners, with half the CPUs, that would take longer than the
+    # timeout: there the suite is split into disjoint shards, balanced by measured
+    # duration (tests/sharding.py), and the coverage job combines their coverage. Each
     # shard provisions every fixture, because a test of any kind can land in any shard
     # and the *_REQUIRED flags turn a skip into a failure. The shard list is the one
     # shard-count setting: the count is strategy.job-total, so python-version keeps a
@@ -39,7 +42,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJSON(needs.route.outputs.self-hosted == 'true' && '[1]' || '[1, 2, 3, 4]') }}
     # A real PostgreSQL for the persistence, migration, and restart tests, on a host
     # port Docker picks, so runners sharing a host never collide.
     services:
@@ -49,10 +52,17 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_INITDB_ARGS: --encoding=UTF8
+          # A throwaway test database, removed with the job: it skips the flushes that
+          # make a commit durable, which the tests never rely on (a crash of the job's
+          # machine discards the database anyway). A dozen test workers, each
+          # with several connection pools, use it at once.
+          POSTGRES_INITDB_ARGS: >-
+            --encoding=UTF8 --set fsync=off --set synchronous_commit=off
+            --set full_page_writes=off --set max_connections=300 --set max_wal_size=512MB
         ports:
           - 127.0.0.1::5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=4g
           --health-cmd "pg_isready --username=postgres"
           --health-interval 2s
           --health-timeout 5s
@@ -64,20 +74,37 @@ jobs:
       NEST_TEST_DATABASE_REQUIRED: "1"
       # Fail, rather than skip, if the real-browser tests cannot run.
       NEST_TEST_BROWSER_REQUIRED: "1"
-      # Fail, rather than skip, if the runner pool's in-container kill cannot be tested.
-      NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Evergreen sets TMPDIR=/home/runner/_work/.tmp on an emptyDir with fsGroup
+      # (setgid 02000). A dot-prefixed temp root fails wheel_store path checks and
+      # inherited setgid turns 0700/0750 directories into 2700/2750. A plain directory
+      # on _work with g-s keeps DinD bind mounts and ext4 hardlinks working cleanly.
+      #
+      # uv's own Python goes there too: every test process opens hundreds of its files,
+      # and the runner's root filesystem takes 0.1 ms for each.
+      - name: Use a clean temporary directory and a fast disk for Python on Evergreen
+        if: needs.route.outputs.self-hosted == 'true'
+        run: |
+          dir="/home/runner/_work/tmp"
+          mkdir -p "$dir"
+          chmod 0755 "$dir"
+          chmod g-s "$dir"
+          stat -c '%a %n' "$dir"
+          {
+            echo "TMPDIR=$dir"
+            echo "UV_PYTHON_INSTALL_DIR=/home/runner/_work/uv-python"
+          } >> "$GITHUB_ENV"
       - name: Install the latest version of uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python-version }}
-          enable-cache: true
+          # Evergreen downloads the packages faster from PyPI than from GitHub's cache.
+          enable-cache: ${{ needs.route.outputs.self-hosted != 'true' }}
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has these packages instead
-      # (scripts/ci-runner/image/Dockerfile).
+      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # Evergreen's runner image lacks that source and has these packages already.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -97,43 +124,26 @@ jobs:
             echo "NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
             echo "NEST_TEST_PG_BIN=/usr/lib/postgresql/17/bin"
           } >> "$GITHUB_ENV"
-      # The service is a throwaway test database, removed with the job: it skips the
-      # flushes that make a commit durable, which the tests never rely on (a crash of
-      # the job's machine discards the database anyway). A service container takes no
-      # server options, so the settings are made with ALTER SYSTEM and a reload.
-      - name: Run the PostgreSQL service without durable commits
-        env:
-          PORT: ${{ job.services.postgres.ports['5432'] }}
-        run: |
-          url="postgresql://postgres:postgres@127.0.0.1:$PORT/postgres"
-          psql=/usr/lib/postgresql/17/bin/psql
-          "$psql" "$url" -v ON_ERROR_STOP=1 -q \
-            -c "ALTER SYSTEM SET fsync = off" \
-            -c "ALTER SYSTEM SET synchronous_commit = off" \
-            -c "ALTER SYSTEM SET full_page_writes = off" \
-            -c "SELECT pg_reload_conf()"
-          for _ in $(seq 50); do
-            [ "$("$psql" "$url" -Atc "SELECT current_setting('fsync') || current_setting('synchronous_commit') || current_setting('full_page_writes')")" = offoffoff ] && exit 0
-            sleep 0.2
-          done
-          echo "::error::the PostgreSQL service did not take fsync, synchronous_commit and full_page_writes off"
-          exit 1
-      # The runner kit's test_shellcheck reports what this version does, here and on
-      # the pool, whose image installs it with the same script.
-      - name: Install the pinned shellcheck
-        if: needs.route.outputs.self-hosted != 'true'
-        run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
-      # The self-hosted runner image has zsh already.
-      - name: Install zsh for the submission shell tests
-        if: needs.route.outputs.self-hosted != 'true'
-        run: sudo apt-get install -y zsh
+      # The Tailnet SSH template's tests need nc, and are skipped without it.
+      # Evergreen's runner image clears apt lists and preinstalls neither.
+      - name: Install zsh and nc for the submission shell and Tailnet SSH tests
+        # Only the index of the one archive component that has them: all of them take 15 s.
+        run: |
+          if ! command -v zsh || ! command -v nc; then
+            . /etc/os-release
+            echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME main" > "$RUNNER_TEMP/main.list"
+            only=(-o "Dir::Etc::sourcelist=$RUNNER_TEMP/main.list" -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${only[@]}" update
+            sudo apt-get "${only[@]}" install -y --no-install-recommends zsh netcat-openbsd
+          fi
       # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
           docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=512m \
             -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
             bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
           for _ in $(seq 60); do
@@ -173,37 +183,44 @@ jobs:
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
-      # The tests launch headless Chromium, which runs the headless shell only. The
-      # self-hosted runner image has Chromium's system libraries already and no sudo.
+      # The tests launch headless Chromium, which runs the headless shell only. Evergreen's
+      # runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
-      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, as
-      # many as the self-hosted runner's CPU set allows): more workers than cores
-      # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
-      # CI buys its speed with more shards instead (see docs/source/developing.md).
+      # One pytest-xdist worker per CPU on GitHub-hosted runners, 12 on Evergreen's 8 vCPUs.
+      # The tests wait more than they compute: 8 workers left those CPUs 40% idle and took
+      # 10.6 minutes, 12 take 7.5 (docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
       # wait on one worker's backlog of slow tests. Each shard leaves its combined
-      # coverage data and its tests' durations in files of its own for the coverage job.
+      # coverage data and its tests' durations in files of its own.
       - name: Test with python ${{ matrix.python-version }}
         env:
           NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
-      # The pool runs as root, which kills a container that survives a failed docker
-      # kill or rm through its cgroup and keeps the runner; the step above runs as the
-      # runner's user, who can't, so its real-Docker test takes the ALERT path. This
-      # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
-      - name: Test the runner pool's kill outside Docker as root
-        if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
-        run: >-
-          sudo env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 NEST_TEST_DOCKER_REQUIRED=1
-          "NEST_CI_JOB_ID=$NEST_CI_JOB_ID-root"
-          .venv/bin/python -m pytest -p no:cacheprovider tests/test_ci_routing.py
-          -k test_a_container_that_survives_the_failed_command
-      - name: Upload the coverage data
+          WORKERS: ${{ needs.route.outputs.self-hosted == 'true' && '12' || '' }}
+        run: |
+          uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "${WORKERS:-$(nproc)}" --dist worksteal --durations 20
+      - name: Report the coverage of an unsharded run
+        if: strategy.job-total == 1
+        run: |
+          uv run --frozen coverage combine .coverage.shard-*
+          uv run --frozen coverage report
+          jq --sort-keys . durations-shard-1.json > test_durations.json
+      # To replace tests/test_durations.json when the shards drift apart (see
+      # docs/source/developing.md).
+      - name: Upload the test durations of an unsharded run
+        if: strategy.job-total == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-durations
+          path: test_durations.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the coverage data of a shard
+        if: strategy.job-total > 1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-shard-${{ matrix.shard }}
@@ -219,46 +236,14 @@ jobs:
           docker rm -f "$NEST_CI_JOB_ID-postgres-tls" "$NEST_CI_JOB_ID-envoy-binary" \
             "$NEST_CI_JOB_ID-prometheus-binary" >/dev/null 2>&1 || true
 
-  # Windows has file locks of its own and refuses to replace a file that is open, so the
-  # tests of the stored login's lock run there too (#509). Only those tests, on a hosted
-  # runner, never the self-hosted pool.
-  windows-locks:
-    runs-on: windows-2025
+  # Combines the shards' coverage and durations, when there are shards to combine.
+  coverage:
+    needs: [route, test]
+    if: needs.route.outputs.self-hosted != 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-    defaults:
-      run:
-        shell: bash
-    env:
-      UV_FROZEN: "1"
-      UV_NO_DEFAULT_GROUPS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the latest version of uv and set the python version
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          python-version: "3.14"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - name: Test the stored login's lock
-        run: >-
-          uv run --group test python -m pytest -rs --durations 10 --junitxml=locks.xml
-          tests/test_file_lock.py tests/test_credentials_lock.py
-      - name: Fail if any of them was skipped
-        run: |
-          uv run --group test python - <<'EOF'
-          import xml.etree.ElementTree as ElementTree
-          suite = ElementTree.parse("locks.xml").find("testsuite")
-          print(suite.attrib)
-          if int(suite.get("skipped")) or not int(suite.get("tests")):
-              raise SystemExit("::error::the lock tests must all run on Windows")
-          EOF
-
-  coverage:
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version

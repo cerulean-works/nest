@@ -84,6 +84,22 @@ service ExecutionService {
     // run.read grant. Needs the Execution Registry. A Controller that predates
     // it answers UNIMPLEMENTED.
     rpc GetProjectLimits(GetProjectLimitsRequest) returns (GetProjectLimitsResponse);
+
+    // Makes a file set of inputs in the x-nest-project-id Project (#527). Only a
+    // User makes one: a service principal is refused. Answers the set it made.
+    rpc CreateFileSet(CreateFileSetRequest) returns (FileSet);
+
+    // Returns a file set as its caller may see it: its ID, kind, state, totals and
+    // time of creation; its label for the maker of the set, an Owner or an Admin of
+    // the Project of the set. The call does not read x-nest-project-id: the right of
+    // the caller is decided in the Project of the file set, whose ID is in the
+    // answer. One who is not a member of that Project gets NOT_FOUND. A service
+    // principal is refused.
+    rpc GetFileSet(GetFileSetRequest) returns (FileSet);
+    rpc PutFileSetPage(PutFileSetPageRequest) returns (FileSet);
+    rpc GetFileSetUploadLinks(GetFileSetUploadLinksRequest) returns (FileSetLinks);
+    rpc GetFileSetMissingFiles(GetFileSetMissingFilesRequest) returns (FileSetFiles);
+    rpc SealFileSet(SealFileSetRequest) returns (FileSet);
 }
 
 message CapabilitiesRequest {}
@@ -933,4 +949,91 @@ message GetProjectLimitsResponse {
     // The Project's live use on every Platform, and on this one.
     ResourceUsage usage = 4;
     ResourceUsage platform_usage = 5;
+}
+
+// A file set of a Project (#527): files a User sends together, or artifacts a run
+// makes. No file name is in it.
+message FileSet {
+    string file_set_id = 1;
+    string project_id = 2;
+    // "inputs" or "artifacts".
+    string kind = 3;
+    // uploading, collecting, ready, pending, failed, deleting or deleted.
+    string state = 4;
+    int64 files = 5;
+    int64 bytes = 6;
+    int32 pages = 7;
+    int64 manifest_bytes = 8;
+    // The time of the database's clock, as text in the form of ISO 8601.
+    string created_at = 9;
+    // Absent for a caller who may not read the names of the file set.
+    optional string label = 10;
+}
+
+message CreateFileSetRequest {
+    // "inputs": a file set of artifacts is made by the Controller for a run.
+    string kind = 1;
+    // At most 200 characters; empty for none.
+    string label = 2;
+}
+
+message GetFileSetRequest {
+    string file_set_id = 1;
+}
+
+// A page of the manifest, as `nest.manifest.page` writes it: at most 1 MiB.
+message PutFileSetPageRequest {
+    string file_set_id = 1;
+    bytes data = 2;
+}
+
+// One file to send or to read, at its place in the file set.
+message FileRecord {
+    int32 place = 1;
+    string path = 2;
+    int64 size = 3;
+    string sha256 = 4;
+}
+
+// A file to send through a link: the record of the file, the link and the headers
+// signed with it. They are in this message and nowhere else.
+message FileLink {
+    int32 place = 1;
+    string path = 2;
+    int64 size = 3;
+    string sha256 = 4;
+    string url = 5;
+    map<string, string> headers = 6;
+}
+
+message GetFileSetUploadLinksRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+    // The place of the first link wanted; 0 for the first.
+    int32 after = 3;
+}
+
+// A piece of the links of a page. `next_after` is the place of the first link of
+// the rest, and is absent when every link was given.
+message FileSetLinks {
+    repeated FileLink links = 1;
+    optional int32 next_after = 2;
+}
+
+message GetFileSetMissingFilesRequest {
+    string file_set_id = 1;
+    // The number of a page the Controller accepted, from 0 to 999.
+    int32 number = 2;
+}
+
+message FileSetFiles {
+    repeated FileRecord files = 1;
+}
+
+message SealFileSetRequest {
+    string file_set_id = 1;
+    // The hash of the manifest: 64 hex letters.
+    string manifest_sha256 = 2;
+    bool kept = 3;
 }
