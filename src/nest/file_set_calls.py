@@ -626,33 +626,36 @@ class _Act:
             if left == 0.0:
                 raise _Ended
             deadline = limit if left is None else min(limit, left)
-            with rpc_context(f"the file set call ({name})", deadline):
-                try:
+            try:
+                # The error of a call is handled outside the block of `rpc_context`, so
+                # that block names the call on it: a read that came to its deadline then
+                # says which call that was.
+                with rpc_context(f"the file set call ({name})", deadline):
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
-                except grpc.RpcError as exc:
-                    wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
-                    if wait is None:
-                        # A write that was never sent reached the Controller not: it
-                        # says so as a lost connection, not as an outcome not known.
-                        # That is read only with `UNAVAILABLE`: on another status the
-                        # words of gRPC for a connection never made say nothing.
-                        lost = unknown is not None and _unclear(exc)
-                        call = cast(grpc.Call, exc)
-                        unsent = call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(
-                            call.details()
-                        )
-                        if lost and unsent:
-                            error = _failed(exc, self, deadline, unknown)
-                        elif lost:
-                            status = cast(grpc.Call, exc).code().name
-                            error = FileSetUnknownError(unknown, status=status)
-                        else:
-                            error = _failed(exc, self, deadline, unknown)
-                        break
-                    self._pause(wait)
-                    continue
-                else:
-                    return answer
+            except grpc.RpcError as exc:
+                wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
+                if wait is None:
+                    # A write that was never sent reached the Controller not: it
+                    # says so as a lost connection, not as an outcome not known.
+                    # That is read only with `UNAVAILABLE`: on another status the
+                    # words of gRPC for a connection never made say nothing.
+                    lost = unknown is not None and _unclear(exc)
+                    call = cast(grpc.Call, exc)
+                    unsent = call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(
+                        call.details()
+                    )
+                    if lost and unsent:
+                        error = _failed(exc, self, deadline, unknown)
+                    elif lost:
+                        status = cast(grpc.Call, exc).code().name
+                        error = FileSetUnknownError(unknown, status=status)
+                    else:
+                        error = _failed(exc, self, deadline, unknown)
+                    break
+                self._pause(wait)
+                continue
+            else:
+                return answer
         # Raised outside the block of the `except`, so that the error handled there
         # is not the context of this one.
         raise error
