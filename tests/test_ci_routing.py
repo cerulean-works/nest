@@ -1,8 +1,9 @@
-"""The self-hosted CI routing of .github/workflows/ci-route.yml (#463): fork heads,
-untrusted events and publishing jobs never get the self-hosted labels, and the jobs
+"""The self-hosted CI routing in each job's `runs-on` (#463): fork heads, untrusted
+events and publishing jobs never get the self-hosted labels, and the jobs
 that do run there cannot collide with another run on the same host."""
 
 import ast
+import itertools
 import os
 import re
 import shutil
@@ -28,31 +29,36 @@ EVERGREEN_FLAVORS = {
     "evergreen-ci-8vcpu-16gbram",
     "evergreen-ci-16vcpu-32gbram",
 }
-DEFAULT_EVERGREEN = "evergreen-ci-4vcpu-8gbram"
 REPOSITORY = "cerulean-works/nest"
 # The only jobs that may run on Evergreen. Adding one is a reviewed change here.
 ROUTED = {
     "tests.yml": {"test"},
     "code-quality.yml": {"lint"},
     "console.yml": {"console"},
-    "controller-image.yml": {"smoke", "test"},
+    "controller-image.yml": {"smoke"},
+    "deployment-smokes.yml": {"smoke"},
 }
-ROUTE_ENV = {
-    "ENABLED": "${{ vars.NEST_CI_EVERGREEN }}",
-    "EVENT": "${{ github.event_name }}",
-    "REF": "${{ github.ref }}",
-    "REPOSITORY": "${{ github.repository }}",
-    "HEAD_REPOSITORY": "${{ github.event.pull_request.head.repo.full_name }}",
-    "HOSTED": "${{ inputs.hosted }}",
-    "EVERGREEN": "${{ inputs.evergreen }}",
-}
-ROUTED_RUNS_ON = "${{ fromJSON(needs.route.outputs.runs-on) }}"
-HOSTED = r"ubuntu-(?:latest|[0-9.]+)"
-ROUTED_CONDITIONAL_RE = re.compile(
-    r"^\$\{\{ needs\.route\.outputs\.self-hosted == 'true' && "
-    r"(matrix\.evergreen|'evergreen-ci-"
-    r"(?:2vcpu-4gbram|4vcpu-8gbram|8vcpu-16gbram|16vcpu-32gbram)') "
-    rf"\|\| '{HOSTED}' \}}\}}$"
+# Every routed job's `runs-on` is this expression, word for word, with its own two
+# labels. Trusted code uses Evergreen: a push to dev, main or release, a pull request
+# whose head branch is in this repository, and a manual run (which needs write access).
+# The repository variable NEST_CI_EVERGREEN turns that off (`false`) or limits it to
+# manual runs (`dispatch`); unset is on. A pull request from a fork reads no variables,
+# and its head repository keeps it on the GitHub-hosted label.
+TRUSTED = (
+    "(((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && "
+    "(github.event_name == 'workflow_dispatch' || "
+    "(github.event_name == 'push' && (github.ref == 'refs/heads/dev' || "
+    "github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || "
+    "(github.event_name == 'pull_request' && "
+    "github.event.pull_request.head.repo.full_name == github.repository))) || "
+    "(vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch'))"
+)
+ROUTE = f"${{{{ {TRUSTED} && 'EVERGREEN' || 'HOSTED' }}}}"
+HOSTED_LABELS = ("ubuntu-latest", "ubuntu-24.04", "windows-2025")
+ROUTE_RE = re.compile(
+    re.escape(ROUTE)
+    .replace("EVERGREEN'\\ \\|\\|", "(?P<evergreen>[a-z0-9-]+)'\\ \\|\\|")
+    .replace("HOSTED", "(?P<hosted>ubuntu-(?:latest|[0-9.]+))")
 )
 
 
@@ -69,56 +75,70 @@ def workflows() -> dict[str, dict]:
     return {path.name: load(path.name) for path in sorted(WORKFLOWS.glob("*.y*ml"))}
 
 
-def route_step() -> dict:
-    [step] = load("ci-route.yml")["jobs"]["route"]["steps"]
-    return step
-
-
 def grants_write(permissions) -> bool:
     if permissions in ("write-all", "write"):
         return True
     return isinstance(permissions, dict) and "write" in permissions.values()
 
 
-@unittest.skipUnless(shutil.which("bash"), "needs bash")
-class RouteDecisionTest(unittest.TestCase):
-    """Runs the route step's own script with the values GitHub would give it."""
+def evaluate(expression: str, context: dict[str, str | None]) -> str:
+    """Evaluates a `runs-on` expression made of strings, context names, ==, && and ||,
+    as GitHub does: && and || return an operand, == ignores case, and a missing value
+    equals the empty string."""
+    body = expression.removeprefix("${{").removesuffix("}}")
+    tokens = re.findall(r"'[^']*'|\|\||&&|==|[()]|[A-Za-z_][\w.]*|\S", body)
 
-    def route(
-        self,
-        enabled="",
-        event="push",
-        ref="refs/heads/dev",
-        head=None,
-        hosted="h",
-        evergreen=DEFAULT_EVERGREEN,
-    ):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "output"
-            output.touch()
-            env = {
-                "PATH": os.environ["PATH"],
-                "GITHUB_OUTPUT": str(output),
-                "ENABLED": enabled,
-                "EVENT": event,
-                "REF": ref,
-                "REPOSITORY": REPOSITORY,
-                "HEAD_REPOSITORY": head or "",
-                "HOSTED": hosted,
-                "EVERGREEN": evergreen,
-            }
-            # The shell GitHub Actions uses for `run:` steps.
-            subprocess.run(
-                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", route_step()["run"]],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        runs_on = yaml.safe_load(values["runs-on"])
-        self.assertEqual(values["self-hosted"], "true" if runs_on == evergreen else "false")
-        return runs_on
+    def value():
+        token = tokens.pop(0)
+        if token == "(":
+            result = either()
+            assert tokens.pop(0) == ")"
+            return result
+        return token[1:-1] if token[0] == "'" else context[token]
+
+    def equal():
+        left = value()
+        if tokens and tokens[0] == "==":
+            tokens.pop(0)
+            return (left or "").lower() == (value() or "").lower()
+        return left
+
+    def both():
+        left = equal()
+        while tokens and tokens[0] == "&&":
+            tokens.pop(0)
+            right = equal()
+            left = right if left else left
+        return left
+
+    def either():
+        left = both()
+        while tokens and tokens[0] == "||":
+            tokens.pop(0)
+            right = both()
+            left = left or right
+        return left
+
+    result = either()
+    assert not tokens, tokens
+    assert isinstance(result, str)
+    return result
+
+
+class RouteDecisionTest(unittest.TestCase):
+    """Evaluates the expression with the values GitHub would give it."""
+
+    def route(self, enabled=None, event="push", ref="refs/heads/dev", head=None):
+        return evaluate(
+            ROUTE,
+            {
+                "vars.NEST_CI_EVERGREEN": enabled,
+                "github.event_name": event,
+                "github.ref": ref,
+                "github.repository": REPOSITORY,
+                "github.event.pull_request.head.repo.full_name": head,
+            },
+        )
 
     def test_trusted_events_use_evergreen_by_default_and_honour_the_toggle(self) -> None:
         trusted = [
@@ -130,16 +150,15 @@ class RouteDecisionTest(unittest.TestCase):
         ]
         for case in trusted:
             with self.subTest(**case):
-                for on in ("", "true"):
-                    self.assertEqual(self.route(enabled=on, **case), DEFAULT_EVERGREEN, on)
-                for off in ("false", "TRUE", "1", "yes", " true"):
-                    self.assertEqual(self.route(enabled=off, **case), "h", off)
+                for on in (None, "", "true"):
+                    self.assertEqual(self.route(enabled=on, **case), "EVERGREEN", on)
+                for off in ("false", "1", "yes", " true"):
+                    self.assertEqual(self.route(enabled=off, **case), "HOSTED", off)
 
     def test_fork_and_other_untrusted_events_stay_on_the_hosted_label(self) -> None:
         untrusted = [
             {"event": "pull_request", "ref": "refs/pull/7/merge", "head": "someone/nest"},
             {"event": "pull_request", "ref": "refs/pull/7/merge", "head": "cerulean-works/nest2"},
-            {"event": "pull_request", "ref": "refs/pull/7/merge", "head": "CERULEAN-WORKS/nest"},
             # A deleted fork has no head repository.
             {"event": "pull_request", "ref": "refs/pull/7/merge", "head": None},
             {"event": "pull_request_target", "ref": "refs/heads/dev", "head": REPOSITORY},
@@ -151,77 +170,32 @@ class RouteDecisionTest(unittest.TestCase):
             {"event": "push", "ref": "refs/heads/x/dev"},
         ]
         for case in untrusted:
-            for enabled in ("", "true", "dispatch"):
+            for enabled in (None, "", "true", "dispatch"):
                 with self.subTest(enabled=enabled, **case):
-                    self.assertEqual(self.route(enabled=enabled, **case), "h")
+                    self.assertEqual(self.route(enabled=enabled, **case), "HOSTED")
 
     def test_dispatch_mode_moves_only_manual_runs(self) -> None:
+        self.assertEqual(self.route(enabled="dispatch", event="workflow_dispatch"), "EVERGREEN")
+        self.assertEqual(self.route(enabled="dispatch", event="push"), "HOSTED")
         self.assertEqual(
-            self.route(enabled="dispatch", event="workflow_dispatch"), DEFAULT_EVERGREEN
+            self.route(enabled="dispatch", event="pull_request", head=REPOSITORY), "HOSTED"
         )
-        self.assertEqual(self.route(enabled="dispatch", event="push"), "h")
-        self.assertEqual(self.route(enabled="dispatch", event="pull_request", head=REPOSITORY), "h")
-
-    def test_the_hosted_and_evergreen_labels_are_passed_through_and_checked(self) -> None:
-        self.assertEqual(self.route(enabled="false", hosted="ubuntu-24.04"), "ubuntu-24.04")
-        for flavor in EVERGREEN_FLAVORS:
-            self.assertEqual(self.route(evergreen=flavor), flavor)
-        for bad in ("", "self-hosted\nx", 'a"b', "Ubuntu"):
-            with self.subTest(bad_hosted=bad), self.assertRaises(subprocess.CalledProcessError):
-                self.route(hosted=bad)
-        for bad in ("", "self-hosted", "evergreen-ci-32vcpu-64gbram", "ubuntu-latest"):
-            with self.subTest(bad_evergreen=bad), self.assertRaises(subprocess.CalledProcessError):
-                self.route(evergreen=bad)
 
 
 class WorkflowRoutingTest(unittest.TestCase):
-    def test_the_route_reads_the_event_from_github_not_from_inputs(self) -> None:
-        self.assertEqual(route_step()["env"], ROUTE_ENV)
-        route = load("ci-route.yml")
-        self.assertEqual(list(route["on"]), ["workflow_call"])
-        self.assertEqual(route["permissions"], {})
-        self.assertEqual(route["jobs"]["route"]["permissions"], {})
-        self.assertEqual(route["jobs"]["route"]["runs-on"], "ubuntu-24.04")
-
-    def test_only_the_listed_read_only_jobs_use_the_route(self) -> None:
+    def test_only_the_listed_read_only_jobs_use_evergreen(self) -> None:
         found: dict[str, set[str]] = {}
         for name, workflow in workflows().items():
-            if name == "ci-route.yml":
-                continue
-            jobs = workflow["jobs"]
-            for job_id, job in jobs.items():
-                if job.get("uses", "").endswith("ci-route.yml"):
-                    self.assertEqual(job_id, "route", name)
-                    self.assertEqual(job["uses"], "./.github/workflows/ci-route.yml", name)
-                    self.assertIn(job["with"]["evergreen"], EVERGREEN_FLAVORS, name)
-                    self.assertRegex(job["with"]["hosted"], f"^{HOSTED}$", name)
-                    continue
-                runs_on = job.get("runs-on", "")
-                text = yaml.safe_dump(runs_on)
-                if "route" not in text:
-                    # Every other job names a GitHub-hosted label, never an expression.
-                    if "uses" not in job:
-                        self.assertIn(
-                            runs_on,
-                            ("ubuntu-latest", "ubuntu-24.04", "windows-2025"),
-                            f"{name}: {job_id}",
-                        )
+            for job_id, job in workflow["jobs"].items():
+                where = f"{name}: {job_id}"
+                # Every job names a GitHub-hosted label, or its `runs-on` is ROUTE.
+                if "uses" in job or job["runs-on"] in HOSTED_LABELS:
                     continue
                 found.setdefault(name, set()).add(job_id)
-                if runs_on != ROUTED_RUNS_ON:
-                    self.assertRegex(str(runs_on), ROUTED_CONDITIONAL_RE, f"{name}: {job_id}")
-                    if "matrix.evergreen" in str(runs_on):
-                        entries = job["strategy"]["matrix"]["include"]
-                        self.assertTrue(entries, f"{name}: {job_id}")
-                        for entry in entries:
-                            self.assertIn(
-                                entry.get("evergreen"),
-                                EVERGREEN_FLAVORS,
-                                f"{name}: {job_id} ({entry.get('group')})",
-                            )
-                needs = job.get("needs", [])
-                self.assertIn("route", [needs] if isinstance(needs, str) else needs)
-                where = f"{name}: {job_id}"
+                match = ROUTE_RE.fullmatch(str(job["runs-on"]))
+                assert match, f"{where}: runs-on is not ROUTE: {job['runs-on']}"
+                self.assertIn(match["evergreen"], EVERGREEN_FLAVORS, where)
+                self.assertIn(match["hosted"], HOSTED_LABELS, where)
                 self.assertFalse(grants_write(job.get("permissions")), where)
                 self.assertFalse(grants_write(workflow.get("permissions")), where)
                 self.assertNotIn("environment", job, where)
@@ -264,12 +238,17 @@ class WorkflowRoutingTest(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith("nest."):
                     imported.add(f"src/{(node.module or '').replace('.', '/')}.py")
         self.assertIn("src/nest/cli.py", imported)
-        shared = {"tests/conftest.py", "uv.lock", ".github/workflows/windows-locks.yml"}
+        shared = {
+            "pyproject.toml",
+            "tests/conftest.py",
+            "uv.lock",
+            ".github/workflows/windows-locks.yml",
+        }
         self.assertLessEqual({lock, *users, *tests, *imported, *shared}, paths)
         self.assertNotIn("paths", workflow["on"]["push"])
         self.assertIn("dev", workflow["on"]["push"]["branches"])
 
-    def test_publishing_workflows_never_reach_the_route(self) -> None:
+    def test_publishing_workflows_never_use_evergreen(self) -> None:
         for name, workflow in workflows().items():
             text = (WORKFLOWS / name).read_text()
             publishes = any(
@@ -280,7 +259,7 @@ class WorkflowRoutingTest(unittest.TestCase):
             ) or grants_write(workflow.get("permissions"))
             if publishes:
                 with self.subTest(name=name):
-                    self.assertNotIn("ci-route.yml", text)
+                    self.assertNotIn("NEST_CI_EVERGREEN", text)
                     self.assertNotIn("nest-ci", text)
                     self.assertNotIn("evergreen-ci", text)
 
@@ -292,10 +271,11 @@ class WorkflowRoutingTest(unittest.TestCase):
         # runners, whose coverage another job combines.
         self.assertEqual(
             matrix["shard"],
-            "${{ fromJSON(needs.route.outputs.self-hosted == 'true' && '[1]' || '[1, 2, 3, 4]') }}",
+            f"${{{{ fromJSON({TRUSTED} && '[1]' || '[1, 2, 3, 4]') }}}}",
         )
+        self.assertEqual(job["outputs"], {"shards": "${{ strategy.job-total }}"})
         coverage = load("tests.yml")["jobs"]["coverage"]
-        self.assertEqual(coverage["if"], "needs.route.outputs.self-hosted != 'true'")
+        self.assertEqual(coverage["if"], "needs.test.outputs.shards != '1'")
         [alone] = [s for s in job["steps"] if "coverage report" in s.get("run", "")]
         self.assertEqual(alone["if"], "strategy.job-total == 1")
         self.assertIn("/${{ strategy.job-total }})", job["name"])
@@ -322,10 +302,17 @@ class WorkflowRoutingTest(unittest.TestCase):
                 self.assertNotIn("nest-controller:test", script, where)
 
     def test_smoke_jobs_name_their_docker_resources_per_run(self) -> None:
-        job = load("controller-image.yml")["jobs"]["smoke"]
-        run = "${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}"
-        self.assertEqual(job["env"]["NEST_SMOKE_ID"], run)
-        self.assertEqual(job["env"]["NEST_CONTROLLER_IMAGE"], f"nest-controller:ci-{run}")
+        run = "${{ github.run_id }}-${{ github.run_attempt }}"
+        controller = load("controller-image.yml")["jobs"]["smoke"]["env"]
+        self.assertEqual(controller["NEST_SMOKE_ID"], f"{run}-controller")
+        self.assertEqual(
+            controller["NEST_CONTROLLER_IMAGE"], f"nest-controller:ci-{run}-controller"
+        )
+        deployment = load("deployment-smokes.yml")["jobs"]["smoke"]["env"]
+        self.assertEqual(deployment["NEST_SMOKE_ID"], run)
+        self.assertEqual(
+            deployment["NEST_CONTROLLER_IMAGE"], f"nest-controller:ci-{run}-deployment"
+        )
         for script in sorted((ROOT / "tests").glob("smoke_*.sh")):
             text = script.read_text()
             for project in re.findall(r"^export COMPOSE_PROJECT_NAME=(.*)$", text, re.MULTILINE):
@@ -337,6 +324,41 @@ class WorkflowRoutingTest(unittest.TestCase):
         )
         [cleanup] = [s for s in test["steps"] if s.get("name") == "Remove this job's containers"]
         self.assertEqual(cleanup["if"], "always()")
+
+    def test_every_deployment_smoke_runs_and_shares_no_fixed_subnet(self) -> None:
+        """All but one run side by side on one Docker daemon."""
+        runner = (ROOT / "tests" / "run_deployment_smoke.sh").read_text()
+        scripts = dict(re.findall(r"^([a-z-]+)\) script=(\S+\.sh) ;;", runner, re.MULTILINE))
+        steps = [
+            s["run"].split("run_deployment_smoke.sh", 1)[1].split()
+            for s in load("deployment-smokes.yml")["jobs"]["smoke"]["steps"]
+            if "run_deployment_smoke.sh" in s.get("run", "")
+        ]
+        self.assertEqual(sorted(itertools.chain(*steps)), sorted(scripts))
+        # The doctor it runs reports on every stack of the host.
+        self.assertIn(["two-environments"], steps)
+        self.assertEqual(
+            {path.name for path in (ROOT / "tests").glob("smoke_*.sh")},
+            {
+                *scripts.values(),
+                "smoke_compose.sh",  # controller-image.yml
+                "smoke_hpc_runtime.sh",  # hpc-runtime-image.yml
+                "smoke_isolation.sh",  # sourced by the others
+                # Run by hand (docs/source/deploy-images.md).
+                "smoke_deploy_images.sh",
+                "smoke_deploy_hardening.sh",
+            },
+        )
+        users: dict[str, str] = {}
+        default_origin = []
+        for name in scripts.values():
+            text = (ROOT / "tests" / name).read_text()
+            for subnet in set(re.findall(r"\b[\d.]+/(?:24|28)\b", text)):
+                self.assertNotIn(subnet, users, f"{name} and {users.get(subnet)}")
+                users[subnet] = name
+            if "compose.dokploy.yaml" in text and "NEST_GRPC_ORIGIN_SUBNET" not in text:
+                default_origin.append(name)
+        self.assertEqual(default_origin, ["smoke_compose_env.sh"])
 
     def test_smoke_name_appends_the_run(self) -> None:
         def name(smoke_id: str | None) -> subprocess.CompletedProcess:

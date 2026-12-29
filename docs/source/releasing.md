@@ -157,7 +157,7 @@ host's redirect configuration, outside this repository, as part of step 3.
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
 | `Release` (`.github/workflows/release.yml`) | Nothing: it runs only by hand. Its `publish` creates the tag itself, then starts `Docs`, `HPC runtime image` and `Deploy images` on it, since a tag created with `GITHUB_TOKEN` starts no workflow (see [The Release workflow](#the-release-workflow)) |
 | `Tests` (`.github/workflows/tests.yml`), `Windows locks` (`.github/workflows/windows-locks.yml`) | Run the test suite, and its lock tests on Windows, again on the tagged commit |
-| `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
+| `Controller container`, `Deployment smokes`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
 ## Release-prep checklist
 
@@ -210,9 +210,9 @@ order below follows from that.
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
      Release deployment must serve as the release pin (see the gates below).
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
-   that exact commit (Tests, Code Quality, Controller container, HPC runtime
-   image, Deploy images, Docs), the HPC runtime image's `sha-<commit>` tag is
-   published, and so are the deploy images' `release-<commit>` tags.
+   that exact commit (Tests, Code Quality, Controller container, Deployment
+   smokes, HPC runtime image, Deploy images, Docs), the HPC runtime image's
+   `sha-<commit>` tag is published, and so are the deploy images' `release-<commit>` tags.
    A tag must be on `main`, while Release deploys the head of `release`, a merge
    commit that is never on `main`. So check that the `release` head to deploy is
    the merge of this candidate, with the same tree, and record both SHAs:
@@ -437,8 +437,8 @@ verified **before** the tag, as release-specific gates.
    - `pyproject.toml` at the SHA names that version;
    - `v<version>` does not exist yet, or already names that SHA;
    - every workflow in `REQUIRED_WORKFLOWS` (`scripts/release/release_checks.py`:
-     `Tests`, `Windows locks`, `Code Quality`, `Console`, `Docs`,
-     `Controller container`, `HPC runtime image`, `Deploy images`) has a run for the push of that SHA to `main` that
+     `Tests`, `Windows locks`, `Code Quality`, `Console`, `Docs`, `Controller container`,
+     `Deployment smokes`, `HPC runtime image`, `Deploy images`) has a run for the push of that SHA to `main` that
      concluded `success`. A missing, unfinished, skipped, neutral or failed run
      blocks publishing; the run does not wait. `tests/test_release_workflow.py`
      fails if a workflow that runs on a push to `main` is not in the list.

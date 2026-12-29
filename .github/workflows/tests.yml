@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners.
   workflow_dispatch:
 
 permissions: {}
@@ -18,17 +18,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted for forks, Evergreen CI for trusted events.
-  route:
-    uses: ./.github/workflows/ci-route.yml
-    with:
-      hosted: ubuntu-latest
-      evergreen: evergreen-ci-8vcpu-16gbram
-
   test:
-    needs: route
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/${{ strategy.job-total }})
-    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
+    # Evergreen CI for trusted events, GitHub-hosted for forks (tests/test_ci_routing.py).
+    runs-on: ${{ (((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && 'evergreen-ci-8vcpu-16gbram' || 'ubuntu-latest' }}
     timeout-minutes: 20
     # Evergreen runs the whole suite in one job, which also reports the coverage. On
     # GitHub-hosted runners, with half the CPUs, that would take longer than the
@@ -42,7 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
-        shard: ${{ fromJSON(needs.route.outputs.self-hosted == 'true' && '[1]' || '[1, 2, 3, 4]') }}
+        # The rule of `runs-on` again: no runner is there yet to ask.
+        shard: ${{ fromJSON((((vars.NEST_CI_EVERGREEN == '' || vars.NEST_CI_EVERGREEN == 'true') && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) || (vars.NEST_CI_EVERGREEN == 'dispatch' && github.event_name == 'workflow_dispatch')) && '[1]' || '[1, 2, 3, 4]') }}
+    outputs:
+      shards: ${{ strategy.job-total }}
     # A real PostgreSQL for the persistence, migration, and restart tests, on a host
     # port Docker picks, so runners sharing a host never collide.
     services:
@@ -84,7 +80,7 @@ jobs:
       # uv's own Python goes there too: every test process opens hundreds of its files,
       # and the runner's root filesystem takes 0.1 ms for each.
       - name: Use a clean temporary directory and a fast disk for Python on Evergreen
-        if: needs.route.outputs.self-hosted == 'true'
+        if: runner.environment == 'self-hosted'
         run: |
           dir="/home/runner/_work/tmp"
           mkdir -p "$dir"
@@ -100,16 +96,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           # Evergreen downloads the packages faster from PyPI than from GitHub's cache.
-          enable-cache: ${{ needs.route.outputs.self-hosted != 'true' }}
+          enable-cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
       # outside Azure sometimes get 403 from; see the script for what it removes.
       # Evergreen's runner image lacks that source and has these packages already.
       - name: Drop the unused Microsoft apt source
-        if: needs.route.outputs.self-hosted != 'true'
+        if: runner.environment != 'self-hosted'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
       - name: Install PostgreSQL 17 client tools for the backup and restore test
-        if: needs.route.outputs.self-hosted != 'true'
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-common
@@ -187,7 +183,7 @@ jobs:
       # runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
-          WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
+          WITH_DEPS: ${{ runner.environment != 'self-hosted' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
       # One pytest-xdist worker per CPU on GitHub-hosted runners, 12 on Evergreen's 8 vCPUs.
       # The tests wait more than they compute: 8 workers left those CPUs 40% idle and took
@@ -200,7 +196,7 @@ jobs:
           NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-          WORKERS: ${{ needs.route.outputs.self-hosted == 'true' && '12' || '' }}
+          WORKERS: ${{ runner.environment == 'self-hosted' && '12' || '' }}
         run: |
           uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "${WORKERS:-$(nproc)}" --dist worksteal --durations 20
       - name: Report the coverage of an unsharded run
@@ -238,8 +234,8 @@ jobs:
 
   # Combines the shards' coverage and durations, when there are shards to combine.
   coverage:
-    needs: [route, test]
-    if: needs.route.outputs.self-hosted != 'true'
+    needs: test
+    if: needs.test.outputs.shards != '1'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -18,6 +18,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy-images.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "deploy-images.yml"
+BUILD_IMAGE = ROOT / "scripts" / "build-deploy-image.sh"
 DOCTOR = ROOT / "scripts" / "nest-deploy-doctor.py"
 requires_repository = unittest.skipUnless(
     SCRIPT.is_file() and (ROOT / "compose.dokploy.yaml").is_file(), "needs the repository"
@@ -516,6 +517,7 @@ class RenderedAndRecordTests(unittest.TestCase):
 @requires_repository
 class WorkflowTests(unittest.TestCase):
     TEXT = WORKFLOW.read_text() if WORKFLOW.is_file() else ""
+    BUILD = BUILD_IMAGE.read_text() if BUILD_IMAGE.is_file() else ""
 
     def test_runs_only_on_github_hosted_runners(self):
         runners = re.findall(r"(?m)^\s+runs-on: (.+)$", self.TEXT)
@@ -524,9 +526,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("self-hosted", self.TEXT)
 
     def test_checks_the_deploy_files_and_reads_the_matrix_from_the_script(self):
-        self.assertIn("scripts/deploy-images.py check", self.TEXT)
+        self.assertIn("scripts/deploy-images.py check-rendered --require-digests", self.TEXT)
         self.assertIn("scripts/deploy-images.py matrix", self.TEXT)
-        self.assertIn("bash tests/smoke_deploy_images.sh", self.TEXT)
+        self.assertIn("jq -r '.include[].key'", self.TEXT)
+        self.assertIn("scripts/run-parallel.sh scripts/build-deploy-image.sh", self.TEXT)
 
     def test_only_main_publishes_and_tags_only_promote(self):
         publish = self.TEXT.split("\n  publish:\n", 1)[1].split("\n  record:\n", 1)[0]
@@ -542,9 +545,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             promote.index("deploy-images.py version-tag"), promote.index("publish-runtime-tag.sh")
         )
-        build_step = self.TEXT.split("\n  build:\n", 1)[1]
-        self.assertIn('--label "works.cerulean.nest.channel=$CHANNELS"', build_step)
-        self.assertIn('--label "org.opencontainers.image.revision=$GITHUB_SHA"', build_step)
+        self.assertIn('--label "works.cerulean.nest.channel=$CHANNELS"', self.BUILD)
+        self.assertIn('--label "org.opencontainers.image.revision=$GITHUB_SHA"', self.BUILD)
         # Immutable tags, through the script that refuses to move one.
         self.assertNotIn("--move", self.TEXT)
         self.assertIn("scripts/publish-runtime-tag.sh", publish)

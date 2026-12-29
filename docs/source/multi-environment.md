@@ -179,7 +179,7 @@ other's revision.
 - `tests/smoke_two_environments.sh` checks the tag case with development builds
   (`compose.build.yaml`). It builds a new revision under Main's tag, then recreates
   and migrates Main. Release's Controller and migrate, recreated afterwards, still
-  run Release's revision. `tests/smoke_deploy_images.sh` checks that a digest-pinned
+  run Release's revision. `tests/smoke_deploy_images.sh`, run by hand, checks that a digest-pinned
   deploy only pulls and that a moved tag does not change what it runs.
 
 ## Route each gRPC name

@@ -167,7 +167,9 @@ class Handler(BaseHTTPRequestHandler):
         if mode == "slow":
             self.wfile.write(body[:50_000])
             self.wfile.flush()
-            time.sleep(4)
+            # Until the client gives up, which is long before the end of this wait.
+            self.connection.settimeout(60)
+            self.rfile.read(1)
             return
         self.wfile.write(body)
 
@@ -328,12 +330,14 @@ def test_the_record_for_the_audit_log_has_no_url():
     assert "secret" not in repr(record)
 
 
-@pytest.mark.parametrize("mode", ["cut", "slow"])
-def test_the_next_slice_continues(node, mode):
+@pytest.mark.parametrize(("mode", "seconds"), [("cut", None), ("slow", 10)])
+def test_the_next_slice_continues(node, mode, seconds):
+    """The server ends the first one, or the slice's own time does. Some bytes have to come
+    before that, also on a slow machine."""
     wheel = node.serve(_wheel())
     node.store.prepare([wheel])
     node.server.mode = mode
-    first = node.store.fetch(wheel, seconds=2)
+    first = node.store.fetch(wheel, seconds=seconds)
     assert first.state == "partial" and 0 < first.size < len(DATA)
     assert first.gained == first.size
     node.server.mode = ""
@@ -1961,7 +1965,8 @@ def test_nothing_begins_once_the_time_is_over(node, seconds, known):
     node.store.prepare([])
     passes = node.clock()
     walks = _walks(node, f'real "$@"; {passes(seconds)}')
-    limits = _limits(node, 'real "$@"')
+    # A slow machine may need more than the one second that the last listing gets.
+    limits = _limits(node, 'shift 3; real -k 5 60 "$@"')
     assert (node.store.prepare([_absent()]).used is not None) == known
     assert walks() == ("wl" if known else "w")
     assert limits() == [f"-k 5 {HALF}"] + ["-k 5 1"] * known

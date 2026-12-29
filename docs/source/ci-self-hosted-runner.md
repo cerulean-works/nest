@@ -13,13 +13,13 @@ holds a deployment credential. Three layers enforce that, described in
 [Trust boundary](#trust-boundary).
 
 This page is for the operator who sets up the machine and for maintainers who turn
-the pool on or off. The routing lives in `.github/workflows/ci-route.yml`; the host
+the pool on or off. The routing lives in each job's `runs-on`; the host
 kit in `scripts/ci-runner/`.
 
 ## What runs where
 
-One `route` job per workflow run decides, once, where that run's jobs go. Its output
-is the `runs-on` of the jobs below. The route keeps the workflows in the repository
+Each job below decides where it runs in its own `runs-on`, with the same expression
+in every one. It keeps the workflows in the repository
 from asking for the pool on an untrusted event. It is not a security boundary on its
 own: a pull request runs the workflow files of its own merge commit, so a fork could
 edit them. The pool refuses such jobs (see [Trust boundary](#trust-boundary)).
@@ -29,7 +29,8 @@ edit them. The pool refuses such jobs (see [Trust boundary](#trust-boundary)).
 | Tests | `test (3.14, shard N/4)` | `coverage`, `windows-locks` |
 | Code Quality | `Lint, Format and Type Check` | |
 | Console | `Check, test and build the Console` | |
-| Controller container | `smoke (...)`, every group | `test` (the summary check) |
+| Controller container | `smoke (controller)` | |
+| Deployment smokes | `Deployment smokes` | |
 | Docs, HPC runtime image, Release | none | everything: they publish, deploy or hold `packages: write` / `id-token: write` |
 
 A run uses the pool only when the repository variable `NEST_CI_SELF_HOSTED` allows
@@ -48,14 +49,10 @@ counts as a fork's when its head repository is not `cerulean-works/nest`, includ
 when the fork was deleted. The pool's label set is `self-hosted, linux, x64, nest-ci`;
 no workflow asks for bare `self-hosted`.
 
-`tests/test_ci_routing.py` runs the route job's own script against these cases. It
-also checks that only the jobs in the table use the route, that none of them has a
+`tests/test_ci_routing.py` evaluates that expression against these cases. It
+also checks that only the jobs in the table use it, that none of them has a
 write permission, an environment or a secret, that the publishing workflows never
 mention the pool, and that the routed jobs bind no fixed host port or container name.
-
-With the variable off, the only change from before is the `route / route` job
-(a few seconds on a GitHub-hosted runner) and the new manual-run trigger of Tests,
-Code Quality and Console.
 
 ## Turn the pool on, or fall back
 
@@ -71,7 +68,7 @@ gh variable set NEST_CI_SELF_HOSTED --repo cerulean-works/nest --body false     
 for example from a branch of this repository:
 
 ```bash
-for workflow in tests.yml code-quality.yml console.yml controller-image.yml; do
+for workflow in tests.yml code-quality.yml console.yml controller-image.yml deployment-smokes.yml; do
   gh workflow run "$workflow" --repo cerulean-works/nest --ref dev
 done
 ```
@@ -427,10 +424,10 @@ Compose files and the Controller's Dockerfile (`python`, `postgres`, `traefik`,
 tracked in [#467](https://github.com/cerulean-works/nest/issues/467). If jobs fail with `toomanyrequests`, fall back, then check
 `REGISTRY_MIRROR`.
 
-**Names per run.** Each smoke job sets `NEST_SMOKE_ID` to `<run id>-<attempt>-<group>`.
+**Names per run.** Each smoke test runs with `NEST_SMOKE_ID` set to `<run id>-<attempt>-<group>`.
 `tests/smoke_isolation.sh` appends it to every Compose project, network, container,
 label and image name, and the Controller image is tagged
-`nest-controller:ci-<run id>-<attempt>-<group>`. The test shards name their containers
+`nest-controller:ci-<run id>-<attempt>-<job>`. The test shards name their containers
 `nest-ci-<run id>-<attempt>-shard-<N>-...`, and they publish on ports Docker picks.
 Each job has a Docker daemon of its own anyway, on the pool as on GitHub-hosted
 runners; the names keep jobs apart on any shared daemon.
