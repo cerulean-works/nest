@@ -31,6 +31,7 @@ from nest.errors import (
     FileChangedError,
     FileSetBusyError,
     FileSetFilesError,
+    FileSetUnknownError,
     FileTransferError,
     InvalidManifestError,
 )
@@ -907,6 +908,68 @@ def test_a_file_set_is_not_made_again_when_no_page_can_be_sent_after_a_lost_answ
         file_set_calls.send_files(where)
 
     assert names_of(served) == ["CreateFileSet", "PutFileSetPage", "GetFileSetPages"]
+
+
+@pytest.mark.parametrize(
+    "ending, cls", [(LOST, FileSetUnknownError), (NEVER_SENT, ConnectionError)]
+)
+def test_three_answers_of_one_page_lost_in_a_row_end_the_send(
+    served, tmp_path, monkeypatch, ending, cls
+):
+    """The answer of the page is lost three times in a row: the third ends the
+    send with the error of that answer, after the waits of a refusal with no
+    kind. The seal is not asked."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    served.endings["PutFileSetPage"] = [ending] * 3
+    waits = []
+    monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
+
+    with pytest.raises(cls):
+        file_set_calls.send_files(where)
+
+    assert waits == [2.0, 4.0]
+    assert names_of(served) == [
+        "CreateFileSet",
+        "PutFileSetPage",
+        "GetFileSetPages",
+        "PutFileSetPage",
+        "GetFileSetPages",
+        "PutFileSetPage",
+    ]
+    assert served.service.state == "uploading"
+
+
+@pytest.mark.parametrize("lost", [1, 2])
+def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypatch, lost):
+    """Three pages in a row each lose `lost` answers and are taken by the call
+    after. More answers were lost than three, but never three for one page in
+    a row: all four pages are put and no error is raised. The pages and the
+    puts are stand-ins that take what the loop gives them."""
+    made = [b"page 0", b"page 1", b"page 2", b"page 3"]
+    taken: set[int] = set()
+    tries: dict[int, int] = {}
+
+    def put(act, ident, data):
+        number = made.index(data)
+        tries[number] = tries.get(number, 0) + 1
+        if number < 3 and tries[number] <= lost:
+            raise FileSetUnknownError("The answer of the call was lost.")
+        taken.add(number)
+
+    def pages_of(act, ident):
+        return ("taken",) * len(taken)
+
+    waits = []
+    monkeypatch.setattr(file_set_calls, "put_page", put)
+    monkeypatch.setattr(file_set_calls, "pages", pages_of)
+    monkeypatch.setattr(file_set_calls, "_sleep", waits.append)
+
+    with _Act() as act:
+        file_set_calls._put_pages(act, IDENT, made, 0)
+
+    assert taken == {0, 1, 2, 3}
+    assert tries == {0: lost + 1, 1: lost + 1, 2: lost + 1, 3: 1}
+    assert waits == [2.0, 4.0][:lost] * 3
 
 
 @pytest.mark.parametrize("jobs", [2, 4])

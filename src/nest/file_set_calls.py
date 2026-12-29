@@ -1230,20 +1230,36 @@ def _text(name: str, value: object) -> str:
     return value
 
 
+LOST_ANSWERS = 3
+"""How many answers of one page may be lost in a row before the send ends with
+the error of the last of them."""
+
+
 def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None:
     """Puts the pages of a manifest in the file set from `first` on, one by one.
     When the answer of a call was lost, the pages the Controller accepted are
-    read, and a page is sent again only when it was not accepted."""
+    read, the SDK waits as it does after a refusal with no kind, and a page is
+    sent again only when it was not accepted. After [`LOST_ANSWERS`] answers of
+    one page lost in a row, the last of their errors is raised. A page the
+    Controller accepted starts the count again."""
     number = first
+    lost = 0
     while number < len(made):
+        page = number
         try:
-            put_page(act, ident, made[number])
+            put_page(act, ident, made[page])
         except ConnectionError, FileSetUnknownError:
+            lost += 1
+            if lost == LOST_ANSWERS:
+                raise
             # A page whose answer was lost is not known to be in the file set: the
             # pages the Controller accepted are read before any page is sent again.
-            number = max(number, len(pages(act, ident)))
+            number = max(page, len(pages(act, ident)))
+            act._pause(2.0**lost)
+            lost = 0 if number != page else lost
             continue
-        number += 1
+        lost = 0
+        number = page + 1
 
 
 def _sent(
