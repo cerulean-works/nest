@@ -26,7 +26,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
 
@@ -1339,7 +1339,13 @@ def _sent(
     [`_now`]. A refusal counts towards [`LINK_TRIES`] only when the request
     began less than [`LINK_COUNTED_SECONDS`] after that: a link whose file
     waited longer may have run out, and its refusal sends the file to a new
-    round with a new link."""
+    round with a new link.
+    The gate to start files of the round is closed by the worker that sees
+    the first refusal that does not count, in its own `except` and before
+    its error reaches the thread of the caller: no file starts after that
+    refusal, whatever the thread of the caller does then. One lock holds
+    while a file is checked against the gate and begun, and while the gate
+    is closed."""
     from . import file_transfer
 
     for link in links:
@@ -1349,6 +1355,9 @@ def _sent(
     stored: set[int] = set()
     stopped = Event()
     no_start = Event()
+    """The gate to start files: closed after the first refusal that does not
+    count. It is read, and closed, with `gate` held."""
+    gate = Lock()
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
 
     def counts(place: int) -> bool:
@@ -1357,10 +1366,12 @@ def _sent(
         return began[place] - issued.get(place, began[place]) < LINK_COUNTED_SECONDS
 
     def send(link: FileLink) -> None:
-        """Sends one file, unless the round stopped before it started."""
-        if stopped.is_set() or no_start.is_set():
-            return
-        began[link.place] = _now()
+        """Sends one file, unless the round stopped, or the gate to start files
+        was closed, before it started."""
+        with gate:
+            if stopped.is_set() or no_start.is_set():
+                return
+            began[link.place] = _now()
         try:
             file_transfer.send_file(link, root, stop=stopped.is_set)
             stored.add(link.place)
@@ -1370,9 +1381,14 @@ def _sent(
             return
         except FileSetBusyError:
             # A link refused once more ends the send: no other file is to start.
-            # A refusal that does not count does not end it.
+            # A refusal that does not count does not end it, but closes the
+            # gate: the link may have run out while its file waited, and so
+            # may the links of the files that wait still.
             if link.place in last and counts(link.place):
                 stopped.set()
+            else:
+                with gate:
+                    no_start.set()
             raise
         except BaseException:
             stopped.set()
@@ -1391,12 +1407,12 @@ def _sent(
             except FileSetBusyError:
                 if not counts(link.place):
                     # The link may have run out while its file waited: the refusal
-                    # is not one of the tries of the file. The files that wait
-                    # still got their links at the same time: they start no more.
-                    if not no_start.is_set():
-                        no_start.set()
-                        for other in sent:
-                            other.cancel()
+                    # is not one of the tries of the file. The worker that saw it
+                    # closed the gate to start files already: the files that wait
+                    # got their links at the same time and start no more. What
+                    # did not start is dropped here.
+                    for other in sent:
+                        other.cancel()
                     continue
                 tries[link.place] = tries.get(link.place, 0) + 1
                 if tries[link.place] == LINK_TRIES:

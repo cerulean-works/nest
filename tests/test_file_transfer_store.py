@@ -1637,6 +1637,71 @@ def test_a_file_that_starts_not_after_a_refusal_that_does_not_count_is_sent_in_t
     assert gate.is_set()
 
 
+def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_waits(
+    store, served, tmp_path, monkeypatch
+):
+    """Three files, one at a time. The store refuses the link of the first file,
+    and that refusal does not count. The thread of the caller is held back
+    then: the worker that saw the refusal closes the gate to start files
+    itself, so the other two files of that round start not."""
+    names = ("a.bin", "b.bin", "c.bin")
+    where = folder(tmp_path, *((name, name.encode()) for name in names))
+    moved, began, let_go = [0.0], [], Event()
+    monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
+    real_round, real_send = file_set_calls._sent, file_transfer.send_file
+
+    def round_of(links, root, jobs, tries, entries, issued):
+        if not moved[0]:
+            # The links of the first round run out before their files begin.
+            moved[0] += file_set_calls.LINK_COUNTED_SECONDS + 1.0
+            store.refuse_links += 1
+        return real_round(links, root, jobs, tries, entries, issued)
+
+    def noted(link, path, **kwargs):
+        began.append((link.path, not let_go.is_set()))
+        return real_send(link, path, **kwargs)
+
+    class Held(ThreadPoolExecutor):
+        """A pool that lets the thread of the caller go when the tasks of the
+        first round after the first file both ended. Until then the caller
+        waits for the answer of the first file and cannot drop a file."""
+
+        rounds, ended = 0, 0
+
+        def __init__(self, max_workers):
+            super().__init__(max_workers)
+            Held.rounds += 1
+            self.first = Held.rounds == 1
+
+        def submit(self, fn, /, *args, **kwargs):
+            if not self.first or args[0].place == 0:
+                return super().submit(fn, *args, **kwargs)
+
+            def ended():
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    Held.ended += 1
+                    if Held.ended == 2:
+                        let_go.set()
+
+            return super().submit(ended)
+
+    monkeypatch.setattr(file_set_calls, "_sent", round_of)
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Held)
+
+    sent = file_set_calls.send_files(where, jobs=1)
+
+    assert (sent.state, sent.files) == ("ready", 3)
+    # Only the first file began while the caller was held back, after its
+    # refusal; the three files began again in the next round.
+    assert began == [(names[0], True), *((name, False) for name in names)]
+    assert held_bodies(store) == sorted(name.encode() for name in names)
+
+
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
     where = folder(tmp_path, ("a.bin", b"faces"))
 
