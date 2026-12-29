@@ -732,9 +732,9 @@
   refusal with the kind `rate_limited`; when such a call ends and its answer
   does not say whether it ran, `nest.errors.FileSetUnknownError` is raised.
   A seal has a deadline of 300 seconds and is asked again for at most 20
-  minutes. Still no file goes through a link, so a folder cannot be sent
-  from end to end before the next parts. See *File sets* on the pages of the
-  SDK and of the errors. No migration.
+  minutes, and no call of it is sent or ends after them. Still no file goes
+  through a link, so a folder cannot be sent from end to end before the next
+  parts. See *File sets* on the pages of the SDK and of the errors. No migration.
 
 ## Run archive
 

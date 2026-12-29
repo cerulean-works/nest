@@ -395,9 +395,20 @@ _rate = _Rate()
 """The rate of the calls of the SDK in this process, shared by every act."""
 
 
+class _Ended(Exception):
+    """A call of an act that has an end was not sent: nothing was left to that end.
+    Only the act's own caller catches it."""
+
+
 class _Act:
     """One channel and one session for a whole act on the file sets of a Project. The
     rate of its calls is [`_rate`], that of the process."""
+
+    end: float | None = None
+    """When the calls of this act are to end, in seconds on the clock of [`_now`], or
+    `None` when they have no end. In an act that has one, [`_Act.send`] caps every
+    wait by what is left to it, sends no call when nothing is left and raises
+    [`_Ended`], and gives each call no more seconds than are left to it."""
 
     def __init__(self, config: ClientConfig | None = None) -> None:
         from .config import load_client_config
@@ -475,6 +486,13 @@ class _Act:
         is shorter. The call submits nothing, so it is safe to make it again."""
         return self.send(name, request, timeout=min(READ_DEADLINE, self.config.rpc_timeout))
 
+    def _left(self) -> float | None:
+        """The seconds left to the end of this act, `0.0` when nothing is left, or
+        `None` when the act has no end."""
+        if self.end is None:
+            return None
+        return max(0.0, self.end - _now())
+
     def change(self, name: str, request: Any, unknown: str) -> Any:
         """One call that changes something, sent as `send` sends it. `unknown` is what
         the error says when the call ended and the SDK cannot say whether the
@@ -492,13 +510,20 @@ class _Act:
         such a call ends another lost or unclear way, [`_unclear`], the error is
         `FileSetUnknownError` with the text `unknown`: the raw error is left out, so
         that nothing from the wire reaches the one who catches it."""
-        deadline = self.config.rpc_timeout if timeout is None else timeout
+        limit = self.config.rpc_timeout if timeout is None else timeout
         tries = _Tries()
         while True:
+            left = self._left()
+            if left == 0.0:
+                raise _Ended
             wait = _rate.pace()
             if wait > 0:
-                _sleep(wait)
+                _sleep(wait if left is None else min(wait, left))
+                left = self._left()
+                if left == 0.0:
+                    raise _Ended
             metadata = client.poll_metadata(self.config, self.metadata, self.session)
+            deadline = limit if left is None else min(limit, left)
             with rpc_context(f"the file set call ({name})", deadline):
                 try:
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
@@ -512,7 +537,7 @@ class _Act:
                         if error is None:
                             raise
                         raise error from exc
-                    _sleep(wait)
+                    _sleep(wait if left is None else min(wait, left))
                     continue
             return answer
 
@@ -821,26 +846,27 @@ def seal(act: _Act, file_set_id: str, manifest_sha256: str, *, kept: bool = Fals
     seconds. After a lost answer, a deadline or a busy gate the same seal is asked
     again: the Controller answers it with the set sealed. After [`SEAL_PATIENCE`]
     seconds in all, `FileSetStateError` says that the set may still be sealed. Nothing
-    is sent when a field is over its bound (`ValueError`)."""
+    is sent when a field is over its bound (`ValueError`). The [`SEAL_PATIENCE`]
+    seconds bind the seal as [`_Act.end`] says: no wait of it goes past them, and
+    no call is sent or ends after them."""
     asked = execution_pb2.SealFileSetRequest(
         file_set_id=str(_id(file_set_id)),
         manifest_sha256=_hash(manifest_sha256),
         kept=_flag("kept", kept),
     )
     begun = _now()
+    act.end = begun + SEAL_PATIENCE
     done = 0
     while True:
-        left = SEAL_PATIENCE - (_now() - begun)
+        try:
+            return FileSet._read(act.send("SealFileSet", asked, timeout=SEAL_DEADLINE))
+        except FileSetBusyError, RpcTimeoutError, ConnectionError, _Ended:
+            pass
+        left = act.end - _now()
         if left <= 0:
             raise FileSetStateError(SEAL_UNSURE.format(file_set_id=str(file_set_id)))
-        try:
-            return FileSet._read(act.send("SealFileSet", asked, timeout=min(SEAL_DEADLINE, left)))
-        except FileSetBusyError, RpcTimeoutError, ConnectionError:
-            pass
-        left = SEAL_PATIENCE - (_now() - begun)
-        if left > 0:
-            done += 1
-            _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
+        done += 1
+        _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
 
 
 def file_set(file_set_id: str) -> FileSet:

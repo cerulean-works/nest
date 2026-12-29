@@ -651,6 +651,8 @@ class Clock:
         self.now = 0.0
         self.waits = []
         self.sent_at = []
+        self.calls = []
+        """Each call of a seal as it was sent: the moment and the seconds it was given."""
 
     def read(self):
         return self.now
@@ -1895,6 +1897,7 @@ def timed(act, clock):
 
     def send(request, timeout=None, metadata=None):
         clock.sent_at.append(timeout)
+        clock.calls.append((clock.now, timeout))
         try:
             return real(request, timeout=timeout, metadata=metadata)
         except grpc.RpcError as exc:
@@ -1952,6 +1955,96 @@ def test_the_same_seal_is_asked_again_after_a_lost_answer_a_deadline_and_a_busy_
     assert len(sent) == len(endings) + 1
     assert all(request == SEALED for request in sent)
     assert clock.waits == waits
+
+
+def test_a_call_of_an_act_with_an_end_is_not_sent_when_its_wait_would_pass_it(
+    controller, monkeypatch
+):
+    """An act that has an end sends no call when the wait for a place in the rate
+    is as long as what is left: the wait is cut to what is left, and the error
+    that says the act ended is raised for the caller of the act."""
+    controller.service.answers["get"] = view()
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+
+    with _Act() as act:
+        for _ in range(file_set_calls.PACE_BURST):
+            act.send("GetFileSet", ASKED)
+        act.end = 3.0
+        with pytest.raises(file_set_calls._Ended):
+            act.send("GetFileSet", ASKED)
+
+    assert (clock.waits, clock.now) == ([3], 3.0)
+    assert len(controller.service.calls) == file_set_calls.PACE_BURST
+
+
+def test_the_wait_for_a_place_in_the_rate_and_the_waits_of_a_seal_stay_in_its_time(
+    refusing, monkeypatch
+):
+    """The rate of the process is full when the seal begins, so its first call
+    waits for a place; then calls end with their deadline. The last call is sent
+    before the 20 minutes end, and its deadline ends with them."""
+    refusing.service.answers["get"] = view()
+    refusing.endings["SealFileSet"] = [DEADLINE] * 4
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        for _ in range(file_set_calls.PACE_BURST):
+            act.send("GetFileSet", ASKED)
+        timed(act, clock)
+        with pytest.raises(FileSetStateError):
+            file_set_calls.seal(act, str(SET), A_HASH)
+
+    assert clock.calls == [(5, 300.0), (307, 300.0), (611, 300.0), (919, 281.0)]
+    assert clock.waits == [5, 2, 4, 8]
+    assert clock.now == file_set_calls.SEAL_PATIENCE
+
+
+def test_a_wait_the_controller_asks_for_inside_a_seal_stays_in_its_20_minutes(
+    refusing, monkeypatch
+):
+    """A refusal with the kind `rate_limited` and a `retry-after` of 300 seconds,
+    again and again: each wait is cut to what is left of the 20 minutes, and no
+    call is sent, and none ends, after them."""
+    long_wait = (
+        RATE_LIMITED[0],
+        TOO_MANY,
+        ((ERROR_KIND_METADATA, "rate_limited"), ("retry-after", "300")),
+    )
+    refusing.endings["SealFileSet"] = [long_wait] * 9
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        timed(act, clock)
+        with pytest.raises(FileSetStateError):
+            file_set_calls.seal(act, str(SET), A_HASH)
+
+    end = file_set_calls.SEAL_PATIENCE
+    assert 2 <= len(clock.calls) <= 4
+    assert all(at <= end and at + given <= end for at, given in clock.calls)
+    assert 300 <= clock.waits[0] <= 450
+    assert clock.now == end
+
+
+def test_no_call_of_a_seal_ends_after_its_20_minutes(refusing, monkeypatch):
+    """The case of the review: three calls end with their deadline, then a refusal
+    with no kind is answered at 914 seconds and the SDK waits 2 seconds for it. The
+    call sent after that wait gets only what is left then, not the 286 seconds that
+    were left before it."""
+    refusing.endings["SealFileSet"] = [DEADLINE] * 3 + [UNMARKED, DEADLINE]
+    clock = seal_clock(monkeypatch)
+
+    with _Act() as act:
+        timed(act, clock)
+        with pytest.raises(FileSetStateError) as raised:
+            file_set_calls.seal(act, str(SET), A_HASH)
+
+    assert clock.calls == [(0, 300.0), (302, 300.0), (606, 300.0), (914, 286.0), (916, 284.0)]
+    assert clock.waits == [2, 4, 8, 2]
+    assert clock.now == file_set_calls.SEAL_PATIENCE
+    assert all(at + given <= clock.now for at, given in clock.calls)
+    assert str(raised.value) == file_set_calls.SEAL_UNSURE.format(file_set_id=str(SET))
 
 
 def test_no_answer_to_the_same_seal_in_20_minutes_raises_the_error(refusing, monkeypatch):

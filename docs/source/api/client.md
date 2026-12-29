@@ -166,8 +166,11 @@ it can be asked again safely: the same seal, with the same hash, answers the
 sealed set. One call of a seal has a deadline of 300 seconds. After a lost
 answer, a deadline or a busy gate (the Controller checks one seal at a time),
 the SDK waits 2 seconds, then 4, 8 and 16, then 30 seconds each time, and asks
-for the same seal again, for at most 20 minutes in all. Each call is given what
-is left of those 20 minutes when that is less than 300 seconds.
+for the same seal again, for at most 20 minutes in all. Those 20 minutes hold
+every wait and every call: a wait for a place in the rate and each wait after a
+refusal is cut to what is left of them, and each call is given what is left
+when it is sent when that is less than 300 seconds. No call is sent, and none
+ends, after the 20 minutes.
 
 When the 20 minutes are over and the seal still got no answer, the call raises
 `FileSetStateError` with this text, where `{file_set_id}` is the ID of the set:
