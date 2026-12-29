@@ -1570,11 +1570,18 @@ def send_files(
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
     # The root is opened once, here, and its handle is kept for the walk and
     # the upload: it is closed when the send ends, however it ends.
-    opened = file_transfer.open_root(directory)
     try:
-        walked = file_transfer.walk(opened, exclude=exclude)
-    except BaseException:
-        opened.close()
+        opened = file_transfer.open_root(directory)
+        try:
+            walked = file_transfer.walk(opened, exclude=exclude)
+        except BaseException:
+            opened.close()
+            raise
+    except Exception as error:
+        # An error before any call ends a send of a set given too: it names
+        # that set already.
+        if taken is not None:
+            _names(error, taken)
         raise
     root = walked.root
     # The file set of the send: the one given, or `None` until a new one is

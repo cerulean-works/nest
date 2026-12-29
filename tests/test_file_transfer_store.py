@@ -1045,6 +1045,27 @@ def test_the_error_of_a_file_that_could_not_be_sent_keeps_its_fields_through_a_c
     assert vars(copy) == vars(error)
 
 
+@pytest.mark.parametrize("wrong", ["a link in the folder", "no folder"])
+def test_an_error_of_the_walk_names_the_file_set_given(store, served, tmp_path, wrong):
+    """With `file_set_id` given, an error of the walk, and one of the folder
+    given, ends the send before any call: both have the ID of that set as
+    `file_set_id` and name it in their last sentence."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    if wrong == "a link in the folder":
+        ended = InvalidManifestError
+        (where / "link").symlink_to(where / "a.bin")
+    else:
+        ended = ValueError
+        where = where / "a.bin"
+
+    with pytest.raises(ended) as refused:
+        file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert vars(refused.value)["file_set_id"] == IDENT
+    assert str(refused.value).endswith(f"The ID of the file set is {IDENT}.")
+    assert names_of(served) == []
+
+
 def test_no_line_is_on_stderr_before_the_file_set_is_made(store, served, tmp_path, capsys):
     """The one line on stderr comes once the file set is made. A send that
     ends before the first call, and one whose first call fails, write nothing
