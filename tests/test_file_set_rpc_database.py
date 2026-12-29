@@ -1111,6 +1111,108 @@ class SevenCallsTests(_Base):
         )
         self.assertEqual(self.store.get(ident), unchanged)
 
+    def kept_mark_ends_the_act(self, stand_in) -> None:
+        """Runs the act of the kept mark with `stand_in` in place of its record. The
+        act ends with an error, the mark and the rows stay as they were and no line
+        is written. The call made after it changes the mark and writes its line."""
+        ident = self.sealed((FILE,))
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        before = len(self.events())
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", stand_in),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("SetFileSetKept", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual((self.store.get(ident).kept, len(self.events())), (False, before))
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("SetFileSetKept", request)
+        self.assertIs(self.store.get(ident).kept, True)
+        [row, *more] = self.events()[before:]
+        self.assertEqual((row[0], more), ("file_set.keep_changed", []))
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("file_set.keep_changed", logs.records[0].getMessage())
+
+    def test_a_kept_mark_whose_later_statement_fails_leaves_no_row_and_no_line(self):
+        """The act of the kept mark: a statement fails after its row was written and the
+        block catches its error. The helper of the transaction sees that the
+        transaction is in error and raises: the call ends as one of a database that
+        is unavailable, the mark stays as it was and no line is written. The call
+        made after it changes the mark and writes its line."""
+        record = FileSetService._record
+
+        def catching(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            try:
+                args[0].execute("SELECT * FROM a_table_a_test_made_up")
+            except psycopg.errors.UndefinedTable:
+                pass
+            return event
+
+        self.kept_mark_ends_the_act(catching)
+
+    def test_a_kept_mark_whose_connection_is_lost_in_its_block_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The act of the kept mark: the server ends the connection of the act after
+        its row was written, and the block catches the error of the statement that
+        asked for it. The driver then knows no status of the transaction: it commits
+        nothing and raises nothing. The helper of the transaction sees that the
+        transaction is not open and raises: the call ends as one of a database that
+        is unavailable, the mark stays as it was and no line is written."""
+        record = FileSetService._record
+
+        def lost(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            for _ in range(2):
+                try:
+                    # The server ends the connection this statement runs on. The
+                    # statement after it finds the connection gone.
+                    args[0].execute("SELECT pg_terminate_backend(pg_backend_pid())")
+                except psycopg.Error:
+                    pass
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.UNKNOWN)
+            return event
+
+        self.kept_mark_ends_the_act(lost)
+
+    def test_a_kept_mark_rolled_back_by_hand_after_its_record_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The act of the kept mark: the transaction is rolled back by hand after its
+        row was written, and the block ends without an error. The connection is idle
+        then: the driver commits nothing and raises nothing. The helper of the
+        transaction sees that the transaction is not open and raises: the call ends
+        as one of a database that is unavailable, the mark stays as it was and no
+        line is written."""
+        record = FileSetService._record
+
+        def rolled_back(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            args[0].connection.rollback()
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.IDLE)
+            return event
+
+        self.kept_mark_ends_the_act(rolled_back)
+
+    def test_the_row_of_an_allowed_act_of_the_seven_is_sealed_once_the_act_has_ended(self):
+        """An allowed act of the seven calls writes the line of its event and then
+        seals, as every allowed act must: when the act has ended, its row has its
+        place on the chain, no row of the audit log is left unsealed, and the chain
+        verifies."""
+        ident = self.sealed((FILE,))
+        self.call(
+            "SetFileSetKept", execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        )
+
+        [row] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.keep_changed'"
+        ).fetchall()
+        self.assertIsNotNone(row[0])
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
+
     def test_days_answers_the_days_of_the_deployment_until_the_project_sets_its_own(self):
         """The days of a Project are changed by the act of the service `set_days`, in a
         browser session: no call of the protocol changes them."""

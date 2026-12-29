@@ -339,13 +339,13 @@ class FileSetService:
         Raises [`db.DatabaseError`]: The transaction is not open (`INTRANS`)
             when the block ends. Three cases leave it so: a statement failed and
             the block caught its error (the transaction is in error); the
-            transaction was rolled back by hand or its connection was closed
-            (the connection is idle); the connection was lost (its status is
-            unknown to the driver). In none of them can the commit that ends
-            the block commit the work of the act, and the driver raises nothing.
-            So the helper looks before the connection goes back and commits: the
-            act ends with an error, reports no change that was not made and
-            writes no line.
+            transaction was rolled back by hand (the connection is idle); the
+            connection was lost or closed (its status is unknown to the
+            driver). In none of them can the commit that ends the block commit
+            the work of the act, and the driver raises nothing. So the helper
+            looks before the connection goes back and commits: the act ends
+            with an error, reports no change that was not made and writes no
+            line.
         """
         with self.database.connection() as conn:
             with transaction(self.database, conn, what) as cursor:
@@ -369,7 +369,8 @@ class FileSetService:
         """Runs the block in one transaction only if the caller may do `action` now.
 
         The transaction is opened by [`FileSetService._transaction`], which ends
-        the act with an error when it is in error at the end of the block.
+        the act with an error when its transaction is not open at the end of
+        the block.
 
         The row of the Project is locked first; the role of the caller and the row
         of the file set are read after the lock, so a removal or a demotion of the
