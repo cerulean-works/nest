@@ -2134,9 +2134,10 @@ def test_a_refusal_read_after_the_body_broke_off_ends_the_call_as_before(
 def test_a_store_that_answers_nothing_over_tls_ends_the_call_near_the_limit(tmp_path, monkeypatch):
     """Over TLS 1.3 the store holds the upload up: it reads nothing of the body
     and answers nothing. The body runs out of time after `SEND_SECONDS`, three
-    seconds here. Bytes wait on the connection that are no answer, so the look
-    for one ends after `LOOK_SECONDS` on its own: the call ends near four
-    seconds, and not at twice the limit."""
+    seconds here. Bytes wait on the connection that are no answer: each read
+    of the look for an answer ends after `LOOK_SECONDS`, so the call ends
+    near four seconds and not at twice the limit. A store that kept sending
+    such bytes would keep the look going."""
     monkeypatch.setattr(file_transfer, "SEND_SECONDS", 3.0)
     keys = tmp_path / "tls"
     keys.mkdir()

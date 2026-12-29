@@ -461,7 +461,10 @@ class _Answering(http.client.HTTPConnection):
                 raise
             try:
                 # Bytes may wait on the connection that are no answer, as the
-                # tickets of a TLS 1.3 session: the look ends soon by itself.
+                # tickets of a TLS 1.3 session. The limit is on each read of
+                # the look, not on the whole of it: a read that gets nothing
+                # ends soon, and a store that keeps sending bytes that are no
+                # answer keeps the look going.
                 self.sock.settimeout(LOOK_SECONDS)
                 self._early = self._kept()
             except OSError, http.client.HTTPException:
