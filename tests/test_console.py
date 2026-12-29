@@ -1863,10 +1863,28 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.nav.get_by_role("link", name="Users").click()
         more = self.page.get_by_role("button", name="Load more")
         more.wait_for()
-        # The shell is read again after each navigation: let that settle before the role goes.
-        self.page.wait_for_load_state("networkidle")
-        self.identities.revoke_platform_role(me, **OPS)
-        more.click()
+        revoked: list[str] = []
+
+        def revoke_when_loaded(route):
+            if route.request.method == "GET" and "after=" in route.request.url:
+                # Another administrator removes this admin's role as the next page is loaded.
+                self.identities.revoke_platform_role(me, **OPS)
+                revoked.append(route.request.url)
+            route.continue_()
+
+        self.page.route("**/api/admin/users?*", revoke_when_loaded)
+        with self.page.expect_response(
+            lambda r: (
+                r.request.method == "GET" and "/api/admin/users?" in r.url and "after=" in r.url
+            )
+        ) as response:
+            more.click()
+        self.page.unroute("**/api/admin/users?*")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(response.value.status, 403)
+        self.assertEqual(
+            response.value.json(), {"error": "forbidden", "reason": "platform_admin_required"}
+        )
         self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.assert_clean()
@@ -1933,9 +1951,27 @@ class ConsoleAdminRevocationTests(_AdminBrowserBase):
         # the server and the Console drops its Platform pages.
         self.page.get_by_role("button", name="Grant a Platform").click()
         dialog = self.dialog()
-        self.page.wait_for_load_state("networkidle")
-        self.identities.revoke_platform_role(me, **OPS)
-        dialog.get_by_role("button", name="Grant Platform").click()
+        grant = f"/api/admin/projects/{pid}/platforms/grant"
+        revoked: list[str] = []
+
+        def revoke_when_posted(route):
+            if route.request.method == "POST":
+                # Another administrator removes this admin's role as the dialog posts its change.
+                self.identities.revoke_platform_role(me, **OPS)
+                revoked.append(route.request.url)
+            route.continue_()
+
+        self.page.route(f"**{grant}", revoke_when_posted)
+        with self.page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith(grant)
+        ) as response:
+            dialog.get_by_role("button", name="Grant Platform").click()
+        self.page.unroute(f"**{grant}")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(response.value.status, 403)
+        self.assertEqual(
+            response.value.json(), {"error": "forbidden", "reason": "platform_admin_required"}
+        )
         self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.assertEqual(
