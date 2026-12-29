@@ -855,25 +855,32 @@ def seal(act: _Act, file_set_id: str, manifest_sha256: str, *, kept: bool = Fals
     seconds in all, `FileSetStateError` says that the set may still be sealed. Nothing
     is sent when a field is over its bound (`ValueError`). The [`SEAL_PATIENCE`]
     seconds bind the seal as [`_Act.end`] says: no wait of it goes past them, and
-    no call is sent or ends after them."""
+    no call is sent or ends after them. The end is taken off the act when the seal
+    ends, and the act has the end it had before, so the calls made after it in
+    the same act are sent as any call is."""
     asked = execution_pb2.SealFileSetRequest(
         file_set_id=str(_id(file_set_id)),
         manifest_sha256=_hash(manifest_sha256),
         kept=_flag("kept", kept),
     )
     begun = _now()
-    act.end = begun + SEAL_PATIENCE
+    before, end = act.end, begun + SEAL_PATIENCE
     done = 0
-    while True:
-        try:
-            return FileSet._read(act.send("SealFileSet", asked, timeout=SEAL_DEADLINE))
-        except FileSetBusyError, RpcTimeoutError, ConnectionError, _Ended:
-            pass
-        left = act.end - _now()
-        if left <= 0:
-            raise FileSetStateError(SEAL_UNSURE.format(file_set_id=str(file_set_id)))
-        done += 1
-        _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
+    try:
+        while True:
+            act.end = end
+            try:
+                return FileSet._read(act.send("SealFileSet", asked, timeout=SEAL_DEADLINE))
+            except FileSetBusyError, RpcTimeoutError, ConnectionError, _Ended:
+                pass
+            left = end - _now()
+            if left <= 0:
+                raise FileSetStateError(SEAL_UNSURE.format(file_set_id=str(file_set_id)))
+            done += 1
+            _sleep(min(2.0 ** (done - 1) * SEAL_FIRST_WAIT, SEAL_WAIT_CAP, left))
+    finally:
+        # The end binds the calls of this seal alone, not those the caller makes next.
+        act.end = before
 
 
 def file_set(file_set_id: str) -> FileSet:

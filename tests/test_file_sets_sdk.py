@@ -2047,6 +2047,25 @@ def test_no_call_of_a_seal_ends_after_its_20_minutes(refusing, monkeypatch):
     assert str(raised.value) == file_set_calls.SEAL_UNSURE.format(file_set_id=str(SET))
 
 
+def test_an_act_goes_on_after_its_seal_ended(controller, monkeypatch):
+    """The end of a seal binds the calls of the seal alone. A call made later in the
+    same act, after the 20 minutes of the seal, is sent as any call is."""
+    controller.service.answers["get"] = view()
+    controller.service.answers["seal"] = view()
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+
+    with _Act() as act:
+        file_set_calls.seal(act, str(SET), A_HASH)
+        clock.now += file_set_calls.SEAL_PATIENCE + 1
+        found = file_set_calls.get(act, str(SET))
+
+    assert found == a_set()
+    assert act.end is None
+    assert [name for name, _, _ in controller.service.calls] == ["seal", "get"]
+
+
 def test_no_answer_to_the_same_seal_in_20_minutes_raises_the_error(refusing, monkeypatch):
     refusing.endings["SealFileSet"] = [DEADLINE] * 9
     clock = seal_clock(monkeypatch)
