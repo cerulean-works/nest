@@ -1438,9 +1438,12 @@ def test_the_comparison_ends_a_send_that_takes_a_set_up_again_before_any_page_is
     assert held_bodies(store) == [b"f"] * 2
 
 
-def test_a_set_that_is_ready_is_answered_sealed_when_its_folder_is_sent_again(
+def test_a_set_that_is_ready_is_answered_as_it_was_read_when_its_folder_is_sent_again(
     store, served, tmp_path
 ):
+    """The set is ready and every page of the folder is one it accepted: the set
+    that was read is the answer. No page is put, no file is sent and the seal
+    is not asked."""
     where = folder(tmp_path, ("a.bin", b"faces"))
     assert file_set_calls.send_files(where).state == "ready"
     before = len(served.requests)
@@ -1448,10 +1451,34 @@ def test_a_set_that_is_ready_is_answered_sealed_when_its_folder_is_sent_again(
     sent = file_set_calls.send_files(where, file_set_id=IDENT)
 
     assert (sent.file_set_id, sent.state) == (IDENT, "ready")
-    # The service refuses the call for the missing files on a set that is ready.
-    assert names_of(served)[before:] == ["GetFileSet", "GetFileSetPages", "SealFileSet"]
+    assert names_of(served)[before:] == ["GetFileSet", "GetFileSetPages"]
     assert held_bodies(store) == [b"faces"]
     assert served.service.state == "ready"
+
+
+def test_a_folder_with_more_pages_than_a_ready_set_accepted_ends_with_file_changed(
+    store, served, tmp_path, monkeypatch
+):
+    """The set is ready, and the pages read say it accepted none while the
+    folder has one: the pages of the folder and those the set accepted differ
+    in their number, so no page is put and the send ends with `FileChangedError`,
+    which names the set."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    assert file_set_calls.send_files(where).state == "ready"
+    before = len(served.requests)
+    monkeypatch.setattr(file_set_calls, "pages", lambda act, ident: ())
+
+    with pytest.raises(FileChangedError) as changed:
+        file_set_calls.send_files(where, file_set_id=IDENT)
+
+    assert str(changed.value) == (
+        "The folder is not the one of every page the file set accepted: it has 1 page "
+        f"now and the file set accepted 0. Send the folder again as a new file set. "
+        f"The ID of the file set is {IDENT}."
+    )
+    assert vars(changed.value)["file_set_id"] == IDENT
+    # The pages are a stand-in here: the call for them does not reach the service.
+    assert names_of(served)[before:] == ["GetFileSet"]
 
 
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):

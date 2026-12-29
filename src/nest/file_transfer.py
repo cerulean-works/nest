@@ -698,12 +698,14 @@ def send_file(
     return link.size, link.sha256
 
 
-def compare_pages(pages: Sequence[bytes], accepted: Iterable[str]) -> None:
+def compare_pages(pages: Sequence[bytes], accepted: Iterable[str], whole: bool = False) -> None:
     """Say whether the first pages of a folder, as it is now, are the pages the
     Controller accepted for a file set. A page agrees when the SHA-256 of its
     bytes is the hash the Controller accepted for it. The comparison makes no
     call: the hashes accepted are those `GetFileSetPages` answered. Pages the
-    Controller did not accept yet are not compared: they are sent after.
+    Controller did not accept yet are not compared: they are sent after. With
+    `whole`, the folder must have as many pages as the set accepted and no page
+    more: a set that is `ready` has every page of the folder it was sealed from.
 
     Raises [`errors.FileChangedError`]: The folder has fewer pages than were
         accepted, or a page differs; the error then names the first file of
@@ -715,7 +717,7 @@ def compare_pages(pages: Sequence[bytes], accepted: Iterable[str]) -> None:
     made = [manifest.page_hash(data) for data in pages]
     taken = tuple(accepted)
     again = "Send the folder again as a new file set."
-    if len(made) < len(taken):
+    if len(made) < len(taken) or (whole and len(made) != len(taken)):
         raise FileChangedError(
             "The folder is not the one of every page the file set accepted: it has "
             f"{len(made)} page{'' if len(made) == 1 else 's'} now and the file set "

@@ -1483,19 +1483,15 @@ def _finished(
     root: Path,
     jobs: int,
     entries: Sequence[manifest.Entry],
-    ready: bool = False,
 ) -> FileSet:
     """Puts the pages of `made` in the file set from `first` on, sends the files
     the store has not got, page by page, and seals the set. A page is asked for
-    its links only when it has a file missing. A file set that is `ready` is
-    asked for no missing file: the service lists none for a set that is not
-    `uploading`. The seal is asked again, and answers the set as it stands."""
+    its links only when it has a file missing."""
     _put_pages(act, ident, made, first)
-    if not ready:
-        for number in range(len(made)):
-            absent = missing(act, ident, number)
-            if absent:
-                _files_sent(act, ident, number, absent, root, jobs, entries)
+    for number in range(len(made)):
+        absent = missing(act, ident, number)
+        if absent:
+            _files_sent(act, ident, number, absent, root, jobs, entries)
     whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
     return seal(act, ident, whole)
 
@@ -1521,7 +1517,10 @@ def send_files(
     stderr says how many files and how many bytes are sent, the ID of the file
     set, and how a send that ends before the seal is taken up again. An error
     that ends the send after the file set was made, or was given, has its ID
-    as `file_set_id` and names it in its last sentence.
+    as `file_set_id` and names it in its last sentence. A file set that is
+    `ready` already is answered as it was read: no page is put, no file is
+    sent and the seal is not asked. A folder that is not the one of every page
+    of that set ends the send with [`errors.FileChangedError`].
 
     Args:
         directory: The folder. It may be a link; it is resolved once, before
@@ -1585,10 +1584,13 @@ def send_files(
             found = get(act, taken)
             ready = found.state == "ready"
             accepted = pages(act, taken)
-            file_transfer.compare_pages(walked.pages, accepted)
-            return _finished(
-                act, taken, walked.pages, len(accepted), root, count, walked.entries, ready=ready
-            )
+            file_transfer.compare_pages(walked.pages, accepted, whole=ready)
+            if ready:
+                # The set that was read is the answer: every page of the folder
+                # is one the set accepted, and it has them all. No page is put,
+                # no file is sent and the seal is not asked.
+                return found
+            return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
         if known is not None and not ready:
