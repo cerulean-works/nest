@@ -1225,6 +1225,22 @@ its file waited: its refusal is not counted, and the file gets a new link in a
 new round."""
 
 
+EMPTY_ROUNDS = 3
+"""How many rounds in a row over one page that store no file of it and count
+no refusal end the send of that page, as [`_no_store`] says."""
+
+
+def _no_store(number: int) -> FileSetBusyError:
+    """The error that ends the send of page `number` when [`EMPTY_ROUNDS`]
+    rounds in a row stored no file of it: each link of it ran out before its
+    file was sent, or the store refused it, and no refusal counted."""
+    return FileSetBusyError(
+        f"The file store stored no file of page {number} in {EMPTY_ROUNDS} rounds in a"
+        " row, and no refusal of a link counted: the links run out before their files"
+        " are sent, or the store refuses them. Ask again later."
+    )
+
+
 def _whole(name: str, value: object) -> int:
     """`value` as a whole number named `name`, or `TypeError`."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1306,11 +1322,15 @@ def _sent(
     issued: dict[int, float],
 ) -> tuple[FileLink, ...]:
     """Sends the files of `links` from `root`, at most `jobs` at a time, and
-    answers the links the store refused whose file has a link left to try. The
-    third refusal of a file that counts, any other error, and Ctrl+C in the
-    thread of the caller end the round: the files of the round that have not
-    started are then dropped, the files being sent stop at their next read and
-    nothing of them is kept by the store, and the error is raised then. Nothing
+    answers the links of the files that were not stored: those whose link the
+    store refused and those that did not start. The third refusal of a file
+    that counts, any other error, and Ctrl+C in the thread of the caller end
+    the round: the files of the round that have not started are then dropped,
+    the files being sent stop at their next read and nothing of them is kept
+    by the store, and the error is raised then. After the first refusal that
+    does not count no more file of the round starts: its link may have run out
+    while its file waited, and so may the links of the files that wait still.
+    The files being sent go on. Nothing
     of a dropped file reaches the store. A link that is not the link of the
     file at its place in `entries`, the files of the folder as they were
     walked, ends the send before any file is opened.
@@ -1324,10 +1344,11 @@ def _sent(
 
     for link in links:
         file_transfer.checked(link, entries)
-    refused = []
     began: dict[int, float] = {}
     failure: Exception | None = None
+    stored: set[int] = set()
     stopped = Event()
+    no_start = Event()
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
 
     def counts(place: int) -> bool:
@@ -1337,11 +1358,12 @@ def _sent(
 
     def send(link: FileLink) -> None:
         """Sends one file, unless the round stopped before it started."""
-        if stopped.is_set():
+        if stopped.is_set() or no_start.is_set():
             return
         began[link.place] = _now()
         try:
             file_transfer.send_file(link, root, stop=stopped.is_set)
+            stored.add(link.place)
         except file_transfer._Stopped:
             # The round stopped, as another file failed or Ctrl+C came: the error
             # of that ends the send, and this file is not one that was sent.
@@ -1369,14 +1391,16 @@ def _sent(
             except FileSetBusyError:
                 if not counts(link.place):
                     # The link may have run out while its file waited: the refusal
-                    # is not one of the tries of the file.
-                    refused.append(link)
+                    # is not one of the tries of the file. The files that wait
+                    # still got their links at the same time: they start no more.
+                    if not no_start.is_set():
+                        no_start.set()
+                        for other in sent:
+                            other.cancel()
                     continue
                 tries[link.place] = tries.get(link.place, 0) + 1
                 if tries[link.place] == LINK_TRIES:
                     failure = failure or file_transfer._refused(link, LINK_TRIES)
-                else:
-                    refused.append(link)
             except (OSError, ValueError) as error:
                 failure = failure or error
             if failure is not None:
@@ -1397,7 +1421,7 @@ def _sent(
         pool.shutdown(wait=True, cancel_futures=True)
     if failure is not None:
         raise failure
-    return tuple(refused)
+    return tuple(link for link in links if link.place not in stored)
 
 
 def _files_sent(
@@ -1411,34 +1435,44 @@ def _files_sent(
 ) -> None:
     """Sends the files of page `number` that `absent`, the answer of the files
     missing, names, through the links the Controller gives for the page, which
-    are a link for every file of it. A file whose link the store refused gets a
-    new link after the round of its page, at most [`LINK_TRIES`] links in all.
-    The links are checked against `entries`, the files of the folder as they
-    were walked, before a file is opened."""
-    places = {record.place for record in absent}
+    are a link for every file of it. The links are checked against `entries`,
+    the files of the folder as they were walked, before a file is opened.
+
+    A round is one pass over the files still waiting on the page, from the
+    first of them on, over each answer of the links. Every needed link of an
+    answer is used before the next answer is asked for. A file whose link the
+    store refused, and one that did not start, waits for the next round, which
+    asks for new links from the first file waiting on. A refusal that comes
+    soon after its link was given counts towards [`LINK_TRIES`]. When
+    [`EMPTY_ROUNDS`] rounds in a row store no file and count no refusal, the
+    send ends: a page whose links run out before its files are sent would
+    else be asked for without end."""
+    waiting = {record.place for record in absent}
     tries: dict[int, int] = {}
     issued: dict[int, float] = {}
-    again = []
-    links, after = upload_links(act, ident, number)
+    empty = 0
     while True:
-        for link in links:
-            issued[link.place] = _now()
-        # The Controller gives a link for each record of the page: a file the
-        # store has got already is not sent again.
-        again += _sent(
-            [link for link in links if link.place in places], root, jobs, tries, entries, issued
-        )
-        if after is None:
-            break
-        links, after = upload_links(act, ident, number, after=after)
-    while again:
-        fresh = []
-        for link in again:
-            new, _ = upload_links(act, ident, number, after=link.place)
-            if new and new[0].place == link.place:
+        kept = counted = 0
+        links, after = upload_links(act, ident, number, after=min(waiting))
+        while True:
+            for link in links:
                 issued[link.place] = _now()
-                fresh.append(new[0])
-        again = _sent(fresh, root, jobs, tries, entries, issued)
+            before = sum(tries.values())
+            needed = [link for link in links if link.place in waiting]
+            again = _sent(needed, root, jobs, tries, entries, issued)
+            waiting -= {link.place for link in needed} - {link.place for link in again}
+            kept += len(needed) - len(again)
+            counted += sum(tries.values()) - before
+            if after is None or again:
+                # The last answer of the page, or one after a refusal that does
+                # not count: no more file starts with the links of that answer.
+                break
+            links, after = upload_links(act, ident, number, after=after)
+        if not waiting:
+            return
+        empty = empty + 1 if not kept and not counted else 0
+        if empty == EMPTY_ROUNDS:
+            raise _no_store(number)
 
 
 def _finished(

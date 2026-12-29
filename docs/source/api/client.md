@@ -255,16 +255,25 @@ to stderr, which names the file set and says how to take the send up again:
 > file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
 
 **A link the file store refused.** The file store may refuse the link of a
-file, as a link runs out. The SDK then asks for a new link for that file and
-sends it again, three links in all. A refusal counts towards the three only
-when the request began less than 30 seconds after the link was given. A file
-that waited longer in the queue may hold a link that ran out meanwhile: that
-refusal is not counted, and the file gets a new link in a new round. When
-the third refusal that counts is refused too, the send ends with
-`FileSetBusyError` and the seal is not asked:
+file, as a link runs out. The file then gets a new link in a new round and is
+sent again, three links in all. The SDK uses every link of one answer before
+it asks for the next, and asks for new links once in a round, from the first
+file that waits on. A refusal counts towards the three only when the request
+began less than 30 seconds after the link was given. A file that waited
+longer in the queue may hold a link that ran out meanwhile: that refusal is
+not counted, and after the first such refusal no more file of that round
+starts. When the third refusal that counts is refused too, the send ends
+with `FileSetBusyError` and the seal is not asked:
 
 > The link of the file data/faces.bin (place 4) was refused 3 times by the
 > file store; ask again later.
+
+Three rounds in a row that store no file and count no refusal end the send
+the same way:
+
+> The file store stored no file of page 0 in 3 rounds in a row, and no
+> refusal of a link counted: the links run out before their files are sent, or
+> the store refuses them. Ask again later.
 
 The store may refuse a link before it reads a large file, and close the
 connection while the file is still being sent. The SDK reads that answer as

@@ -1714,7 +1714,8 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
     thirty seconds after the link was given. `x.bin` begins each request at
     once, so its two count. `z.bin` waits for `x.bin`: at twenty-nine seconds
     its third refusal counts and ends the send; at thirty it does not count,
-    and a fourth link sends the file."""
+    and a fourth link sends the file. Each round asks for its links once, for
+    every file that waits."""
     where = folder(tmp_path, ("x.bin", b"faces"), ("z.bin", b"other"))
     moved, asked = [0.0], []
     monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
@@ -1740,16 +1741,120 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
 
         assert asked == ["x.bin", "z.bin"] * 3
         assert held_bodies(store) == [b"faces"]
-        # One ask for the page, then one for each file of the two rounds after.
-        assert names_of(served).count("GetFileSetUploadLinks") == 5
+        # One ask for the links of each of the three rounds: the first is the
+        # ask for the page.
+        assert names_of(served).count("GetFileSetUploadLinks") == 3
     else:
         sent = file_set_calls.send_files(where, jobs=1)
 
         assert (sent.state, sent.files) == ("ready", 2)
         assert asked == ["x.bin", "z.bin", "x.bin", "z.bin", "x.bin", "z.bin", "z.bin"]
         assert held_bodies(store) == [b"faces", b"other"]
-        # One ask for the page, then one for each file of the three rounds after.
-        assert names_of(served).count("GetFileSetUploadLinks") == 6
+        # One ask for the links of each of the four rounds.
+        assert names_of(served).count("GetFileSetUploadLinks") == 4
+
+
+def test_a_store_that_refuses_for_ever_ends_the_send_on_a_page_of_a_thousand_files(
+    store, served, tmp_path, monkeypatch
+):
+    """A page of a thousand files, and the store refuses every link. The clock
+    of the SDK moves thirty-one seconds on after the links of an answer were
+    given and before its files are sent, so each request begins after its link
+    ran out: no refusal counts. Each round starts a few files, all refused,
+    and stores nothing. Three rounds in a row like that end the send with
+    `FileSetBusyError`: the page is not asked for its links without end, no
+    file is stored and the seal is not asked."""
+    where = folder(tmp_path, *((f"f{number:04}", b"f") for number in range(1000)))
+    moved, asked = [0.0], []
+    monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    # The pacing of the calls notes the moved clock: it takes no wait here.
+    monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
+    real_send = file_transfer.send_file
+    real_sent = file_set_calls._sent
+
+    def sent(*args, **kwargs):
+        moved[0] += file_set_calls.LINK_COUNTED_SECONDS + 1.0
+        return real_sent(*args, **kwargs)
+
+    def noted(link, path, **kwargs):
+        asked.append(link.place)
+        return real_send(link, path, **kwargs)
+
+    monkeypatch.setattr(file_set_calls, "_sent", sent)
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+    store.refuse_links = 10_000
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_set_calls.send_files(where, jobs=4)
+
+    assert str(refused.value) == (
+        "The file store stored no file of page 0 in 3 rounds in a row, and no refusal of a "
+        "link counted: the links run out before their files are sent, or the store refuses "
+        f"them. Ask again later. The ID of the file set is {IDENT}."
+    )
+    assert vars(refused.value)["file_set_id"] == IDENT
+    assert names_of(served).count("GetFileSetUploadLinks") == 3
+    assert "SealFileSet" not in names_of(served)
+    # Each round ends at its first refusal that does not count, and only the
+    # files that began by then are asked: a few in each round.
+    assert len(asked) < 40
+    assert held_bodies(store) == []
+
+
+def test_a_slow_page_whose_links_run_out_while_their_files_wait_is_sent_to_its_end(
+    store, served, tmp_path, monkeypatch
+):
+    """Seventy files are sent one at a time, and each request takes one second
+    by the clock of the SDK. A link runs out thirty seconds after it was
+    given, and the store refuses it. In each round the first thirty files are
+    sent; the next one is refused, and that refusal does not count: no more
+    file starts with the links of that answer. The next round asks for links
+    from the first file that waits, and sends the next thirty. Three rounds
+    send the page to its end, with three asks for links."""
+    where = folder(tmp_path, *((f"f{number:02}", b"f") for number in range(70)))
+    moved, given, asked = [0.0], {}, []
+    monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    # The pacing of the calls notes the moved clock: it takes no wait here.
+    monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
+    real, real_send = file_set_calls.upload_links, file_transfer.send_file
+
+    def links(act, ident, number, *, after=0):
+        answer = real(act, ident, number, after=after)
+        asked.append(after)
+        for link in answer[0]:
+            given[link.place] = moved[0]
+        return answer
+
+    began, refused = [], 0
+
+    def noted(link, path, **kwargs):
+        nonlocal refused
+        late = moved[0] - given[link.place] >= file_set_calls.LINK_COUNTED_SECONDS
+        store.refuse_links += late
+        refused += late
+        began.append(link.place)
+        try:
+            return real_send(link, path, **kwargs)
+        finally:
+            moved[0] += 1.0
+
+    monkeypatch.setattr(file_set_calls, "upload_links", links)
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+
+    sent = file_set_calls.send_files(where, jobs=1)
+
+    assert (sent.state, sent.files) == ("ready", 70)
+    assert held_bodies(store) == [b"f"] * 70
+    # Each round asks from the first file that waits: one ask for the page,
+    # then one from the place 30 and one from the place 60.
+    assert asked == [0, 30, 60]
+    # Every file was asked for once, and the two whose links ran out, with
+    # at most one more in each round that began before the round was told.
+    assert 72 <= len(began) < 80
+    assert refused < 6
+    assert store.refuse_links == 0
 
 
 def test_a_large_file_whose_link_the_store_refused_gets_a_new_link(store, served, tmp_path):

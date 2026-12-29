@@ -961,7 +961,9 @@ class FileSetBusyError(FileSetError):
     The kind is `busy`. The error also ends a send of a folder
     (`nest.send_files`) when the file store refused the link of a file three
     times: its message then names the file and its place in the file set, and
-    no kind is given.
+    no kind is given. It ends the send as well when three rounds in a row over
+    a page stored no file and counted no refusal: the message then names the
+    page, and no kind is given either.
     """
 
 
