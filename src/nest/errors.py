@@ -1007,9 +1007,11 @@ class InvalidManifestError(ValueError):
 
 class FileChangedError(ValueError):
     """
-    A file of the folder changed while the folder was hashed or sent, or the
-    folder is no longer the one the file set was made from, when a send takes the
-    set up again.
+    A file of the folder changed while the folder was hashed or sent, the
+    folder is no longer the one the file set was made from, when a send takes
+    the set up again, or the file set holds a page that is not one of the
+    folder, as one that another sender put into it after the answer to a page
+    was lost.
 
     The message names the file or the page that changed. Nothing was sealed:
     send the folder as a new file set. A send that takes a file set up again

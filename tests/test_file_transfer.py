@@ -479,8 +479,8 @@ def test_a_page_that_is_not_the_one_accepted_names_its_first_file(tmp_path):
         file_transfer.compare_pages(file_transfer.walk(root).pages, accepted)
 
     assert str(changed.value) == (
-        "The folder has changed since its first pages were sent: "
-        f"{first} stands in page 2, which is not the page the file set accepted. "
+        "The folder is not the one of page 2 that the file set accepted: "
+        f"{first} is the first file of that page in the folder as it is now. "
         "Send the folder again as a new file set."
     )
 
@@ -498,8 +498,8 @@ def test_a_folder_with_fewer_pages_than_were_accepted_names_no_file(tmp_path):
         file_transfer.compare_pages(walked.pages, accepted)
 
     assert str(changed.value) == (
-        "The folder has changed since its first pages were sent: it has fewer pages "
-        "now than the file set accepted. Send the folder again as a new file set."
+        "The folder is not the one of every page the file set accepted: it has 1 page "
+        "now and the file set accepted 3. Send the folder again as a new file set."
     )
 
 
@@ -515,8 +515,8 @@ def test_the_first_page_that_differs_is_the_one_named(tmp_path):
         file_transfer.compare_pages(file_transfer.walk(root).pages, accepted)
 
     assert str(changed.value) == (
-        "The folder has changed since its first pages were sent: "
-        f"{first} stands in page 1, which is not the page the file set accepted. "
+        "The folder is not the one of page 1 that the file set accepted: "
+        f"{first} is the first file of that page in the folder as it is now. "
         "Send the folder again as a new file set."
     )
 

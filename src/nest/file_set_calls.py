@@ -1250,6 +1250,10 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
     sent again only when it was not accepted. After [`LOST_ANSWERS`] answers of
     one page lost in a row, the send ends with `FileSetUnknownError`, which
     names the file set. A page the Controller accepted starts the count again.
+    The pages accepted are compared with those of the folder after each lost
+    answer, before anything more is sent: a page that is not one of the folder,
+    as one another sender put into the file set, ends the send with
+    `FileChangedError`.
     The error is raised outside the block that holds the calls that ended: the
     last of their errors is not the cause of it."""
     number = first
@@ -1267,8 +1271,14 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
                 )
                 continue
             # A page whose answer was lost is not known to be in the file set: the
-            # pages the Controller accepted are read before any page is sent again.
-            number = max(page, len(pages(act, ident)))
+            # pages the Controller accepted are read before any page is sent again,
+            # and they are compared with those of the folder before anything more
+            # is sent: one that was accepted meanwhile may be another sender's.
+            from . import file_transfer
+
+            accepted = pages(act, ident)
+            file_transfer.compare_pages(made, accepted)
+            number = max(page, len(accepted))
             act._pause(2.0**lost)
             lost = 0 if number != page else lost
         else:

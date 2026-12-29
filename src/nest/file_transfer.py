@@ -573,21 +573,24 @@ def compare_pages(pages: Sequence[bytes], accepted: Iterable[str]) -> None:
     Raises [`errors.FileChangedError`]: The folder has fewer pages than were
         accepted, or a page differs; the error then names the first file of
         the first page that differs, as the folder holds it now. Nothing of
-        the folder is sent to the file set then: send it as a new one.
+        the folder is sent to the file set then: send it as a new one. The
+        text fits a page that another sender put into the file set too: what
+        was compared says only that the folder is not the one of that page.
     """
     made = [manifest.page_hash(data) for data in pages]
     taken = tuple(accepted)
     again = "Send the folder again as a new file set."
     if len(made) < len(taken):
         raise FileChangedError(
-            "The folder has changed since its first pages were sent: it has fewer "
-            f"pages now than the file set accepted. {again}"
+            "The folder is not the one of every page the file set accepted: it has "
+            f"{len(made)} page{'' if len(made) == 1 else 's'} now and the file set "
+            f"accepted {len(taken)}. {again}"
         )
     for number, (was, is_now) in enumerate(zip(taken, made)):
         if was != is_now:
             [first, *_] = manifest.check_page(pages[number])
             raise FileChangedError(
-                "The folder has changed since its first pages were sent: "
-                f"{first.path} stands in page {number}, which is not the page the "
-                f"file set accepted. {again}"
+                f"The folder is not the one of page {number} that the file set accepted: "
+                f"{manifest.shown(first.path)} is the first file of that page in the "
+                f"folder as it is now. {again}"
             )

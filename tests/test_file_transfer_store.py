@@ -28,6 +28,7 @@ import grpc
 import pytest
 from file_store_standin import LOOPBACK, FileStore
 from file_transfer_service_standin import TransferServicer
+from test_file_set_rpc import LIMITS
 from test_project_limits_rpc import _serve
 
 import nest
@@ -918,6 +919,9 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
         if path.name == "f0":
             # The second file is being sent when the first fails.
             assert started.wait(30)
+            # The second file goes on a third of a second later: the round is
+            # stopped by then, whatever the order of the two threads.
+            Timer(0.3, let_go.set).start()
             raise FileChangedError("The file f0 changed while the folder was sent.")
         if path.name == "f1":
             started.set()
@@ -925,7 +929,6 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
         return real(link, path, **kwargs)
 
     monkeypatch.setattr(file_transfer, "send_file", one_fails_and_one_waits)
-    Timer(0.3, let_go.set).start()
 
     with pytest.raises(FileChangedError, match="f0 changed"):
         file_set_calls.send_files(where, jobs=2)
@@ -1041,7 +1044,8 @@ def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypa
     after. More answers were lost than five, but never five for one page in a
     row: all four pages are put and no error is raised. The pages and the
     puts are stand-ins that take what the loop gives them."""
-    made = [b"page 0", b"page 1", b"page 2", b"page 3"]
+    entry = manifest.Entry("a.bin", 5, hashlib.sha256(b"faces").hexdigest())
+    made = [manifest.page([entry], number) for number in range(4)]
     taken: set[int] = set()
     tries: dict[int, int] = {}
 
@@ -1053,7 +1057,7 @@ def test_a_page_taken_after_lost_answers_starts_the_count_again(served, monkeypa
         taken.add(number)
 
     def pages_of(act, ident):
-        return ("taken",) * len(taken)
+        return tuple(manifest.page_hash(made[number]) for number in sorted(taken))
 
     waits = []
     monkeypatch.setattr(file_set_calls, "put_page", put)
@@ -1185,8 +1189,8 @@ def test_the_comparison_ends_a_send_that_takes_a_set_up_again_before_any_page_is
         file_set_calls.send_files(where, file_set_id=IDENT)
 
     assert str(changed.value) == (
-        "The folder has changed since its first pages were sent: f002 stands in page 1, "
-        "which is not the page the file set accepted. Send the folder again as a new file set. "
+        "The folder is not the one of page 1 that the file set accepted: f002 is the first "
+        "file of that page in the folder as it is now. Send the folder again as a new file set. "
         f"The ID of the file set is {IDENT}."
     )
     assert vars(changed.value)["file_set_id"] == IDENT
@@ -1520,3 +1524,38 @@ def test_send_file_answers_the_size_and_the_sha256_of_a_link_the_store_answers_4
 
     assert file_transfer.send_file(again, where) == (len(body), again.sha256)
     assert versions_at(store, link) == [body]
+
+
+def test_a_page_of_another_sender_accepted_after_a_lost_answer_ends_the_send(
+    store, served, tmp_path, monkeypatch
+):
+    """The call that puts a page was never sent, and meanwhile another sender
+    put a page of another folder into the file set. After the lost answer the
+    pages accepted are read and compared with the folder: the send ends with
+    `FileChangedError` before any page or file is sent again."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "z.bin").write_bytes(b"elsewhere")
+    other_page = file_transfer.walk(other).pages[0]
+    real = file_set_calls.pages
+    served.endings["PutFileSetPage"] = [NEVER_SENT]
+
+    def read_after_another(act, ident):
+        if not served.service.hashes:
+            served.service.put_page(None, ident, other_page, limits=LIMITS)
+        return real(act, ident)
+
+    monkeypatch.setattr(file_set_calls, "pages", read_after_another)
+
+    with pytest.raises(FileChangedError) as changed:
+        file_set_calls.send_files(where)
+
+    assert str(changed.value) == (
+        "The folder is not the one of page 0 that the file set accepted: a.bin is the "
+        "first file of that page in the folder as it is now. Send the folder again as a "
+        f"new file set. The ID of the file set is {IDENT}."
+    )
+    assert names_of(served) == ["CreateFileSet", "PutFileSetPage", "GetFileSetPages"]
+    assert served.service.state == "uploading"
+    assert held_bodies(store) == []

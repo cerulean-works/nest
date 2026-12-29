@@ -277,9 +277,19 @@ The folder is walked again, and the pages made are compared with those the
 Controller accepted. When they differ, nothing is sent and the send ends with
 `FileChangedError`:
 
-> The folder has changed since its first pages were sent: data/faces.bin stands
-> in page 1, which is not the page the file set accepted. Send the folder
-> again as a new file set.
+> The folder is not the one of page 1 that the file set accepted:
+> data/faces.bin is the first file of that page in the folder as it is now.
+> Send the folder again as a new file set.
+
+The same comparison is made during every send: after the answer to a page
+was lost, the SDK reads the pages the Controller accepted and compares them
+with the folder before anything more is sent. The file set may then hold a
+page of another sender, one that is not of this folder. The send ends with
+the same error, which also fits that case:
+
+> The folder is not the one of page 0 that the file set accepted:
+> data/faces.bin is the first file of that page in the folder as it is now.
+> Send the folder again as a new file set.
 
 When they agree, only the pages the set did not accept and the files it has
 not got are sent, then the seal is asked. A set that is `ready` is answered as
