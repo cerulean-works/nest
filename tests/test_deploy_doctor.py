@@ -19,7 +19,7 @@ import tempfile
 import time
 import unittest
 import uuid
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -2240,6 +2240,114 @@ class SettingsPrecedenceTests(unittest.TestCase):
         self.assertIn("PASS trusted_proxies", out)
 
 
+class DockerFailureTextTests(unittest.TestCase):
+    """#501: a failed Docker call names the step, the exit code and the command to run
+    by hand. Docker's own text is never printed, since it can quote secrets."""
+
+    CANARY = "nest-docker-canary-4f0d1c"
+
+    def test_a_failed_command_through_main_prints_no_docker_text(self):
+        def failing(argv):
+            return doctor.Result(7, self.CANARY, f"Error response from daemon: {self.CANARY}")
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = doctor.main(
+                ["migrate-status", "--project", "nest"],
+                docker=doctor.Docker(run=failing),
+                environ={},
+            )
+        self.assertEqual(code, 2)
+        output = out.getvalue() + err.getvalue()
+        self.assertIn("docker ps failed: exit code 7; run it by hand to see why: docker ps", output)
+        self.assertIn("--filter label=com.docker.compose.project=nest", output)
+        self.assertIn("--filter label=com.docker.compose.service=migrate", output)
+        self.assertNotIn(self.CANARY, output)
+        self.assertNotIn("Error response from daemon", output)
+
+    def test_every_ok_step_reports_its_step_exit_code_and_command(self):
+        cases = (
+            (["docker", "network", "ls", "--quiet", "--no-trunc"], "docker network ls", 11),
+            (["docker", "network", "inspect", "net-id"], "docker network inspect", 12),
+            (
+                [
+                    "docker",
+                    "ps",
+                    "--all",
+                    "--quiet",
+                    "--no-trunc",
+                    "--filter",
+                    "label=com.docker.compose.project=nest",
+                ],
+                "docker ps",
+                13,
+            ),
+            (["docker", "container", "inspect", "container-id"], "docker container inspect", 14),
+            (["docker", "rm", "container-id"], "docker rm", 15),
+        )
+        for argv, step, code in cases:
+            with self.subTest(step=step):
+                docker = doctor.Docker(
+                    run=lambda called, argv=argv, code=code: (
+                        doctor.Result(code, self.CANARY, self.CANARY + "\nlast line")
+                        if list(called) == argv
+                        else doctor.Result(0, "[]")
+                    )
+                )
+                with self.assertRaises(doctor.DockerError) as caught:
+                    docker._ok(argv)
+                message = str(caught.exception)
+                self.assertTrue(
+                    message.startswith(
+                        f"{step} failed: exit code {code}; run it by hand to see why: "
+                    ),
+                    message,
+                )
+                self.assertNotIn(self.CANARY, message)
+                self.assertNotIn("last line", message)
+
+    def test_logs_and_run_command_failures_name_the_command(self):
+        docker = doctor.Docker(
+            run=lambda argv: doctor.Result(9, self.CANARY, f"Error: {self.CANARY}")
+        )
+        with self.assertRaises(doctor.DockerError) as caught:
+            docker.full_logs("abc123def456789", "2026-11-26T09:00:00Z")
+        message = str(caught.exception)
+        self.assertIn("could not read the logs: docker logs failed: exit code 9", message)
+        self.assertIn(
+            "run it by hand to see why: docker logs --since 2026-11-26T09:00:00Z abc123def456789",
+            message,
+        )
+        self.assertNotIn(self.CANARY, message)
+
+        with self.assertRaises(doctor.DockerError) as caught:
+            docker.logs("abc123def456", 5)
+        message = str(caught.exception)
+        self.assertIn("could not read the logs: docker logs failed: exit code 9", message)
+        self.assertIn("run it by hand to see why: docker logs --tail 5 abc123def456", message)
+        self.assertNotIn(self.CANARY, message)
+
+        with self.assertRaises(doctor.DockerError) as caught:
+            doctor.run_command(["nest-no-such-doctor-command", "--flag"])
+        self.assertIn("is not installed", str(caught.exception))
+        self.assertIn("the command is: nest-no-such-doctor-command --flag", str(caught.exception))
+
+        with (
+            mock.patch.object(
+                doctor.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["docker", "network", "ls", "--quiet"], 1),
+            ),
+            self.assertRaises(doctor.DockerError) as caught,
+        ):
+            doctor.run_command(["docker", "network", "ls", "--quiet"], timeout=1)
+        self.assertEqual(
+            str(caught.exception),
+            "docker network ls failed: no answer in 1 s; "
+            "run it by hand to see why: docker network ls --quiet",
+        )
+
+
 class ComposeVersionTests(unittest.TestCase):
     """#494: compose.dokploy.yaml needs Compose v2.26."""
 
@@ -2276,7 +2384,23 @@ class ComposeVersionTests(unittest.TestCase):
             raise doctor.DockerError("docker is not installed")
 
         docker = doctor.Docker(run=missing)
-        self.assertEqual(doctor.compose_version_check(docker, True).status, "FAIL")
+        check = doctor.compose_version_check(docker, True)
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose version failed", check.detail)
+        self.assertIn("run it by hand to see why: docker compose version --short", check.detail)
+        self.assertNotIn("docker is not installed", check.detail)
+
+    def test_a_failed_call_names_step_exit_code_and_command_without_docker_text(self):
+        canary = "compose-version-canary-8b2e"
+        check = self.check(f"{canary}\n", code=7)
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("needs v2.26", check.detail)
+        self.assertIn(
+            "docker compose version failed: exit code 7; run it by hand to see why: "
+            "docker compose version --short",
+            check.detail,
+        )
+        self.assertNotIn(canary, check.detail)
 
 
 class DokployEnvFormTests(unittest.TestCase):
@@ -2585,7 +2709,12 @@ class LogLeakCheckTests(unittest.TestCase):
         )
         code, out = self.check(fake)
         self.assertEqual(code, 2, out)
-        self.assertIn("could not read the logs", out)
+        self.assertIn(
+            "could not read the logs: docker logs failed: exit code 1; "
+            "run it by hand to see why: docker logs ",
+            out,
+        )
+        self.assertNotIn("Error response from daemon", out)
 
     def test_a_missing_service_or_project_never_passes(self):
         _, controller, _ = self.services()

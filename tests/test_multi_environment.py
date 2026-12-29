@@ -1191,10 +1191,18 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertNotIn("lb-dokploy-network", self.inspected(fake))
 
     def test_fixture_reproduces_the_original_abort(self):
-        """The fake rejects the virtual endpoint exactly as the host did."""
+        """The fake rejects the virtual endpoint exactly as the host did, and the
+        doctor names the step, exit code and command without Docker's text (#501)."""
         fake = FakeDocker(main_deployment(), [swarm_edge_network(*main_deployment())])
-        with self.assertRaisesRegex(doctor.DockerError, "No such container: lb-dokploy-network"):
+        with self.assertRaises(doctor.DockerError) as caught:
             doctor.Docker(run=fake).inspect(["lb-dokploy-network"])
+        message = str(caught.exception)
+        self.assertEqual(
+            message,
+            "docker container inspect failed: exit code 1; "
+            "run it by hand to see why: docker container inspect lb-dokploy-network",
+        )
+        self.assertNotIn("No such container", message)
 
     def test_lb_endpoint_contract_is_exact(self):
         network = {"Name": EDGE, "Driver": "overlay", "Scope": "swarm"}

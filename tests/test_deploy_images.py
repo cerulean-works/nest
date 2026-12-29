@@ -681,7 +681,15 @@ class ComposeConfigCheckTests(unittest.TestCase):
             ).items()
         }
 
-    def stub(self, settings=None, services=None, returncode=0, missing=False, body=None):
+    def stub(
+        self,
+        settings=None,
+        services=None,
+        returncode=0,
+        missing=False,
+        body=None,
+        stderr="config failed",
+    ):
         def run(argv):
             if missing:
                 raise self.doctor.DockerError("docker is not installed")
@@ -692,7 +700,7 @@ class ComposeConfigCheckTests(unittest.TestCase):
                 "services": self.services(settings) if services is None else services,
             }
             out = json.dumps(rendered) if body is None else body
-            return self.doctor.Result(returncode, out, "config failed")
+            return self.doctor.Result(returncode, out, stderr)
 
         self.calls = []
         return self.doctor.Docker(run=run)
@@ -814,6 +822,40 @@ class ComposeConfigCheckTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.check(docker).status, "FAIL")
                 self.assertEqual(self.check(docker, deploy=False).status, "WARN")
+
+    def test_a_failed_config_names_step_exit_code_and_safe_command(self):
+        canary = "compose-config-canary-" + "7" * 12
+        check = self.check(self.stub(returncode=7, stderr=f"error at line 2: {canary}\n"))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("docker compose config failed: exit code 7;", check.detail)
+        self.assertIn("its message is not shown", check.detail)
+        self.assertIn("run it by hand to see why: docker compose -f ", check.detail)
+        self.assertIn(f"--env-file {self.env_file}", check.detail)
+        self.assertIn("--profile '*' config --quiet", check.detail)
+        self.assertNotIn(canary, check.detail)
+        # Compose's line number is kept, with nothing else of its message.
+        line = self.check(
+            self.stub(
+                returncode=1,
+                stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+            )
+        )
+        self.assertIn("cannot read the env file at line 2", line.detail)
+        self.assertIn("exit code 1", line.detail)
+        self.assertNotIn(canary, line.detail)
+
+    def test_a_config_that_could_not_run_names_the_safe_command(self):
+        canary = "compose-run-canary-" + "8" * 12
+
+        def missing(argv):
+            raise self.doctor.DockerError(canary)
+
+        check = self.check(self.doctor.Docker(run=missing))
+        self.assertEqual(check.status, "FAIL")
+        self.assertIn("cannot run docker compose config", check.detail)
+        self.assertIn("run it by hand to see why: docker compose -f ", check.detail)
+        self.assertIn("config --quiet", check.detail)
+        self.assertNotIn(canary, check.detail)
 
     @unittest.skipUnless(compose_works(), "needs the docker compose plugin")
     def test_real_compose_catches_a_value_the_doctor_reads_differently(self):

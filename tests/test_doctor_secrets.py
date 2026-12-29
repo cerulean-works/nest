@@ -428,7 +428,7 @@ class SecretsRuntimeTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             Deployment(values, values).check(capture=interrupted)
 
-    def test_a_failing_docker_program_is_named_by_step_and_exit_code_only(self):
+    def test_a_failing_docker_program_is_named_by_step_exit_code_and_command_only(self):
         """The real command with a `docker` on PATH that writes a canary to stdout and
         stderr and fails, or does not answer, at each step in turn."""
         canary = uuid.uuid4().hex
@@ -493,6 +493,8 @@ esac
                         with self.subTest(step, code=code, extra=extra):
                             out = run(step, code, extra, path)
                             self.assertIn(f"{name} failed: {reason}", out)
+                            self.assertIn("run it by hand to see why: ", out)
+                            self.assertNotIn(canary[:6], out)
                             if step == "exec":
                                 self.assertIn(f"{service} has the configured", out)
                             else:

@@ -18,6 +18,10 @@ it). The doctor only reads the network settings from `.env`, reads them literall
 and never prints any other value. Only `recover-migrate --apply` changes anything,
 and all it can do is remove one container that never started.
 
+A failed Docker or Compose command is reported without Docker's own text, which
+can quote secrets: the message names the step, the exit code (when there is one)
+and the command to run by hand to see why. The command shown holds no secret.
+
 Both failures have occurred on a hosted Dokploy deployment:
 
 1. **The deploy fails creating `grpc-origin`.** Its default subnet

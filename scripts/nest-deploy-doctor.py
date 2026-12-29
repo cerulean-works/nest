@@ -153,6 +153,10 @@ secrets-runtime
     configured value, not that PostgreSQL or a provider accepts it. No value, hash or
     length is printed, and none is passed in an argument. It changes nothing.
 
+A failed Docker command is reported without Docker's own text, which can quote
+secrets: the message names the step, the exit code (when there is one) and the
+command to run by hand to see why. The command shown holds no secret.
+
 Exit codes: 0 ok, 1 a check failed, 2 usage or Docker error, 3 stuck, 4 migration
 failed, 5 still in progress or timed out, 6 no migrate container found.
 """
@@ -168,6 +172,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -325,15 +330,66 @@ class Result:
     stderr: str = ""
 
 
+def command_line(argv: Sequence[str]) -> str:
+    """The command as typed by hand, with every argument quoted."""
+    return shlex.join(str(arg) for arg in argv)
+
+
+def docker_step(argv: Sequence[str]) -> str:
+    """The step a Docker command performs, without its arguments: `docker network
+    inspect`, `docker compose config`, `docker logs`."""
+    words = list(argv)
+    if words[:1] == ["env"]:
+        index = 1
+        while index < len(words) and words[index].startswith("-"):
+            index += 2 if words[index] == "-u" else 1
+        words = words[index:]
+    if words[:2] == ["docker", "compose"]:
+        for word in words[2:]:
+            if word in ("config", "version"):
+                return f"docker compose {word}"
+        return "docker compose"
+    if (
+        len(words) >= 3
+        and words[0] == "docker"
+        and words[1] in {"network", "container", "image", "volume", "buildx", "system"}
+    ):
+        return " ".join(words[:3])
+    return " ".join(words[:2])
+
+
+def command_failure(
+    argv: Sequence[str],
+    returncode: int,
+    *,
+    step: str | None = None,
+    command: str | None = None,
+    detail: str | None = None,
+) -> str:
+    """A failed command's report, without its output, which can quote secrets. It names
+    the step, the exit code and the command to run by hand to see why. A command shown
+    must hold no secret."""
+    message = f"{step or docker_step(argv)} failed: exit code {returncode}"
+    if detail:
+        message += f"; {detail}"
+    return f"{message}; run it by hand to see why: {command or command_line(argv)}"
+
+
 def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
+    command = command_line(argv)
     try:
         done = subprocess.run(
             list(argv), capture_output=True, text=True, timeout=timeout, check=False
         )
     except FileNotFoundError as error:
-        raise DockerError(f"{argv[0]} is not installed") from error
+        raise DockerError(
+            f"{docker_step(argv)} failed: {argv[0]} is not installed; the command is: {command}"
+        ) from error
     except subprocess.TimeoutExpired as error:
-        raise DockerError(f"{' '.join(argv[:3])} did not answer in {timeout:.0f} s") from error
+        raise DockerError(
+            f"{docker_step(argv)} failed: no answer in {timeout:.0f} s; "
+            f"run it by hand to see why: {command}"
+        ) from error
     return Result(done.returncode, done.stdout, done.stderr)
 
 
@@ -354,8 +410,7 @@ class Docker:
     def _ok(self, argv: Sequence[str]) -> str:
         result = self.run(argv)
         if result.returncode != 0:
-            message = (result.stderr or result.stdout).strip().splitlines()
-            raise DockerError(f"{' '.join(argv[:3])} failed: {message[-1] if message else ''}")
+            raise DockerError(command_failure(argv, result.returncode))
         return result.stdout
 
     def networks(self) -> list[dict]:
@@ -404,7 +459,12 @@ class Docker:
         return found[0] if found else None
 
     def logs(self, container_id: str, lines: int) -> str:
-        result = self.run(["docker", "logs", "--tail", str(lines), container_id])
+        argv = ["docker", "logs", "--tail", str(lines), container_id]
+        result = self.run(argv)
+        if result.returncode != 0:
+            raise DockerError(
+                f"could not read the logs: {command_failure(argv, result.returncode)}"
+            )
         return (result.stdout + result.stderr).rstrip()
 
     def service_containers(self, service: str) -> list[dict]:
@@ -451,9 +511,12 @@ class Docker:
         argv = ["docker", "logs"]
         if since:
             argv += ["--since", since]
-        result = self.run([*argv, container_id])
+        argv.append(container_id)
+        result = self.run(argv)
         if result.returncode != 0:
-            raise DockerError(f"could not read the logs of {container_id[:12]}")
+            raise DockerError(
+                f"could not read the logs: {command_failure(argv, result.returncode)}"
+            )
         return result.stdout + result.stderr
 
     def remove(self, container_id: str) -> None:
@@ -2296,17 +2359,26 @@ def compose_version_check(docker: Docker, deploy: bool) -> Check:
     """Compose is new enough for the deploy file (#494). An older one always fails; one
     whose version cannot be read fails unless `--allow-unpinned-images`."""
     minimum = "v" + ".".join(map(str, MINIMUM_COMPOSE))
+    command = ["docker", "compose", "version", "--short"]
+    unreadable = f"cannot read the Docker Compose version; compose.dokploy.yaml needs {minimum}"
     try:
-        result = docker.run(["docker", "compose", "version", "--short"])
+        result = docker.run(command)
     except DockerError:
-        result = Result(1, "")
-    found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
-    if result.returncode != 0 or not found:
         return Check(
             "compose_version",
             "FAIL" if deploy else "WARN",
-            f"cannot read the Docker Compose version; compose.dokploy.yaml needs {minimum}",
+            f"{unreadable}; {docker_step(command)} failed; "
+            f"run it by hand to see why: {command_line(command)}",
         )
+    found = re.match(r"v?(\d+)\.(\d+)(?:[.+-][0-9A-Za-z.+~-]*)?$", result.stdout.strip())
+    if result.returncode != 0:
+        return Check(
+            "compose_version",
+            "FAIL" if deploy else "WARN",
+            f"{unreadable}; {command_failure(command, result.returncode)}",
+        )
+    if not found:
+        return Check("compose_version", "FAIL" if deploy else "WARN", unreadable)
     if (int(found.group(1)), int(found.group(2))) < MINIMUM_COMPOSE:
         return Check(
             "compose_version",
@@ -2339,16 +2411,35 @@ def shell_settings(environ: Mapping[str, str] | None) -> list[str]:
     )
 
 
-def compose_failure(message: str) -> str:
+def compose_hand_run(env_file: str | None) -> str:
+    """The command to run by hand to see why Compose failed, without secrets: `--quiet`
+    validates without printing the rendered values, which include the env file's."""
+    if not env_file:
+        return (
+            "docker compose -f compose.dokploy.yaml --env-file <file> --profile '*' config --quiet"
+        )
+    compose = Path(env_file).resolve().parent / "compose.dokploy.yaml"
+    return (
+        f"docker compose -f {shlex.quote(str(compose))} "
+        f"--env-file {shlex.quote(str(Path(env_file).resolve()))} "
+        "--profile '*' config --quiet"
+    )
+
+
+def compose_failure(returncode: int, message: str, env_file: str | None = None) -> str:
     """What a failed `docker compose config` says, without its text: Compose quotes the
     env file's content in a syntax error, and with it a secret (#494)."""
     line = re.search(r"failed to read .*?: line (\d+):", message)
-    if line:
-        return f"docker compose cannot read the env file at line {line.group(1)}"
-    return (
-        "docker compose config failed; its message is not shown, since it can quote the env "
-        "file. Run it yourself on this host: docker compose -f compose.dokploy.yaml "
-        "--env-file <file> --profile '*' config --quiet"
+    detail = (
+        f"cannot read the env file at line {line.group(1)}"
+        if line
+        else "its message is not shown, since it can quote the env file"
+    )
+    return command_failure(
+        ["docker", "compose", "config"],
+        returncode,
+        command=compose_hand_run(env_file),
+        detail=detail,
     )
 
 
@@ -2428,10 +2519,19 @@ def compose_config_check(
         argv = compose_argv(env_file, project, override, shell_settings(environ), True)
         try:
             result = docker.run(argv)
-        except DockerError as error:
-            return Check("compose_config", bad, f"cannot run docker compose: {error}")
+        except DockerError:
+            return Check(
+                "compose_config",
+                bad,
+                "cannot run docker compose config; run it by hand to see why: "
+                f"{compose_hand_run(env_file)}",
+            )
     if result.returncode != 0:
-        return Check("compose_config", bad, compose_failure(result.stderr or result.stdout))
+        return Check(
+            "compose_config",
+            bad,
+            compose_failure(result.returncode, result.stderr or result.stdout, env_file),
+        )
     try:
         rendered = json.loads(result.stdout)
     except ValueError:
@@ -4660,20 +4760,31 @@ def capture_bytes(argv: Sequence[str]) -> Captured:
 
 
 @contextlib.contextmanager
-def secret_step(name: str):
-    """Turns any error but our own into one that names only the step."""
+def secret_step(name: str, command: str | None = None):
+    """Turns any error but our own into one that names only the step, and the command
+    to run by hand when it is known and holds no secret."""
     try:
         yield
     except SecretStepError:
         raise
     except Exception:  # noqa: BLE001 - its text could hold a value
-        raise SecretStepError(f"{name} failed: unexpected error or answer") from None
+        hint = f"; run it by hand to see why: {command}" if command else ""
+        raise SecretStepError(f"{name} failed: unexpected error or answer{hint}") from None
 
 
-def step_output(capture: Capture, name: str, argv: Sequence[str]) -> bytes:
+def step_output(
+    capture: Capture,
+    name: str,
+    argv: Sequence[str],
+    *,
+    hand_run: str | None = None,
+) -> bytes:
     captured = capture(argv)
     if captured.output is None:
-        raise SecretStepError(f"{name} failed: {captured.failure}")
+        command = hand_run if hand_run is not None else command_line(argv)
+        raise SecretStepError(
+            f"{name} failed: {captured.failure}; run it by hand to see why: {command}"
+        )
     return captured.output
 
 
@@ -4694,7 +4805,9 @@ def configured_secrets(
             encoding="utf-8",
         )
         argv = compose_argv(env_file, project, override, shell_settings(environ), False)
-        rendered = json.loads(step_output(capture, COMPOSE_STEP, argv))
+        rendered = json.loads(
+            step_output(capture, COMPOSE_STEP, argv, hand_run=compose_hand_run(env_file))
+        )
     values, services = rendered["x-nest-secrets"], rendered["services"]
     if not isinstance(services, dict) or not all(isinstance(values[name], str) for name in names):
         raise ValueError
@@ -4717,16 +4830,17 @@ def secret_check(service: str, variable: str, configured: str, found: bytes) -> 
 
 def secret_containers(project: str, service: str, capture: Capture) -> list[dict]:
     """The running containers of one service, without `docker compose run` ones."""
-    with secret_step("docker ps"):
-        filters = (f"project={project}", f"service={service}")
-        argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
-        argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
+    filters = (f"project={project}", f"service={service}")
+    argv = ["docker", "ps", "--all", "--quiet", "--no-trunc"]
+    argv += [arg for f in filters for arg in ("--filter", f"label=com.docker.compose.{f}")]
+    with secret_step("docker ps", command_line(argv)):
         ids = step_output(capture, "docker ps", argv).decode().split()
     if not ids:
         return []
     step = "docker container inspect"
-    with secret_step(step):
-        found = json.loads(step_output(capture, step, ["docker", "container", "inspect", *ids]))
+    inspect_argv = ["docker", "container", "inspect", *ids]
+    with secret_step(step, command_line(inspect_argv)):
+        found = json.loads(step_output(capture, step, inspect_argv))
         return [
             {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
             for container in found
@@ -4737,21 +4851,27 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
 
 def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
     """The file's content; empty when it is absent or holds the placeholder `unset`."""
-    with secret_step("docker exec"):
-        read = capture(["docker", "exec", container, "cat", target])
+    argv = ["docker", "exec", container, "cat", target]
+    with secret_step("docker exec", command_line(argv)):
+        read = capture(argv)
         if read.failure.startswith("exit code"):
             # Compose v5 mounts no file for an empty secret. An image without `test`,
             # like one without `cat`, stays "not checked".
-            absent = capture(["docker", "exec", container, "test", "!", "-e", target])
+            absent_argv = ["docker", "exec", container, "test", "!", "-e", target]
+            with secret_step("docker exec", command_line(absent_argv)):
+                absent = capture(absent_argv)
             if absent.output is not None:
                 return b""
         if read.output is None:
-            raise SecretStepError(f"docker exec failed: {read.failure}")
+            raise SecretStepError(
+                f"docker exec failed: {read.failure}; "
+                f"run it by hand to see why: {command_line(argv)}"
+            )
         return b"" if read.output == unset.encode() else read.output
 
 
 def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Check]:
-    with secret_step(COMPOSE_STEP):
+    with secret_step(COMPOSE_STEP, compose_hand_run(args.env_file)):
         enabled, values = configured_secrets(args.env_file, args.project, environ, capture)
     wanted: list[tuple[str, str, str | None, str]] = [*MOUNTED_SECRETS]
     wanted += [("controller", name, None, "") for name in ENVIRONMENT_SECRETS]
@@ -4790,8 +4910,8 @@ def secret_checks(args, environ: Mapping[str, str], capture: Capture) -> list[Ch
 
 
 def secrets_runtime(args, environ: Mapping[str, str], capture: Capture = capture_bytes) -> int:
-    """Prints only names, fixed texts, exit codes and counts: no text of Docker or of an
-    exception, which could hold a value (#494)."""
+    """Prints only names, fixed texts, exit codes, safe commands and counts: no text of
+    Docker or of an exception, which could hold a value (#494)."""
     try:
         with secret_step("the comparison"):
             checks = secret_checks(args, environ, capture)
