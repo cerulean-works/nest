@@ -40,7 +40,7 @@ from admin_fixture import owned_project
 from browser_fixture import BrowserTestCase, PlaywrightError
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, Account, FakeGoogle
 from test_authz import _Base, browser
-from test_google_auth import Browser, free_port
+from test_google_auth import Browser, start_on_free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
@@ -99,32 +99,40 @@ class _ConsoleBase(_Base):
         """The listener's email service (a `mail.EmailService`); email is off by default."""
         return None
 
+    def prepare_listener_origin(self, base: str) -> None:
+        """Adjusts origin-dependent settings before the listener's config is loaded."""
+
     def setUp(self):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            self.prepare_listener_origin(base)
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                    **self.console_env,
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(
+                config,
+                self.db,
+                sign_in=sign_in,
+                provider_policy=self.provider_policy,
+                eligibility=self.eligibility(),
+                email=self.email_service(),
+            )
+
+        port, self.http = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-                **self.console_env,
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.http = start_auth_service(
-            config,
-            self.db,
-            sign_in=sign_in,
-            provider_policy=self.provider_policy,
-            eligibility=self.eligibility(),
-            email=self.email_service(),
-        )
         self.addCleanup(self.http.stop)
         self.sessions = SessionStore(self.db)
 

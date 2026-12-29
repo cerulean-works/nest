@@ -31,7 +31,7 @@ from test_ci_access import FakeLookup
 from test_ci_access import body as ci_body
 from test_console import _evidence
 from test_execution_logs import _LogBase, say
-from test_google_auth import free_port
+from test_google_auth import start_on_free_port
 from test_registry_admission import OPS, browser
 from test_service_execution import RUN, _ServiceBase
 
@@ -117,27 +117,31 @@ class _ConsoleExecutionsBase(_LogBase):
         """Starts an auth listener, with the Execution Registry admission or without."""
         fake = FakeGoogle()
         self.addCleanup(fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                    **self.console_env,
+                }
+            ).google
+            assert config is not None
+            return start_auth_service(
+                config,
+                self.db,
+                sign_in=GoogleSignIn(config, self.db, endpoints=fake.endpoints, timeout=5),
+                eligibility=self.access,
+                admission=self.admission if registry else None,
+                execution_limiter=limiter,
+            )
+
+        port, service = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-                **self.console_env,
-            }
-        ).google
-        assert config is not None
-        service = start_auth_service(
-            config,
-            self.db,
-            sign_in=GoogleSignIn(config, self.db, endpoints=fake.endpoints, timeout=5),
-            eligibility=self.access,
-            admission=self.admission if registry else None,
-            execution_limiter=limiter,
-        )
         self.addCleanup(service.stop)
         return service
 
