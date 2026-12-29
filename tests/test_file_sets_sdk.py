@@ -29,6 +29,7 @@ from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
 from nest.db import DatabaseError
 from nest.errors import (
+    AUTHORIZATION_METADATA,
     ERROR_KIND_METADATA,
     PROJECT_METADATA,
     AuthenticationRequiredError,
@@ -1102,6 +1103,59 @@ def listing(monkeypatch):
         monkeypatch.delenv("NEST_PROJECT_ID")
         monkeypatch.setenv("NEST_AUTH_URL", "https://nest.example.test")
         yield stand_in
+
+
+def signed_in(monkeypatch, sessions):
+    """The session of a test as the SDK reads it: `sessions` in order, one for each
+    read, and the last one for every read after them."""
+    keeping = list(sessions)
+
+    def read(config, *, interactive):
+        return keeping.pop(0) if len(keeping) > 1 else keeping[0]
+
+    monkeypatch.setattr(client, "_session", read)
+
+
+A_SESSION = SimpleNamespace(access_token="a-token-of-the-test", user_id=PRINCIPAL)
+ANOTHER = SimpleNamespace(access_token="another-token-of-the-test", user_id=UUID(int=1))
+CHANGED = "The Nest session that sent this call ended or changed; progress stops"
+
+
+@pytest.mark.parametrize("then", [ANOTHER, None], ids=["another user", "no session"])
+def test_an_act_whose_sign_in_changed_sends_nothing(refusing, monkeypatch, then):
+    """The session is A when the act begins and another one, or none, when a call is
+    sent: the act stops and no call reaches the stand-in."""
+    signed_in(monkeypatch, [A_SESSION, then])
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    with _Act() as act, pytest.raises(AuthenticationRequiredError) as raised:
+        act.send("GetFileSet", asked)
+
+    assert type(raised.value) is AuthenticationRequiredError
+    assert str(raised.value) == CHANGED
+    assert (refusing.requests, refusing.service.calls) == ([], [])
+
+
+def test_the_act_goes_on_with_the_same_user_whose_token_was_made_again(refusing, monkeypatch):
+    """The act keeps the User it began with. The token of that User lives 15 minutes,
+    so it is read again before each call, and the call is sent with the token as it
+    stands then."""
+    anew = SimpleNamespace(access_token="a-token-made-again", user_id=PRINCIPAL)
+    signed_in(monkeypatch, [A_SESSION, anew])
+    refusing.service.answers["get"] = view()
+    sent = []
+    with _Act() as act:
+        real = act.stub.GetFileSet
+
+        def send(request, timeout=None, metadata=None):
+            sent.append(dict(metadata or ())[AUTHORIZATION_METADATA])
+            return real(request, timeout=timeout, metadata=metadata)
+
+        act.stub.GetFileSet = send
+        act.send("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=str(SET)))
+
+    assert sent == ["Bearer a-token-made-again"]
+    assert len(asked(refusing, "GetFileSet")) == 1
 
 
 def test_the_listing_refused_by_the_rate_is_asked_again_and_the_call_is_answered(
