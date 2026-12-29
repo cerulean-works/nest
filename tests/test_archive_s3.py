@@ -15,6 +15,8 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from datetime import timedelta
 from typing import Any, ClassVar, cast
@@ -765,7 +767,11 @@ class DeleteVerifiedFileTests(unittest.TestCase):
         self.backend = object.__new__(SlurmBackend)
         self.env = None  # The remote shell's environment; a stand-in is put first on its PATH.
         self.backend._ssh_bounded = lambda command, limit: subprocess.run(
-            ["sh", "-c", command], capture_output=True, check=False, env=self.env
+            ["sh", "-c", command],
+            capture_output=True,
+            check=False,
+            env=self.env,
+            timeout=60,
         ).stdout[:limit]
         self.plain = self.backend._ssh_bounded
         self.backend._require_session = lambda operation, job_id=None: None
@@ -1634,21 +1640,101 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
         self.assertEqual(self.delete(), "missing")
 
     def test_the_lock_serializes_remote_steps(self):
-        # While another step holds the lock, a sweep waits for it.
+        # While another step holds the lock, a sweep waits for it; the fence
+        # written meanwhile makes it refuse the older generation.
         lock = os.path.join(self.attempt, ".nest-sweep.lock")
-        holder = subprocess.Popen(
-            ["flock", lock, "sh", "-c", "printf 2 > .nest-sweep.fence; sleep 1"],
-            cwd=self.attempt,
-        )
-        self.addCleanup(holder.wait)
-        deadline = __import__("time").monotonic() + 30
         fence = os.path.join(self.attempt, ".nest-sweep.fence")
-        while not os.path.exists(fence) and holder.poll() is None:
-            self.assertLess(__import__("time").monotonic(), deadline)
-            __import__("time").sleep(0.01)
-        self.assertTrue(os.path.exists(fence), holder.poll())
-        self.assertEqual(self.delete(generation=1), "fenced")
-        self.assertTrue(os.path.exists(self.path))
+        ready = os.path.join(self.root, "holder-ready")
+        release = os.path.join(self.root, "holder-release")
+        reached = os.path.join(self.root, "delete-flock")
+        holder = subprocess.Popen(
+            [
+                "flock",
+                "-s",
+                lock,
+                "sh",
+                "-c",
+                (
+                    f": > {shlex.quote(ready)}\n"
+                    f"while [ ! -e {shlex.quote(release)} ]; do sleep 0.02; done"
+                ),
+            ],
+            cwd=self.attempt,
+            start_new_session=True,
+        )
+
+        def release_holder():
+            with open(release, "w"):
+                pass
+
+        def stop_holder():
+            release_holder()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(holder.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                holder.wait(timeout=5)
+
+        self.addCleanup(stop_holder)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(ready) and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNone(
+            holder.poll(),
+            f"lock holder exited with status {holder.poll()} before it was released",
+        )
+        self.assertTrue(
+            os.path.exists(ready),
+            ("lock holder did not become ready", os.path.exists(ready)),
+        )
+        real_flock = shutil.which("flock")
+        assert real_flock is not None
+        script = f'printf x > {shlex.quote(reached)}\nexec {shlex.quote(real_flock)} "$@"'
+        self.tool("flock", script)
+        result: list[object] = []
+
+        def run_delete():
+            try:
+                result.append(self.delete(generation=1))
+            except Exception as error:  # noqa: BLE001 - reported to the assertion
+                result.append(error)
+
+        thread = threading.Thread(target=run_delete, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 30
+            while not os.path.exists(reached) and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNone(holder.poll(), "lock holder exited before it was released")
+            self.assertTrue(
+                os.path.exists(reached),
+                ("delete did not reach flock", thread.is_alive(), result),
+            )
+            thread.join(timeout=0.5)
+            self.assertIsNone(holder.poll(), "lock holder exited before it was released")
+            self.assertTrue(
+                thread.is_alive(),
+                ("delete completed while the lock was held", result),
+            )
+            with open(fence, "w") as f:
+                f.write("2\n")
+            self.assertIsNone(holder.poll(), "lock holder exited before it was released")
+            self.assertTrue(
+                thread.is_alive(),
+                ("delete completed after the fence was written while the lock was held", result),
+            )
+        finally:
+            release_holder()
+            thread.join(timeout=90)
+        self.assertFalse(thread.is_alive(), "delete did not finish after the lock was released")
+        self.assertEqual(result, ["fenced"])
+        with open(fence) as f:
+            self.assertEqual(f.read(), "2\n")
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"the output\n")
 
     def test_an_unexpected_answer_is_an_error(self):
         self.backend._ssh_bounded = lambda command, limit: b"something else\n"
