@@ -967,6 +967,24 @@ class FileSetUnavailableError(FileSetError):
     """
 
 
+class FileSetUnknownError(FileSetError):
+    """
+    A call that changes a file set ended, and the SDK cannot say whether the
+    Controller made the change: the answer was lost, the call came to no end,
+    or a refusal came that does not say whether anything ran.
+
+    The other classes under [`errors.FileSetError`] carry the message of the
+    Controller. This one carries a text written by the SDK, as the answer that
+    would say what happened did not arrive. The text names the change and the
+    read that answers whether it was made. Nothing of the call that ended is
+    kept with the error, so nothing from the wire reaches the one who catches
+    it: `reason` is `None`, and that call is not the cause of this error.
+
+    Do not make the same call again before that read, unless the text says it is
+    safe to: a file set made twice is two file sets.
+    """
+
+
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
 """Where a connection failure's message points for the full checklist."""
 

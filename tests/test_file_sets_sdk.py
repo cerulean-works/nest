@@ -43,6 +43,7 @@ from nest.errors import (
     FileSetNotFoundError,
     FileSetStateError,
     FileSetUnavailableError,
+    FileSetUnknownError,
     RemoteAccessDeniedError,
     RpcTimeoutError,
     UnsupportedFeatureError,
@@ -1645,6 +1646,117 @@ def test_delete_with_the_names_sends_the_mark(refusing):
     assert refusing.service.calls == [
         ("request_deletion", (PRINCIPAL, SET), {"remove_names": True})
     ]
+
+
+THE_WRITES = [
+    (file_set_calls.create, (), {}, "CreateFileSet", file_set_calls.CREATED_OR_NOT),
+    (
+        file_set_calls.put_page,
+        (str(SET), b"{}"),
+        {},
+        "PutFileSetPage",
+        file_set_calls.PAGE_OR_NOT.format(file_set_id=str(SET)),
+    ),
+    (
+        file_set_calls.set_kept,
+        (str(SET), True),
+        {},
+        "SetFileSetKept",
+        file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET)),
+    ),
+    (
+        file_set_calls.delete,
+        (str(SET),),
+        {},
+        "DeleteFileSet",
+        file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET)),
+    ),
+]
+LOST_WAYS = [
+    ((grpc.StatusCode.UNAVAILABLE, "overloaded", ()), "UNAVAILABLE"),
+    (UNMARKED, "RESOURCE_EXHAUSTED"),
+    ((grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ()), "DEADLINE_EXCEEDED"),
+]
+"""Three ways a call can end that do not say whether the Controller ran it: its
+answer is lost, it is refused with no kind, or it comes to its deadline."""
+
+
+STORE_OFF = (
+    grpc.StatusCode.UNAVAILABLE,
+    STORE_OFF_MESSAGE,
+    ((ERROR_KIND_METADATA, "file_store_off"),),
+)
+
+
+@pytest.mark.parametrize(
+    ("endings", "cls", "sent", "said"),
+    [
+        (
+            [(grpc.StatusCode.UNAVAILABLE, BUSY_SAID, ((ERROR_KIND_METADATA, "busy"),))],
+            FileSetBusyError,
+            1,
+            BUSY_SAID,
+        ),
+        ([STORE_OFF], FileSetUnavailableError, 1, STORE_OFF_MESSAGE),
+        ([RATE_LIMITED] * 9, ControllerRefusalError, 9, TOO_MANY),
+    ],
+)
+def test_a_write_the_controller_refused_before_it_ran_keeps_its_error(
+    refusing, monkeypatch, endings, cls, sent, said
+):
+    """An answer that says the Controller ran nothing keeps its error: the kind of
+    the Controller, or a refusal for its rate the SDK bears no longer."""
+    refusing.endings["PutFileSetPage"] = endings
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act, pytest.raises(cls) as raised:
+        file_set_calls.put_page(act, str(SET), b"{}")
+
+    assert type(raised.value) is cls and str(raised.value) == said
+    assert len(asked(refusing, "PutFileSetPage")) == sent
+    assert len(waits) == sent - 1
+
+
+@pytest.mark.parametrize(("write", "args", "kwargs", "name", "said"), THE_WRITES)
+def test_a_write_refused_by_the_rate_is_sent_again(
+    refusing, monkeypatch, write, args, kwargs, name, said
+):
+    """A refusal with the kind `rate_limited` came before the Controller ran the
+    call: the SDK waits and sends the same call again, as it does for a read."""
+    refusing.endings[name] = [RATE_LIMITED]
+    for act_name in ("create", "put_page", "set_kept", "request_deletion"):
+        refusing.service.answers[act_name] = view()
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act:
+        found = write(act, *args, **kwargs)
+
+    assert found == a_set()
+    assert len(asked(refusing, name)) == 2
+    assert len(waits) == 1 and 1 <= waits[0] < 2
+
+
+@pytest.mark.parametrize(("ending", "status"), LOST_WAYS)
+@pytest.mark.parametrize(("write", "args", "kwargs", "name", "said"), THE_WRITES)
+def test_a_write_whose_outcome_is_not_known_is_sent_once_and_raises_that(
+    refusing, monkeypatch, write, args, kwargs, name, said, ending, status
+):
+    """The Controller may have run a call that changes something when its answer is
+    lost or unclear. The SDK sends that call once, and raises `FileSetUnknownError`:
+    its text is written by the SDK, names the change and the read that answers it,
+    and holds nothing of the call that ended."""
+    refusing.endings[name] = [ending]
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act, pytest.raises(FileSetUnknownError) as raised:
+        write(act, *args, **kwargs)
+
+    error = raised.value
+    assert (type(error), error.reason, error.status) == (FileSetUnknownError, None, status)
+    assert str(error) == said
+    assert said.startswith("Nest cannot say whether")
+    assert (len(asked(refusing, name)), waits) == (1, [])
+    assert (error.__cause__, error.__suppress_context__) == (None, True)
 
 
 def deadlines(act, name, given):

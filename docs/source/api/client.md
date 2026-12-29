@@ -140,12 +140,24 @@ can be done twice.
 - With no kind, the SDK waits 2, 4 and 8 seconds and sends the same call
   again at most 3 times.
 
+The four calls that change something, which make a file set, put a page of
+its manifest, mark it kept or not kept, and ask for its deletion, are sent
+again only after a refusal with the kind `rate_limited`. Such a call refused
+with no kind is not sent again: the Controller may have run it, and a file set
+made twice is two file sets.
+
 Each count is for one call. A refusal of a call that was answered, or whose
 refusal was raised, before counts for nothing, in the thread that made it and
 in any other.
 
 Then the call raises `ControllerRefusalError`. A call that ended in any other
 way is not sent again by the SDK.
+
+When a call that changes something ends in any other way, because its answer
+was lost, it came to its deadline, or a refusal came that does not say whether
+anything ran, the SDK raises `FileSetUnknownError`. The SDK writes that text
+itself: it names the change and the read that says whether it was made, and
+holds nothing of the call that ended.
 
 ### The seal
 

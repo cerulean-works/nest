@@ -40,6 +40,7 @@ from .errors import (
     FileSetNotFoundError,
     FileSetStateError,
     FileSetUnavailableError,
+    FileSetUnknownError,
     RemoteAccessDeniedError,
     RpcTimeoutError,
     UnsupportedFeatureError,
@@ -474,9 +475,23 @@ class _Act:
         is shorter. The call submits nothing, so it is safe to make it again."""
         return self.send(name, request, timeout=min(READ_DEADLINE, self.config.rpc_timeout))
 
-    def send(self, name: str, request: Any, *, timeout: float | None = None) -> Any:
+    def change(self, name: str, request: Any, unknown: str) -> Any:
+        """One call that changes something, sent as `send` sends it. `unknown` is what
+        the error says when the call ended and the SDK cannot say whether the
+        Controller made the change."""
+        return self.send(name, request, unknown=unknown)
+
+    def send(
+        self, name: str, request: Any, *, timeout: float | None = None, unknown: str | None = None
+    ) -> Any:
         """One call of the protocol `name`, with the session as it stands when it is
-        sent. The answer is the message of the protocol as it came."""
+        sent. The answer is the message of the protocol as it came.
+
+        A call that changes something (`unknown`) is sent again only after a refusal
+        with the kind `rate_limited`, which came before the Controller ran it. When
+        such a call ends another lost or unclear way, [`_unclear`], the error is
+        `FileSetUnknownError` with the text `unknown`: the raw error is left out, so
+        that nothing from the wire reaches the one who catches it."""
         deadline = self.config.rpc_timeout if timeout is None else timeout
         tries = _Tries()
         while True:
@@ -488,8 +503,11 @@ class _Act:
                 try:
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
                 except grpc.RpcError as exc:
-                    wait = tries.again(exc)
+                    wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
                     if wait is None:
+                        if unknown is not None and _unclear(exc):
+                            status = cast(grpc.Call, exc).code().name
+                            raise FileSetUnknownError(unknown, status=status) from None
                         error = _failed(exc, self, deadline)
                         if error is None:
                             raise
@@ -497,6 +515,42 @@ class _Act:
                     _sleep(wait)
                     continue
             return answer
+
+
+_REFUSED_BEFORE = frozenset(
+    {
+        grpc.StatusCode.ALREADY_EXISTS,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.UNAUTHENTICATED,
+        grpc.StatusCode.UNIMPLEMENTED,
+    }
+)
+"""The statuses with which the Controller refuses a call before anything ran."""
+
+_SURE_KINDS = frozenset({"busy", "file_store", "file_store_off"})
+"""The kinds of an `UNAVAILABLE` answer of the Controller on a call that changes
+something. Each says that nothing was changed."""
+
+
+def _unclear(exc: grpc.RpcError) -> bool:
+    """Whether a call that changes something ended in `exc` in a way that does not
+    say whether the Controller made the change: a deadline, a connection that
+    failed, a refusal with no kind that came from the gateway or from gRPC, or a
+    status the SDK has no row for. An answer of the Controller that names its kind,
+    and a status that refuses the call before anything ran, say that nothing was
+    changed."""
+    call = cast(grpc.Call, exc)
+    status = call.code()
+    if status == grpc.StatusCode.UNAVAILABLE:
+        trailers = dict(call.trailing_metadata() or ())
+        return trailers.get(ERROR_KIND_METADATA) not in _SURE_KINDS
+    if status == grpc.StatusCode.RESOURCE_EXHAUSTED:
+        return not is_rate_limited(exc)
+    return status not in _REFUSED_BEFORE
 
 
 def _is_whole(text: str) -> bool:
@@ -637,17 +691,40 @@ def _flag(name: str, value: object) -> bool:
 def create(act: _Act, *, label: str = "") -> FileSet:
     """A new file set of inputs in the Project of the act, in the state
     `uploading`, named `label`. Nothing is sent when a field is over its bound
-    (`ValueError`)."""
+    (`ValueError`). When the call ends and the SDK cannot say whether the set was
+    made, `FileSetUnknownError` says which read answers that."""
     asked = execution_pb2.CreateFileSetRequest(kind="inputs", label=_label(label))
-    return FileSet._read(act.send("CreateFileSet", asked))
+    return FileSet._read(act.change("CreateFileSet", asked, CREATED_OR_NOT))
+
+
+CREATED_OR_NOT = (
+    "Nest cannot say whether the file set was made: the call that makes it ended "
+    "without an answer that says. Read the file sets of the Project with "
+    "`nest.file_sets()`: a set this call made is the newest one there. When no "
+    "set is new there, none was made."
+)
+"""What the SDK says when it cannot say whether a file set was made. Do not make
+the call again before that read: made twice, there are two file sets."""
 
 
 def put_page(act: _Act, file_set_id: str, data: bytes) -> FileSet:
     """The next page of the manifest of the file set, `data`; the file set is
     answered as it stands after the page was accepted. Nothing is sent when a field
-    is over its bound (`ValueError`)."""
+    is over its bound (`ValueError`). When the call ends and the SDK cannot say
+    whether the page was put, `FileSetUnknownError` says which read answers that."""
     asked = execution_pb2.PutFileSetPageRequest(file_set_id=str(_id(file_set_id)), data=_page(data))
-    return FileSet._read(act.send("PutFileSetPage", asked))
+    return FileSet._read(
+        act.change("PutFileSetPage", asked, PAGE_OR_NOT.format(file_set_id=str(_id(file_set_id))))
+    )
+
+
+PAGE_OR_NOT = (
+    "Nest cannot say whether the page was added to the manifest of the file set "
+    "{file_set_id}: the call that sends it ended without an answer that says. Read "
+    "the set with `nest.file_set({file_set_id})`: its `pages` says how many pages of "
+    "its manifest were accepted."
+)
+"""What the SDK says when it cannot say whether a page was accepted."""
 
 
 def _links(answer: Any) -> tuple[tuple[FileLink, ...], int | None]:
@@ -685,21 +762,48 @@ def download_links(
 def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
     """Marks a file set that is ready kept, so that it does not expire, or not
     kept; the file set is answered as it stands after. Nothing is sent when a
-    field is over its bound (`ValueError`)."""
+    field is over its bound (`ValueError`). When the call ends and the SDK cannot
+    say whether the mark was set, `FileSetUnknownError` says which read answers
+    that."""
     asked = execution_pb2.SetFileSetKeptRequest(
         file_set_id=str(_id(file_set_id)), kept=_flag("kept", kept)
     )
-    return FileSet._read(act.send("SetFileSetKept", asked))
+    return FileSet._read(
+        act.change("SetFileSetKept", asked, KEPT_OR_NOT.format(file_set_id=str(_id(file_set_id))))
+    )
+
+
+KEPT_OR_NOT = (
+    "Nest cannot say whether the file set {file_set_id} was marked kept or not kept: "
+    "the call that marks it ended without an answer that says. No read of the SDK "
+    "names that mark. Ask for the same mark again: it changes nothing on a file set "
+    "that has it already."
+)
+"""What the SDK says when it cannot say whether the mark `kept` was changed. The
+Controller answers the mark a set has already as it answers the call that set it."""
 
 
 def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSet:
     """Asks for the deletion of the file set and answers it as it stands after.
     With `remove_names`, the names of the set go with its deletion. Nothing is
-    sent when a field is over its bound (`ValueError`)."""
+    sent when a field is over its bound (`ValueError`). When the call ends and the
+    SDK cannot say whether the deletion was asked for, `FileSetUnknownError` says
+    which read answers that."""
     asked = execution_pb2.DeleteFileSetRequest(
         file_set_id=str(_id(file_set_id)), remove_names=_flag("remove_names", remove_names)
     )
-    return FileSet._read(act.send("DeleteFileSet", asked))
+    return FileSet._read(
+        act.change("DeleteFileSet", asked, GONE_OR_NOT.format(file_set_id=str(_id(file_set_id))))
+    )
+
+
+GONE_OR_NOT = (
+    "Nest cannot say whether the deletion of the file set {file_set_id} was asked for: "
+    "the call that asks for it ended without an answer that says. Read the set with "
+    "`nest.file_set({file_set_id})`: its state says whether the deletion was asked "
+    "for."
+)
+"""What the SDK says when it cannot say whether a deletion was asked for."""
 
 
 SEAL_UNSURE = (

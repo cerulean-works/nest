@@ -95,6 +95,11 @@ sent: the SDK adds no address, no status and no kind to it. Each error holds
 the kind the Controller answered in `reason` and the name of its status in
 `status`, or `None` when it answered none.
 
+`FileSetUnknownError` is the one class whose text the SDK writes itself. A
+call that changes a file set raised it when it ended without an answer that
+says whether the Controller ran it; the other classes carry what the
+Controller sent.
+
 A refusal for which the Controller has no class here raises
 `ControllerRefusalError`. The errors of the other calls of the SDK come as
 they do there: for example `AuthenticationRequiredError` when a Nest session
@@ -117,3 +122,5 @@ Controller does not answer.
 [[autodoc]] errors.FileSetBusyError
 
 [[autodoc]] errors.FileSetUnavailableError
+
+[[autodoc]] errors.FileSetUnknownError

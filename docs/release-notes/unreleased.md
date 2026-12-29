@@ -721,18 +721,20 @@
   `nest.file_sets()` answers them newest first, 100 at a time, and
   `nest.project_file_days()` answers how many days a file set that is not kept
   stays. Each needs a session of a User and names the Project of the call. A
-  call on a file set that the Controller refuses raises one of eight classes
+  call on a file set that the Controller refuses raises one of nine classes
   under `nest.errors.FileSetError`, with the message of the Controller as it
   was sent; a link to a file is written to no log. On file sets the SDK sends
   20 calls at once, then 20 more at once every 5 seconds (4 calls a second on
-  average), at one rate for the process. It sends the same call again
-  after the Controller refused it for its rate: at most 8 times with the kind
+  average), at one rate for the process. After the Controller refused a call
+  for its rate, the SDK sends it again: at most 8 times with the kind
   `rate_limited`, at most 3 times with no kind, and each count is for one
-  call alone. A seal has a deadline of 300
-  seconds and is asked again for at most 20 minutes. Still no file goes
-  through a link, so a folder cannot be sent from end to end before the next
-  parts. See *File sets* on the pages of the SDK and of the errors. No
-  migration.
+  call alone. A call that changes a file set is sent again only after a
+  refusal with the kind `rate_limited`; when such a call ends and its answer
+  does not say whether it ran, `nest.errors.FileSetUnknownError` is raised.
+  A seal has a deadline of 300 seconds and is asked again for at most 20
+  minutes. Still no file goes through a link, so a folder cannot be sent
+  from end to end before the next parts. See *File sets* on the pages of the
+  SDK and of the errors. No migration.
 
 ## Run archive
 
