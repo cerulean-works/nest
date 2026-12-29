@@ -349,10 +349,12 @@ class ExecutionServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def GetFileSet(self, request, context):
-        """Returns a file set of the x-nest-project-id Project as its caller may see it:
-        its ID, kind, state, totals and time of creation; its label for the maker of
-        the set, an Owner or an Admin of the Project. One who is not a member gets
-        NOT_FOUND. A service principal is refused.
+        """Returns a file set as its caller may see it: its ID, kind, state, totals and
+        time of creation; its label for the maker of the set, an Owner or an Admin of
+        the Project of the set. The call does not read x-nest-project-id: the right of
+        the caller is decided in the Project of the file set, whose ID is in the
+        answer. One who is not a member of that Project gets NOT_FOUND. A service
+        principal is refused.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

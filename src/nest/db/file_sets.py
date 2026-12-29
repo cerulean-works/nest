@@ -492,7 +492,8 @@ class FileSetStore:
                 written from `user_id` and never from a field a caller sent.
             kind (`str`): `inputs` or `artifacts`.
             limits ([`db.FileLimits`]): What the Project may hold.
-            label (`str`, *optional*): A label of at most 200 characters.
+            label (`str`, *optional*): A label of at most 200 characters, with no
+                control character (U+0000 to U+001F and U+007F to U+009F).
             conn (`psycopg.Connection`, *optional*): The caller's transaction.
 
         Raises:
@@ -501,6 +502,8 @@ class FileSetStore:
                 `uploading` as `limits.open_sets` allows and this one would be the
                 next; `reason` is `sets`. A set of artifacts is `pending` and is
                 not refused.
+            `ValueError`: `kind` is neither of the two, the label is over 200
+                characters or it holds a control character.
         """
         pid = as_uuid(project_id, "project_id")
         uid = as_uuid(user_id, "user_id")
@@ -508,6 +511,12 @@ class FileSetStore:
             raise ValueError("kind must be inputs or artifacts")
         if len(label) > 200:
             raise ValueError("A label has at most 200 characters")
+        # The rule of a path in a manifest. It is imported here, in the function:
+        # `nest.manifest` imports this package's neighbours at its own import.
+        from ..manifest import has_control
+
+        if has_control(label):
+            raise ValueError("A label has no control character")
         ident = uuid4()
         with transaction(self.database, conn, "make a file set") as cursor:
             self._require_project(cursor, pid)

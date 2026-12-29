@@ -5,7 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -16,11 +16,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-4vcpu-8gbram
 
   console:
     needs: route
@@ -56,8 +57,8 @@ jobs:
         run: pnpm run check:messages
 
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has Chromium's system libraries.
+      # outside Azure sometimes get 403 from; see the script for what it removes. Evergreen's
+      # runner image doesn't have that source.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"

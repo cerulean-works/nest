@@ -8,7 +8,8 @@ Controller's start. Identity, session, CLI sign-in, invitation, Invite Link and
 Provider Profile changes are recorded by database triggers into the same table,
 whoever makes them. Every event is also logged as one JSON line on the `nest.audit`
 logger. `record` writes its line when it is called. An event written by `record_on` in
-the transaction of the caller is logged once that transaction has committed.
+the transaction of the caller is logged by that caller after its transaction has
+committed ([`audit.AuditLog.log_and_seal`]).
 
 Records never hold secrets. Details are reduced to short scalar values by
 [`audit.redact_details`], which masks anything that looks like a token, key,
@@ -24,12 +25,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -39,7 +39,7 @@ from psycopg.types.json import Jsonb
 
 from . import _logging
 from ._logging import current_client, current_request_id, get_logger
-from .db.connection import Database, DatabaseError, after_commit
+from .db.connection import Database, DatabaseError
 from .errors import DatabaseUnavailableError
 
 logger = get_logger("nest.audit")
@@ -263,7 +263,18 @@ def _event_row(
     }
 
 
-def _log_row(row: dict[str, object]) -> None:
+@dataclass(frozen=True)
+class PendingEvent:
+    """One event that [`AuditLog.record_on`] wrote on the cursor of its caller. Its line
+    on `nest.audit` is not written yet: the caller writes it after its transaction
+    has committed, by [`AuditLog.log_and_seal`], and writes none when the
+    transaction is rolled back."""
+
+    fields: Mapping[str, object]
+    """The columns of the row, as [`_event_row`] made them: what its line says."""
+
+
+def _log_row(row: Mapping[str, object]) -> None:
     """Writes the row of one event as one JSON line on `nest.audit`."""
     logger.info(
         "Audit %s",
@@ -404,15 +415,18 @@ class AuditLog:
         reason: str | None = None,
         details: Mapping[str, object] | None = None,
         interface: str | None = None,
-    ) -> None:
+    ) -> PendingEvent:
         """
         Records one event on `cursor`, in the transaction of the caller.
 
         The row and the checks are those of [`audit.AuditLog.record`]: the
         interface of the call, the ID of its request, the address of the client
-        over gRPC and details made safe by [`audit.redact_details`]. The JSON
-        line on `nest.audit` is written after the transaction of the caller
-        commits, never when it rolls back.
+        over gRPC and details made safe by [`audit.redact_details`].
+
+        No line is written on `nest.audit` here. The caller writes the line of
+        the event it answers after its transaction has committed, by
+        [`audit.AuditLog.log_and_seal`], and writes none when the transaction
+        is rolled back or its commit fails.
 
         Raises:
             `psycopg.Error`: If the row cannot be written. It is never swallowed:
@@ -434,24 +448,33 @@ class AuditLog:
             reason=reason,
             details=details,
         )
-        self._insert_on(cursor, row)
-
-    def _insert_on(self, cursor: psycopg.Cursor[Any], row: dict[str, object]) -> None:
-        """Inserts the row of one event on `cursor`, in the transaction of the caller.
-
-        The JSON line on `nest.audit` waits for the commit of that transaction and
-        is not written when the transaction rolls back. The connection must be
-        lent by [`db.Database.connection`], which writes the lines after its
-        commit, or be in autocommit mode, which has committed the row when the
-        statement ends: its line is written at once.
-        """
         values = {**row, "details": Jsonb(row["details"])}
-        conn = cursor.connection
         cursor.execute(_INSERT, values)
-        if conn.autocommit:
-            _log_row(row)
-            return
-        after_commit(conn, partial(_log_row, row))
+        return PendingEvent(row)
+
+    def log_and_seal(self, events: Iterable[PendingEvent] = ()) -> int:
+        """
+        Writes the line of each event an act wrote by [`audit.AuditLog.record_on`],
+        then seals as [`audit.AuditLog.seal`] does, and answers as it does.
+
+        An act calls it after its transaction block ended without an error: the
+        rows of `events` are committed then. After a rollback, a connection
+        that was lost, a commit that failed or an error in the block, the act
+        is out of the block with an error and does not call it, so no line is
+        written for a row that is not there. A line that cannot be written is
+        logged as an error; the lines
+        after it are written, and the rows are sealed.
+        """
+        for event in events:
+            try:
+                _log_row(event.fields)
+            except (TypeError, ValueError) as exc:
+                logger.error(
+                    "Audit line could not be written, event %s: %r",
+                    event.fields.get("event"),
+                    exc,
+                )
+        return self.seal()
 
     def seal(self) -> int:
         """

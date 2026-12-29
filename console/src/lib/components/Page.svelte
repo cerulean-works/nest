@@ -69,7 +69,7 @@
 		gap: 4px;
 	}
 
-	@media (max-width: 1023px) {
+	@media (width < 1024px) {
 		:global(
 			[data-slot='page']
 				> [data-slot='page-header']
@@ -101,7 +101,7 @@
 		}
 	}
 
-	@media (min-width: 1024px) {
+	@media (width >= 1024px) {
 		/* From 1024 px the header is the library's one row, with one exception (#538): the range
 		   picker of a usage page wraps when it does not fit beside the title. The title keeps
 		   its width, and the row grows by the picker's second line: the two date fields stay
@@ -132,7 +132,7 @@
 			align-items: flex-start;
 		}
 
-		/* The trail is centred in the first 44 px of the row. */
+		/* The trail takes the 43 px above the border, centring its items there. */
 		:global(
 			[data-slot='page']
 				> [data-slot='page-header']
@@ -143,7 +143,6 @@
 			display: flex;
 			align-items: center;
 			height: 43px;
-			padding-top: 1px;
 			box-sizing: border-box;
 		}
 
@@ -151,14 +150,14 @@
 			align-items: flex-start;
 		}
 
-		/* The picker and the page's bar buttons (28 px high) are centred in the first 44 px:
-		   8 px above them and 7 px below, the border under that. */
+		/* The picker and the page's bar buttons (28 px high) are centred in the 43 px above
+		   the border: 7.5 px above them and 7.5 px below, the border under that. */
 		:global(
 			[data-nest-actions]:has(> [data-nest-range-picker])
 				> :is([data-nest-range-picker], [data-slot='button'])
 		) {
 			align-self: flex-start;
-			margin: 8px 0 7px;
+			margin: 7.5px 0;
 		}
 	}
 </style>

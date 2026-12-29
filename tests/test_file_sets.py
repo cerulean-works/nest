@@ -173,7 +173,14 @@ class StoreTests(_Base):
         self.assertEqual(self.set("artifacts").state, "pending")
         with self.assertRaises(FileSetNotFoundError):
             self.store.create(uuid.uuid4(), self.owner, "inputs", limits=self.limits)
-        for kind, label in (("runs", ""), ("inputs", "x" * 201)):
+        # A label holds no control character, the set of a path in a manifest.
+        for kind, label in (
+            ("runs", ""),
+            ("inputs", "x" * 201),
+            ("inputs", "a\x00b"),
+            ("inputs", "a\nb"),
+            ("inputs", "a\x1bb"),
+        ):
             with (
                 self.subTest(kind=kind, label_length=len(label)),
                 self.assertRaises(ValueError),

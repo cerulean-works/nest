@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+from collections.abc import Generator
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,19 @@ class DurationRecorder:
     def pytest_sessionfinish(self) -> None:
         grouped = group_durations(self.durations)
         self.path.write_text(json.dumps(grouped, indent=1) + "\n", encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def restore_nest_logging() -> Generator[None]:
+    """Undoes `configure_logging` after a test that runs a command in this process.
+
+    It keeps Nest's records from the root logger, where later tests look for them."""
+    nest, signal = logging.getLogger("nest"), logging.getLogger("nest.signal")
+    levels, handlers, propagate = (nest.level, signal.level), nest.handlers[:], nest.propagate
+    yield
+    nest.setLevel(levels[0])
+    signal.setLevel(levels[1])
+    nest.handlers[:], nest.propagate = handlers, propagate
 
 
 def pytest_configure(config: pytest.Config) -> None:

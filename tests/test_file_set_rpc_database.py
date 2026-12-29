@@ -13,6 +13,7 @@ the resource.
 import json
 import logging
 import secrets
+import unittest.mock
 import urllib.request
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
@@ -20,8 +21,10 @@ from typing import cast
 from unittest import mock
 
 import grpc
+import psycopg
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
+from psycopg.pq import TransactionStatus
 from test_file_set_access import (
     FILE,
     LABEL,
@@ -35,6 +38,7 @@ from test_file_set_access import (
 )
 
 from nest import file_set_rpc, manifest
+from nest.audit import AuditLog
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
 from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
 from nest.controller import ExecutionService
@@ -53,6 +57,7 @@ from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import FileSetObjects
 from nest.file_set_rpc import (
     COUNT_METADATA,
+    FAILED_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
     FileSetRpc,
@@ -517,6 +522,195 @@ class CallsTests(_Base):
         )
         for hidden in (FILE, "http", "Amz", "secret", "Signature"):
             self.assertNotIn(hidden, text)
+
+    def test_the_row_of_an_allowed_act_is_sealed_once_the_act_has_ended(self):
+        """An allowed act writes the lines of its events and then seals, as every
+        allowed act must: when the act has ended, its row has its place on the
+        chain, no row of the audit log is left unsealed, and the chain verifies."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.call(
+            "GetFileSetUploadLinks", execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        )
+
+        [row] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.links.issued'"
+        ).fetchall()
+        self.assertIsNotNone(row[0])
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
+
+    def test_an_act_whose_commit_fails_leaves_no_row_and_logs_no_line(self):
+        """The line is written after the commit. A commit that fails leaves neither the
+        row nor its line; the call made after it commits, and writes both."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'commit refused by a test'; END $$"
+        )
+        self.addCleanup(self.conn.execute, "DROP FUNCTION test_refuse_commit()")
+        self.conn.execute(
+            "CREATE CONSTRAINT TRIGGER test_refuse_commit AFTER INSERT "
+            "ON security_audit_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+            "EXECUTE FUNCTION test_refuse_commit()"
+        )
+        self.addCleanup(
+            self.conn.execute, "DROP TRIGGER IF EXISTS test_refuse_commit ON security_audit_events"
+        )
+        request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            error = self.refused("GetFileSetUploadLinks", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(self.events("file_set.links.issued"), [])
+
+        self.conn.execute("DROP TRIGGER test_refuse_commit ON security_audit_events")
+        listener = _SeesTheRow(self.conn)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            logging.getLogger("nest.audit").addHandler(listener)
+            self.call("GetFileSetUploadLinks", request)
+        [line] = logs.records
+        self.assertIn("file_set.links.issued", line.getMessage())
+        self.assertEqual(listener.rows_when_logged, [1])
+
+    def test_an_act_that_raises_after_its_record_logs_no_line_and_changes_nothing(self):
+        """An error after the row of an act was written, in its transaction, rolls the
+        row and the change back with it: no line, no row and no change stay. The call
+        made after it makes the change and writes its line."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+        request = execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=SEALED)
+        record = FileSetService._record
+
+        def late(service, *args, **kwargs):
+            record(service, *args, **kwargs)
+            raise RuntimeError("the act failed after its row was written")
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", late),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("SealFileSet", request)
+        self.assertEqual(
+            (error.code(), error.details()),
+            (grpc.StatusCode.INTERNAL, FAILED_MESSAGE),
+        )
+        self.assertEqual(
+            (self.events("file_set.sealed"), self.store.get(ident).state), ([], "uploading")
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            sealed = self.call("SealFileSet", request)
+        self.assertEqual(sealed.state, "ready")
+        self.assertEqual(
+            [
+                json.loads(line.getMessage().removeprefix("Audit "))["event"]
+                for line in logs.records
+            ],
+            ["file_set.sealed"],
+        )
+        self.assertEqual(len(self.events("file_set.sealed")), 1)
+
+    def test_a_caught_error_of_a_later_statement_ends_the_act_and_logs_no_line(self):
+        """A statement of the act fails after its row was written and the block catches
+        its error. The commit at the end of the block would be a rollback that says
+        nothing. The helper of the transaction sees that it is in error and raises:
+        the call ends as one of a database that is unavailable, nothing stays and no
+        line is written. The call made after it makes the change and writes its line."""
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def catching(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            try:
+                args[0].execute("SELECT * FROM a_table_a_test_made_up")
+            except psycopg.errors.UndefinedTable:
+                pass
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", catching),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())
+
+    def test_an_act_whose_connection_is_lost_in_its_block_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The server ends the connection of the act after its row was written, and
+        the block catches the error of the statement that asked for it. The driver
+        then knows no status of the transaction: it commits nothing and raises
+        nothing. The helper of the transaction sees that the transaction is not
+        open and raises: the call ends as one of a database that is unavailable,
+        nothing stays and no line is written. The call made after it uses another
+        connection, makes the change and writes its line."""
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def lost(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            for _ in range(2):
+                try:
+                    # The server ends the connection this statement runs on. The
+                    # statement after it finds the connection gone.
+                    args[0].execute("SELECT pg_terminate_backend(pg_backend_pid())")
+                except psycopg.Error:
+                    pass
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.UNKNOWN)
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", lost),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())
+
+    def test_an_act_rolled_back_by_hand_after_its_record_leaves_no_row_and_no_line(self):
+        """The transaction of the act is rolled back by hand after its row was written,
+        and the block ends without an error. The connection is idle then: the driver
+        commits nothing and raises nothing. The helper of the transaction sees that
+        the transaction is not open and raises: the call ends as one of a database
+        that is unavailable, nothing stays and no line is written. The call made
+        after it makes the change and writes its line."""
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def rolled_back(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            args[0].connection.rollback()
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.IDLE)
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", rolled_back),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())
 
 
 class SevenCallsTests(_Base):

@@ -14,8 +14,10 @@ from typing import cast
 from uuid import UUID
 
 import grpc
+import psycopg
 import pytest
 from file_set_service_standin import FileSetServiceStandIn
+from test_controller import controller_at_free_port
 
 from nest import file_set_rpc
 from nest.authz import FileSetService, FileSetView, Principal
@@ -49,11 +51,15 @@ from nest.file_objects import (
 )
 from nest.file_set_rpc import (
     AFTER_MESSAGE,
+    AUTHENTICATION_OFF,
     COUNT_METADATA,
     DATABASE_MESSAGE,
+    FAILED_MESSAGE,
+    FILE_SETS_UNAVAILABLE,
     FILE_STORE,
     FILE_STORE_OFF,
     MANIFEST_MESSAGE,
+    NO_DATABASE,
     NUMBER_MESSAGE,
     PLACES_METADATA,
     START_AGAIN_METADATA,
@@ -241,6 +247,20 @@ def test_a_label_holds_at_most_200_characters(length, refused):
         assert service.calls[0][2] == {"limits": LIMITS, "label": "x" * 200}
 
 
+@pytest.mark.parametrize("label", ["a\x00b", "a\nb", "a\x1bb"], ids=["NUL", "newline", "ESC"])
+def test_a_label_with_a_control_character_is_refused_before_the_service_is_asked(label):
+    """The set is that of a path in a manifest. The label is refused here with a
+    sentence of its own: asked later, the database would refuse a NUL as an error."""
+    service = FileSetServiceStandIn()
+    request = execution_pb2.CreateFileSetRequest(kind="inputs", label=label)
+
+    answer, context, service = call("CreateFileSet", request, service=service)
+
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert context.details() == "A label has no control character."
+    assert service.calls == []
+
+
 @pytest.mark.parametrize(
     "metadata, message",
     [
@@ -392,6 +412,47 @@ def test_a_service_principal_is_refused_before_the_service_is_asked(name, act, m
     assert service.calls == []
 
 
+@pytest.mark.parametrize("name, act, make", CALLS)
+@pytest.mark.parametrize(
+    "database, sentence",
+    [(False, NO_DATABASE), (True, AUTHENTICATION_OFF)],
+    ids=["no database", "authentication off"],
+)
+def test_a_controller_with_no_database_or_with_authentication_off_takes_no_call(
+    name, act, make, database, sentence
+):
+    """The check stands in the handler of the call, before any part of the request
+    is read: no service is asked in either setup."""
+    context = _Context(PROJECT_METADATA)
+    stand_in = FileSetServiceStandIn()
+    servicer = ExecutionService(
+        access=None if database else cast(ExecutionAccess, _Access()),
+        file_sets=FileSetRpc(cast(FileSetService, stand_in), LIMITS) if database else None,
+    )
+
+    with pytest.raises(_Aborted):
+        getattr(servicer, name)(make(), context)
+
+    assert (context.status, context.details()) == (grpc.StatusCode.FAILED_PRECONDITION, sentence)
+    assert context.trailers == ((ERROR_KIND_METADATA, FILE_SETS_UNAVAILABLE),)
+    assert stand_in.calls == []
+
+
+def test_a_controller_started_with_no_database_refuses_the_six_calls_on_the_wire():
+    """A real Controller, started as the tests that need no database start it. The
+    refusal goes through gRPC: its status, its message and its kind reach the client."""
+    with controller_at_free_port(NEST_CONTROLLER_AUTH="none") as (_, stub, _):
+        for name, act, make in CALLS:
+            with pytest.raises(grpc.RpcError) as caught:
+                getattr(stub, name)(make(), timeout=10)
+
+            # `pytest.raises` says no more than `RpcError`; a call has these three.
+            error = cast(grpc.Call, caught.value)
+            assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+            assert error.details() == NO_DATABASE
+            assert dict(error.trailing_metadata()) == {ERROR_KIND_METADATA: FILE_SETS_UNAVAILABLE}
+
+
 # The calls that ask the file store once the service has the right and the state of the
 # file set. `CreateFileSet` is refused before the service when the store is off, and
 # never asks the store otherwise. The six others raise `FileSetStoreUnavailableError`
@@ -513,6 +574,78 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
     assert kept.records, "the calls write lines of the log"
     named = [record.getMessage() for record in kept.records if MARKER in record.getMessage()]
     assert named == []
+
+
+ANSWERS = {
+    "create": lambda: view(label=MARKER),
+    "get": lambda: view(label=MARKER),
+    "put_page": lambda: view(label=MARKER),
+    "upload_links": lambda: links(2),
+    "missing": lambda: [MissingFile(0, MARKER, 1, "0" * 64)],
+    "seal": lambda: view(label=MARKER),
+}
+"""What the service answers to each act, with the marker in it."""
+
+
+def _held(caplog, name, make, service):
+    """Makes the call with every record of the loggers of Nest kept as it would be
+    written, traceback included. Answers the call and every line that was written."""
+    logger, kept = logging.getLogger("nest"), _Kept()
+    logger.addHandler(kept)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="nest"):
+            answer, context, _ = call(name, make(), service=service)
+    finally:
+        logger.removeHandler(kept)
+    return answer, context, [kept.format(record) for record in kept.records]
+
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_an_unexpected_error_of_the_service_ends_the_call_with_one_fixed_sentence(
+    name, act, make, caplog
+):
+    """An error outside those a call ends on by itself: the answer is one fixed
+    sentence, and the log has the type of the error. Neither holds the text of the
+    error, in a message or in a traceback; here the text holds a link with the marker."""
+    service = FileSetServiceStandIn()
+    service.raises[act] = RuntimeError(f"https://store.invalid/{MARKER}?sig={MARKER}")
+
+    answer, context, written = _held(caplog, name, make, service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INTERNAL,
+        FAILED_MESSAGE,
+    )
+    assert context.trailers == ()
+    assert any("error=RuntimeError" in line for line in written), written
+    assert [line for line in written if MARKER in line] == []
+    assert [line for line in caplog.text.splitlines() if MARKER in line] == []
+
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_an_error_made_while_the_answer_is_built_ends_the_call_the_same_way(
+    name, act, make, monkeypatch, caplog
+):
+    """The same when the service answers and the answer cannot be built."""
+    service = FileSetServiceStandIn()
+    service.answers[act] = ANSWERS[act]()
+
+    def breaking(*arguments):
+        raise RuntimeError(f"a key of the object store: {MARKER}")
+
+    for name_of_the_builder in ("_answer", "_cut", "_files"):
+        monkeypatch.setattr(file_set_rpc, name_of_the_builder, breaking)
+    answer, context, written = _held(caplog, name, make, service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INTERNAL,
+        FAILED_MESSAGE,
+    )
+    assert any("error=RuntimeError" in line for line in written), written
+    assert [line for line in written if MARKER in line] == []
+    assert [line for line in caplog.text.splitlines() if MARKER in line] == []
 
 
 # PutFileSetPage ---------------------------------------------------------------------------
@@ -1668,8 +1801,8 @@ FAULTS = [
         ((PLACES_METADATA, "12"), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
     ),
     (
-        FileSetFilesError("place", start_again=True),
-        ((PLACES_METADATA, ""), (COUNT_METADATA, "0"), (START_AGAIN_METADATA, "true")),
+        FileSetFilesError("place", start_again=True, count=1),
+        ((PLACES_METADATA, ""), (COUNT_METADATA, "1"), (START_AGAIN_METADATA, "true")),
     ),
     (
         FileSetFilesError("size", [3, 4], count=2, start_again=True),
@@ -1707,7 +1840,7 @@ def test_a_file_fault_answers_its_three_trailers_with_the_kind_of_the_fault(erro
         FileSetFilesError("page", [1], start_again=True),
         FileSetFilesError("size", [3, 4], count=2, start_again=True),
         FileSetFilesError("unknown", [12], start_again=True),
-        FileSetFilesError("place", start_again=True),
+        FileSetFilesError("place", start_again=True, count=1),
         FileSetFilesError("manifest", start_again=True, rule="path_order"),
     ],
     ids=["page", "size", "unknown", "place", "manifest"],
@@ -1749,7 +1882,7 @@ def test_the_five_faults_that_say_to_start_again_are_answered_as_they_are(error)
             ),
         ),
         (
-            FileSetFilesError("place", start_again=True),
+            FileSetFilesError("place", start_again=True, count=1),
             "The file store holds at least one object of the file set that is not at a place.",
         ),
     ],
@@ -1791,3 +1924,123 @@ def test_a_call_that_ends_on_another_error_has_no_trailer_of_a_file_fault(error)
     answer, context, _ = call("SealFileSet", request, service=service)
 
     assert (answer, [key for key, _ in context.trailers]) == (None, [ERROR_KIND_METADATA])
+
+
+# What stood untested in the first review of #559 -------------------------------------------
+
+
+def test_a_page_of_long_links_is_cut_at_three_mib():
+    """The bound is 3 MiB as gRPC encodes the answer, on a store whose links are long.
+    A page of links over that bound together, and under 30 MiB, is cut: one call
+    answers a part of it, under the bound, and names where to ask again."""
+    wide = [
+        Link(place, f"folder/{place}", 1, "0" * 64, URL + "x" * 4000, {}) for place in range(1000)
+    ]
+    whole = execution_pb2.FileSetLinks()
+    size = sum(file_set_rpc._link_added(whole, link) for link in wide)
+    assert 3 * 1024 * 1024 < size < 30 * 1024 * 1024, size
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = wide
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+
+    assert context.status is None
+    assert 0 < len(answer.links) < 1000
+    assert answer.next_after == len(answer.links)
+    assert answer.ByteSize() <= 3 * 1024 * 1024
+
+
+def test_a_page_of_exactly_one_mib_is_taken_and_one_byte_more_is_refused():
+    """A page of 1 MiB is the most a call takes, and it is handed to the service. One
+    byte more is refused before the service is asked."""
+    service = FileSetServiceStandIn()
+    service.answers["put_page"] = view()
+    page = b"x" * 2**20
+
+    answer, context, service = call(
+        "PutFileSetPage",
+        execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=page),
+        service=service,
+    )
+
+    assert (answer is not None, context.status) == (True, None)
+    assert service.calls == [("put_page", (PRINCIPAL, SET, page), {"limits": LIMITS})]
+    answer, context, service = call(
+        "PutFileSetPage",
+        execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=page + b"x"),
+        service=service,
+    )
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert len(service.calls) == 1
+
+
+def test_the_last_page_of_a_set_is_asked_for_and_the_one_after_it_is_refused():
+    """A number of a page runs from 0 to 999: the last of them reaches the service,
+    and 1000 is refused before the service is asked."""
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(1)
+    service.answers["missing"] = []
+    asked = []
+
+    for name, make in (
+        (
+            "GetFileSetUploadLinks",
+            lambda number: execution_pb2.GetFileSetUploadLinksRequest(
+                file_set_id=str(SET), number=number
+            ),
+        ),
+        (
+            "GetFileSetMissingFiles",
+            lambda number: execution_pb2.GetFileSetMissingFilesRequest(
+                file_set_id=str(SET), number=number
+            ),
+        ),
+    ):
+        for number in (999, 1000):
+            answer, context, _ = call(name, make(number), service=service)
+            asked.append((answer is not None, context.status))
+    assert (
+        asked
+        == [
+            (True, None),
+            (False, grpc.StatusCode.INVALID_ARGUMENT),
+        ]
+        * 2
+    )
+    assert service.calls == [
+        ("upload_links", (PRINCIPAL, SET, 999), {}),
+        ("missing", (PRINCIPAL, SET, 999), {}),
+    ]
+
+
+def test_an_error_of_the_driver_of_the_database_ends_the_call_as_its_database():
+    """An error of `psycopg` that is not a `DatabaseError`, as one raised by a cursor
+    and not through the helper of the transaction, ends the call as the database of
+    the Controller being unavailable: its fixed sentence, and no text of the error."""
+    service = FileSetServiceStandIn()
+    service.raises["get"] = psycopg.OperationalError(f"the connection was closed: {MARKER}")
+    request = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    answer, context, _ = call("GetFileSet", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.UNAVAILABLE,
+        DATABASE_MESSAGE,
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, "database_unavailable"),)
+
+
+def test_a_label_that_is_empty_is_answered_as_present_and_empty():
+    """The maker of a file set that has no label learns that they may read its names:
+    `label` is in the answer, and empty. Only a caller who may not read the names of
+    a set gets no `label` at all."""
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view(label="")
+
+    answer, context, _ = call(
+        "CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"), service=service
+    )
+
+    assert (context.status, answer.HasField("label"), answer.label) == (None, True, "")

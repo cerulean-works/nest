@@ -1272,7 +1272,7 @@ class GrpcTests(_Base):
         metadata = [("authorization", f"Bearer {token}")]
         asked = {
             "CreateFileSet": ("file_set.create", execution_pb2.CreateFileSetRequest),
-            "GetFileSet": ("file_set.read", execution_pb2.GetFileSetRequest),
+            "GetFileSet": ("file_set.see", execution_pb2.GetFileSetRequest),
             "PutFileSetPage": ("file_set.page.put", execution_pb2.PutFileSetPageRequest),
             "GetFileSetUploadLinks": (
                 "file_set.page.put",
@@ -1311,6 +1311,10 @@ class GrpcTests(_Base):
             ),
             [(13,)],
         )
+        self.assertEqual(
+            [e.details["rpc"] for e in self.events("file_set.see")],
+            ["GetFileSet", "ListFileSets"],
+        )
         for action in sorted({action for action, _ in asked.values()}):
             for event in self.events(action):
                 self.assertEqual(event.reason, HPC_AUTHORITY_REASON)
@@ -1322,7 +1326,7 @@ class GrpcTests(_Base):
         )
         self.assertEqual(
             sorted(e.details["rpc"] for e in self.events("file_set.read")),
-            ["GetFileSetDownloadLinks", "GetFileSetFiles", "GetFileSetPages", "GetFileSet"],
+            ["GetFileSetDownloadLinks", "GetFileSetFiles", "GetFileSetPages"],
         )
         self.assertNotIn(token, self.audit_text())
 

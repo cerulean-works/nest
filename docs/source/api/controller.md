@@ -319,7 +319,7 @@ a file set that does not exist.
 
 | Call | At most |
 | --- | --- |
-| `CreateFileSet` | A `label` of 200 characters |
+| `CreateFileSet` | A `label` of 200 characters, with no control character |
 | `PutFileSetPage` | A page of 1 MiB with 1,000 records; a file of 64 MiB |
 | `GetFileSetUploadLinks`, `GetFileSetMissingFiles` | A `number` from 0 to 999; an `after` of 0 or more |
 | `SealFileSet` | A `manifest_sha256` of 64 lowercase hexadecimal characters |
@@ -336,7 +336,9 @@ piece of the links of one page, under that bound. A field over its bound ends
 the call with `INVALID_ARGUMENT` before the service is asked: a page over
 1 MiB (kind `manifest`), a number of a page outside 0 to 999, a negative
 `after`, an `after` of `ListFileSets` that is not a UUID, an ID that is not
-a UUID, a label over 200 characters, a `kind` other than `inputs`, or a
+a UUID, a label over 200 characters or with a control character (U+0000 to
+U+001F and U+007F to U+009F, the set a path in a manifest refuses), a
+`kind` other than `inputs`, or a
 hash that is not 64 lowercase hex letters. A page that names a file over 64 MiB (kind
 `file_too_large`) and a page that is not in the exact form of a page of the
 manifest (kind `manifest`) are refused with `INVALID_ARGUMENT` too, before
@@ -377,6 +379,8 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `UNAVAILABLE` | `file_store_off` | The file store is off for this Controller: the operator has to turn it on |
 | `UNAVAILABLE` | `file_store` | The file store is set for this Controller and cannot be reached or refuses; the caller can ask again later |
 | `UNAVAILABLE` | `database_unavailable` | The database of the Controller is unavailable |
+| `FAILED_PRECONDITION` | `file_sets_unavailable` | This Controller has no database, or authentication is off on it, so it takes no call on file sets. With no database the message is "This Controller has no database, so it takes no call on file sets. Ask the operator of this Controller."; with authentication off it is "Authentication is off on this Controller, so it takes no call on file sets. Ask the operator of this Controller." |
+| `INTERNAL` | None | An error of the Controller that is none of those above: the service was asked and could not finish, or the answer could not be built. The message is one fixed sentence, "The Controller could not finish the call. Try again later."; the log of the Controller has the type of the error and never its text |
 | `UNIMPLEMENTED` | None | The Controller predates these calls |
 
 ### The three trailers of a file fault
@@ -387,8 +391,8 @@ metadata:
 
 | Key | Value |
 | --- | --- |
-| `nest-file-set-places` | The first places, in the file set, of the files the fault concerns: at most five, from 0, apart by a comma |
-| `nest-file-set-count` | How many files the fault concerns |
+| `nest-file-set-places` | The first places, in the file set, of the files the fault concerns: at most five, from 0, apart by a comma. It means one thing more for each kind. `missing`, `size` and `unknown`: the places of the files. `page`: the numbers of the pages that are wrong, not places of files. `place`: empty, as an object that is not at a place has none. `manifest`: empty, as no file is named |
+| `nest-file-set-count` | How many files the fault concerns. For `page` it is how many pages are wrong. For `place` it is 1, which means at least one: the listing stops at the first key that is not a place. For `manifest` it is 0 |
 | `nest-file-set-start-again` | `true` when sending the files again cannot help, so the file set is to be deleted and a new one started; `false` when it can |
 
 The message of the status says the same in words: which fault it is, how many
@@ -422,7 +426,9 @@ the ID of a file set and of its Project, the kind of a file set, the number of
 a page, counts, and whether a set was sealed kept; it logs no path. The status
 and the message of a refused call are logged, which is why a page that is
 refused answers one fixed sentence. Every refusal ends with a status, so no
-traceback is written for it.
+traceback is written for it. An error the Controller did not expect ends the
+call with `INTERNAL`: the log then holds the name of the call and the type of
+the error, never its text.
 
 ### The audit events
 
