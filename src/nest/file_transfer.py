@@ -27,7 +27,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NamedTuple
 from urllib.request import OpenerDirector
 
 from . import manifest, no_redirect
@@ -64,32 +64,48 @@ def _folder(directory) -> Path:
     return Path(real)
 
 
-def _under(
-    root: Path, top: str, leaving: _Leaving | None = None
-) -> Iterator[tuple[str, os.DirEntry[str]]]:
+def _under(root: Path, top: str, leaving: _Leaving | None = None) -> Iterator[tuple[str, _Seen]]:
     """Every entry under `root` that is not a folder, folder by folder, each
-    with the path it has from the folder given. A folder is walked into and a
-    link is never followed. A folder that `leaving` leaves out is not opened:
-    it is answered as its one entry. A folder that is not left out and cannot
-    be read raises [`errors.InvalidManifestError`]; `top` names the first
-    folder in that error."""
-    folders = [("", root)]
+    with the path it has from the folder given. A folder is opened through a
+    handle, as [`manifest.open_folder`] says, and listed through it, so a
+    link put in the place of a folder is refused and never followed; where no
+    handle can be used, it is listed by its path. A folder is walked into and
+    a link is never followed. A folder that `leaving` leaves out is not
+    opened: it is answered as its one entry. A folder that is not left out
+    and cannot be read raises [`errors.InvalidManifestError`]; `top` names the
+    first folder in that error."""
+    folders = [""]
     while folders:
-        prefix, folder = folders.pop()
+        prefix = folders.pop()
         try:
-            with os.scandir(folder) as found:
-                entries = sorted(found, key=lambda entry: entry.name)
+            folder = manifest.open_folder(root, prefix)
+        except manifest.ManifestRefused as refused:
+            raise InvalidManifestError(str(refused)) from None
         except OSError as error:
             raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
-        for entry in entries:
-            path = f"{prefix}/{entry.name}" if prefix else entry.name
+        try:
+            with os.scandir(folder) as found:
+                entries = []
+                for entry in sorted(found, key=lambda entry: entry.name):
+                    # What the walk asks of an entry is read while the handle of
+                    # its folder is open: an entry says nothing once it is closed.
+                    link = entry.is_symlink()
+                    below = entry.is_dir(follow_symlinks=False)
+                    size = -1 if link or below else entry.stat(follow_symlinks=False).st_size
+                    entries.append((entry.name, _Seen(link, below, size)))
+        except OSError as error:
+            raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
+        finally:
+            os.close(folder)
+        for name, seen in entries:
+            path = f"{prefix}/{name}" if prefix else name
             # A folder that is left out is answered as its one entry and is not
             # opened: what cannot be read there does not stop the walk.
             left_out = leaving is not None and leaving(path)
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False) or left_out:
-                yield path, entry
+            if seen.link or not seen.folder or left_out:
+                yield path, seen
             else:
-                folders.append((path, Path(entry.path)))
+                folders.append(path)
 
 
 def _patterns(exclude) -> tuple[str, ...]:
@@ -170,24 +186,35 @@ def _dotted(path: str) -> bool:
     return any(name.startswith(".") for name in path.split("/"))
 
 
-def _file(path: str, entry: os.DirEntry[str], root: Path) -> manifest.Entry:
-    """The record of one entry under the folder given: `manifest.hash_file` for a
-    regular file under the limit. The file is opened through `manifest.open_under`,
-    by a handle of `root`: a folder of its path that was changed into a link, or
-    into a file, after the walk is refused by its path in the folder.
+class _Seen(NamedTuple):
+    """What the walk read of one entry while the handle of its folder was open:
+    whether it is a link, whether it is a folder, and the size of a regular
+    file, or `-1` for any other entry."""
+
+    link: bool
+    folder: bool
+    size: int
+
+
+def _file(path: str, seen: _Seen, root: Path) -> manifest.Entry:
+    """The record of one entry under the folder given, as the walk saw it:
+    `manifest.hash_file` for a regular file under the limit. The file is opened
+    through `manifest.open_under`, by a handle of `root`: a folder of its path
+    that was changed into a link, or into a file, after the walk is refused by
+    its path in the folder.
 
     Raises [`errors.InvalidManifestError`]: The entry is a symbolic link or is
         not a regular file, the file is over the limit of a file set, its path
         is one the manifest does not take, it could not be read, or it changed
         while it was hashed.
     """
-    if entry.is_symlink():
-        told = manifest.shown(path)
+    told = manifest.shown(path)
+    if seen.link:
         raise InvalidManifestError(f"The path {told} is a symbolic link, which is not sent.")
-    if not entry.is_file(follow_symlinks=False):
-        raise InvalidManifestError(f"The path {manifest.shown(path)} is not a regular file.")
+    if seen.folder or seen.size < 0:
+        raise InvalidManifestError(f"The path {told} is not a regular file.")
     try:
-        if entry.stat(follow_symlinks=False).st_size > LARGEST_FILE_BYTES:
+        if seen.size > LARGEST_FILE_BYTES:
             raise InvalidManifestError(
                 f"The file {manifest.shown(path)} is over {LARGEST_FILE_BYTES // BLOCK} MiB."
             )

@@ -401,6 +401,53 @@ def open_under(root, relative: str) -> int:
         os.close(folder)
 
 
+def open_folder(root, relative: str) -> int:
+    """The handle of the folder at `relative` under the folder `root`, open to
+    read only and without following a link. The walk of a folder lists each
+    folder through the handle this answers, so a link put in the place of a
+    folder is refused and never followed. Each folder of `relative` is opened
+    through the handle of the folder above it. The caller closes the handle.
+
+    Args:
+        root: The folder the path is under, as `file_transfer.walk` resolved it.
+        relative: The path of the folder under it, with `/` between its names;
+            empty for `root` itself.
+
+    Returns:
+        `int`: The handle of the folder.
+    Raises:
+        `ManifestRefused`: A folder of the path is a link, is not a folder or
+            cannot be opened. `OSError` when `root` itself cannot be opened.
+    """
+    parts = relative.split("/") if relative else []
+    where = os.path.join(os.fspath(root), *parts)
+    if not BY_HANDLE:
+        try:
+            return os.open(where, _DIR_FLAGS)
+        except OSError as error:
+            if relative:
+                # By path the link is asked for by its path, as the system
+                # refuses a link opened as a folder without following it.
+                raise _no_folder(relative, error, os.path.islink(where)) from None
+            raise
+    if not parts:
+        return os.open(where, _DIR_FLAGS)
+    folder = os.open(os.fspath(root), _DIR_FLAGS)
+    try:
+        for depth, part in enumerate(parts, start=1):
+            try:
+                below = os.open(part, _DIR_FLAGS, dir_fd=folder)
+            except OSError as error:
+                to_open = "/".join(parts[:depth])
+                raise _no_folder(to_open, error, _leads_out(part, folder)) from None
+            os.close(folder)
+            folder = below
+    except BaseException:
+        os.close(folder)
+        raise
+    return folder
+
+
 def _open_by_path(where: str, parts: list[str]) -> int:
     """`open_under` where `os.open` takes no `dir_fd`: the file is opened by its
     path, as before. Each link put in the place of a folder of the path, and

@@ -183,14 +183,14 @@ def test_a_file_that_cannot_be_read_is_refused_by_its_path(tmp_path, monkeypatch
 
 def test_a_folder_that_cannot_be_read_is_refused_by_its_path(tmp_path, monkeypatch):
     root = tree(tmp_path / "folder", "a.txt", "inner/b.txt")
-    real = os.scandir
+    real = manifest.open_folder
 
-    def refusing(folder):
-        if Path(folder) == root / "inner":
+    def refusing(where, relative):
+        if relative == "inner":
             raise PermissionError(13, "Permission denied")
-        return real(folder)
+        return real(where, relative)
 
-    monkeypatch.setattr(os, "scandir", refusing)
+    monkeypatch.setattr(manifest, "open_folder", refusing)
 
     with pytest.raises(errors.InvalidManifestError) as refused:
         file_transfer.walk(root)
@@ -523,48 +523,36 @@ def test_the_first_page_that_differs_is_the_one_named(tmp_path):
 
 def test_a_folder_that_is_left_out_is_not_opened(tmp_path, monkeypatch):
     """A folder whose path matches a pattern of `exclude` is not opened: a
-    stand-in of `os.scandir` refuses it as a folder that cannot be read is
-    refused, and the walk goes on. The same folder, when nothing is left out,
-    ends the walk with the error of a folder that cannot be read."""
+    stand-in of `manifest.open_folder` notes each folder the walk asks for and
+    refuses that one as a folder that cannot be read. It is not asked for and
+    the walk goes on. The same folder, when nothing is left out, is asked for
+    and ends the walk with the error of a folder that cannot be read."""
     root = tmp_path / "folder"
     (root / "kept").mkdir(parents=True)
     (root / "kept" / "a.txt").write_text("a")
     (root / "locked").mkdir()
     (root / "locked" / "b.txt").write_text("b")
-    real = os.scandir
+    asked = []
+    real = manifest.open_folder
 
-    def scandir(path="."):
-        if str(path).endswith("locked"):
+    def noting(where, relative):
+        asked.append(relative)
+        if relative == "locked":
             raise PermissionError(13, "Permission denied")
-        return real(path)
+        return real(where, relative)
 
-    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(manifest, "open_folder", noting)
 
     walked = file_transfer.walk(root, exclude=("locked",))
 
     assert [entry.path for entry in walked.entries] == ["kept/a.txt"]
+    assert asked == ["", "kept"]
     assert walked.dotted == 0
 
     with pytest.raises(errors.InvalidManifestError) as refused:
         file_transfer.walk(root)
 
     assert str(refused.value) == "The folder locked could not be read: permission denied."
-
-
-class Listed:
-    """The entries a listing gave, read after the folder was changed."""
-
-    def __init__(self, entries):
-        self.entries = entries
-
-    def __iter__(self):
-        return iter(self.entries)
-
-    def __enter__(self):
-        return iter(self.entries)
-
-    def __exit__(self, *args):
-        return False
 
 
 @pytest.mark.parametrize("as_what", ["link", "file"], ids=["a link", "a file"])
@@ -579,29 +567,122 @@ def test_a_folder_changed_into_a_link_or_a_file_after_it_was_listed_ends_the_wal
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "notes.txt").write_bytes(b"outside")
-    real = os.scandir
+    real = manifest.hash_file
 
-    def scandir(path="."):
-        found = list(real(path))
-        if str(path) == str(root / "data"):
+    def hashing(where, relative):
+        if relative == "data/notes.txt":
             (root / "data" / "notes.txt").unlink()
             (root / "data").rmdir()
             if as_what == "link":
                 (root / "data").symlink_to(outside, target_is_directory=True)
             else:
                 (root / "data").write_bytes(b"now a file")
-        return Listed(found)
+        return real(where, relative)
 
-    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(manifest, "hash_file", hashing)
 
     with pytest.raises(errors.InvalidManifestError) as refused:
         file_transfer.walk(root)
 
-    # A file in the place of the folder is told as what the walk sees in it.
+    # A file in the place of the folder is told as what the opening of the
+    # folder says: the walk saw its file, and names the folder.
     said = "The folder data is a symbolic link, which is not sent."
     if as_what == "file":
-        said = "The file data/notes.txt could not be read: not a directory."
+        said = "The path data is not a folder."
     assert str(refused.value) == said
+
+
+def _swapped(root: Path, outside: Path, monkeypatch, when: str) -> list[str]:
+    """Changes the folder `data` under `root` into a link to `outside` when the
+    walk opens `data` through a handle of `root`: before the handle is taken
+    (`when` is "before") or right after it (`after`). Answers the files the
+    walk goes on to hash, by their paths."""
+    hashed, swapped = [], []
+    real, real_hash = os.open, manifest.hash_file
+
+    def swap() -> None:
+        # The real folder is moved, not removed: a handle taken before says
+        # what it holds.
+        (root / "data").rename(root / "moved")
+        (root / "data").symlink_to(outside, target_is_directory=True)
+
+    def opening(name, *args, **kwargs):
+        under = name == "data" and kwargs.get("dir_fd") is not None
+        if under and when == "before" and not swapped:
+            swap()
+            swapped.append(True)
+        handle = real(name, *args, **kwargs)
+        if under and when == "after" and not swapped:
+            swap()
+            swapped.append(True)
+        return handle
+
+    def hashing(where, relative):
+        hashed.append(relative)
+        return real_hash(where, relative)
+
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(manifest, "hash_file", hashing)
+    return hashed
+
+
+def test_a_folder_changed_into_a_link_just_before_it_is_listed_ends_the_walk(tmp_path, monkeypatch):
+    """After the root was listed and before the walk took the handle of `data`,
+    the folder is changed into a link to a folder outside. The folder is
+    opened through a handle of the root, which refuses a link: the walk ends
+    naming the folder in the folder, and no file of the place the link points
+    to is hashed."""
+    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "other.txt").write_bytes(b"outside")
+    hashed = _swapped(root, outside, monkeypatch, "before")
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+
+    assert str(refused.value) == "The folder data is a symbolic link, which is not sent."
+    assert hashed == ["a.txt"]
+
+
+def test_a_folder_changed_into_a_link_after_its_handle_was_taken_ends_the_walk(
+    tmp_path, monkeypatch
+):
+    """Right after the walk took the handle of `data`, the folder is changed
+    into a link to a folder outside. The folder is listed through the handle
+    that was taken, which is still the handle of the real folder: its own
+    files are the ones the walk goes on to hash. The hashing opens the folder
+    again from the root and refuses the link: the walk ends naming the folder
+    in the folder, and no file of the place the link points to is hashed."""
+    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "other.txt").write_bytes(b"outside")
+    hashed = _swapped(root, outside, monkeypatch, "after")
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+
+    assert str(refused.value) == "The folder data is a symbolic link, which is not sent."
+    assert hashed == ["a.txt", "data/notes.txt"]
+
+
+def test_the_walk_opens_each_folder_by_its_path_where_no_handle_can_be_used(tmp_path, monkeypatch):
+    """On a system where a folder cannot be opened through a handle of another,
+    each folder is opened by its path, and the walk ends with the same files."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", False)
+    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt", "data/more/c.txt")
+    opened = []
+    real = os.open
+
+    def opening(name, *args, **kwargs):
+        opened.append(kwargs.get("dir_fd") is not None)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+    assert paths(file_transfer.walk(root)) == ["a.txt", "data/more/c.txt", "data/notes.txt"]
+    assert opened and not any(opened)
 
 
 def test_a_link_whose_name_holds_a_line_break_is_named_in_an_escaped_form(tmp_path):

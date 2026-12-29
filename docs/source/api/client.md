@@ -143,11 +143,12 @@ that cannot be read, for a file over 64 MiB and for a file that changed while
 it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
 says what each class means.
 
-**A folder changed during the send.** Each file is opened through a handle of
-the folder that was walked, folder by folder, both to hash it and to send it.
-A folder that is changed into a link, or into a file, after the walk leads
-nowhere: the send ends with `InvalidManifestError` that names the folder in
-your folder and nothing of the place the link points to:
+**A folder changed during the send.** Each folder is listed through a handle
+of the folder above it, and each file is opened through a handle of its
+folder, both to hash it and to send it. A folder that is changed into a link,
+or into a file, before or after the walk lists it leads nowhere: the walk
+ends with `InvalidManifestError` that names the folder in your folder and
+nothing of the place the link points to:
 
 > The folder data is a symbolic link, which is not sent.
 

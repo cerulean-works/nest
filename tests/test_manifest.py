@@ -537,6 +537,57 @@ def test_a_folder_of_the_path_that_is_a_link_or_a_file_is_refused_by_its_path(
     assert ("notes.txt" in opened) is (not by_handle)
 
 
+@pytest.mark.parametrize("by_handle", [True, False], ids=["by handle", "by path"])
+def test_a_folder_is_opened_through_a_handle_by_which_its_entries_are_listed(
+    tmp_path, monkeypatch, by_handle
+):
+    """`open_folder` answers the handle of a folder under the root, through
+    which its entries are listed. A link in the place of that folder, and a
+    file, are refused by the path of the folder, and nothing of the place the
+    link points to is named. The same by path, for a system where a folder
+    cannot be opened through a handle."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", by_handle)
+    root = tmp_path / "folder"
+    (root / "data" / "more").mkdir(parents=True)
+    (root / "data" / "more" / "notes.txt").write_bytes(b"notes")
+    (root / "data" / "empty").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+
+    for relative, names in [
+        ("", ["data"]),
+        ("data", ["empty", "more"]),
+        ("data/more", ["notes.txt"]),
+    ]:
+        folder = manifest.open_folder(root, relative)
+        try:
+            with os.scandir(folder) as found:
+                assert sorted(entry.name for entry in found) == names
+        finally:
+            os.close(folder)
+
+    # The folder with no file in it is changed into a link, then into a file.
+    more = root / "data" / "empty"
+    more.rmdir()
+    more.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data/empty is a symbolic link"
+    ) as refused:
+        manifest.open_folder(root, "data/empty")
+    assert "outside" not in str(refused.value)
+
+    more.unlink()
+    more.write_bytes(b"now a file")
+    with pytest.raises(manifest.ManifestRefused, match="^The path data/empty is not a folder.$"):
+        manifest.open_folder(root, "data/empty")
+
+    with pytest.raises(manifest.ManifestRefused, match="^The folder data/none could not be read"):
+        manifest.open_folder(root, "data/none")
+    with pytest.raises(OSError, match="No such file"):
+        manifest.open_folder(root.parent / "gone", "")
+
+
 def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
     with pytest.raises(manifest.ManifestRefused, match="not a regular file"):
         manifest.hash_file(tmp_path.parent, tmp_path.name)
