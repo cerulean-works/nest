@@ -1165,3 +1165,19 @@ def test_a_fifo_is_refused_at_once_without_waiting(tmp_path):
 
     assert not worker.is_alive(), "the open of the FIFO waited"
     assert outcome == ["The path pipe is not a regular file."]
+
+
+def test_a_fifo_is_refused_before_the_sdk_waits_for_a_new_file(tmp_path, monkeypatch):
+    """A FIFO made just now is refused as not a regular file before the SDK
+    waits for a file that changed less than two seconds ago: the wait is never
+    reached."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    waits = []
+    monkeypatch.setattr(manifest, "_settle", lambda handle, told: waits.append(told))
+
+    with pytest.raises(manifest.ManifestRefused) as refused:
+        manifest.hash_file(pipe.parent, "pipe")
+
+    assert str(refused.value) == "The path pipe is not a regular file."
+    assert waits == []
