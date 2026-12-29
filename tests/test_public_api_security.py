@@ -476,9 +476,9 @@ class CredentialTests(_Base):
 
     def setUp(self):
         super().setUp()
+        self.clock = [0.0]
         self.policy = RpcPolicy(user_rate=6)
-        # The clock stands still: slow calls must not refill the burst of five.
-        self.guard = RpcGuard(self.policy, clock=lambda: 1000.0)
+        self.guard = RpcGuard(self.policy, clock=lambda: self.clock[0])
         service = ExecutionService(
             self.backend,
             executor="slurm",

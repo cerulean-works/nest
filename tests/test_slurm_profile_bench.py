@@ -1830,6 +1830,7 @@ def lock_text(*packages):
 
 def install(environment: Path, packages: dict) -> None:
     """Puts into the environment at `environment` one distribution per name: version."""
+    import importlib
     import site
 
     # An interpreter may name more than one place; the proof reads them all.
@@ -1840,6 +1841,9 @@ def install(environment: Path, packages: dict) -> None:
         (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
         # As an installer writes it: the distribution's own files, each listed.
         (info / "RECORD").write_text(f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n")
+    # importlib.metadata caches directory listings by st_mtime. Where that has 1 s granularity,
+    # rmtree + install within one second would serve the old listing.
+    importlib.invalidate_caches()
 
 
 def package_whose_import_leaves_a_trace(environment: Path, name="torch") -> Path:

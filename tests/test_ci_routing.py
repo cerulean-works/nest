@@ -30,24 +30,38 @@ try:
 except ImportError:  # pragma: no cover - depends on the environment
     raise unittest.SkipTest("requires PyYAML (the dev dependency group)") from None
 
-POOL = ["self-hosted", "linux", "x64", "nest-ci"]
+EVERGREEN_FLAVORS = {
+    "evergreen-ci-2vcpu-4gbram",
+    "evergreen-ci-4vcpu-8gbram",
+    "evergreen-ci-8vcpu-16gbram",
+    "evergreen-ci-16vcpu-32gbram",
+}
+DEFAULT_EVERGREEN = "evergreen-ci-4vcpu-8gbram"
 REPOSITORY = "cerulean-works/nest"
-# The only jobs that may run on the pool. Adding one is a reviewed change here.
+# The only jobs that may run on Evergreen. Adding one is a reviewed change here.
 ROUTED = {
-    "tests.yml": {"test"},
+    "tests.yml": {"test", "coverage"},
     "code-quality.yml": {"lint"},
     "console.yml": {"console"},
-    "controller-image.yml": {"smoke"},
+    "controller-image.yml": {"smoke", "test"},
 }
 ROUTE_ENV = {
-    "ENABLED": "${{ vars.NEST_CI_SELF_HOSTED }}",
+    "ENABLED": "${{ vars.NEST_CI_EVERGREEN }}",
     "EVENT": "${{ github.event_name }}",
     "REF": "${{ github.ref }}",
     "REPOSITORY": "${{ github.repository }}",
     "HEAD_REPOSITORY": "${{ github.event.pull_request.head.repo.full_name }}",
     "HOSTED": "${{ inputs.hosted }}",
+    "EVERGREEN": "${{ inputs.evergreen }}",
 }
 ROUTED_RUNS_ON = "${{ fromJSON(needs.route.outputs.runs-on) }}"
+HOSTED = r"ubuntu-(?:latest|[0-9.]+)"
+ROUTED_CONDITIONAL_RE = re.compile(
+    r"^\$\{\{ needs\.route\.outputs\.self-hosted == 'true' && "
+    r"(matrix\.evergreen|'evergreen-ci-"
+    r"(?:2vcpu-4gbram|4vcpu-8gbram|8vcpu-16gbram|16vcpu-32gbram)') "
+    rf"\|\| '{HOSTED}' \}}\}}$"
+)
 
 
 def load(name: str) -> dict:
@@ -78,7 +92,15 @@ def grants_write(permissions) -> bool:
 class RouteDecisionTest(unittest.TestCase):
     """Runs the route step's own script with the values GitHub would give it."""
 
-    def route(self, enabled="true", event="push", ref="refs/heads/dev", head=None, hosted="h"):
+    def route(
+        self,
+        enabled="",
+        event="push",
+        ref="refs/heads/dev",
+        head=None,
+        hosted="h",
+        evergreen=DEFAULT_EVERGREEN,
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             output.touch()
@@ -91,6 +113,7 @@ class RouteDecisionTest(unittest.TestCase):
                 "REPOSITORY": REPOSITORY,
                 "HEAD_REPOSITORY": head or "",
                 "HOSTED": hosted,
+                "EVERGREEN": evergreen,
             }
             # The shell GitHub Actions uses for `run:` steps.
             subprocess.run(
@@ -102,10 +125,10 @@ class RouteDecisionTest(unittest.TestCase):
             )
             values = dict(line.split("=", 1) for line in output.read_text().splitlines())
         runs_on = yaml.safe_load(values["runs-on"])
-        self.assertEqual(values["self-hosted"], "true" if runs_on == POOL else "false")
+        self.assertEqual(values["self-hosted"], "true" if runs_on == evergreen else "false")
         return runs_on
 
-    def test_trusted_events_use_the_pool_only_with_the_variable_true(self) -> None:
+    def test_trusted_events_use_evergreen_by_default_and_honour_the_toggle(self) -> None:
         trusted = [
             {"event": "push", "ref": "refs/heads/dev"},
             {"event": "push", "ref": "refs/heads/main"},
@@ -115,8 +138,9 @@ class RouteDecisionTest(unittest.TestCase):
         ]
         for case in trusted:
             with self.subTest(**case):
-                self.assertEqual(self.route(**case), POOL)
-                for off in ("", "false", "TRUE", "1", "yes", " true"):
+                for on in ("", "true"):
+                    self.assertEqual(self.route(enabled=on, **case), DEFAULT_EVERGREEN, on)
+                for off in ("false", "TRUE", "1", "yes", " true"):
                     self.assertEqual(self.route(enabled=off, **case), "h", off)
 
     def test_fork_and_other_untrusted_events_stay_on_the_hosted_label(self) -> None:
@@ -135,20 +159,27 @@ class RouteDecisionTest(unittest.TestCase):
             {"event": "push", "ref": "refs/heads/x/dev"},
         ]
         for case in untrusted:
-            for enabled in ("true", "dispatch"):
+            for enabled in ("", "true", "dispatch"):
                 with self.subTest(enabled=enabled, **case):
                     self.assertEqual(self.route(enabled=enabled, **case), "h")
 
     def test_dispatch_mode_moves_only_manual_runs(self) -> None:
-        self.assertEqual(self.route(enabled="dispatch", event="workflow_dispatch"), POOL)
+        self.assertEqual(
+            self.route(enabled="dispatch", event="workflow_dispatch"), DEFAULT_EVERGREEN
+        )
         self.assertEqual(self.route(enabled="dispatch", event="push"), "h")
         self.assertEqual(self.route(enabled="dispatch", event="pull_request", head=REPOSITORY), "h")
 
-    def test_the_hosted_label_is_passed_through_and_checked(self) -> None:
-        self.assertEqual(self.route(enabled="", hosted="ubuntu-24.04"), "ubuntu-24.04")
+    def test_the_hosted_and_evergreen_labels_are_passed_through_and_checked(self) -> None:
+        self.assertEqual(self.route(enabled="false", hosted="ubuntu-24.04"), "ubuntu-24.04")
+        for flavor in EVERGREEN_FLAVORS:
+            self.assertEqual(self.route(evergreen=flavor), flavor)
         for bad in ("", "self-hosted\nx", 'a"b', "Ubuntu"):
-            with self.subTest(bad=bad), self.assertRaises(subprocess.CalledProcessError):
+            with self.subTest(bad_hosted=bad), self.assertRaises(subprocess.CalledProcessError):
                 self.route(hosted=bad)
+        for bad in ("", "self-hosted", "evergreen-ci-32vcpu-64gbram", "ubuntu-latest"):
+            with self.subTest(bad_evergreen=bad), self.assertRaises(subprocess.CalledProcessError):
+                self.route(evergreen=bad)
 
 
 class WorkflowRoutingTest(unittest.TestCase):
@@ -158,7 +189,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(list(route["on"]), ["workflow_call"])
         self.assertEqual(route["permissions"], {})
         self.assertEqual(route["jobs"]["route"]["permissions"], {})
-        self.assertNotIn("self-hosted", str(route["jobs"]["route"]["runs-on"]))
+        self.assertEqual(route["jobs"]["route"]["runs-on"], "ubuntu-24.04")
 
     def test_only_the_listed_read_only_jobs_use_the_route(self) -> None:
         found: dict[str, set[str]] = {}
@@ -170,15 +201,32 @@ class WorkflowRoutingTest(unittest.TestCase):
                 if job.get("uses", "").endswith("ci-route.yml"):
                     self.assertEqual(job_id, "route", name)
                     self.assertEqual(job["uses"], "./.github/workflows/ci-route.yml", name)
+                    self.assertIn(job["with"]["evergreen"], EVERGREEN_FLAVORS, name)
+                    self.assertRegex(job["with"]["hosted"], f"^{HOSTED}$", name)
                     continue
                 runs_on = job.get("runs-on", "")
                 text = yaml.safe_dump(runs_on)
                 if "route" not in text:
-                    # A fixed label is never the pool.
-                    self.assertNotIn("self-hosted", text, f"{name}: {job_id}")
+                    # Every other job names a GitHub-hosted label, never an expression.
+                    if "uses" not in job:
+                        self.assertIn(
+                            runs_on,
+                            ("ubuntu-latest", "ubuntu-24.04", "windows-2025"),
+                            f"{name}: {job_id}",
+                        )
                     continue
                 found.setdefault(name, set()).add(job_id)
-                self.assertEqual(runs_on, ROUTED_RUNS_ON, f"{name}: {job_id}")
+                if runs_on != ROUTED_RUNS_ON:
+                    self.assertRegex(str(runs_on), ROUTED_CONDITIONAL_RE, f"{name}: {job_id}")
+                    if "matrix.evergreen" in str(runs_on):
+                        entries = job["strategy"]["matrix"]["include"]
+                        self.assertTrue(entries, f"{name}: {job_id}")
+                        for entry in entries:
+                            self.assertIn(
+                                entry.get("evergreen"),
+                                EVERGREEN_FLAVORS,
+                                f"{name}: {job_id} ({entry.get('group')})",
+                            )
                 needs = job.get("needs", [])
                 self.assertIn("route", [needs] if isinstance(needs, str) else needs)
                 where = f"{name}: {job_id}"
@@ -217,6 +265,7 @@ class WorkflowRoutingTest(unittest.TestCase):
                 with self.subTest(name=name):
                     self.assertNotIn("ci-route.yml", text)
                     self.assertNotIn("nest-ci", text)
+                    self.assertNotIn("evergreen-ci", text)
 
     def test_the_shard_count_is_one_setting(self) -> None:
         job = load("tests.yml")["jobs"]["test"]
@@ -229,7 +278,7 @@ class WorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(
             test["env"]["NEST_TEST_SHARD"], "${{ matrix.shard }}/${{ strategy.job-total }}"
         )
-        self.assertIn('--numprocesses "$(nproc)"', test["run"])
+        self.assertIn('--numprocesses "$(( cpus < 8 ? cpus : 8 ))"', test["run"])
 
     def test_routed_jobs_bind_no_fixed_host_port_or_container_name(self) -> None:
         for name, job_ids in ROUTED.items():
@@ -812,7 +861,7 @@ class HostGateTest(unittest.TestCase):
         pgrep: str = "",
         hang: str = "",
         cgroup: bool = False,
-        accept_seconds: int = 2,
+        accept_seconds: int = 5,
         # The hold's bound: accept_seconds unless given.
         hold_seconds: int | None = None,
         # Run ID (or any other name) to the file of that name in STUB_JOBS_DIR.
@@ -1057,7 +1106,11 @@ class HostGateTest(unittest.TestCase):
             ("cannot tell", HOLDS, TRUSTED_RUNS, "", "2", "cannot tell", 0),
         ):  # fmt: skip
             with self.subTest(name):
-                status, log, out, _ = self.run_job(container, runs, jobs, find)
+                # Only the late ACCEPT, 4 s after the release, needs the short bound.
+                bound = 2 if name == "ACCEPT after the bound" else 5
+                status, log, out, _ = self.run_job(
+                    container, runs, jobs, find, accept_seconds=bound
+                )
                 self.assertNotEqual(status, 0, out)
                 self.assertIn("docker kill", log)
                 self.assertIn(reason, out)
@@ -1225,7 +1278,9 @@ class HostGateTest(unittest.TestCase):
         for record in ("init-pid", "init-start", "init-cgroup", "unreadable-start"):
             with self.subTest(record):
                 status, log, out, _ = self.run_job(
-                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record=record
+                    JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS,
+                    record=record,
+                    accept_seconds=2,
                 )
                 self.assertNotEqual(status, 0, out)
                 self.assertNotIn("kill -CONT", log)
@@ -1247,7 +1302,9 @@ class HostGateTest(unittest.TestCase):
         # but only after the deadline: root checks it again right before the release
         # and refuses the job.
         status, log, out, _ = self.run_job(
-            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS, record="slow-3"
+            JOB_STARTS + RELEASED + ACCEPT + RESUMED + STEPS + HOLDS,
+            record="slow-3",
+            accept_seconds=2,
         )
         self.assertNotEqual(status, 0, out)
         self.assertNotIn("kill -CONT", log)
@@ -1326,7 +1383,7 @@ class HostGateTest(unittest.TestCase):
     def test_a_late_record_releases_nothing(self) -> None:
         # GitHub answers "trusted" 6 s into a 2 s bound: root kills the container
         # instead of releasing the worker.
-        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, delay="6")
+        status, log, out, _ = self.run_job(JOB_STARTS + HOLDS, delay="6", accept_seconds=2)
         self.assertNotEqual(status, 0, out)
         self.assertIn("docker kill", log)
         self.assertEqual(log.count("kill -CONT"), 0, out)
@@ -1373,8 +1430,8 @@ class HostGateTest(unittest.TestCase):
         self.assertIn("GitHub records no trusted event for the job within 2 s", out)
         # Released in time, the gate gets ACCEPT_SECONDS, not the hold's bound.
         status, _, out, _ = self.run_job(
-            JOB_STARTS + RELEASED + "sleep 3\n" + ACCEPT + RESUMED + STEPS,
-            accept_seconds=6, hold_seconds=2,
+            JOB_STARTS + RELEASED + "sleep 4\n" + ACCEPT + RESUMED + STEPS,
+            accept_seconds=10, hold_seconds=3,
         )  # fmt: skip
         self.assertEqual(status, 0, out)
         self.assertEqual(self.last_marker, "step\n", out)
@@ -3150,7 +3207,8 @@ class DestroyContainerTest(unittest.TestCase):
                 (tmp / "run" / "2").mkdir(parents=True)
                 script = (
                     f". {RUNNER_KIT / 'lib.sh'}\nRUN_DIR={tmp}/run\n"
-                    f"record_init 2 {child.pid}\n"
+                    f"rc=0; record_init 2 {child.pid} || rc=$?\n"
+                    f'echo "rc=$rc"\n'
                     f"CGROUP_ROOT={tmp} cgroup_root_mounted && echo mounted || echo unmounted\n"
                 )
                 result = subprocess.run(
@@ -3165,11 +3223,15 @@ class DestroyContainerTest(unittest.TestCase):
                 self.assertEqual((run / "init-pid").read_text(), f"{child.pid}\n")
                 self.assertEqual((run / "init-start").read_text(), start_time(child.pid) + "\n")
                 cgroup = Path(f"/proc/{child.pid}/cgroup").read_text().strip()
-                if re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup):
+                has_subpath = bool(re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup))
+                if has_subpath:
                     self.assertEqual((run / "init-cgroup").read_text(), cgroup[3:] + "\n")
                 else:
                     self.assertFalse((run / "init-cgroup").exists(), cgroup)
-                self.assertEqual(result.stdout.strip(), "unmounted")
+                expected_rc = 0 if has_subpath else 1
+                self.assertEqual(
+                    result.stdout.strip().splitlines(), [f"rc={expected_rc}", "unmounted"]
+                )
             finally:
                 child.kill()
 
@@ -3237,6 +3299,42 @@ class RealDockerKillTest(unittest.TestCase):
         subprocess.run(
             ["docker", "pull", "--quiet", cls.image], capture_output=True, check=True, timeout=600
         )
+        # Host-PID / cgroup kill tests require dockerd to share this process's PID and
+        # cgroup namespace; skip when running against a DinD sidecar (e.g. Evergreen CI).
+        probe = f"nest-ci-pid-probe-{os.getpid()}-{time.monotonic_ns()}"
+        token = f"nest-pid-probe-{os.getpid()}-{time.monotonic_ns()}"
+        try:
+            subprocess.run(
+                [
+                    "docker", "run", "--detach", "--rm", "--name", probe,
+                    cls.image, "sh", "-c", "sleep 30", token,
+                ],
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )  # fmt: skip
+            pid_text = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Pid}}", probe],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout.strip()
+            cmdline_path = Path(f"/proc/{pid_text}/cmdline")
+            cgroup_path = Path(f"/proc/{pid_text}/cgroup")
+            same_ns = (
+                pid_text.isdigit()
+                and cmdline_path.is_file()
+                and cgroup_path.is_file()
+                and token in cmdline_path.read_bytes().decode("utf-8", errors="ignore")
+                and bool(re.fullmatch(r"0::/[A-Za-z0-9._@:/-]+", cgroup_path.read_text().strip()))
+            )
+        finally:
+            subprocess.run(["docker", "rm", "--force", probe], capture_output=True, check=False)
+        if not same_ns:
+            raise unittest.SkipTest(
+                "Docker daemon does not share this runner's PID/cgroup namespace (DinD sidecar)"
+            )
 
     def setUp(self) -> None:
         job = os.environ.get("NEST_CI_JOB_ID", "local")
@@ -4547,7 +4645,7 @@ class RunnerImageToolsTest(unittest.TestCase):
             'sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh"'
             " /usr/local/bin",
         )
-        self.assertEqual(step["if"], "needs.route.outputs.self-hosted != 'true'")
+        self.assertNotIn("if", step)
 
 
 class RunnerKitSecretsTest(unittest.TestCase):
