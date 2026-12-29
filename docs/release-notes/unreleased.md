@@ -223,6 +223,14 @@
   file. The next command now deletes it. Files that earlier versions left, named
   `.credentials-` and eight characters, stay: delete them yourself. See *Unfinished files*
   in the command-line sign-in guide.
+- **Time limit and connection limit of the web listener.** The listener for sign-in and the
+  Console waits at most 30 seconds for a request, its line, headers and body together. At
+  most 1,000 connections are open at once, or half the files the Controller process may
+  open if that is lower. One more closes the connection that has waited longest for its
+  request. When every connection is being answered, the new one gets `503` with
+  `Retry-After`. At most a fifth of the connections finish a Google sign-in at once; one
+  more is asked to load the page again. There is no new setting. See *Connections of the
+  listener* in the Google sign-in guide.
 
 - **Sessions of ended logins can be cleaned up (#508).** Each refresh of a login
   adds a session, and rows were never deleted: a login that lasts the default 30
