@@ -248,6 +248,8 @@ When a file ends the send with an error, or you press Ctrl+C while the files
 are sent, the files being sent stop at their next block and the files of
 that round that have not started are not sent, so nothing half sent is left
 in the file store. A send that takes the file set up again sends them then.
+When the file store stops reading or answering, Ctrl+C can take up to 30
+seconds to end the send, and a second Ctrl+C does not make it shorter.
 Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
 to stderr, which names the file set and says how to take the send up again:
 
