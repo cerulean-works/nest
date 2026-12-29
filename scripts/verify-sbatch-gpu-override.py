@@ -340,22 +340,6 @@ def _run(argv: Sequence[str], timeout: float) -> CommandResult:
     return CommandResult(done.returncode, _decode(done.stdout), _decode(done.stderr))
 
 
-def _refusal_reason(stderr: str) -> str | None:
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    batch = [
-        match.group("message")
-        for line in lines
-        if (match := SUBMISSION_FAILED.fullmatch(line)) is not None
-    ]
-    if batch:
-        if len(batch) != 1:
-            return None
-        return SERVER_REFUSALS.get(batch[0])
-    if sum(OPTION_REFUSAL.fullmatch(line) is not None for line in lines) == 1:
-        return "option"
-    return None
-
-
 def _classify_submit(result: CommandResult) -> Attempt:
     job = parse_job_id(result.stdout) if result.stdout else None
     if result.timed_out or result.code is None or result.code < 0:
@@ -365,13 +349,24 @@ def _classify_submit(result: CommandResult) -> Attempt:
     if job is not None:
         return Attempt("unclear", "other", job=job)
     stderr = result.stderr
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    batch = [
+        match.group("message")
+        for line in lines
+        if (match := SUBMISSION_FAILED.fullmatch(line)) is not None
+    ]
+    if batch:
+        if len(batch) != 1:
+            return Attempt("unclear", "other")
+        if (reason := SERVER_REFUSALS.get(batch[0])) is not None:
+            return Attempt("refused", reason)
+        stderr = batch[0]
     if LIMIT_STDERR.search(stderr):
         return Attempt("unclear", "limit")
     if SITE_STDERR.search(stderr):
         return Attempt("unclear", "site")
-    reason = _refusal_reason(stderr)
-    if reason is not None:
-        return Attempt("refused", reason)
+    if not batch and sum(OPTION_REFUSAL.fullmatch(line) is not None for line in lines) == 1:
+        return Attempt("refused", "option")
     return Attempt("unclear", "other")
 
 
@@ -489,6 +484,7 @@ def _attempt(run: Run, script: Path, candidate: Sequence[str]) -> Attempt:
         if data is None:
             return Attempt("could not tell", "other", stop=True)
         return Attempt("accepted", "-", data=data, stop=not cleaned)
+    run.current = submitted.job
     found = _lookup_by_name(run)
     if submitted.result == "refused" and found == []:
         return Attempt("refused", submitted.reason)
@@ -645,24 +641,22 @@ def _check(timeout: float, site_args: Sequence[str]) -> int:
     _active_run = run
     exit_code: int | None = None
     try:
-        try:
-            _run_matrix(run)
-            if not any(row.result == "accepted" for row in run.rows):
-                run.failed = True
-        except (_Stop, Exception) as exc:  # noqa: BLE001 - never print raw exception text
-            _defer_signals = True
-            _cleanup_current(run)
+        _run_matrix(run)
+        if not any(row.result == "accepted" for row in run.rows):
             run.failed = True
-            if isinstance(exc, _Stop):
-                exit_code = 128 + exc.signum
-            else:
-                print(ERROR_MESSAGE, file=sys.stderr)
+    except (_Stop, Exception) as exc:  # noqa: BLE001 - never print raw exception text
         _defer_signals = True
-        _print_table(run.rows)
-        if _stop_signal is not None:
-            exit_code = 128 + _stop_signal
-    finally:
-        _defer_signals = False
+        _cleanup_current(run)
+        run.failed = True
+        if isinstance(exc, _Stop):
+            exit_code = 128 + exc.signum
+        else:
+            print(ERROR_MESSAGE, file=sys.stderr)
+    _defer_signals = True
+    _print_table(run.rows)
+    sys.stdout.flush()
+    if _stop_signal is not None:
+        exit_code = 128 + _stop_signal
     if exit_code is not None:
         return exit_code
     return 1 if run.failed else 0
@@ -702,14 +696,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if run is not None:
             _cleanup_current(run)
         if isinstance(exc, _Stop):
-            if run is None:
-                run = Run(
-                    f"nest-gpu-check-{secrets.token_hex(4)}",
-                    args.timeout,
-                    tuple(site_args),
-                )
-            _name_commands(run, "A held job may remain.")
-            _print_table(run.rows)
+            if run is not None:
+                _name_commands(run, "A held job may remain.")
+                _print_table(run.rows)
             return 128 + exc.signum
         if isinstance(exc, KeyboardInterrupt):
             print(

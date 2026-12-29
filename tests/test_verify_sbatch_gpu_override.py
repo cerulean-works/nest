@@ -538,6 +538,43 @@ def test_sbatch_failure_classification_is_conservative() -> None:
     assert script._classify_submit(result(-9, "", "")).result == "unclear"
 
 
+def test_batch_failure_line_decides_before_limit_and_site_text() -> None:
+    result = script.CommandResult
+    known = (
+        "sbatch: error: Batch job submission failed: Requested node configuration is not available"
+    )
+    unknown = "sbatch: error: Batch job submission failed: Some unknown refusal text"
+    cases = [
+        (result(1, "", known + "\nAssocMaxSubmitJobLimit on host"), "refused", "gres"),
+        (result(1, "", known + "\nInvalid account on host"), "refused", "gres"),
+        (result(1, "", unknown + "\nAssocMaxSubmitJobLimit on host"), "unclear", "other"),
+        (result(1, "", unknown + "\nInvalid account on host"), "unclear", "other"),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Job violates accounting/QOS policy "
+                "(job submit limit, user's size and/or time limits)",
+            ),
+            "unclear",
+            "limit",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Invalid account or "
+                "account/partition combination specified",
+            ),
+            "unclear",
+            "site",
+        ),
+    ]
+    for command, kind, reason in cases:
+        got = script._classify_submit(command)
+        assert (got.result, got.reason) == (kind, reason), command
+
+
 @pytest.mark.parametrize("reason", ("limit", "site", "other"))
 def test_limit_site_and_unknown_errors_are_could_not_tell_and_stop(
     tmp_path: Path, reason: str
@@ -1302,6 +1339,50 @@ def test_unclear_with_known_id_and_failed_squeue_reports_name_and_cancels(
     assert_no_private(outcome)
 
 
+def test_signal_during_name_lookup_cleans_up_known_job_id(tmp_path: Path) -> None:
+    driver = (
+        "import importlib.util, pathlib, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('verify', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['verify'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "def lookup(run):\n"
+        "    marker = pathlib.Path('in_lookup')\n"
+        "    if not marker.exists():\n"
+        "        marker.write_text('1')\n"
+        "        time.sleep(30)\n"
+        "    return []\n"
+        "mod._lookup_by_name = lookup\n"
+        "sys.exit(mod.main(['--approved', '--timeout', '5']))\n"
+    )
+    env = prepare(
+        tmp_path,
+        config={"id_then_fail_pairs": [["no GPU request", ""]], "scancel_noop": True},
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", driver, str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wait_for(tmp_path / "in_lookup", timeout=30)
+    proc.send_signal(signal.SIGTERM)
+    outcome = finish(proc, tmp_path / "state", timeout=20)
+
+    assert outcome.returncode == 128 + signal.SIGTERM
+    jobs = outcome.jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == "PENDING"
+    cancels = outcome.calls("scancel")
+    assert len(cancels) == 3
+    assert all(call["job_id"] == jobs[0]["id"] for call in cancels)
+    assert f"scancel {jobs[0]['id']}" in outcome.stderr
+    assert "A held job may remain" in outcome.stderr
+    assert_no_private(outcome)
+
+
 def test_garbage_scontrol_output_is_not_cancel_confirmation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1452,6 +1533,52 @@ def test_signal_during_table_printing_prints_table_and_exits_signal_code(
     assert len(rows) == 90
     assert "Traceback" not in outcome.stderr
     assert_no_private(outcome)
+
+
+def test_check_flushes_table_and_keeps_signals_deferred(tmp_path: Path) -> None:
+    driver = (
+        "import importlib.util, json, os, signal, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('verify', sys.argv[1])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['verify'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "class Out:\n"
+        "    def __init__(self):\n"
+        "        self.text = ''\n"
+        "        self.flushed_after_table = False\n"
+        "    def write(self, value):\n"
+        "        self.text += value\n"
+        "    def flush(self):\n"
+        "        self.flushed_after_table = '| case |' in self.text.lower()\n"
+        "out = Out()\n"
+        "sys.stdout = out\n"
+        "def matrix(run):\n"
+        "    run.rows.append(mod.Row('case', 'candidate', 'accepted'))\n"
+        "mod._run_matrix = matrix\n"
+        "original = mod._print_table\n"
+        "def table(rows):\n"
+        "    original(rows)\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "mod._print_table = table\n"
+        "code = mod._check(5, ())\n"
+        "Path('check_result.json').write_text(json.dumps({"
+        "'code': code, 'flushed': out.flushed_after_table, "
+        "'deferred': mod._defer_signals, 'text': out.text}))\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", driver, str(SCRIPT)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+    )
+    result = json.loads((tmp_path / "check_result.json").read_text(encoding="utf-8"))
+    assert result["code"] == 128 + signal.SIGTERM
+    assert result["flushed"] is True
+    assert result["deferred"] is True
+    assert "| case | candidate | accepted | - | - | - |" in result["text"]
 
 
 def test_signal_during_error_cleanup_still_cancels_job_and_prints_table(
