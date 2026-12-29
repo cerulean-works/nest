@@ -2094,14 +2094,18 @@ def test_a_store_that_refuses_for_ever_ends_the_send_on_a_page_of_a_thousand_fil
 def test_a_slow_page_whose_links_run_out_while_their_files_wait_is_sent_to_its_end(
     store, served, tmp_path, monkeypatch
 ):
-    """Seventy files are sent one at a time, and each request takes one second
-    by the clock of the SDK. A link runs out thirty seconds after it was
-    given, and the store refuses it. In each round the first thirty files are
-    sent; the next one is refused, and that refusal does not count: no more
-    file starts with the links of that answer. The next round asks for links
-    from the first file that waits, and sends the next thirty. Three rounds
-    send the page to its end, with three asks for links."""
-    where = folder(tmp_path, *((f"f{number:02}", b"f") for number in range(70)))
+    """A hundred and thirty files are sent one at a time, and each request
+    takes one second by the clock of the SDK. A link runs out thirty seconds
+    after it was given, and the store refuses it. In each round the first
+    thirty files are sent; the next one is refused, and that refusal does not
+    count: no more file starts with the links of that answer. The next round
+    asks for links from the first file that waits, and sends the next thirty.
+    Five rounds send the page to its end, with five asks for links. Every
+    round stores files and counts no refusal, and the send goes on: the bound
+    ends a send only after rounds in a row that stored no file. A page of
+    seventy files would end in its third round, before the bound could end
+    it, and would not show a bound that counts a round that stored files."""
+    where = folder(tmp_path, *((f"f{number:03}", b"f") for number in range(130)))
     moved, given, asked = [0.0], {}, []
     monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
@@ -2134,16 +2138,82 @@ def test_a_slow_page_whose_links_run_out_while_their_files_wait_is_sent_to_its_e
 
     sent = file_set_calls.send_files(where, jobs=1)
 
-    assert (sent.state, sent.files) == ("ready", 70)
-    assert held_bodies(store) == [b"f"] * 70
+    assert (sent.state, sent.files) == ("ready", 130)
+    assert held_bodies(store) == [b"f"] * 130
     # Each round asks from the first file that waits: one ask for the page,
-    # then one from the place 30 and one from the place 60.
-    assert asked == [0, 30, 60]
-    # Every file was asked for once, and the two whose links ran out, with
-    # at most one more in each round that began before the round was told.
-    assert 72 <= len(began) < 80
-    assert refused < 6
+    # then one from the place 30, one from 60 and one from 90.
+    assert asked == [0, 30, 60, 90, 120]
+    # Every file was asked for once. Some more began in each round before the
+    # round was told that it starts no more file; their links had run out
+    # too, and each of them was refused.
+    assert 130 < len(began) < 150
+    assert refused == len(began) - 130
     assert store.refuse_links == 0
+
+
+def test_rounds_that_store_no_file_but_count_a_refusal_do_not_end_the_send(
+    store, served, tmp_path, monkeypatch
+):
+    """Three rounds in a row over the page store no file, and each of them
+    counts one refusal of a link; the fourth round sends both files. The send
+    goes on to its end: a round that counted a refusal is no empty round for
+    the bound, which ends a send only after rounds in a row that stored no
+    file and counted no refusal. A bound on the stored files alone would end
+    the send after the third round. A stand-in of `_sent` answers the three
+    empty rounds; the last round is the real one."""
+    where = folder(tmp_path, ("a.bin", b"f"), ("z.bin", b"f"))
+    real_sent = file_set_calls._sent
+    rounds = []
+
+    def round_of(links, root, jobs, tries, entries, issued):
+        rounds.append(len(links))
+        if len(rounds) <= file_set_calls.EMPTY_ROUNDS:
+            # The refusal of another file counts in each empty round.
+            place = len(rounds) % len(links)
+            tries[place] = tries.get(place, 0) + 1
+            return tuple(links)
+        return real_sent(links, root, jobs, tries, entries, issued)
+
+    monkeypatch.setattr(file_set_calls, "_sent", round_of)
+
+    sent = file_set_calls.send_files(where, jobs=1)
+
+    assert (sent.state, sent.files) == ("ready", 2)
+    assert held_bodies(store) == [b"f"] * 2
+    # One ask for the links of each round.
+    assert rounds == [2] * 4
+    assert names_of(served).count("GetFileSetUploadLinks") == 4
+
+
+def test_empty_rounds_that_are_not_in_a_row_do_not_end_the_send(
+    store, served, tmp_path, monkeypatch
+):
+    """Three rounds over the page store no file and count no refusal, each
+    after a round that was not empty and before one: the second, the fourth
+    and the sixth round each send one file, and the send goes on to its end.
+    The bound ends a send only after empty rounds in a row: a bound that
+    counted empty rounds not in a row would end the send in the fifth round.
+    A stand-in of `_sent` answers the three empty rounds; the other rounds
+    are real, over one file each."""
+    where = folder(tmp_path, ("a.bin", b"f"), ("b.bin", b"f"), ("c.bin", b"f"))
+    real_sent = file_set_calls._sent
+    rounds = []
+
+    def round_of(links, root, jobs, tries, entries, issued):
+        rounds.append(len(links))
+        if len(rounds) % 2:
+            return tuple(links)
+        return real_sent(links[:1], root, jobs, tries, entries, issued) + tuple(links[1:])
+
+    monkeypatch.setattr(file_set_calls, "_sent", round_of)
+
+    sent = file_set_calls.send_files(where, jobs=1)
+
+    assert (sent.state, sent.files) == ("ready", 3)
+    assert held_bodies(store) == [b"f"] * 3
+    # One ask for the links of each round.
+    assert rounds == [3, 3, 2, 2, 1, 1]
+    assert names_of(served).count("GetFileSetUploadLinks") == 6
 
 
 def test_a_large_file_whose_link_the_store_refused_gets_a_new_link(store, served, tmp_path):
