@@ -16,6 +16,7 @@ its call, as `nest.usage.project_limits` opens a channel for one call.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 import time
@@ -28,6 +29,7 @@ from uuid import UUID
 import grpc
 
 from . import client
+from ._logging import request_context
 from .errors import (
     ERROR_KIND_METADATA,
     FileSetBusyError,
@@ -398,18 +400,23 @@ class _Act:
 
     def __enter__(self) -> Self:
         self.session = client._session(self.config, interactive=is_interactive())
+        # What the act closes at its end, in the order opposite to the one it opened
+        # it in, and at its start when the act could not begin.
+        self._open = contextlib.ExitStack()
+        self._open.enter_context(request_context())
         self.channel = client._channel(self.config)
+        self._open.callback(self.channel.close)
         try:
             self.stub = execution_pb2_grpc.ExecutionServiceStub(self.channel)
             token = self.session.access_token if self.session is not None else None
             self.metadata = client.call_metadata(self.config, token, self._project(token))
         except BaseException:
-            self.channel.close()
+            self._open.close()
             raise
         return self
 
     def __exit__(self, *_: object) -> None:
-        self.channel.close()
+        self._open.close()
 
     def _project(self, token: str | None) -> str | None:
         """The Project the calls of the act name, or `None` when no Project is chosen

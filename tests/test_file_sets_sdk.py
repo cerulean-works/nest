@@ -911,6 +911,38 @@ def test_a_call_made_after_a_refusal_was_raised_gets_all_its_tries_again(refusin
     assert waits == [2, 4, 8, 2, 4, 8]
 
 
+def ids_of_the_request(monkeypatch, seen):
+    """Stands in for one call of the stand-in and keeps the ID of the request that
+    each of its calls carries."""
+    read = FileSetServicer.GetFileSet
+
+    def get(self, request, context):
+        metadata = dict(context.invocation_metadata())
+        seen.append(metadata["x-nest-request-id"])
+        return read(self, request, context)
+
+    monkeypatch.setattr(FileSetServicer, "GetFileSet", get)
+
+
+def test_the_calls_of_one_act_carry_one_request_id_and_another_act_another(refusing, monkeypatch):
+    """The request ID of the Controller's log is one for all the calls of an act, and
+    another for another act. It is 32 hex letters, never the `-` of no request."""
+    refusing.service.answers["get"] = view()
+    seen = []
+    ids_of_the_request(monkeypatch, seen)
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    with _Act() as act:
+        act.send("GetFileSet", asked)
+        act.send("GetFileSet", asked)
+    nest.file_set(str(SET))
+
+    ids = seen
+    assert len(ids) == 3
+    assert all(re.fullmatch("[0-9a-f]{32}", asked_id) for asked_id in ids)
+    assert ids[0] == ids[1] != ids[2]
+
+
 class Places(deque):
     """The moments of the rate of a test: each one a call takes is kept here as well,
     and the thread that took it is told its moment."""
