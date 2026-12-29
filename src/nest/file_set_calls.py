@@ -794,7 +794,8 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
     if error is not None:
         return error
     # A kind the Controller names, with a status the SDK has no error for.
-    return ControllerRefusalError(status.name, message, kind)
+    details = message.removesuffix(f" [{kind}]").rstrip() if isinstance(kind, str) else message
+    return ControllerRefusalError(status.name, details, kind)
 
 
 _LIST_AFTER = "after is the file_set_id of the last file set of the page before."

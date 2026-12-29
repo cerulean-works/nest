@@ -1990,6 +1990,27 @@ def test_a_read_is_sent_again_only_after_a_refusal_for_the_rate_or_with_no_kind(
     assert len(asked(refusing, "GetFileSet")) == (2 if again else 1)
 
 
+@pytest.mark.parametrize("marked", [0, 1])
+def test_a_kind_no_row_of_the_sdk_names_ends_its_message_once(refusing, marked):
+    """A kind the Controller names, with a status and a kind that no row names,
+    gives a refusal whose reason is the kind. The Controller ends its message with
+    the kind in brackets (`marked`) or without: the error names the kind once."""
+    kind = "file_sets_unavailable"
+    said = "This Controller has no database, so it takes no call on file sets."
+    sent = f"{said} [{kind}]" if marked else said
+    trailers = ((ERROR_KIND_METADATA, kind),)
+    refusing.endings["GetFileSet"] = [(grpc.StatusCode.INTERNAL, sent, trailers)]
+
+    with _Act() as act, pytest.raises(ControllerRefusalError) as raised:
+        act.read("GetFileSet", ASKED)
+
+    assert (raised.value.status, raised.value.reason, str(raised.value)) == (
+        "INTERNAL",
+        kind,
+        f"{said} [{kind}]",
+    )
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""
