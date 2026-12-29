@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from threading import Barrier, Event, Timer
@@ -1565,6 +1566,75 @@ def test_ctrl_c_on_a_set_that_is_ready_prints_no_line_to_take_it_up_again(
         f"nest: the send of the file set {IDENT} stopped before the seal. "
         f'Take it up again with file_set_id="{IDENT}".\n'
     )
+
+
+def test_a_file_that_starts_not_after_a_refusal_that_does_not_count_is_sent_in_the_next_round(
+    store, served, tmp_path, monkeypatch
+):
+    """Three files, one at a time. In the first round the link of the first file
+    ran out before its request began, and the store refuses it: that refusal
+    does not count, and no more file of the round starts. The second file is
+    asked to start only after that: it starts not, and it is not taken for a
+    file that was stored. The next round sends the three files."""
+    names = ("a.bin", "b.bin", "c.bin")
+    where = folder(tmp_path, *((name, name.encode()) for name in names))
+    moved, began, gate = [0.0], [], Event()
+    monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
+    real_round, real_send = file_set_calls._sent, file_transfer.send_file
+
+    def round_of(links, root, jobs, tries, entries, issued):
+        if not moved[0]:
+            # The links of the first round run out before their files begin.
+            moved[0] += file_set_calls.LINK_COUNTED_SECONDS + 1.0
+            store.refuse_links += 1
+        return real_round(links, root, jobs, tries, entries, issued)
+
+    def noted(link, path, **kwargs):
+        began.append(link.place)
+        return real_send(link, path, **kwargs)
+
+    class Held(ThreadPoolExecutor):
+        """A pool of the first round in which the file of place 1 starts only
+        when the round asks to cancel it, which it does after the refusal that
+        does not count; that file is not cancelled then."""
+
+        rounds = 0
+
+        def __init__(self, max_workers):
+            super().__init__(max_workers)
+            Held.rounds += 1
+            self.first = Held.rounds == 1
+
+        def submit(self, fn, /, *args, **kwargs):
+            if not self.first or args[0].place != 1:
+                return super().submit(fn, *args, **kwargs)
+
+            def start():
+                gate.wait(5)
+                return fn(*args, **kwargs)
+
+            def cancel():
+                gate.set()
+                return False
+
+            future = super().submit(start)
+            future.cancel = cancel
+            return future
+
+    monkeypatch.setattr(file_set_calls, "_sent", round_of)
+    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Held)
+
+    sent = file_set_calls.send_files(where, jobs=1)
+
+    assert (sent.state, sent.files) == ("ready", 3)
+    assert held_bodies(store) == sorted(name.encode() for name in names)
+    assert names_of(served).count("GetFileSetUploadLinks") == 2
+    # The second file began only in the second round.
+    assert began == [0, 0, 1, 2]
+    assert gate.is_set()
 
 
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
