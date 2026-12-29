@@ -568,13 +568,13 @@ finished run (#392, Phase 1 of the [Nest Agent design](nest-agent-design)):
     made between that read and the truncation is emptied with the checked
     file. A process running as the HPC identity can make one, since it owns
     the private directory; so can another user where the file system does not
-    enforce the directory's mode. A link that exists when the link count is
-    read makes the sweep answer `linked` and keep the file. The emptied
-    link pointed at the checked inode, whose bytes the archive holds, so
-    nothing that the archive does not hold is lost. The audit does not show
-    it: the run is recorded and audited as `artifact.swept` (`succeeded`)
-    like any other swept run, and nothing in that record says that a second
-    name was emptied.
+    enforce the directory's mode. A link that exists by the last read makes the
+    sweep keep the file (`linked`, or `changed` when it appeared during the
+    check). The emptied link pointed at the checked inode, so the bytes the
+    sweep checked are in the archive; anything written to the inode after the
+    last check is lost with it. The audit does not show it: the run is recorded
+    and audited as `artifact.swept` (`succeeded`) like any other swept run, and
+    nothing in that record says that a second name was emptied.
   - *Fence and lock hardening:* `.nest-sweep.lock` and `.nest-sweep.fence`
     live in the attempt's own, mutable directory.
   - *flock site validation:* the work directory's file system must make

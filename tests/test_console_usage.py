@@ -22,6 +22,7 @@ from test_console import _evidence
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_registry_admission import browser
 
+from nest.auth import INSECURE_SESSION_COOKIE
 from nest.authz import AdminService
 
 SLURM_TIME = "%Y-%m-%dT%H:%M:%S"
@@ -802,8 +803,12 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
 
         def on_the_row_of_the_title(m, box):
             # One row of 44 px: the actions and the title are on its middle
-            # line. The actions end at the header's right padding of 20 px.
+            # line, 21.5 px down the 43 px content box above the border (the
+            # library's own centring). The actions end at the header's right
+            # padding of 20 px.
             self.assertEqual(m["header"]["height"], 44)
+            line = lambda r: (r["top"] + r["bottom"]) / 2
+            self.assertAlmostEqual(line(m["title"]), m["header"]["top"] + 21.5, delta=0.25)
             self.assertAlmostEqual(centre(m, box), 0, delta=1)
             self.assertAlmostEqual(centre(m, m["title"]), 0, delta=1)
             self.assertAlmostEqual(box["right"], m["header"]["right"] - 20, delta=1)
@@ -892,6 +897,12 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page = self.open_as(self.owner)
         page.set_viewport_size({"width": 768, "height": 800})
         self.detail(execution, page)
+        # A fixed wide title, not the random ID, so this check always needs the wrap
+        # rule below 1024 px: without it the title is cut (or the actions leave the row).
+        page.evaluate("""() => {
+            document.querySelector('[data-slot=page-header] h1').textContent =
+                'Execution WWWWWWWWWWWW';
+        }""")
         page.wait_for_timeout(100)
         m = page.evaluate(measure)
         self.assertLessEqual(m["overflow"], 0)
@@ -907,7 +918,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             self.assertLessEqual(m["cut"], 1)
             self.assertAlmostEqual(m["actions"]["right"], m["header"]["right"] - 20, delta=1)
         else:
-            # The actions fit: the header is as on any page whose actions fit.
+            # The actions fit: the header is as on any page whose actions fit,
+            # with the crumbs whole too (this branch failed on dev when they were cut).
+            self.assertLessEqual(m["cut"], 1)
             on_the_row_of_the_title(m, m["actions"])
         page.screenshot(
             path=os.path.join(_evidence(), "header-actions-execution-768.png"),
@@ -999,12 +1012,24 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             )
                             self.assertGreaterEqual(m["fields"][0]["left"], 0)
                             self.assertAlmostEqual(m["fields"][1]["right"], 340, delta=1)
-                            self.assertGreaterEqual(m["choice"]["top"], m["fields"][0]["bottom"])
+                            self.assertAlmostEqual(
+                                m["choice"]["top"] - m["fields"][0]["bottom"], 4, delta=0.5
+                            )
                         if width == 1024:
+                            line = lambda r: (r["top"] + r["bottom"]) / 2
+                            # From 1024 px up the title is centred in the same
+                            # 43 px above the border as on the library's header.
+                            self.assertAlmostEqual(
+                                line(m["title"]), m["row"]["top"] + 21.5, delta=0.25
+                            )
                             if choice == "default":
                                 # From 1024 px up a header without custom dates is one
-                                # row of 44 px.
+                                # row of 44 px; the picker is centred exactly like the
+                                # title (not 0.5 px below the library's centring).
                                 self.assertEqual(m["row"]["height"], 44)
+                                self.assertAlmostEqual(
+                                    line(m["choice"]), m["row"]["top"] + 21.5, delta=0.25
+                                )
                                 continue
                             # From 1024 px up the picker is on the row of the title
                             # where it fits: the header is one row of 44 px. Where it
@@ -1014,17 +1039,90 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             # page the picker does not fit beside the crumbs at 1024 px.
                             wrapped = m["choice"]["top"] >= m["fields"][0]["bottom"] - 1
                             self.assertEqual(wrapped, name == "project-usage", name)
+                            self.assertAlmostEqual(
+                                line(m["fields"][0]), m["row"]["top"] + 21.5, delta=0.25
+                            )
                             if wrapped:
                                 self.assertGreater(m["row"]["height"], 44)
-                                line = lambda r: (r["top"] + r["bottom"]) / 2
                                 self.assertAlmostEqual(
                                     line(m["fields"][0]), line(m["title"]), delta=2
+                                )
+                                self.assertAlmostEqual(
+                                    m["choice"]["top"] - m["fields"][0]["bottom"], 4, delta=0.5
                                 )
                             else:
                                 self.assertEqual(m["row"]["height"], 44)
                                 self.assertAlmostEqual(
                                     m["choice"]["top"], m["fields"][0]["top"], delta=1
                                 )
+        # The rule texts are exact range complements; the old `max-width: 1023px`
+        # and `min-width: 1024px` left the fractional width 1023.33 px between them.
+        # Playwright's `set_viewport_size` takes integers, but Chromium launched
+        # with a 1.5 device scale factor and a 1023 px window has a CSS viewport
+        # 1023.33 px wide (`visualViewport.width`; `innerWidth` rounds it to 1023),
+        # where the below-1024 px rule must apply.
+        media = page.evaluate("""() => {
+            const found = [];
+            const visit = (rules) => {
+                for (const rule of rules) {
+                    if (rule instanceof CSSMediaRule) {
+                        found.push(rule.conditionText);
+                        visit(rule.cssRules);
+                    } else if (rule.cssRules) visit(rule.cssRules);
+                }
+            };
+            for (const sheet of document.styleSheets) {
+                try { visit(sheet.cssRules); } catch (error) {}
+            }
+            return found;
+        }""")
+        self.assertTrue(any("width < 1024px" in text for text in media), media)
+        self.assertTrue(any("width >= 1024px" in text for text in media), media)
+        self.assertFalse(
+            any("max-width: 1023px" in text or "min-width: 1024px" in text for text in media),
+            media,
+        )
+        browser = self.chromium.browser_type.launch(
+            executable_path=os.environ.get("NEST_TEST_CHROMIUM") or None,
+            args=["--force-device-scale-factor=1.5", "--window-size=1023,900"],
+        )
+        self.addCleanup(browser.close)
+        context = browser.new_context(no_viewport=True)
+        self.addCleanup(context.close)
+        context.add_cookies(
+            [{"name": INSECURE_SESSION_COOKIE, "value": self.cookie(self.owner), "url": self.base}]
+        )
+        fractional = context.new_page()
+        fractional.set_default_timeout(10_000)
+        self.go(f"/projects/{self.project}/usage", "GPU usage", fractional)
+        fractional.get_by_role("table").first.wait_for()
+        fractional.get_by_role("radio", name="Custom", exact=True).click()
+        fractional.get_by_label("From", exact=True).wait_for()
+        fractional.wait_for_timeout(150)
+        m = fractional.evaluate("""() => {
+            const header = document.querySelector('[data-slot=page-header]');
+            const row = header.firstElementChild;
+            const rect = (e) => e.getBoundingClientRect();
+            const box = row.querySelector('[data-nest-actions]');
+            const title = header.querySelector('h1');
+            const wide = (e) => e.scrollWidth - e.clientWidth;
+            return { width: visualViewport.width, innerWidth, row: rect(row),
+                title: rect(title), cut: title.scrollWidth - title.clientWidth,
+                actions: box ? rect(box) : null,
+                overflow: Math.max(...[document.documentElement, document.getElementById('main')].map(wide)) };
+        }""")
+        self.assertGreater(m["width"], 1023)
+        self.assertLess(m["width"], 1024)
+        self.assertEqual(m["innerWidth"], 1023)
+        # With custom dates the actions do not fit beside the title at 1023.33 px:
+        # the below-1024 px rule wraps them below it and leaves the title whole.
+        # With either old rule neither matches, so the library keeps one row and
+        # cuts the title or puts the actions outside the header.
+        self.assertGreaterEqual(m["actions"]["top"], m["title"]["bottom"] - 1)
+        self.assertLessEqual(m["cut"], 1)
+        self.assertLessEqual(m["row"]["right"], m["width"] + 0.5)
+        self.assertGreater(m["row"]["height"], 44)
+        self.assertEqual(m["overflow"], 0)
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):
