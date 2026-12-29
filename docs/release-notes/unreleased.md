@@ -705,6 +705,11 @@
   are removed and `file_set.names_removed` is written alone. A file set that is
   `deleted` is not deleted again, unless the call removes names that are still
   there. The right is checked first in every case. No migration.
+- **File transfer, part 4b-1b: a kept mark asked for again (#527).** A call
+  of `SetFileSetKept` that asks for the mark the file set has already changes
+  nothing: the file set is answered as it stands, its row does not change and
+  no row is written in the audit log. The time of expiry is set from the days
+  of the Project only when a kept file set stops being kept. No migration.
 - **File transfer, part 4b-1b: the kind `file_store_off` (#527).** On a Controller
   that has the file store off, a call that needs the file store answers
   `UNAVAILABLE` with the kind `file_store_off` and the message "This Controller

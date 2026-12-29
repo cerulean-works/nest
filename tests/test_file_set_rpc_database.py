@@ -1213,6 +1213,41 @@ class SevenCallsTests(_Base):
         self.assertEqual((status.intact, status.first_broken), (True, None))
         self.assertEqual(status.unsealed, 0)
 
+    def test_a_kept_mark_asked_for_again_changes_nothing_and_writes_no_row(self):
+        """The ruling quoted by the first review of #573: a call that does not
+        change the mark changes nothing. The second call with `kept: true`
+        answers the set as the first did: its row is the same, with no time of
+        expiry, and no row is written."""
+        ident = self.sealed((FILE,))
+        request = execution_pb2.SetFileSetKeptRequest(file_set_id=ident, kept=True)
+        before = len(self.events())
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            first = self.call("SetFileSetKept", request)
+            row = self.store.get(ident)
+        self.assertIn("file_set.keep_changed", logs.records[0].getMessage())
+        self.assertEqual((row.kept, row.expires_at), (True, None))
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            again = self.call("SetFileSetKept", request)
+        self.assertEqual(again, first)
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual([event[0] for event in self.events()[before:]], ["file_set.keep_changed"])
+
+    def test_a_set_not_kept_keeps_its_time_of_expiry_when_the_project_lowers_its_days(self):
+        """A file set that is not kept expires at the time set when it was sealed,
+        from the days that applied then. After the Project lowers its days, a
+        call with `kept: false` does not change the mark: the time of expiry
+        stays and no row is written."""
+        ident = self.sealed((FILE,))
+        row = self.store.get(ident)
+        assert row.sealed_at is not None and row.expires_at is not None
+        self.assertEqual(row.expires_at, row.sealed_at + timedelta(days=self.limits.retention_days))
+        self.service.set_days(Principal(self.maker, "browser"), self.lab, 7)
+        before = len(self.events())
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            self.call("SetFileSetKept", execution_pb2.SetFileSetKeptRequest(file_set_id=ident))
+        self.assertEqual(self.store.get(ident), row)
+        self.assertEqual(len(self.events()), before)
+
     def test_days_answers_the_days_of_the_deployment_until_the_project_sets_its_own(self):
         """The days of a Project are changed by the act of the service `set_days`, in a
         browser session: no call of the protocol changes them."""

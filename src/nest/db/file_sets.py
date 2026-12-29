@@ -829,7 +829,9 @@ class FileSetStore:
     ) -> FileSet:
         """
         Marks a ready file set kept, so that it does not expire, or not kept, so
-        that it expires `retention_days` days after it was sealed.
+        that it expires `retention_days` days after it was sealed. A call that
+        asks for the mark the file set has already changes nothing: its row is
+        answered as it stands, with its time of expiry.
 
         Raises [`db.FileSetStateError`]: The file set is not `ready`.
         """
@@ -842,6 +844,8 @@ class FileSetStore:
                 raise FileSetStateError(
                     f"A file set that is {row['state']} is not marked kept: it is not ready"
                 )
+            if row["kept"] == kept:
+                return _file_set(row)
             cursor.execute(
                 "UPDATE file_sets SET kept = %s, expires_at = CASE "
                 "WHEN %s THEN NULL ELSE sealed_at + make_interval(days => %s) END, "

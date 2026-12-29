@@ -1138,6 +1138,11 @@ class FileSetService:
         Marks a file set that is ready kept, so that it does not expire, or not kept. The
         User who made it while they are not a viewer, and the Owners and Admins.
 
+        A call that asks for the mark the file set has already changes nothing: the
+        file set is answered as it stands and no row is written. The time of
+        expiry is set from the days of the Project only when a kept file set
+        stops being kept.
+
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `FileSetStore.set_kept`.
         """

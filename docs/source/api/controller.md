@@ -299,8 +299,11 @@ a file set that does not exist.
   empty. The `path`, `size` and `sha256` of a link are those of the
   manifest, so a client can check the file it receives.
 - **`SetFileSetKept`** marks a file set that is `ready` kept (`kept: true`),
-  so that it does not expire, or not kept. The answer is the file set as it
-  stands after.
+  so that it does not expire, or not kept. A call that asks for the mark the
+  file set has already changes nothing: the file set is answered as it stands,
+  its row does not change and no row is written in the audit log. The time of
+  expiry is set from the days of the Project only when a kept file set stops
+  being kept. The answer is the file set as it stands after.
 - **`GetProjectFileDays`** answers in `retention_days` how many days a file
   set of the Project that is not kept stays, and in `own` whether the Project
   set that number (`true`) or the days of the deployment apply (`false`). No
