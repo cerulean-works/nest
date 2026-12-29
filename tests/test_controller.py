@@ -359,7 +359,11 @@ class ControllerTests(unittest.TestCase):
                 from pathlib import Path
 
                 Path(call_started).touch()
-                time.sleep(1)
+                deadline = time.monotonic() + 4
+                while not Path(go).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("the call was not released within the grace period")
+                    time.sleep(0.02)
                 return 42
 
             env = controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0")
