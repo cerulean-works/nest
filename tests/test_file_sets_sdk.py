@@ -2405,7 +2405,7 @@ def test_a_lost_connection_is_told_with_the_words_of_its_phase(controller, detai
         error = _failed(Ended(grpc.StatusCode.UNAVAILABLE, details), act, 900.0)
 
     assert type(error) is ConnectionError
-    assert f": {phase} (UNAVAILABLE)." in str(error)
+    assert f"): {phase} (UNAVAILABLE)." in str(error)
     assert "no details" not in str(error)
     assert "UNAVAILABLE" in str(error)
 
@@ -2425,7 +2425,7 @@ def test_a_write_that_was_never_sent_raises_the_error_of_a_lost_connection(
     error = raised.value
     assert type(error) is ConnectionError and not isinstance(error, FileSetUnknownError)
     assert "so this call did not reach the Controller." in str(error)
-    assert ": no connection could be established (UNAVAILABLE)." in str(error)
+    assert "): no connection could be established (UNAVAILABLE)." in str(error)
     assert (len(asked(refusing, name)), waits) == (1, [])
 
 

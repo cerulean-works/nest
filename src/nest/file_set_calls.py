@@ -776,7 +776,12 @@ def _connection_error(exc: grpc.RpcError, act: _Act, unknown: str | None) -> Con
 
     lines = said(None, False)
     if phase is not None:
-        lines = (lines[0].replace(_NO_DETAILS, f": {phase} (UNAVAILABLE)."), *lines[1:])
+        # After what ends the line, as `errors.connection_error` writes it: no space
+        # before the colon.
+        lines = (
+            lines[0].replace(f" {_NO_DETAILS}", f": {phase} (UNAVAILABLE)."),
+            *lines[1:],
+        )
     if unknown is not None and sent_none:
         lines = (*lines[:1], said(_NONE_SENT, True)[1], *lines[2:])
     return ConnectionError("\n".join(lines))
