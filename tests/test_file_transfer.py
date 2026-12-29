@@ -343,6 +343,65 @@ def test_a_folder_that_holds_no_file_says_so_before_any_pattern_is_named(tmp_pat
     assert str(refused.value) == f"The folder {shown} holds no file to send."
 
 
+def test_the_handle_of_the_root_is_closed_after_a_walk_that_failed(tmp_path, monkeypatch):
+    """A walk that fails leaves no handle of the root open: not in a walk alone,
+    not in a send, and not when Ctrl+C ends the walk of a send."""
+    root = tree(tmp_path / "folder", "a.txt")
+    (root / "link").symlink_to(root / "a.txt")
+    real = file_transfer.open_root
+    kept = []
+
+    def opening(directory):
+        found = real(directory)
+        kept.append((found, found.handle))
+        return found
+
+    monkeypatch.setattr(file_transfer, "open_root", opening)
+    link = "link is a symbolic link"
+
+    with pytest.raises(errors.InvalidManifestError, match=link):
+        file_transfer.walk(root)
+    with pytest.raises(errors.InvalidManifestError, match=link):
+        nest.send_files(root)
+
+    def interrupted(directory, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_transfer, "walk", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        nest.send_files(root)
+
+    assert len(kept) == 3
+    for kept_root, handle in kept:
+        assert kept_root.closed
+        # The handle itself is closed: the system no longer knows it.
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(handle)
+
+
+def test_the_root_is_opened_without_following_a_link(tmp_path, monkeypatch):
+    """The folder of the root is opened once, with `O_NOFOLLOW` and
+    `O_DIRECTORY`: a link in its place is refused by the system and never
+    followed. The handle is closed when a walk alone ends."""
+    root = tree(tmp_path / "folder", "a.txt")
+    flags = []
+    real = os.open
+
+    def opening(name, given, *args, **kwargs):
+        if os.fspath(name) == os.fspath(root):
+            flags.append(given)
+        return real(name, given, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+    walked = file_transfer.walk(root)
+
+    assert [entry.path for entry in walked.entries] == ["a.txt"]
+    assert len(flags) == 1
+    assert flags[0] & (os.O_NOFOLLOW | os.O_DIRECTORY) == os.O_NOFOLLOW | os.O_DIRECTORY
+    assert walked.root.closed
+
+
 def test_bytes_are_seen_on_a_socket_whose_handle_is_a_high_number():
     """`select.select` takes no handle from 1024 on: the check for bytes
     waiting is asked through `selectors`, which takes a handle of any number."""
