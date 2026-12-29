@@ -138,9 +138,6 @@ from ..authz.service import is_platform_admin
 from ..backends.slurm import (
     LogWindow,
     SlurmBackend,
-    member_build_log,
-    operator_side_build_failure,
-    operator_side_build_message,
 )
 from ..compute_network import failure_hint
 from ..db._transaction import transaction
@@ -161,7 +158,6 @@ from ..detached import (
     latest_attempt,
     observed_status,
     preparation_stage,
-    withhold_operator_detail,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
 from ..execution_search import (
@@ -180,6 +176,7 @@ if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..authz import ExecutionAccess, Principal
     from ..db.packages import EnvironmentSelection, PackageDownload
+    from ..proto import execution_pb2
     from ..rpc_guard import TokenBuckets
     from .web import _Handler
 
@@ -600,6 +597,7 @@ class ExecutionConsole:
         admission = self._admission()
         self._limit(who)
         record = self._record(who, project_id, execution_id, Action.RUN_READ)
+        # The recorded state is read after the refresh.
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
@@ -617,12 +615,9 @@ class ExecutionConsole:
         # build's state and, with the output, its failure reason.
         session = session_allows(who, Action.ARTIFACT_READ_SENSITIVE)
         platform_admin = self._platform_admin(who)
-        # How much build detail the page shows is a separate matter (#427): a
-        # Platform administrator who may also read the output sees the operator's.
+        # Which error texts the page shows is a separate matter (#427): a Platform
+        # administrator who may also read the output sees the recorded ones.
         operator = read_output and platform_admin
-        if read_output and not operator:
-            # An operator-side build failure's node and settings are not the member's (#427).
-            withhold_operator_detail(status)
         read_worker_log = bool(session) and platform_admin
         # Why the page leaves the worker and build log tabs out, named as the
         # routes would refuse them, so it can say so instead of hiding them.
@@ -674,6 +669,20 @@ class ExecutionConsole:
             latest.status == "succeeded"
             or (latest.status == "failed" and latest.error_kind == REMOTE_APPLICATION_ERROR)
         )
+        shown = [
+            _attempt(
+                execution,
+                a,
+                accounting.get(a.attempt_number),
+                builds.get(a.id),
+                downloads.get(a.id),
+                selections.get(a.id),
+                output=read_output,
+                operator=operator,
+            )
+            for a in attempts
+        ]
+        error_message = shown[-1]["error_message"] if shown else (status.error_message or None)
         row.update(
             {
                 "state": status.state,
@@ -682,7 +691,7 @@ class ExecutionConsole:
                 "terminal": status.terminal,
                 "slurm_state": status.slurm_state or None,
                 # Free-form text is output (#338): the state and error_kind are not.
-                "error_message": (status.error_message or None) if read_output else None,
+                "error_message": error_message if read_output else None,
                 "exit_code": status.exit_code if status.exit_code_known else None,
                 "exit_signal": status.exit_signal if status.exit_code_known else None,
                 "outcome": status.outcome or None,
@@ -693,19 +702,7 @@ class ExecutionConsole:
         return {
             "execution": row,
             "compute_network": compute_network,
-            "attempts": [
-                _attempt(
-                    execution,
-                    a,
-                    accounting.get(a.attempt_number),
-                    builds.get(a.id),
-                    downloads.get(a.id),
-                    selections.get(a.id),
-                    output=read_output,
-                    operator=operator,
-                )
-                for a in attempts
-            ],
+            "attempts": shown,
             "permissions": {
                 "read_output": read_output,
                 "read_worker_log": read_worker_log,
@@ -1313,12 +1310,11 @@ def _attempt(
     output: bool = False,
     operator: bool = False,
 ) -> dict[str, object]:
-    status = execution_status(execution, attempt, "recorded")
-    # A member sees a build failure attributed to the operator as such, and any other build
-    # log without the lines meant for operators; a Platform administrator sees it all (#427).
-    member = output and not operator
-    hidden = member and operator_side_build_failure(attempt.error_message)
-    message = operator_side_build_message(execution.execution_id) if hidden else None
+    # A Platform administrator sees the recorded texts, anyone else those of
+    # `detached.caller_texts`.
+    status = execution_status(
+        execution, attempt, "recorded", build=build, operator=lambda: operator
+    )
     return {
         "attempt": attempt.attempt_number,
         "state": status.state,
@@ -1327,7 +1323,7 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": (message or attempt.error_message) if output else None,
+        "error_message": (status.error_message or None) if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
         "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
@@ -1344,9 +1340,7 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(
-            build, output=output, member=member, execution_id=execution.execution_id
-        ),
+        "environment_build": _build(build, status.environment_build, output=output),
         # Validated metadata (constant reason phrases/codes, node numbers, NCCL
         # variable names only), visible under `run.read`; no user code, log content,
         # hostnames, image paths, interface names, topology lines or NCCL values.
@@ -1382,23 +1376,16 @@ def _notice(selection: EnvironmentSelection | None, *, output: bool) -> dict[str
 
 
 def _build(
-    build: EnvironmentBuild | None, *, output: bool, member: bool = False, execution_id: str = ""
+    build: EnvironmentBuild | None, shown: execution_pb2.EnvironmentBuild, *, output: bool
 ) -> dict[str, object] | None:
     """
     An attempt's environment build step; `None` when none is recorded. Its
     `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
-    they are `None` unless `output` (the caller may read the output). For a `member`
-    (who is not a Platform administrator, #427), a failure attributed to the operator is
-    [`backends.slurm.operator_side_build_message`] without a log tail, and any other log
-    tail loses its lines meant for operators.
+    they are `None` unless `output` (the caller may read the output), and those of
+    `shown`, which has the texts for this caller ([`detached.caller_texts`]).
     """
     if build is None:
         return None
-    reason, tail = (build.failure_reason, build.log_tail) if output else (None, None)
-    if member and operator_side_build_failure(reason):
-        reason, tail = operator_side_build_message(execution_id), None
-    elif member:
-        tail = member_build_log(tail)
     return {
         "source": build.source,
         "state": build.state,
@@ -1407,8 +1394,8 @@ def _build(
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": reason,
-        "log_tail": tail,
+        "failure_reason": (shown.failure_reason or None) if output else None,
+        "log_tail": (shown.log_tail or None) if output else None,
     }
 
 

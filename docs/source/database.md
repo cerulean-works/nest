@@ -57,6 +57,9 @@ the directory to check for `output.pkl`:
 SELECT execution_id, job_dir, error_message FROM jobs WHERE status = 'unknown';
 ```
 
+`error_message` is the full error. Callers get the
+[text of its kind](remote-errors#request-and-execution-ids-in-messages) instead.
+
 A job record moves through these `status` values:
 
 | Status | Meaning |

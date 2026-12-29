@@ -15,6 +15,7 @@ from nest.backends.slurm import (
     PENDING_BLOCKED,
     PENDING_LIMIT,
     PENDING_QUEUED,
+    BuildProgress,
     SlurmBackend,
     SlurmConfig,
     SlurmJobInfo,
@@ -1101,6 +1102,7 @@ class ControllerTests(unittest.TestCase):
         assert result is not None
         self.assertEqual(result.result, b"result")
         self.assertEqual((calls["submit"]["gpu"], calls["submit"]["cpu"]), (2, 4))
+        self.assertIsInstance(calls["prepare"].pop("progress"), BuildProgress)
         self.assertEqual(calls["prepare"], {"pyproject_toml": b"p", "uv_lock": b"l"})
 
     def test_negative_resources_are_invalid_arguments(self):

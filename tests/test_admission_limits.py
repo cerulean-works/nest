@@ -1275,13 +1275,17 @@ class SlurmPolicyTests(_LimitsBase):
         sbatch = self.hpc.bin / "sbatch"
         sbatch.write_text(
             "#!/bin/sh\necho 'sbatch: error: Batch job submission failed: "
-            "Job violates accounting/QOS policy (job submit limit, user size and/or "
+            "Job violates accounting/QOS policy (job submit limit, user'\\''s size and/or "
             "time limits)' >&2\nexit 1\n"
         )
         sbatch.chmod(0o755)
         error = self.refused(lambda: self.batch(gpu=3))
         self.assertNotIn("limit_", dict(error.trailing_metadata()).get("nest-error-kind", ""))
-        self.assertIn("accounting/QOS policy", error.details())
+        self.assertEqual(
+            error.details().split(" Request ID: ")[0],
+            "Slurm refused the job: Job violates accounting/QOS policy (job submit limit, "
+            "user's size and/or time limits). The run was not submitted.",
+        )
         self.assertEqual(self.held(), [])
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "failed")

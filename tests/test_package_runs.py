@@ -422,8 +422,10 @@ class RunTests(_StoreBase):
                 self.refused(lambda: self.detached(other)),
             ):
                 self.assertEqual(call.code(), grpc.StatusCode.INTERNAL)
-                self.assertEqual(
-                    call.details(), "The environment's files and its key don't belong together"
+                self.assertRegex(
+                    call.details() or "",
+                    r"^Nest could not complete the request because of an internal error\. "
+                    r"Nothing was submitted\. Ask your operator\. Request ID: [0-9a-f]{32}\.$",
                 )
         self.assertEqual(len(self.attempts()), 2)
         self.cancel(first)

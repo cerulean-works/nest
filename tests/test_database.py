@@ -837,7 +837,11 @@ class ControllerDatabaseTests(PostgresTestCase):
         self.assertEqual(row["execution_id"], execution_id)
         self.assertEqual(row["job_dir"], str(hpc.base / "jobs" / execution_id))
         self.assertTrue((hpc.base / "jobs" / execution_id / "input.pkl").exists())
-        self.assertIn(f"Execution ID: {execution_id}", error.details())  # ty: ignore[missing-attribute]
+        # The caller has the ID of the record and of the log line that names the directory.
+        self.assertIn(
+            f"Request ID: {row['request_id']}.",
+            error.details(),  # ty: ignore[missing-attribute]
+        )
 
     def test_failure_before_submission_is_recorded_without_a_slurm_job(self):
         url, hpc, settings = self.slurm_controller_settings()

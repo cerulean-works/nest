@@ -782,7 +782,7 @@ def test_the_controller_reports_a_mismatched_copy_to_the_caller(tmp_path, monkey
     assert call.code() == grpc.StatusCode.FAILED_PRECONDITION
     metadata = dict(call.trailing_metadata() or ())
     assert metadata[ERROR_KIND_METADATA] == "worker_bundle_unavailable"
-    assert re.search(r"does not match its checksums", call.details())
+    assert re.search(r"worker files on this Platform could not be used", call.details())
     assert hpc.calls("sbatch") == []
 
 

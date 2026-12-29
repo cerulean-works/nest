@@ -56,7 +56,6 @@ from nest.backends.slurm import (
     batch_script_unsupported_directive,
     batch_script_unsupported_option,
     check_worker_shape,
-    submission_refusal,
     worker_shape,
 )
 from nest.config import (
@@ -68,6 +67,7 @@ from nest.config import (
 )
 from nest.controller import _warn_cpu_only_defaults
 from nest.db.executions import ResolvedOption
+from nest.error_texts import Submitted, call_text
 from nest.errors import (
     ERROR_KIND_METADATA,
     INFRASTRUCTURE_ERRORS,
@@ -1041,16 +1041,7 @@ sbatch: error: invalid partition canary-part for account canary-acct uid=4242 at
 """
 
 
-def test_the_refusal_keeps_only_slurms_reason():
-    reason = submission_refusal(CANARY_STDERR, names=("canary-acct", "canary-part"))
-    assert reason.startswith("QOSMaxCpuPerJobLimit; Batch job submission failed: Job violates")
-    assert "accounting/QOS policy" in reason
-    for canary in ("canary", "192.0.2", "198.51.100", "4242", "/home", "login7", "Welcome"):
-        assert canary not in reason, canary
-    assert submission_refusal("ssh: banner only\n") == "Slurm gave no reason"
-
-
-def test_a_gpu_less_platform_reports_slurms_sanitized_refusal():
+def test_a_gpu_less_platform_reports_slurms_refusal_in_its_known_sentences():
     slurm = _backend(shape=CPU_SHAPE, platform_id="cpuonly")
     refused = _completed(1, b"nest-sbatch-started\n", CANARY_STDERR.encode())
     with (
@@ -1065,9 +1056,12 @@ def test_a_gpu_less_platform_reports_slurms_sanitized_refusal():
         grpc.StatusCode.FAILED_PRECONDITION,
     )
     assert INFRASTRUCTURE_ERRORS["slurm_submission_refused"] is SlurmSubmissionRefusedError
-    assert str(error).startswith("Slurm refused the job: QOSMaxCpuPerJobLimit; ")
-    assert str(error).endswith("Nothing was submitted")
-    assert "canary" not in str(error)
+    assert "canary-acct" in str(error)  # for the Controller log
+    assert call_text(error, "r1", state=Submitted.UNCERTAIN) == (
+        "Slurm refused the job: QOSMaxCpuPerJobLimit; Job violates accounting/QOS policy (job "
+        "submit limit, user's size and/or time limits). The run was not submitted. "
+        "Request ID: r1."
+    )
 
 
 def test_a_gpu_platform_keeps_its_refusal_message():

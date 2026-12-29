@@ -99,13 +99,13 @@ attempt in flight per execution.
 | --- | --- | --- |
 | Refused by policy (Platform, login node, identity, account) | None | `NOT_FOUND`, `PERMISSION_DENIED` or `FAILED_PRECONDITION` with the reason |
 | Database unavailable or commit failed before `sbatch` | None | `UNAVAILABLE`, `nest-error-kind: database_unavailable` |
-| SSH or `sbatch` refused the job | `failed` | The classified error |
+| SSH or `sbatch` refused the job | `failed` | The classified error, with the [text of its kind](remote-errors#request-and-execution-ids-in-messages) |
 | `sbatch` may have run, but no job ID arrived | `unknown` | `UNKNOWN`, `nest-error-kind: submission_unknown` |
 | Slurm accepted the job | `submitted`, then `running`, `succeeded`, `failed` or `cancelled` as `Execute` or `GetJobStatus` observe it | The result or job ID |
 | The job completed, but the function raised | `failed`, `slurm_state` `COMPLETED`, `remote_application_error` | The remote error record (`RemoteExecutionError`), unchanged |
 | The job completed, but its outcome record could not be read, or is missing | stays `submitted` until a status query or the settle sweep reads it (see [Application failures](#application-failures)) | The result, unchanged |
 | The Platform's worker script predates the outcome record | `failed`, `worker_protocol_unsupported`, before anything is staged | `FAILED_PRECONDITION`, `nest-error-kind: worker_protocol_unsupported` |
-| The Platform's copy of the Controller's worker bundle does not match its checksums, or its upload did not verify | `failed`, before anything is staged or submitted | `FAILED_PRECONDITION`, `nest-error-kind: worker_bundle_unavailable`, with what to do (see [Worker bundle](deploy#worker-bundle)) |
+| The Platform's copy of the Controller's worker bundle does not match its checksums, or its upload did not verify | `failed`, before anything is staged or submitted | `FAILED_PRECONDITION`, `nest-error-kind: worker_bundle_unavailable`; the Controller log says what to do (see [Worker bundle](deploy#worker-bundle)) |
 | Slurm accepted the job, but its job ID could not be stored (after brief retries) | `submitting`; the Controller records the kept job ID at its next recovery sweep, also after the attempt was marked `unknown` | `UNKNOWN`, `nest-error-kind: submission_unknown`, with the job ID in `nest-job-id`; never a success |
 | A timeout or lost status query while waiting | stays `submitted` | The classified error; the job is not cancelled |
 
@@ -375,7 +375,8 @@ reconciled automatically.
 Each change goes through the same `unknown`-only, row-locked transition as the
 manual command, so a concurrent operator reconciliation or another replica
 either wins or finds the attempt already settled; only the change that took
-place is recorded. The evidence is stored as the attempt's `error_message` and
+place is recorded. The evidence is stored as the attempt's `error_message`, where only a
+Platform administrator who may read the run's output sees it, and
 in an `execution.reconciled` audit event with `interface` `controller`, reason
 `sacct_match`, and details `via: automatic`, how it matched, the window, the
 `sacct` user, and the job's ID, submit time, state, account and user, plus the

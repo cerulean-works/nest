@@ -74,18 +74,21 @@ from .authz.workload import (
     ServiceDeniedError,
 )
 from .backends.slurm import (
+    BATCH_COMMAND_LIMIT,
     BuildProgress,
     InvalidShapeError,
     ShapeMemoryUnsetError,
     SlurmBackend,
     SlurmConfig,
     StagedSource,
+    batch_command_bytes,
     check_worker_shape,
     environment_id,
     member_build_log,
     new_execution_id,
     operator_side_build_failure,
     operator_side_build_message,
+    shown_state,
     submission_tag,
     worker_shape,
 )
@@ -131,10 +134,9 @@ from .detached import (
     execution_status,
     execution_summary,
     observed_status,
-    operator_detail_in,
-    withhold_operator_detail,
     withhold_output,
 )
+from .error_texts import OWN_TEXT, Submitted, build_unknown_text, call_text, internal_text
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -234,6 +236,8 @@ def _logged_rpc(method):
                         method.__name__,
                         (time.monotonic() - started) * 1000,
                     )
+                    # The answer never has the exception's own text.
+                    _abort_internal(context, grpc.StatusCode.UNKNOWN)
                 raise
             getattr(logger, level)(
                 "RPC completed method=%s elapsed_ms=%.1f",
@@ -329,11 +333,22 @@ def _custom_container(backend) -> bool:
 
 
 def _abort_infrastructure(
-    context, exc: InfrastructureError, status=None, execution_id=None, *, named_id=None
+    context,
+    exc: InfrastructureError,
+    status=None,
+    execution_id=None,
+    *,
+    named_id=None,
+    state: Submitted | None = None,
+    run_job: int | None = None,
+    text: str | None = None,
+    batch: bool = False,
 ):
     """
     Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
-    and for a failed environment build the sanitized end of its log (#234).
+    the text of its kind ([`error_texts.call_text`]), and for a failed environment build the
+    sanitized end of its log (#234). Where the text isn't the error's own message, that is
+    logged here, so it has the request ID the text names.
 
     Args:
         context (`grpc.ServicerContext`): RPC context to abort.
@@ -344,6 +359,12 @@ def _abort_infrastructure(
         named_id (`str`, *optional*): The execution ID an operator-side build failure's
             message names when `execution_id` is unset (a call without the registry,
             which sends no `nest-execution-id`).
+        state ([`error_texts.Submitted`], *optional*): What is certain about the run, for a
+            call that submits one.
+        run_job (`int`, *optional*): The run's own Slurm job, when it has one.
+        text (`str`, *optional*): The text to send, for an error Nest describes itself.
+        batch (`bool`, *optional*, defaults to `False`): Whether the call submits the
+            caller's own batch script.
     """
     metadata = [(ERROR_KIND_METADATA, exc.kind)]
     if exc.job_id is not None:
@@ -354,9 +375,18 @@ def _abort_infrastructure(
     if reason and _METADATA_VALUE.fullmatch(reason):
         metadata.append((PENDING_REASON_METADATA, reason))
     context.set_trailing_metadata(tuple(metadata))
-    details = str(exc)
+    message = str(exc)
+    details = text or call_text(exc, current_request_id(), state=state, job_id=run_job, batch=batch)
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
-    if operator_side_build_failure(details):
+    if details != message:
+        logger.warning(
+            "Error answered with the text of its kind execution_id=%s kind=%s job_id=%s error=%s",
+            execution_id or named_id,
+            exc.kind,
+            exc.job_id,
+            message,
+        )
+    if operator_side_build_failure(message):
         # The node and the Platform settings to change are the operator's (#427): they stay
         # in this log and the Platform administrators' views of the execution.
         logger.warning(
@@ -364,7 +394,7 @@ def _abort_infrastructure(
             "error=%s log_tail=%r",
             execution_id or named_id,
             exc.job_id,
-            details,
+            message,
             tail,
         )
         details = operator_side_build_message(execution_id or named_id)
@@ -383,6 +413,15 @@ def _abort_infrastructure(
         if shown:
             details += f"\nLast lines of the environment build log:\n{strip_sgr(shown)}"
     context.abort(status or exc.status, _status_details(details))
+
+
+def _abort_internal(
+    context, status=grpc.StatusCode.INTERNAL, *, state: Submitted | None = None, run_job=None
+):
+    """Aborts an RPC for a failure without a kind. The caller logged it in the RPC's
+    context, so the log has the request ID the text names."""
+    context.abort(status, internal_text(current_request_id(), state=state, job_id=run_job))
+    raise AssertionError("context.abort raises")
 
 
 def _holds_output(attempt) -> bool:
@@ -438,8 +477,21 @@ class _ConcurrentRepeatError(Exception):
     """A detached submission lost a same-key race; the winner's execution answers it."""
 
 
+class _StoppedBeforeSubmissionError(InfrastructureError):
+    """The Controller stops, so an admitted run doesn't start. Recovery records the same
+    kind for a run it finds in this state."""
+
+    kind = "interrupted_before_sbatch"
+    status = grpc.StatusCode.UNAVAILABLE
+
+
 class _BuildOutcomeUnknown(Exception):
-    """An environment build may still be running; its attempt is recorded `unknown`."""
+    """An environment build may still be running; its attempt is recorded `unknown`. The
+    build's Slurm job is `job_id`, when it is known."""
+
+    def __init__(self, job_id: int | None):
+        super().__init__(job_id)
+        self.job_id = job_id
 
 
 def _still_wanted(context) -> bool:
@@ -571,8 +623,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self.packages = packages if admission is not None else None
         self.file_sets = file_sets
 
-    def _guarded(self, context, call):
-        """Runs an access check, turning a database failure into `UNAVAILABLE`."""
+    def _guarded(self, context, call, *, submits: bool = False):
+        """Runs an access check, turning a database failure into `UNAVAILABLE`. `submits`
+        is set for the checks before a submission, whose refusal says that there was none."""
         try:
             return call()
         except (DatabaseError, DatabaseUnavailableError, psycopg.Error) as exc:
@@ -582,7 +635,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 if isinstance(exc, DatabaseUnavailableError)
                 else DatabaseUnavailableError(
                     "The Controller database is unavailable, so the request was not run. "
-                    "Nothing was submitted; retry later."
+                    + ("Nothing was submitted; retry later." if submits else "Retry later.")
                 )
             )
             _abort_infrastructure(context, error)
@@ -697,6 +750,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     lambda: access.authorize_service_submit(
                         caller, project_id, execution_id=execution_id, details=details
                     ),
+                    submits=True,
                 )
             except ServiceDeniedError as exc:
                 if exc.reason == "provider_denied":
@@ -713,6 +767,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     details=details,
                     platform_bound=platform_bound,
                 ),
+                submits=True,
             )
         except AccessDeniedError as exc:
             _abort_denied(
@@ -776,6 +831,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 lambda: access.require_legacy_authority(
                     principal, attribution["project_id"], execution_id=execution_id
                 ),
+                submits=True,
             )
         except AuthorityRefusedError as exc:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
@@ -871,6 +927,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return self._guarded(
                 context,
                 lambda: decide(principal, project_id, request, execution_id=execution_id),
+                submits=True,
             )
         except AdmissionRefusedError as exc:
             if request.detached and exc.reason == "attempt_in_flight":
@@ -1004,9 +1061,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
         except PackageError as exc:
             _abort_infrastructure(context, exc)
-        except ValueError as exc:
+        except ValueError:
             logger.exception("A call's packages could not be checked")
-            context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+            _abort_internal(context, state=Submitted.NOTHING)
 
     @staticmethod
     def _wait_for_packages(packages: PackageRun, admission, principal, check, until) -> BuildSlot:
@@ -1178,7 +1235,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # reservation (unknown) rather than release it as failed.
                     logger.exception("Environment build outcome unknown")
                     admission_service.build_unknown(admission, exc, build.job_id)
-                    raise _BuildOutcomeUnknown(exc) from exc
+                    raise _BuildOutcomeUnknown(build.job_id) from exc
                 raise
             environment = env_dir.rsplit("/", 1)[-1]
             logger.info("Environment ready environment_id=%s", environment)
@@ -1246,6 +1303,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         build slot the call then needs.
         """
         submitted = False
+        job_id = None
 
         def check(step: str) -> None:
             if not _still_wanted(context):
@@ -1254,7 +1312,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
                 raise ClientGoneError(
                     f"The call was cancelled or its deadline passed before {step}; "
-                    "nothing was submitted"
+                    "the run was not submitted"
                 )
 
         try:
@@ -1275,9 +1333,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 raise AssertionError("context.abort raises") from None
             except _BuildOutcomeUnknown as unknown:
                 exc = unknown.__cause__
+                text = f"{build_unknown_text(unknown.job_id)} Request ID: {current_request_id()}."
                 if isinstance(exc, InfrastructureError):
-                    _abort_infrastructure(context, exc, execution_id=admission.execution_id)
-                context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+                    _abort_infrastructure(
+                        context, exc, execution_id=admission.execution_id, text=text
+                    )
+                context.abort(grpc.StatusCode.INTERNAL, text)
                 raise AssertionError("context.abort raises") from None
             except SubmissionFencedError as exc:
                 admission_service.settle_fenced(admission, exc)
@@ -1334,11 +1395,19 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except InfrastructureError as exc:
             logger.exception("Slurm execution failed kind=%s", exc.kind)
             admission_service.failed(admission, exc, submitted=submitted)
-            _abort_infrastructure(context, exc, execution_id=admission.execution_id)
+            _abort_infrastructure(
+                context,
+                exc,
+                execution_id=admission.execution_id,
+                state=admission_service.submitted_state(admission),
+                run_job=job_id,
+            )
         except (RuntimeError, ValueError) as exc:
             logger.exception("Slurm execution failed")
             admission_service.failed(admission, exc, submitted=submitted)
-            context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+            _abort_internal(
+                context, state=admission_service.submitted_state(admission), run_job=job_id
+            )
         raise AssertionError("context.abort raises")
 
     def _call_notice(self, principal: Principal | ServiceCaller | None, admission) -> bytes | None:
@@ -1476,7 +1545,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             f"{admission.attempt.id} --slurm-job-id {job_id}`.",
             job_id=job_id,
         )
-        _abort_infrastructure(context, error, execution_id=admission.execution_id)
+        _abort_infrastructure(context, error, execution_id=admission.execution_id, text=str(error))
 
     def _submit_job_registry(self, request, context, backend, principal, execution_id, attribution):
         """`SubmitJob` through the Execution Registry."""
@@ -1535,7 +1604,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             logger.exception("Batch job submission failed script=%s", request.script)
             admission_service.failed(admission, exc, submitted=False)
             _abort_infrastructure(
-                context, exc, grpc.StatusCode.FAILED_PRECONDITION, admission.execution_id
+                context,
+                exc,
+                grpc.StatusCode.FAILED_PRECONDITION,
+                admission.execution_id,
+                state=admission_service.submitted_state(admission),
+                batch=True,
             )
             raise AssertionError("context.abort raises") from None
         except InfrastructureError as exc:
@@ -1543,7 +1617,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "Batch job submission failed script=%s kind=%s", request.script, exc.kind
             )
             admission_service.failed(admission, exc, submitted=False)
-            _abort_infrastructure(context, exc, execution_id=admission.execution_id)
+            _abort_infrastructure(
+                context,
+                exc,
+                execution_id=admission.execution_id,
+                state=admission_service.submitted_state(admission),
+            )
             raise AssertionError("context.abort raises") from None
         logger.info("Batch job submitted job_id=%s", job_id)
         if not admission_service.submitted(admission, job_id):
@@ -2149,6 +2228,23 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **attribution,
             )
 
+            # What the answer to a failure may say about the submission.
+            state, run_job = Submitted.NOTHING, None
+            build = BuildProgress()
+
+            def build_text(exc: Exception) -> str | None:
+                """The text for a failure while the build's job may still run, unless Nest
+                describes it itself."""
+                if build.job_id is None or not build.may_be_running:
+                    return None
+                if isinstance(exc, InfrastructureError) and exc.kind in OWN_TEXT:
+                    return None
+                return f"{build_unknown_text(build.job_id)} Request ID: {current_request_id()}."
+
+            def before_submit() -> None:
+                nonlocal state
+                state = Submitted.UNCERTAIN
+
             try:
                 environment_id = None
 
@@ -2165,10 +2261,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                             distributed=request.nodes > 0, source=request.HasField("source")
                         )
                     logger.info("Preparing Python environment")
+                    state = Submitted.BUILD_ONLY
 
                     env_dir = backend.prepare_environment_bytes(
                         pyproject_toml=env.pyproject_toml,
                         uv_lock=env.uv_lock,
+                        progress=build,
                     )
 
                     environment_id = env_dir.rsplit("/", 1)[-1]
@@ -2196,7 +2294,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     worker_protocol=protocol,
                     source=_staged_source(request),
                     python_version=_python_version(request),
+                    before_submit=before_submit,
                 )
+                run_job = job_id
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
                 if self.jobs is not None and record is not None:
@@ -2212,14 +2312,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             except InfrastructureError as exc:
                 logger.exception("Slurm execution failed kind=%s", exc.kind)
                 self._fail_record(record, exc)
-                _abort_infrastructure(context, exc, named_id=execution_id)
+                _abort_infrastructure(
+                    context,
+                    exc,
+                    named_id=execution_id,
+                    state=state,
+                    run_job=run_job,
+                    text=build_text(exc),
+                )
             except (RuntimeError, ValueError) as exc:
                 logger.exception("Slurm execution failed")
                 self._fail_record(record, exc)
-                context.abort(
-                    grpc.StatusCode.INTERNAL,
-                    _status_details(str(exc)),
-                )
+                text = build_text(exc)
+                if text is not None:
+                    context.abort(grpc.StatusCode.INTERNAL, text)
+                    raise AssertionError("context.abort raises") from None
+                _abort_internal(context, state=state, run_job=run_job)
 
         # Original local executor. Like dependency files, a source archive is not
         # installed into the Controller's own process (that would run the caller's
@@ -2231,7 +2339,23 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "imports the Controller's own environment",
                 request.source.digest,
             )
-        func, args, kwargs = cloudpickle.loads(request.payload)
+        try:
+            func, args, kwargs = cloudpickle.loads(request.payload)
+        except (AttributeError, ImportError) as exc:
+            logger.exception("Local executor: the call needs something that is not there")
+            if isinstance(exc, ModuleNotFoundError):
+                name, what, known = exc.name, "the module ", nest_function.is_module
+            else:
+                # What `from module import name` asked for; `name` is the module then.
+                name = getattr(exc, "name_from", None) or getattr(exc, "name", None)
+                what, known = "", nest_function.is_qualname
+            needs = f"{what}{name!r}" if isinstance(name, str) and known(name) else "something"
+            context.abort(
+                grpc.StatusCode.UNKNOWN,
+                f"The call needs {needs}, which this Controller's Python does not have; "
+                "nothing was run",
+            )
+            raise AssertionError("context.abort raises") from None
         result = execute(func, *args, **kwargs)
         return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(result))
 
@@ -2262,19 +2386,19 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except InfrastructureError as exc:
             logger.exception("Job status query failed job_id=%s", request.job_id)
             _abort_infrastructure(context, exc)
-        except Exception as exc:
+        except Exception:
             logger.exception("Job status query failed job_id=%s", request.job_id)
-            context.abort(
-                grpc.StatusCode.INTERNAL,
-                _status_details(str(exc)),
-            )
+            _abort_internal(context)
 
         logger.debug("Job status job_id=%s state=%s", request.job_id, state)
         if record is not None and "attempt_id" in record and self.admission is not None:
             self.admission.observe(record, state)
         elif self.jobs is not None:
             self.jobs.observe(request.job_id, state)
-        return execution_pb2.JobStatusResponse(state=state)
+        shown = shown_state(state)
+        if shown != state:
+            logger.warning("Job state not shown job_id=%s state=%r", request.job_id, state)
+        return execution_pb2.JobStatusResponse(state=shown)
 
     @_logged_rpc
     def SubmitJob(self, request, context):
@@ -2314,6 +2438,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Script arguments cannot contain NUL bytes",
+            )
+        options = (request.account, request.partition, request.time)
+        if any("\0" in value for value in (request.workdir, request.script, *options)):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "The batch job's directory, script and options cannot contain NUL bytes; "
+                "nothing was submitted",
+            )
+        size = batch_command_bytes(request.workdir, request.script, request.script_args, options)
+        if size > BATCH_COMMAND_LIMIT:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "The batch job's directory, script, options and arguments are too long "
+                f"together ({size} bytes, at most {BATCH_COMMAND_LIMIT}); nothing was submitted",
             )
         self._refuse_gpus_without_gpus(context, backend, request.gpu)
 
@@ -2379,13 +2517,19 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except RemoteCommandError as exc:
             logger.exception("Batch job submission failed script=%s", request.script)
             self._fail_record(record, exc)
-            _abort_infrastructure(context, exc, grpc.StatusCode.FAILED_PRECONDITION)
+            _abort_infrastructure(
+                context,
+                exc,
+                grpc.StatusCode.FAILED_PRECONDITION,
+                state=Submitted.UNCERTAIN,
+                batch=True,
+            )
         except InfrastructureError as exc:
             logger.exception(
                 "Batch job submission failed script=%s kind=%s", request.script, exc.kind
             )
             self._fail_record(record, exc)
-            _abort_infrastructure(context, exc)
+            _abort_infrastructure(context, exc, state=Submitted.UNCERTAIN)
 
         logger.info("Batch job submitted job_id=%s", job_id)
         if self.jobs is not None and record is not None:
@@ -2625,7 +2769,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self._guarded(context, load)
 
     def _observed_status(
-        self, context, record: dict, *, exit_code: bool = True
+        self,
+        context,
+        record: dict,
+        *,
+        exit_code: bool = True,
+        operator: Callable[[], bool] = lambda: False,
     ) -> execution_pb2.ExecutionStatus:
         """
         The execution's state, refreshed from Slurm through this Controller's own
@@ -2635,7 +2784,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission = self.admission
         assert admission is not None
         return self._guarded(
-            context, lambda: observed_status(admission, record, exit_code=exit_code)
+            context,
+            lambda: observed_status(admission, record, exit_code=exit_code, operator=operator),
         )
 
     def _repeated_submission(self, context, principal, attribution, submission):
@@ -2821,11 +2971,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert self.detached is not None and self.admission is not None
         try:
             self.detached.run(task)
-        except RuntimeError as exc:
+        except RuntimeError:
             # Shutting down: nothing was staged, so this is a known failure.
             self.admission.failed(
                 admission,
-                DatabaseUnavailableError(f"The Controller is stopping ({exc})"),
+                _StoppedBeforeSubmissionError("The Controller is stopping; nothing was submitted"),
                 submitted=False,
             )
             context.abort(
@@ -2894,7 +3044,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 admission_service.failed(admission, exc, submitted=False)
                 if isinstance(exc, PackageError):
                     _abort_infrastructure(context, exc, execution_id=admission.execution_id)
-                context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+                _abort_internal(context, state=admission_service.submitted_state(admission))
 
             def prepare(slot: BuildSlot, failure: Exception | None = None) -> None:
                 self._run_detached(request, admission_service, admission, slot, packages, failure)
@@ -3299,12 +3449,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         its error message and a build's failure reason and `log_tail` are part of
         the run's output (#234, #338), withheld without `artifact.read_sensitive`, as
         are the package names of the notice that its environment can't be rebuilt (#435).
-        Anyone but a Platform administrator sees a build failure attributed to the
-        operator as such, and any other build log without the lines meant for operators
-        ([`detached.withhold_operator_detail`], #427).
+        Anyone but a Platform administrator sees the text of the failure's kind, and a
+        build log without the lines meant for operators ([`detached.caller_texts`], #427).
         """
-        status = self._observed_status(context, record)
         reads_output = self._reads_output(context, principal, record)
+        status = self._observed_status(
+            context,
+            record,
+            operator=lambda: reads_output and self._platform_admin(context, principal),
+        )
         admission = self.admission
         assert admission is not None
         notice = self._guarded(
@@ -3314,8 +3467,6 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             status.rebuild_notice.CopyFrom(notice)
         if not reads_output:
             withhold_output(status)
-        elif operator_detail_in(status) and not self._platform_admin(context, principal):
-            withhold_operator_detail(status)
         return status
 
     def _platform_admin(self, context, principal: Principal | ServiceCaller | None) -> bool:

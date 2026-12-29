@@ -194,6 +194,7 @@ from .db.platforms import (
     Platform,
     PlatformNotFoundError,
 )
+from .error_texts import Submitted, submitted
 from .errors import (
     DatabaseUnavailableError,
     GpuRuntimeMismatchError,
@@ -705,7 +706,7 @@ class DuplicateSubmissionError(Exception):
 class SubmissionFencedError(Exception):
     """
     The attempt's durable `sbatch` fence refused: it was cancelled, or restart
-    recovery settled it, before the `sbatch` about to run. Nothing was submitted.
+    recovery settled it, before the `sbatch` about to run, which then didn't run.
 
     Attributes:
         cancelled (`bool`): Whether a cancellation closed the fence.
@@ -2940,9 +2941,14 @@ class RegistryAdmission:
                     current = None
                 if current is not None and current.status != "submitting":
                     raise self._fenced(admission, current, "staging the payload") from exc
+            logger.error(
+                "Worker protocol not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                exc,
+            )
             raise DatabaseUnavailableError(
-                f"The attempt's worker protocol could not be recorded ({exc}); nothing was "
-                "submitted"
+                "The attempt's worker protocol could not be recorded; the run was not submitted"
             ) from exc
         logger.info(
             "Worker protocol pinned execution_id=%s attempt=%s protocol=%s",
@@ -3233,6 +3239,15 @@ class RegistryAdmission:
         kind = exc.kind if isinstance(exc, InfrastructureError) else "internal"
         job_id = exc.job_id if isinstance(exc, InfrastructureError) and submitted else None
         message = str(exc)
+        # Callers get the text of the kind with the execution ID (nest/error_texts.py).
+        logger.warning(
+            "Execution attempt error execution_id=%s attempt=%s kind=%s submitted=%s error=%s",
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            kind,
+            submitted,
+            message,
+        )
         slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) and submitted else None
         if submitted and slurm_state is not None and slurm_state.startswith("CANCELLED"):
             # Slurm reported the job cancelled: record what happened, not a failure.
@@ -3271,6 +3286,20 @@ class RegistryAdmission:
             admission.attempt.id, kind=admission.execution.kind, job_dir=None
         )
 
+    def submitted_state(self, admission: Admission) -> Submitted:
+        """What the attempt's current record shows about its `sbatch`, for the answer to a
+        failed call ([`error_texts.submitted`]); uncertain when it can't be read."""
+        try:
+            attempt = self.registry.get_attempt(admission.attempt.id)
+        except DatabaseError as exc:
+            logger.warning(
+                "Submission state not read execution_id=%s error=%s", admission.execution_id, exc
+            )
+            return Submitted.UNCERTAIN
+        if attempt is None:
+            return Submitted.UNCERTAIN
+        return submitted(attempt, admission.execution.kind)
+
     def build_unknown(self, admission: Admission, exc: Exception, build_job_id: int | None):
         """
         Records an environment build whose job may still be running (its submission
@@ -3286,10 +3315,12 @@ class RegistryAdmission:
             "Reconcile with --not-submitted once Slurm shows the build finished."
         )
         logger.error(
-            "Environment build outcome unknown execution_id=%s attempt_id=%s build_job_id=%s",
+            "Environment build outcome unknown execution_id=%s attempt_id=%s build_job_id=%s "
+            "error=%s",
             admission.execution_id,
             admission.attempt.id,
             build_job_id,
+            message,
         )
         self._write(
             "unknown",
@@ -3334,9 +3365,16 @@ class RegistryAdmission:
                 admission.attempt.id, worker=worker, log_in_attempt=log_in_attempt
             )
         except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.error(
+                "Submission fence not recorded execution_id=%s attempt=%s step=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                step,
+                exc,
+            )
             raise DatabaseUnavailableError(
-                f"The Controller could not record that {step} was about to run ({exc}); "
-                "nothing was submitted"
+                f"The Controller could not record that {step} was about to run; the run was "
+                "not submitted"
             ) from exc
         if passed:
             return
@@ -3366,6 +3404,10 @@ class RegistryAdmission:
         returns the [`admission.SubmissionFencedError`] to raise.
         """
         cancelled = current is not None and current.cancel_requested_at is not None
+        nothing = (
+            current is not None
+            and submitted(current, admission.execution.kind) is Submitted.NOTHING
+        )
         logger.warning(
             "Submission fenced before %s execution_id=%s attempt=%s status=%s cancelled=%s",
             step,
@@ -3377,7 +3419,8 @@ class RegistryAdmission:
         return SubmissionFencedError(
             f"Execution {admission.execution_id} was "
             + ("cancelled" if cancelled else "settled by the Controller's recovery")
-            + f" before {step}; nothing was submitted",
+            + f" before {step}; "
+            + ("nothing was submitted" if nothing else "the run was not submitted"),
             cancelled=cancelled,
             status=current.status if current else None,
         )

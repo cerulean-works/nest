@@ -396,10 +396,12 @@ def test_controller_logs_original_slurm_error_before_rpc_abort(monkeypatch, capl
     finally:
         server.stop(0).wait()
     assert cast(grpc.Call, error.value).code() == grpc.StatusCode.INTERNAL
-    assert "scheduler failure marker" in cast(grpc.Call, error.value).details()
+    details = cast(grpc.Call, error.value).details() or ""
+    assert "scheduler failure marker" not in details
     assert "status=INTERNAL" in caplog.text
     original = next(r for r in caplog.records if r.message == "Slurm execution failed")
     assert original.exc_info[0] is RuntimeError
+    assert f"Request ID: {original.request_id}." in details
     assert len({r.request_id for r in caplog.records if r.name.startswith("nest.")}) == 1
 
 
