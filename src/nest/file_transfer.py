@@ -330,8 +330,9 @@ class _Answering(http.client.HTTPConnection):
     """A connection to the file store that reads the answer of the store when
     the body could not be sent to its end. The store may refuse a large body
     before reading it and close the connection; the socket then breaks while the
-    body is sent, and the answer is still there to be read. When there is no
-    answer, the error of the socket stands."""
+    body is sent, and the answer is still there to be read. The answer is read
+    only when the connection was made. When there is none, the error of the
+    socket stands."""
 
     _early: http.client.HTTPResponse | None = None
     """The answer read after the body broke off, waiting for the call that
@@ -344,6 +345,10 @@ class _Answering(http.client.HTTPConnection):
             # Nothing was answered: the call ran out of time.
             raise
         except OSError as error:
+            if self.sock is None:
+                # No connection was made, so there is no answer to read: the
+                # error of the socket is the one that ends the call.
+                raise error from None
             try:
                 self._early = self.getresponse()
             except OSError, http.client.HTTPException:

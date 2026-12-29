@@ -234,6 +234,42 @@ def test_another_status_of_the_store_is_an_os_error_that_names_the_file(store, t
         assert part not in " ".join(repr(value) for value in (vars(error), error.args, repr(error)))
 
 
+@pytest.mark.parametrize("where_to", ["a closed port", "a name that does not resolve"])
+def test_a_store_that_nothing_can_connect_to_gives_the_error_of_the_sdk_with_the_real_opener(
+    store, tmp_path, where_to
+):
+    """No connection to the store can be made, with the real opener: the port
+    of the link is closed, or its name does not resolve. The send ends with the
+    error of the SDK, which names the file and keeps no raw error of the
+    connection behind it."""
+    body = body_of(10)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    if where_to == "a closed port":
+        # A port of this machine that the test shows to be closed.
+        held = socket.socket()
+        held.bind((LOOPBACK, 0))
+        port = held.getsockname()[1]
+        held.close()
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((LOOPBACK, port), timeout=5)
+        url = f"http://{LOOPBACK}:{port}/nowhere"
+    else:
+        url = "http://no-such-host.invalid/nowhere"
+    link = dataclasses.replace(link_for(store, body), url=url)
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(link, where.parent)
+
+    error = failed.value
+    assert str(error) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (error.path, error.place, error.status) == ("a.bin", 0, None)
+    assert error.__cause__ is None and error.__context__ is None
+    assert store.made == 0
+
+
 def test_a_store_that_cannot_be_reached_is_an_os_error_that_names_the_file(store, tmp_path):
     body = body_of(10)
     where = tmp_path / "a.bin"
@@ -476,7 +512,9 @@ def test_a_block_already_sent_that_is_written_again_with_the_same_bytes_ends_the
     """A block that the store got already is written again after the first block
     was read, with the same bytes: the file has the size and the SHA-256 of its
     link still, and only its times moved. The send ends before the last block:
-    `fstat` says that the file is no longer the one that was opened."""
+    `fstat` says that the file is no longer the one that was opened.
+
+    """
     body = body_of(3 * BLOCK)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
