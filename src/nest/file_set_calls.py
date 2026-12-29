@@ -362,8 +362,12 @@ def _id(text: str) -> str:
     try:
         UUID(text)
     except TypeError, ValueError, AttributeError:
-        raise ValueError("file_set_id is not a valid UUID") from None
-    return text
+        pass
+    else:
+        return text
+    # Raised outside the block of the `except`, so that the error handled there is
+    # not the context of this one.
+    raise ValueError("file_set_id is not a valid UUID")
 
 
 def _hash(text: str) -> str:
@@ -549,11 +553,15 @@ class _Act:
                 )
             except grpc.RpcError as exc:
                 wait = tries.again(exc)
-                if wait is None:
-                    raise _failed(exc, self, self.config.rpc_timeout) from None
-                _sleep(wait)
-                continue
-            return choice.project_id if choice is not None else None
+                if wait is not None:
+                    _sleep(wait)
+                    continue
+                error = _failed(exc, self, self.config.rpc_timeout)
+            else:
+                return choice.project_id if choice is not None else None
+            # Raised outside the block of the `except`, so that the error handled
+            # there is not the context of this one.
+            raise error
 
     def read(self, name: str, request: Any) -> Any:
         """One call that only reads, sent as `send` sends it, with the deadline of a
@@ -628,10 +636,14 @@ class _Act:
                             error = FileSetUnknownError(unknown, status=status)
                         else:
                             error = _failed(exc, self, deadline, unknown)
-                        raise error from None
+                        break
                     self._pause(wait)
                     continue
-            return answer
+                else:
+                    return answer
+        # Raised outside the block of the `except`, so that the error handled there
+        # is not the context of this one.
+        raise error
 
 
 _REFUSED_BEFORE = frozenset(
@@ -843,8 +855,12 @@ def _list_after(after: str) -> str:
     try:
         UUID(after)
     except TypeError, ValueError, AttributeError:
-        raise ValueError(_LIST_AFTER) from None
-    return after
+        pass
+    else:
+        return after
+    # Raised outside the block of the `except`, so that the error handled there is
+    # not the context of this one.
+    raise ValueError(_LIST_AFTER)
 
 
 def get(act: _Act, file_set_id: str) -> FileSet:

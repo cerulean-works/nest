@@ -432,7 +432,7 @@ def test_a_call_the_controller_ends_raises_the_error_of_its_row(
         assert (error.reason, error.status) == (kind, status)
     assert str(error) == message
     # The call that ended is not chained to the error the SDK raises.
-    assert (error.__cause__, error.__suppress_context__) == (None, True)
+    assert (error.__context__, error.__cause__) == (None, None)
     for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
         assert word not in str(error).lower(), word
     for name in WIRE_NAMES:
@@ -1781,7 +1781,7 @@ def test_a_write_whose_outcome_is_not_known_is_sent_once_and_raises_that(
     assert str(error) == said
     assert said.startswith("Nest cannot say whether")
     assert (len(asked(refusing, name)), waits) == (1, [])
-    assert (error.__cause__, error.__suppress_context__) == (None, True)
+    assert (error.__context__, error.__cause__) == (None, None)
 
 
 _NAMED = "RATE_LIMITED_KIND|ORIGIN_KIND|HPC_AUTHORITY_REASON|FILE_SETS_UNAVAILABLE"
@@ -1972,7 +1972,7 @@ def test_nothing_of_a_call_with_no_kind_reaches_the_error(
         assert "store.example.test" not in written
         assert "abc.def.ghi" not in written
         assert "abc123" not in written
-    assert (error.__cause__, error.__suppress_context__) == (None, True)
+    assert (error.__context__, error.__cause__) == (None, None)
     assert status.name in str(error)
 
 
@@ -2054,7 +2054,7 @@ def test_nothing_of_a_listing_that_ended_badly_reaches_its_error(listing, status
         assert "store.example.test" not in written
         assert "abc.def.ghi" not in written
         assert "abc123" not in written
-    assert (error.__cause__, error.__suppress_context__) == (None, True)
+    assert (error.__context__, error.__cause__) == (None, None)
 
 
 @pytest.mark.parametrize(
@@ -2431,6 +2431,64 @@ def test_a_bearer_or_a_signed_link_in_the_details_of_a_lost_connection_reaches_n
     for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
         assert A_BEARER not in text and A_LINK not in text
     assert ("did not reach the Controller" in str(error)) is change
+
+
+THE_RAW = "bearer a-bearer-of-the-test"
+UNCHAINED = [
+    ("ListEligibleProjects", (grpc.StatusCode.INTERNAL, THE_RAW, ()), ControllerRefusalError),
+    ("GetFileSet", (grpc.StatusCode.INTERNAL, THE_RAW, ()), ControllerRefusalError),
+    (
+        "GetFileSet",
+        (grpc.StatusCode.NOT_FOUND, "gone", ((ERROR_KIND_METADATA, "not_found"),)),
+        FileSetNotFoundError,
+    ),
+    ("GetFileSet", (grpc.StatusCode.UNAVAILABLE, "overloaded", ()), ConnectionError),
+    ("CreateFileSet", (grpc.StatusCode.UNAVAILABLE, "overloaded", ()), FileSetUnknownError),
+    (
+        "CreateFileSet",
+        (grpc.StatusCode.UNAVAILABLE, f"failed to connect to all addresses; {THE_RAW}", ()),
+        ConnectionError,
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "ending", "cls"), UNCHAINED)
+def test_no_error_of_the_wire_is_the_context_of_an_error(listing, name, ending, cls):
+    """An error the SDK raises for a call on file sets or for the listing of Projects
+    holds nothing of the raw error: not as its context, not as its cause, and so in
+    no traceback."""
+    listing.endings[name] = [ending]
+    listing.service.answers["get"] = view()
+
+    with pytest.raises(cls) as raised:
+        if name == "ListEligibleProjects":
+            nest.file_set(str(SET))
+        else:
+            with _Act() as act:
+                if name == "CreateFileSet":
+                    file_set_calls.create(act)
+                else:
+                    act.send(name, ASKED)
+
+    error = raised.value
+    assert (error.__context__, error.__cause__) == (None, None)
+    assert error.__suppress_context__ is False
+    written = (str(error), repr(error), "".join(traceback.format_exception(error)))
+    assert all(THE_RAW not in text for text in written)
+
+
+@pytest.mark.parametrize(
+    ("call", "given"), [(file_set_calls._id, "no ID"), (file_set_calls._list_after, "no ID")]
+)
+def test_the_error_of_a_field_over_its_bound_holds_no_error_of_parsing(call, given):
+    """A field that is no UUID raises `ValueError` outside the block that handled the
+    error of the parsing, so that error is not its context."""
+    with pytest.raises(ValueError) as raised:
+        call(given)
+
+    error = raised.value
+    assert (error.__context__, error.__cause__) == (None, None)
+    assert "badly formed" not in "".join(traceback.format_exception(error))
 
 
 def deadlines(act, name, given):
