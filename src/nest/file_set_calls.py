@@ -1433,7 +1433,7 @@ def send_files(
             file set accepted. Nothing was sent to the store then. Also when a
             file changed while the files were sent: the send ends before the
             seal, and the files sent before and those being sent then stay in
-            the file store; send the folder again with `file_set_id`.
+            the file store; send the folder as a new file set.
         `KeyboardInterrupt`: When Ctrl+C ends the send. The files being sent
             stop at their next block and the files of that round that have not
             started are not sent; the set is not sealed.

@@ -1012,7 +1012,8 @@ class FileChangedError(ValueError):
     set up again.
 
     The message names the file or the page that changed. Nothing was sealed:
-    send the folder again.
+    send the folder as a new file set. A send that takes a file set up again
+    is for a folder that did not change.
     """
 
 

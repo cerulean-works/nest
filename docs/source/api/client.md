@@ -219,8 +219,8 @@ SDK never asks for its deletion by itself.
 what is sent must be the file of its record: a file that changed after the
 walk ends the send with `FileChangedError`, and the seal is not asked:
 
-> The file data/faces.bin changed while the folder was sent. Send the folder
-> again.
+> The file data/faces.bin changed while the folder was sent. Send the folder as
+> a new file set.
 
 When a file ends the send with an error, or you press Ctrl+C while the files
 are sent, the files being sent stop at their next block and the files of

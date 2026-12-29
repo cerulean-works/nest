@@ -316,7 +316,7 @@ the server."""
 def _changed(path: str) -> FileChangedError:
     """The error of a file that is no longer the one the link was made for."""
     return FileChangedError(
-        f"The file {path} changed while the folder was sent. Send the folder again."
+        f"The file {path} changed while the folder was sent. Send the folder as a new file set."
     )
 
 

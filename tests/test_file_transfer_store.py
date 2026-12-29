@@ -139,9 +139,16 @@ def test_a_file_that_is_not_the_one_of_its_link_is_refused_before_any_byte_is_se
     where.write_bytes(body_of(100))
     link = link_for(store, body_of(101))
 
-    with pytest.raises(FileChangedError, match="^The file a.bin changed while the folder was sent"):
+    with pytest.raises(
+        FileChangedError, match="^The file a.bin changed while the folder was sent"
+    ) as changed:
         file_transfer.send_file(link, where)
 
+    # A folder that changed is sent as a new file set: one that did not change
+    # is taken up again with its ID.
+    assert str(changed.value) == (
+        "The file a.bin changed while the folder was sent. Send the folder as a new file set."
+    )
     assert store.made == 0 and store.versions == []
 
 
