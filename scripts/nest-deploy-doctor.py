@@ -451,9 +451,9 @@ def is_no_such_object(
 ) -> bool:
     """Whether stderr is exactly Docker's no-such-object line for the requested
     objects, all of this `kind`. A single-object inspect accepts only one line; a
-    batch accepts one exact line per missing object when `allow_multiple` is true.
-    Any other line, blank line, another object's name or output on stdout is never
-    absence."""
+    batch accepts one exact line per missing object when `allow_multiple` is true
+    (the same object's line twice also counts). Stdout is ignored. Any other line,
+    blank line or another object's name is never absence."""
     template = NO_SUCH_OBJECT_LINE.get(kind) if kind is not None else None
     if template is None:
         return False

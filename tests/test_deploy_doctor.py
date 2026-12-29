@@ -3115,9 +3115,7 @@ class InspectFailureTests(unittest.TestCase):
         for answer in ("not json", "[]", "{}", "null", json.dumps([self.CANARY])):
             with self.subTest(answer=answer):
                 docker = doctor.Docker(
-                    run=lambda argv, answer=answer: doctor.Result(
-                        0, f"{answer} {self.CANARY}", self.CANARY
-                    )
+                    run=lambda argv, answer=answer: doctor.Result(0, answer, self.CANARY)
                 )
                 found, failure = docker.container("cid")
                 self.assertIsNone(found)
@@ -3173,9 +3171,7 @@ class InspectFailureTests(unittest.TestCase):
         ):
             with self.subTest(answer=answer):
                 docker = doctor.Docker(
-                    run=lambda argv, answer=answer: doctor.Result(
-                        0, f"{answer} {self.CANARY}", self.CANARY
-                    )
+                    run=lambda argv, answer=answer: doctor.Result(0, answer, self.CANARY)
                 )
                 found, failure = docker.network("origin")
                 self.assertIsNone(found)
@@ -3555,7 +3551,7 @@ class InspectFailureTests(unittest.TestCase):
 
         for answer in ("not json", "[]", "{}", "null"):
             with self.subTest(answer=answer):
-                result = check(doctor.Result(0, f"{answer} {self.CANARY}", self.CANARY))
+                result = check(doctor.Result(0, answer, self.CANARY))
                 assert result is not None
                 self.assertEqual(result.status, "FAIL")
                 self.assertIn(f"could not inspect volume {volume}", result.detail)
