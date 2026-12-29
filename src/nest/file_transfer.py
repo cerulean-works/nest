@@ -61,11 +61,13 @@ def _folder(directory) -> Path:
     """The folder `directory` names, resolved once, for a system where no handle
     can be used: a link is followed here and nowhere else, and the files are
     reached by their paths under the folder resolved. What is not a folder
-    raises `ValueError`, naming the folder as it was given."""
+    raises `ValueError`, naming the folder as it was given. The path is turned
+    into text here, whatever its kind: a folder given as bytes has no path
+    object made of bytes."""
     real = os.path.realpath(os.fspath(directory))
     if not os.path.isdir(real):
         raise ValueError(f"The folder {manifest.shown(_shown(directory))} is not a folder.")
-    return Path(real)
+    return Path(os.fsdecode(real))
 
 
 def open_root(directory) -> manifest.Root:

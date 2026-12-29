@@ -1110,6 +1110,27 @@ def test_a_folder_given_as_bytes_is_opened_by_that_path(tmp_path):
         assert str(refused.value) == f"The folder {root / 'missing'} is not a folder."
 
 
+def test_a_folder_given_as_bytes_is_reached_by_its_path_where_no_handle_can_be_used(
+    tmp_path, as_windows
+):
+    """As on Windows: no folder is opened, and the files are reached by their
+    paths under the folder resolved once. A folder given as bytes, or by a path
+    object that answers bytes, is walked as when it is given as text, and an
+    error names it as text."""
+    opened, _ = as_windows
+    root = tree(tmp_path / "folder", "a.txt")
+    raw = os.fsencode(root)
+    for given, missing in [(raw, raw + b"/missing"), (AsPath(raw), AsPath(raw + b"/missing"))]:
+        walked = file_transfer.walk(given)
+
+        assert [entry.path for entry in walked.entries] == ["a.txt"]
+        assert (walked.root.path, walked.root.given) == (root, str(root))
+        assert opened and not any(opened)
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(missing)
+        assert str(refused.value) == f"The folder {root / 'missing'} is not a folder."
+
+
 def test_a_folder_whose_name_is_a_byte_that_is_not_utf_8_is_walked_when_given_as_bytes(tmp_path):
     """The name of the folder holds a byte that is no UTF-8, so the folder has
     no name as text that the system tells apart from another. Given as bytes,
