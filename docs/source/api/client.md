@@ -127,6 +127,10 @@ can be done twice.
 - With no kind, the SDK waits 2, 4 and 8 seconds and sends the same call
   again at most 3 times.
 
+Each count is for one call. A refusal of a call that was answered, or whose
+refusal was raised, before counts for nothing, in the thread that made it and
+in any other.
+
 Then the call raises `ControllerRefusalError`. A call that ended in any other
 way is not sent again by the SDK.
 

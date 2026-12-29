@@ -7,6 +7,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+from collections import deque
 from datetime import UTC, datetime
 from typing import cast
 from unittest import mock
@@ -888,22 +890,110 @@ def test_a_public_call_refused_with_no_kind_is_asked_again_two_four_eight_second
     assert (len(asked(refusing, "GetProjectFileDays")), waits) == (4, [2, 4, 8])
 
 
-def test_the_refusals_in_a_row_are_counted_over_the_calls_a_user_makes(refusing, monkeypatch):
-    """The refusals in a row are counted for the process, not for an act. A call the
+def test_a_call_made_after_a_refusal_was_raised_gets_all_its_tries_again(refusing, monkeypatch):
+    """The refusals are counted for one call and by that call alone. A call the
     Controller refused four times with no kind raises; the call a user makes after it,
-    refused the same way once, raises at once, as no call was answered between the two."""
+    refused the same way three times, is sent a fourth time and answered."""
     refusing.endings["GetProjectFileDays"] = [UNMARKED] * 4
     refusing.service.answers["days"] = 7
     waits = waits_of(monkeypatch)
 
-    with pytest.raises(ControllerRefusalError) as first:
+    with pytest.raises(ControllerRefusalError):
         nest.project_file_days()
-    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 5
-    with pytest.raises(ControllerRefusalError) as second:
-        nest.project_file_days()
+    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 7
+    found = nest.project_file_days()
 
-    assert [error.status for error in (first.value, second.value)] == ["RESOURCE_EXHAUSTED"] * 2
-    assert (len(asked(refusing, "GetProjectFileDays")), waits) == (5, [2, 4, 8])
+    assert found == file_set_calls.ProjectFileDays(7, True)
+    assert len(asked(refusing, "GetProjectFileDays")) == 8
+    assert waits == [2, 4, 8, 2, 4, 8]
+
+
+class Places(deque):
+    """The moments of the rate of a test: each one a call takes is kept here as well,
+    and the thread that took it is told its moment."""
+
+    def __init__(self):
+        super().__init__(maxlen=PACE_BURST)
+        self.taken = []
+        self.local = threading.local()
+
+    def append(self, moment):
+        self.taken.append(moment)
+        self.local.moment = moment
+        super().append(moment)
+
+
+def test_the_wait_of_the_pace_is_taken_outside_the_lock(controller, monkeypatch):
+    """A call takes its place under the lock of the rate and waits for it outside: a
+    thread that waits does not hold up the calls of the other threads."""
+    controller.service.answers["get"] = view()
+    held = []
+    monkeypatch.setattr(
+        file_set_calls,
+        "_sleep",
+        lambda seconds: held.append(file_set_calls._rate._lock.locked()),
+    )
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    with _Act() as act:
+        for _ in range(PACE_BURST + 1):
+            act.send("GetFileSet", asked)
+
+    # One wait, for the call after the first twenty, and the lock was free then.
+    assert held == [False]
+
+
+def test_calls_from_several_threads_take_places_of_one_rate(controller, monkeypatch):
+    """Four threads make calls together after twenty calls were made at once: every
+    call is noted once, any twenty calls noted one after another span five seconds, and
+    the waits of the threads overlap instead of following one another. The four threads
+    ask for their first place before any of them waits."""
+    controller.service.answers["get"] = view()
+    places = Places()
+    monkeypatch.setattr(file_set_calls._rate, "_sent", places)
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    gate = threading.Barrier(4)
+
+    def wait(seconds):
+        if not hasattr(places.local, "waited"):
+            places.local.waited = True
+            gate.wait(timeout=60)
+        # A wait ends when the moment of its call comes, wherever the clock stands.
+        clock.now = max(clock.now, getattr(places.local, "moment", clock.now + seconds))
+        clock.waits.append(seconds)
+
+    monkeypatch.setattr(file_set_calls, "_sleep", wait)
+    asked = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+    with _Act() as act:
+        for _ in range(PACE_BURST):
+            act.send("GetFileSet", asked)
+    errors = []
+
+    def run():
+        try:
+            for _ in range(15):
+                nest.file_set(str(SET))
+        except Exception as error:  # noqa: BLE001 - the fault of the thread is the result
+            errors.append(error)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert [thread.is_alive() for thread in threads] == [False] * 4
+    assert errors == []
+    assert len(controller.service.calls) == 80 == len(places.taken)
+    moments = sorted(places.taken)
+    # Twenty at once, then twenty more every five seconds: four groups in all.
+    assert [moments[number] for number in (0, 20, 40, 60, 79)] == [0.0, 5.0, 10.0, 15.0, 15.0]
+    assert all(
+        later - earlier >= PACE_BURST / PACE_CALLS_A_SECOND
+        for earlier, later in zip(moments, moments[PACE_BURST:])
+    )
+    assert clock.now == 15.0
 
 
 OTHER_ENDINGS = [

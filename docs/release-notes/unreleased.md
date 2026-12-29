@@ -726,7 +726,8 @@
   was sent; a link to a file is written to no log. The SDK makes at most 4
   calls a second on file sets after its first 20. It sends the same call again
   after the Controller refused it for its rate: at most 8 times with the kind
-  `rate_limited`, at most 3 times with no kind. A seal has a deadline of 300
+  `rate_limited`, at most 3 times with no kind, and each count is for one
+  call alone. A seal has a deadline of 300
   seconds and is asked again for at most 20 minutes. Still no file goes
   through a link, so a folder cannot be sent from end to end before the next
   parts. See *File sets* on the pages of the SDK and of the errors. No

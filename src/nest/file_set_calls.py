@@ -324,16 +324,39 @@ def _page(data: bytes) -> bytes:
 
 
 class _Rate:
-    """The rate of the calls of the SDK in this process, and its waits after a refusal.
-    One for every act, as a user may make a hundred calls one by one and each opens its
-    own act: a rate held by one act would hold for its calls alone. A lock keeps the
-    state safe for calls from several threads: a call waits and is noted under the lock,
-    so two threads never wait for the same call and then send both."""
+    """The rate of the calls of the SDK in this process: when its last `PACE_BURST`
+    calls may be sent. One for every act, as a user may make a hundred calls one by one
+    and each opens its own act: a rate held by one act would hold for its calls alone.
+
+    It holds nothing else. How often a call that was refused is sent again is counted
+    by that call alone, as `_Tries` says: a refusal that was raised cannot reach a call
+    made later, and threads cannot use up one another's tries."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sent: deque[float] = deque(maxlen=PACE_BURST)
-        """When the last `PACE_BURST` calls were sent, oldest first."""
+        """When the last `PACE_BURST` calls may be sent, oldest first."""
+
+    def pace(self) -> float:
+        """Notes a call under the lock and answers how many seconds to wait before it is
+        sent: none, or the time to `PACE_BURST / PACE_CALLS_A_SECOND` seconds after the
+        oldest of the last `PACE_BURST` calls. The caller takes the wait outside the
+        lock, so a thread that waits holds up no other thread; as every call is noted
+        under the lock, no two calls take one place."""
+        with self._lock:
+            now = moment = _now()
+            if self._sent.maxlen == len(self._sent):
+                moment = max(now, self._sent[0] + PACE_BURST / PACE_CALLS_A_SECOND)
+            self._sent.append(moment)
+        return moment - now
+
+
+class _Tries:
+    """The refusals of one call of the protocol, in a row. One for every call sent, so
+    each starts at zero: the refusals of a call answered or raised before count for
+    nothing, in the thread that made them and in any other."""
+
+    def __init__(self) -> None:
         self._pacer = Pacer()
         """Counts the refusals with the kind `rate_limited`, in a row."""
         self._unmarked = 0
@@ -347,29 +370,12 @@ class _Rate:
         [`polling.MAX_REFUSALS`] refusals in a row. With no kind it waits 2, 4 and 8
         seconds, for at most [`UNMARKED_TRIES`]. A call that ended another way is not
         sent again."""
-        with self._lock:
-            if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
-                return None
-            if is_rate_limited(exc):
-                return self._pacer.after_refusal(exc)
-            self._unmarked += 1
-            return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
-
-    def answered(self) -> None:
-        """The Controller answered a call: the refusals in a row start again."""
-        with self._lock:
-            self._pacer.refusals = 0
-            self._unmarked = 0
-
-    def pace(self) -> None:
-        """Waits before a call when the SDK sent `PACE_BURST` calls in less time than they
-        take at `PACE_CALLS_A_SECOND`; then notes the call."""
-        with self._lock:
-            if self._sent.maxlen == len(self._sent):
-                wait = self._sent[0] + PACE_BURST / PACE_CALLS_A_SECOND - _now()
-                if wait > 0:
-                    _sleep(wait)
-            self._sent.append(_now())
+        if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+            return None
+        if is_rate_limited(exc):
+            return self._pacer.after_refusal(exc)
+        self._unmarked += 1
+        return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
 
 
 _rate = _Rate()
@@ -399,14 +405,17 @@ class _Act:
         """One call of the protocol `name`, with the session as it stands when it is
         sent. The answer is the message of the protocol as it came."""
         deadline = self.config.rpc_timeout if timeout is None else timeout
+        tries = _Tries()
         while True:
-            _rate.pace()
+            wait = _rate.pace()
+            if wait > 0:
+                _sleep(wait)
             metadata = client.poll_metadata(self.config, self.metadata, self.session)
             with rpc_context(f"the file set call ({name})", deadline):
                 try:
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
                 except grpc.RpcError as exc:
-                    wait = _rate.again(exc)
+                    wait = tries.again(exc)
                     if wait is None:
                         error = _failed(exc, self, deadline)
                         if error is None:
@@ -414,7 +423,6 @@ class _Act:
                         raise error from exc
                     _sleep(wait)
                     continue
-            _rate.answered()
             return answer
 
 
