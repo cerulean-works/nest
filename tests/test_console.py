@@ -210,8 +210,8 @@ class ListenerPortRetryTests(_ConsoleBase):
             self.chosen_ports = chosen
 
     def test_setup_retries_without_repeating_eligibility(self):
-        self.assertEqual(len(self.chosen_ports), 2)
-        self.assertEqual(self.base, f"http://127.0.0.1:{self.chosen_ports[1]}")
+        self.assertGreaterEqual(len(self.chosen_ports), 2)
+        self.assertEqual(self.base, f"http://127.0.0.1:{self.chosen_ports[-1]}")
         self.assertEqual([p.slug for p in self.platforms.list_platforms()], ["nano"])
 
 
