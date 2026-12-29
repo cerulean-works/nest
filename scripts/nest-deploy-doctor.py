@@ -184,6 +184,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 DEFAULT_ORIGIN_SUBNET = "172.31.250.0/28"
 DEFAULT_GATEWAY_ADDRESS = "172.31.250.2"
@@ -319,6 +320,7 @@ SETTINGS = (
 
 Runner = Callable[[Sequence[str]], "Result"]
 Capture = Callable[[Sequence[str]], "Captured"]
+T = TypeVar("T")
 
 
 class DockerError(RuntimeError):
@@ -457,8 +459,8 @@ def inspect_failure(argv: Sequence[str], result: Result) -> str | None:
 
 
 def inspect_answer(
-    argv: Sequence[str], result: Result, parse: Callable[[str], object]
-) -> tuple[object | None, str | None]:
+    argv: Sequence[str], result: Result, parse: Callable[[str], T]
+) -> tuple[T | None, str | None]:
     """(answer, None) for a usable exit-0 answer, (None, None) when Docker says the
     object does not exist, and (None, failure) otherwise. An exit-0 answer that
     cannot be parsed is reported as unusable without inventing an exit code."""
@@ -571,7 +573,7 @@ class Docker:
         answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
         if failure:
             raise DockerError(failure)
-        return answer or []
+        return answer if answer is not None else []
 
     def network(self, reference: str) -> tuple[dict | None, str | None]:
         """One network by ID or name, and the safe failure when Docker cannot answer.
@@ -600,7 +602,7 @@ class Docker:
         answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
         if failure:
             raise DockerError(failure)
-        return answer or []
+        return answer if answer is not None else []
 
     def container(self, name: str) -> tuple[dict | None, str | None]:
         """One container by ID or name, and the safe failure when Docker cannot answer.
@@ -637,7 +639,7 @@ class Docker:
         answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
         if failure:
             raise DockerError(failure)
-        return answer or []
+        return answer if answer is not None else []
 
     def inspect(self, ids: Sequence[str]) -> list[dict] | None:
         if not ids:
@@ -666,7 +668,7 @@ class Docker:
         answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
         if failure:
             raise DockerError(failure)
-        return answer or []
+        return answer if answer is not None else []
 
     def full_logs(self, container_id: str, since: str | None) -> str:
         """Every log line of a container, both streams; raises when Docker cannot
@@ -2304,7 +2306,7 @@ def git_output(checkout: str, *args: str) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
-def parse_host_image_labels(text: str) -> dict:
+def parse_host_image_labels(text: str) -> dict[str, str]:
     labels = json.loads(text)
     if labels is None:
         return {}
@@ -2313,7 +2315,7 @@ def parse_host_image_labels(text: str) -> dict:
     return labels
 
 
-def parse_registry_image_labels(text: str) -> dict:
+def parse_registry_image_labels(text: str) -> dict[str, str]:
     image = json.loads(text)
     if image is None:
         image = {}
