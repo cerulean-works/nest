@@ -309,11 +309,13 @@ _tick = time.monotonic_ns
 _sleep = time.sleep
 
 
-BY_HANDLE = os.open in os.supports_dir_fd
-"""Whether `os.open` takes `dir_fd` here. It does: a file of a folder is opened
-through a handle of the folder's root, folder by folder. It does not: the file
-is opened by its path, and nobody else should be able to change the folder
-during a send."""
+BY_HANDLE = os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+"""Whether a folder can be used through a handle here: `os.open` takes
+`dir_fd` and `os.scandir` takes a handle. Both hold: a folder is listed
+through a handle, and a file of a folder is opened through a handle of the
+folder's root, folder by folder. One does not, as on Windows: a folder is
+listed by its path and the file is opened by its path, and nobody else should
+be able to change the folder during a send."""
 
 _DIR_FLAGS = (
     os.O_RDONLY
@@ -446,12 +448,15 @@ def open_under(root, relative: str) -> int:
         os.close(folder)
 
 
-def open_folder(root, relative: str) -> int:
+def open_folder(root, relative: str) -> int | str:
     """The handle of the folder at `relative` under the folder `root`, open to
     read only and without following a link. The walk of a folder lists each
     folder through the handle this answers, so a link put in the place of a
     folder is refused and never followed. Each folder of `relative` is opened
     through the handle of the folder above it. The caller closes the handle.
+    Where no handle can be used ([`BY_HANDLE`] is false), no folder is opened:
+    a link in the place of a folder of the path is refused by its path, and
+    the path of the folder is the answer, to be listed by its path.
 
     Args:
         root: The folder the path is under, as `file_transfer.walk` resolved
@@ -461,7 +466,8 @@ def open_folder(root, relative: str) -> int:
             empty for `root` itself.
 
     Returns:
-        `int`: The handle of the folder.
+        `int | str`: The handle of the folder, or its path where no handle can
+        be used.
     Raises:
         `ManifestRefused`: A folder of the path is a link, is not a folder or
             cannot be opened. `OSError` when `root` itself cannot be opened.
@@ -469,14 +475,25 @@ def open_folder(root, relative: str) -> int:
     parts = relative.split("/") if relative else []
     where = os.path.join(os.fspath(root), *parts)
     if not BY_HANDLE:
+        # By path: no folder is opened and no handle is given. A link in the
+        # place of a folder of the path is refused by its path, as the system
+        # refuses a link opened as a folder without following it.
+        for depth in range(1, len(parts) + 1):
+            if os.path.islink(os.path.join(os.fspath(root), *parts[:depth])):
+                told = "/".join(parts[:depth])
+                raise _no_folder(told, OSError(errno.ELOOP, "symbolic link loop"), True)
         try:
-            return os.open(where, _DIR_FLAGS)
+            mode = os.stat(where).st_mode
         except OSError as error:
             if relative:
-                # By path the link is asked for by its path, as the system
-                # refuses a link opened as a folder without following it.
-                raise _no_folder(relative, error, os.path.islink(where)) from None
+                raise _no_folder(relative, error, False) from None
             raise
+        if not stat.S_ISDIR(mode):
+            error = OSError(errno.ENOTDIR, "Not a directory")
+            if relative:
+                raise _no_folder(relative, error, False) from None
+            raise error
+        return where
     if not parts:
         return _opening(root)
     folder = _opening(root)

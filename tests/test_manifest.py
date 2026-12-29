@@ -561,11 +561,14 @@ def test_a_folder_is_opened_through_a_handle_by_which_its_entries_are_listed(
         ("data/more", ["notes.txt"]),
     ]:
         folder = manifest.open_folder(root, relative)
+        assert isinstance(folder, int) is by_handle
         try:
             with os.scandir(folder) as found:
                 assert sorted(entry.name for entry in found) == names
         finally:
-            os.close(folder)
+            # By handle the answer is closed; by path it is the path of the folder.
+            if isinstance(folder, int):
+                os.close(folder)
 
     # The folder with no file in it is changed into a link, then into a file.
     more = root / "data" / "empty"

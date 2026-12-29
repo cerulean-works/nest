@@ -108,7 +108,9 @@ def _under(
         except OSError as error:
             raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
         finally:
-            os.close(folder)
+            # By path the answer is the path of the folder, not a handle.
+            if isinstance(folder, int):
+                os.close(folder)
         for name, seen in entries:
             path = f"{prefix}/{name}" if prefix else name
             # A folder that is left out is answered as its one entry and is not

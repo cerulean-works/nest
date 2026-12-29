@@ -156,9 +156,9 @@ The folder you give is opened once, before the walk, and stays open until the
 send ends: a folder above it that is moved, or changed into a link, during the
 send changes nothing of what is sent.
 
-On a system where a file cannot be opened through a handle of a folder, the
-file is opened by its path. There, nobody else should be able to change the
-folder during a send.
+On a system where a folder cannot be used through a handle, as on Windows,
+each folder is listed by its path and each file is opened by its path. There,
+nobody else should be able to change the folder during a send.
 
 **A file changed just before the send.** Some file systems keep the times of a
 file in whole seconds, so a rewrite of the same size inside the second of the

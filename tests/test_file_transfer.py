@@ -3,8 +3,10 @@ of a folder, the walk of the folder, `exclude`, and the line told before the
 first call. No store and no server of gRPC is needed: what goes through a link
 is in `tests/test_file_transfer_store.py`."""
 
+import errno
 import hashlib
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -669,22 +671,94 @@ def test_a_folder_changed_into_a_link_after_its_handle_was_taken_ends_the_walk(
     assert hashed == ["a.txt", "data/notes.txt"]
 
 
-def test_the_walk_opens_each_folder_by_its_path_where_no_handle_can_be_used(tmp_path, monkeypatch):
-    """On a system where a folder cannot be opened through a handle of another,
-    each folder is opened by its path, and the walk ends with the same files."""
+@pytest.fixture
+def as_windows(monkeypatch) -> tuple[list[bool], list[str]]:
+    """Stands in `os.open` and `os.scandir` as they are on Windows, where a
+    folder cannot be opened and `os.scandir` takes no handle: `os.open` of a
+    folder fails, and `os.scandir` of a number fails. Answers what the files
+    were opened through (`dir_fd` given or not) and the names of the folders
+    that were listed."""
+    # No handle is used at all there, as with a folder on Windows.
     monkeypatch.setattr(manifest, "BY_HANDLE", False)
-    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt", "data/more/c.txt")
-    opened = []
-    real = os.open
+    opened: list[bool] = []
+    listed: list[str] = []
+    real_open, real_scandir = os.open, os.scandir
 
     def opening(name, *args, **kwargs):
+        if stat.S_ISDIR(os.stat(name).st_mode):
+            raise PermissionError(errno.EACCES, "Opening a folder is not allowed")
         opened.append(kwargs.get("dir_fd") is not None)
-        return real(name, *args, **kwargs)
+        return real_open(name, *args, **kwargs)
+
+    def listing(target):
+        if isinstance(target, int):
+            raise TypeError("scandir: illegal argument type")
+        listed.append(os.fsdecode(os.fspath(target)))
+        return real_scandir(target)
 
     monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "scandir", listing)
+    return opened, listed
+
+
+def test_the_walk_lists_each_folder_by_its_path_where_no_handle_can_be_used(tmp_path, as_windows):
+    """As on Windows: a folder cannot be opened, and `os.scandir` takes no
+    handle. Each folder is listed by its path, no folder is opened and no handle
+    is given, and the walk ends with the same files."""
+    opened, listed = as_windows
+    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt", "data/more/c.txt")
 
     assert paths(file_transfer.walk(root)) == ["a.txt", "data/more/c.txt", "data/notes.txt"]
     assert opened and not any(opened)
+    assert listed == [str(root), f"{root}/data", f"{root}/data/more"]
+
+
+def test_an_empty_folder_and_a_folder_with_a_link_end_the_walk_by_path(
+    tmp_path, monkeypatch, as_windows
+):
+    """By path, as on Windows: a folder with no file still ends the walk with its
+    error, and a folder that holds a link, or a link in the place of a folder,
+    ends it naming that path. The same for a folder changed into a link after
+    the folder above it was listed."""
+    empty = tree(tmp_path / "empty", "data/")
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(empty)
+    assert str(refused.value) == f"The folder {empty} holds no file to send."
+
+    root = tree(tmp_path / "folder", "a.txt")
+    (root / "target").write_bytes(b"target")
+    (root / "link").symlink_to(root / "target")
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+    assert str(refused.value) == "The path link is a symbolic link, which is not sent."
+
+    (root / "link").unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "data").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+    assert str(refused.value) == "The path data is a symbolic link, which is not sent."
+
+    # The folder is a real folder when the root is listed, and is changed into
+    # a link before it is opened: the walk ends naming the folder.
+    (root / "data").unlink()
+    (root / "data").mkdir()
+    (root / "data" / "notes.txt").write_bytes(b"notes")
+    real, swapped = manifest.hash_file, []
+
+    def hashing(where, relative):
+        if not swapped:
+            (root / "data").rename(root / "moved")
+            (root / "data").symlink_to(outside, target_is_directory=True)
+            swapped.append(True)
+        return real(where, relative)
+
+    monkeypatch.setattr(manifest, "hash_file", hashing)
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+    assert str(refused.value) == "The folder data is a symbolic link, which is not sent."
+    assert swapped == [True]
 
 
 def test_a_link_whose_name_holds_a_line_break_is_named_in_an_escaped_form(tmp_path):
