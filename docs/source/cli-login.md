@@ -316,7 +316,13 @@ CLI                               Nest auth listener                   Browser
    returns a secret device code, a user code such as `BCDF-GHJK` (8 letters, no
    vowels), the approval link, `expires_in` (600 seconds) and the polling
    `interval`. Only SHA-256 digests of both codes are stored, in
-   `cli_login_requests`. At most 10,000 requests wait at once.
+   `cli_login_requests`. At most 10,000 requests wait for a decision at once; a
+   further one replaces the oldest of them, whose CLI is then told
+   `invalid_grant`. An approved or denied request is never replaced.
+   Expired requests are deleted when another one starts, and by a clean-up that runs
+   every minute. A Controller stores one request at a time: up to 20 more wait for
+   their turn, for at most 5 seconds. Any other gets `503` with the error `busy`
+   and can be sent again.
 2. **Approve.** `GET /auth/cli/approve?code=...` needs a browser session; without
    one it sends the browser to Google sign-in, which returns to this approval. The
    page shows the code, the client name the CLI reported (escaped, and labelled as

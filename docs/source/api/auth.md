@@ -122,13 +122,11 @@ See [Sign in from the command line](../cli-login). The client side is
 
 [[autodoc]] db.DecidingSessionNotActiveError
 
-## Pending sign-ins
+[[autodoc]] auth.SignInCleaner
 
-[[autodoc]] db.LoginFlowStore
+## Sign-in state
 
-[[autodoc]] db.LoginFlow
-
-[[autodoc]] db.TooManyPendingSignInsError
+[[autodoc]] auth.SignInStates
 
 ## CI workload identity
 

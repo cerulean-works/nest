@@ -196,6 +196,11 @@
   the earlier limits, set `NEST_AUTH_REFRESH_TTL=86400` and
   `NEST_AUTH_SESSION_MAX_LIFETIME=604800`. An operator ends every session of a User with
   `nest-db sessions revoke --user-id`.
+- **Starting a sign-in is simpler.** The Controller signs the OAuth `state` instead of
+  storing it. There is no new setting and no migration. Google sign-ins in progress
+  during the upgrade have to start again. The new metric `nest_cli_start_total` needs
+  the updated `nest-monitor.py`. `db.LoginFlowStore`, `db.LoginFlow` and
+  `db.TooManyPendingSignInsError` are gone.
 - **Windows: commands that run at once no longer end the login (#509).** Windows had no
   lock around the refresh, so two commands could send the same refresh secret, which
   Nest takes for a stolen one and ends the login. They now take turns, as on Linux and

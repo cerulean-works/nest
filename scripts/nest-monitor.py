@@ -527,6 +527,7 @@ SIGN_IN_REASONS = (
 )
 SIGNALS = {
     "sign_in": {"outcome": ("ok", "failed"), "reason": SIGN_IN_REASONS},
+    "cli_start": {"outcome": ("replaced", "busy")},
     "cli_approval": {
         "outcome": ("approved", "denied", "failed"),
         "reason": (
@@ -561,6 +562,10 @@ SIGNAL_METRICS = {
     "sign_in": (
         "nest_sign_in_total",
         "Google sign-in callbacks, by outcome and refusal reason.",
+    ),
+    "cli_start": (
+        "nest_cli_start_total",
+        "nest login starts at the limit of waiting ones, by outcome.",
     ),
     "cli_approval": (
         "nest_cli_approval_total",

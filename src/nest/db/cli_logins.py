@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from .. import signals
 from .._logging import get_logger
 from ._transaction import as_uuid, transaction
 from .connection import Database
@@ -27,6 +28,9 @@ logger = get_logger("nest.db.cli_logins")
 CLI_LOGIN_CAP_LOCK_CLASS = 0x4E53434C
 """First key of the `pg_advisory_xact_lock` that serializes the pending CLI sign-in
 cap ("NSCL")."""
+
+EXPIRED_KEPT = 60.0
+"""Seconds [`db.CLILoginStore.delete_expired`] keeps a request after it expired."""
 
 _COLUMNS = (
     "id, scope, client_name, status, user_id, decided_by_session_id, session_id, "
@@ -129,11 +133,13 @@ class CLILoginStore:
         max_pending: int,
     ) -> CLILoginRequest:
         """
-        Stores a pending request, first deleting expired ones.
+        Stores a pending request, first deleting expired ones. When `max_pending`
+        unexpired requests wait, the oldest of them make room for it; an
+        approved or denied request is never deleted before it expires.
 
         Raises:
-            [`db.TooManyPendingCLILoginsError`]: If `max_pending` unexpired requests
-                already wait, which bounds what unauthenticated requests can store.
+            [`db.TooManyPendingCLILoginsError`]: If `max_pending` requests wait and
+                none could make room, because each is being decided or polled.
             [`db.UserCodeCollisionError`]: If the user code is in use.
         """
         _digest(device_code_hash, "device_code_hash")
@@ -147,8 +153,17 @@ class CLILoginStore:
                 "SELECT count(*) AS pending FROM cli_login_requests WHERE status = 'pending'"
             ).fetchone()
             assert row is not None
+            replaced = 0
             if row["pending"] >= max_pending:
-                raise TooManyPendingCLILoginsError("Too many CLI sign-ins are pending")
+                # A request that is being decided or polled is locked: skip it.
+                replaced = cursor.execute(
+                    "DELETE FROM cli_login_requests WHERE id IN ("
+                    "SELECT id FROM cli_login_requests WHERE status = 'pending' "
+                    "ORDER BY expires_at, id LIMIT %s FOR UPDATE SKIP LOCKED)",
+                    (row["pending"] - max_pending + 1,),
+                ).rowcount
+                if not replaced:
+                    raise TooManyPendingCLILoginsError("Too many CLI sign-ins are pending")
             taken = cursor.execute(
                 "SELECT 1 FROM cli_login_requests WHERE user_code_hash = %s", (user_code_hash,)
             ).fetchone()
@@ -162,8 +177,30 @@ class CLILoginStore:
             ).fetchone()
         assert created is not None
         request = _request(created)
-        logger.info("CLI sign-in started request_id=%s scope=%s", request.id, request.scope)
+        logger.info(
+            "CLI sign-in started request_id=%s scope=%s replaced=%s",
+            request.id,
+            request.scope,
+            replaced,
+        )
+        if replaced:
+            signals.emit("cli_start", outcome="replaced")
         return request
+
+    def delete_expired(self) -> int:
+        """
+        Deletes requests that expired at least [`db.cli_logins.EXPIRED_KEPT`] seconds
+        ago; returns how many. Until then a CLI that still polls is told
+        `expired_token`.
+        """
+        with transaction(self.database, None, "delete expired CLI sign-ins") as cursor:
+            # The lock of `create`, so the two never wait for each other's rows.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s, 0)", (CLI_LOGIN_CAP_LOCK_CLASS,))
+            return cursor.execute(
+                "DELETE FROM cli_login_requests "
+                "WHERE expires_at <= now() - make_interval(secs => %s)",
+                (EXPIRED_KEPT,),
+            ).rowcount
 
     def find_pending(self, user_code_hash: bytes) -> CLILoginRequest | None:
         """Returns the unexpired pending request for a user code, or `None`."""

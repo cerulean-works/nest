@@ -41,8 +41,12 @@ SIGN_IN_REASONS = (
 """`none` for a sign-in that succeeded, else an [`auth.SIGN_IN_ERRORS`] reason."""
 
 SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
-    # Google sign-in callback (browser, Console and the first half of `nest login`).
+    # Google sign-in callback (browser, Console and the first half of `nest login`), and a
+    # start that was refused.
     "sign_in": {"outcome": ("ok", "failed"), "reason": SIGN_IN_REASONS},
+    # A `nest login` that could not start at once: `replaced` when the oldest waiting
+    # one made room for it, `busy` when it was refused.
+    "cli_start": {"outcome": ("replaced", "busy")},
     # The approval page that finishes `nest login`. `denied` is the User's choice.
     "cli_approval": {
         "outcome": ("approved", "denied", "failed"),

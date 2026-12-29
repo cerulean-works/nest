@@ -2,12 +2,12 @@
 Google sign-in: the OAuth 2.0 authorization code flow with PKCE, run by the server,
 and OpenID Connect ID-token verification.
 
-[`auth.GoogleSignIn.start`] stores a pending sign-in and returns Google's
-authorization URL plus a secret for the browser's sign-in cookie.
-[`auth.GoogleSignIn.finish`] handles the callback: it consumes the pending sign-in
-bound to both the `state` parameter and that cookie, exchanges the code with the
-PKCE verifier, verifies the ID token against Google's published keys, and signs the
-User in by Google's stable `sub`, never by email address.
+[`auth.GoogleSignIn.start`] returns Google's authorization URL, with a signed
+`state`, plus a secret for the browser's sign-in cookie.
+[`auth.GoogleSignIn.finish`] handles the callback: it redeems the `state` together
+with that cookie, exchanges the code with the PKCE verifier, verifies the ID token
+against Google's published keys, and signs the User in by Google's stable `sub`,
+never by email address.
 """
 
 from __future__ import annotations
@@ -35,16 +35,15 @@ from ..db import (
     Identity,
     IdentityStore,
     InvitationStore,
-    LoginFlowStore,
     PlatformAdminBootstrap,
     Session,
     SessionStore,
-    TooManyPendingSignInsError,
     User,
     UserDeletedError,
     UserNotActiveError,
     hash_token,
 )
+from .sign_in_state import SignInStates
 
 logger = get_logger("nest.auth.google")
 
@@ -57,11 +56,8 @@ GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 SIGN_IN_TTL = 600.0
 """Seconds between starting a sign-in and its callback."""
 
-MAX_PENDING_SIGN_INS = 10_000
-"""Most unexpired sign-ins kept at once, bounding what unauthenticated requests store."""
-
 CLOCK_SKEW = 60.0
-"""Seconds of clock difference tolerated for `exp` and `iat`."""
+"""Seconds of clock difference tolerated for `exp` and `iat`, and between replicas."""
 
 ID_TOKEN_ALGORITHMS = ("RS256",)
 """Signature algorithms accepted for ID tokens: Google signs them with RS256."""
@@ -351,7 +347,7 @@ class GoogleSignIn:
         self.timeout = timeout
         self.sessions = sessions or config.sessions
         self.identities = IdentityStore(database)
-        self.flows = LoginFlowStore(database)
+        self.states = SignInStates(self._client_secret, ttl=SIGN_IN_TTL, skew=CLOCK_SKEW)
         self.session_store = SessionStore(database)
         self.database = database
         self.bootstrap = PlatformAdminBootstrap(database, bootstrap_admin_email)
@@ -362,25 +358,16 @@ class GoogleSignIn:
 
     def start(self) -> SignInStart:
         """
-        Stores a pending sign-in and returns where to send the browser.
+        Returns where to send the browser. Nothing is stored: the `state` and the
+        browser's cookie carry the sign-in ([`auth.SignInStates`]).
 
         Raises:
-            [`auth.SignInError`]: `busy` when too many sign-ins are pending.
+            [`auth.SignInError`]: `provider_unavailable` when the client secret
+                cannot be read.
         """
-        state = secrets.token_urlsafe(32)
         binding = secrets.token_urlsafe(32)
+        state = self.states.issue(binding)
         verifier, nonce = derive_flow_secrets(binding)
-        try:
-            self.flows.create(
-                state_hash=hash_token(state),
-                binding_hash=hash_token(binding),
-                provider=self.provider,
-                ttl_seconds=SIGN_IN_TTL,
-                max_pending=MAX_PENDING_SIGN_INS,
-            )
-        except TooManyPendingSignInsError:
-            logger.warning("Sign-in refused: %s pending sign-ins", MAX_PENDING_SIGN_INS)
-            raise SignInError("busy") from None
         params = {
             "client_id": self.config.client_id,
             "redirect_uri": self.config.redirect_url,
@@ -422,18 +409,12 @@ class GoogleSignIn:
             raise SignInError("provider_denied")
         if not state:
             raise SignInError("invalid_state")
-        # Consume first: a state is used at most once, even when a later check fails.
-        flow = self.flows.consume(hash_token(state))
-        if (
-            flow is None
-            or flow.provider != self.provider
-            or not binding
-            or not code
-            or not hmac.compare_digest(flow.binding_hash, hash_token(binding))
-        ):
+        # Redeem first: the state is used up even when a later check fails.
+        redeemed = self.states.redeem(state, binding)
+        if redeemed == "unknown" or not binding or not code:
             logger.warning("Sign-in: callback with an unknown state or another browser's")
             raise SignInError("invalid_state")
-        if flow.expired:
+        if redeemed == "expired":
             raise SignInError("expired")
         verifier, nonce = derive_flow_secrets(binding)
         id_token = self._exchange(code, verifier)
@@ -503,10 +484,22 @@ class GoogleSignIn:
             joined=joined,
         )
 
+    def _client_secret(self) -> str:
+        """The current client secret, never empty."""
+        try:
+            secret = self.config.read_client_secret()
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.error("Sign-in: the client secret cannot be read error=%s", type(exc).__name__)
+            raise SignInError("provider_unavailable") from None
+        if not secret:
+            logger.error("Sign-in: the client secret is empty")
+            raise SignInError("provider_unavailable")
+        register_secret(secret)
+        return secret
+
     def _exchange(self, code: str, verifier: str) -> str:
         """Returns the ID token Google issues for `code`. Follows no redirect."""
-        secret = self.config.read_client_secret()
-        register_secret(secret)
+        secret = self._client_secret()
         body = urlencode(
             {
                 "grant_type": "authorization_code",

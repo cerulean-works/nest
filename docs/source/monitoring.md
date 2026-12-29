@@ -43,7 +43,7 @@ socket.
 | Signal | Collector | Series |
 | --- | --- | --- |
 | Controller and gateway running, Docker health, restarts | `health` | `nest_container_*` |
-| Sign-ins, `nest login` approvals, hosted pilot approval checks | `controller` | `nest_sign_in_total`, `nest_cli_approval_total`, `nest_pilot_approval_checks_total` |
+| Sign-ins, `nest login` starts and approvals, hosted pilot approval checks | `controller` | `nest_sign_in_total`, `nest_cli_start_total`, `nest_cli_approval_total`, `nest_pilot_approval_checks_total` |
 | Remote-call outcomes | `controller` | `nest_remote_calls_total` |
 | Environment builds, operator-side or user-side | `controller` | `nest_env_builds_total` |
 | Run archive, sweep, input.pkl deletion, environment GC, disk checks | `controller` | `nest_run_archive_total`, `nest_run_sweep_total`, `nest_input_deletions_total`, `nest_env_gc_total`, `nest_disk_checks_total` |
@@ -92,12 +92,15 @@ the monitor drops. `nest-monitor.py
 controller` counts the lines it reads from the Controller's log, matched only at the
 start of a line from that logger:
 
-- `nest_sign_in_total{outcome, reason}`: each Google sign-in callback, `ok` or
-  `failed` with the refusal reason (`provider_denied`, `invalid_state`, `expired`,
-  `busy`, `exchange_failed`, `provider_unavailable`, `invalid_token`,
+- `nest_sign_in_total{outcome, reason}`: each Google sign-in callback, and each start
+  that was refused, `ok` or `failed` with the refusal reason (`provider_denied`,
+  `invalid_state`, `expired`, `busy`, `exchange_failed`, `provider_unavailable`, `invalid_token`,
   `unverified_email`, `user_disabled`, `user_deleted`). Only `busy`,
   `exchange_failed`, `provider_unavailable` and `invalid_token` are the operator's
   to fix; the others are the User's own.
+- `nest_cli_start_total{outcome}`: `nest login` starts at the limit of waiting ones:
+  `replaced` when the oldest waiting request made room, `busy` when the start was
+  refused. An ordinary start is not counted.
 - `nest_cli_approval_total{outcome, reason}`: the `nest login` approval page,
   `approved`, `denied` (the User's choice) or `failed` (`not_signed_in`,
   `unknown_code`, `csrf`, `session_ended`, `not_waiting`).
