@@ -19,7 +19,7 @@ import functools
 import hashlib
 import http.client
 import os
-import select
+import selectors
 import socket
 import ssl
 import stat
@@ -402,8 +402,12 @@ look ends soon by itself and a call takes no second `SEND_SECONDS`."""
 
 
 def _waiting(sock: socket.socket) -> bool:
-    """Whether the socket has bytes to read at once, without waiting for any."""
-    return bool(select.select([sock], [], [], 0.0)[0])
+    """Whether the socket has bytes to read at once, without waiting for any.
+    Asked through `selectors`, which takes a handle of any number, where
+    `select.select` fails from 1024 on, and which works on Windows too."""
+    with selectors.DefaultSelector() as waiting:
+        waiting.register(sock, selectors.EVENT_READ)
+        return bool(waiting.select(0.0))
 
 
 class _Answering(http.client.HTTPConnection):

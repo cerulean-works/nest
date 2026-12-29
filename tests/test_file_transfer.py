@@ -6,6 +6,7 @@ is in `tests/test_file_transfer_store.py`."""
 import errno
 import hashlib
 import os
+import socket
 import stat
 from pathlib import Path
 
@@ -340,6 +341,25 @@ def test_a_folder_that_holds_no_file_says_so_before_any_pattern_is_named(tmp_pat
         file_transfer.walk(root, exclude=["*.log"])
 
     assert str(refused.value) == f"The folder {shown} holds no file to send."
+
+
+def test_bytes_are_seen_on_a_socket_whose_handle_is_a_high_number():
+    """`select.select` takes no handle from 1024 on: the check for bytes
+    waiting is asked through `selectors`, which takes a handle of any number."""
+    ours, theirs = socket.socketpair()
+    for number in range(1024, 1100):
+        try:
+            os.fstat(number)
+        except OSError:
+            break
+    else:
+        raise AssertionError("no free handle from 1024 on")
+    with socket.socket(fileno=os.dup2(ours.fileno(), number, inheritable=False)) as handle:
+        assert not file_transfer._waiting(handle)
+        theirs.send(b"x")
+        assert file_transfer._waiting(handle)
+    ours.close()
+    theirs.close()
 
 
 def test_an_error_of_a_folder_sent_as_a_relative_path_names_it_as_given(tmp_path, monkeypatch):
