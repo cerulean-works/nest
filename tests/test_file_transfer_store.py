@@ -40,6 +40,7 @@ from nest.errors import (
     FileSetUnknownError,
     FileTransferError,
     InvalidManifestError,
+    RemoteAccessDeniedError,
 )
 from nest.file_set_calls import FileLink, FileRecord, _Act
 from nest.files import FileBucketClient
@@ -920,6 +921,26 @@ def test_an_error_before_the_file_set_was_made_names_no_file_set(store, served, 
     assert str(refused.value) == 'The pattern "*.none" of exclude matches no file in the folder.'
     assert not hasattr(refused.value, "file_set_id")
     assert names_of(served) == []
+
+
+def test_no_line_is_on_stderr_before_the_file_set_is_made(store, served, tmp_path, capsys):
+    """The one line on stderr comes once the file set is made. A send that
+    ends before the first call, and one whose first call fails, write nothing
+    there."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    with pytest.raises(ValueError):
+        file_set_calls.send_files(where, exclude=("*.none",))
+
+    assert capsys.readouterr().err == ""
+
+    served.endings["CreateFileSet"] = [(grpc.StatusCode.PERMISSION_DENIED, "said the service")]
+
+    with pytest.raises(RemoteAccessDeniedError):
+        file_set_calls.send_files(where)
+
+    assert capsys.readouterr().err == ""
+    assert names_of(served) == ["CreateFileSet"]
 
 
 def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_failed(
