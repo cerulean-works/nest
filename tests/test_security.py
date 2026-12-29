@@ -21,20 +21,22 @@ import uuid
 from concurrent import futures
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import cloudpickle
 import grpc
 import psycopg
 from admin_fixture import owned_project
 from postgres_fixture import PostgresTestCase, connect
+from psycopg.pq import TransactionStatus
 
 from nest import _logging
-from nest.audit import AuditLog, audit_interface, redact_details
+from nest.audit import AuditLog, PendingEvent, audit_interface, redact_details
 from nest.authz import (
     AccessDeniedError,
     AllowedProjects,
     ExecutionAccess,
+    FileSetService,
     Principal,
     ProjectService,
 )
@@ -51,6 +53,7 @@ from nest.config import (
 from nest.controller import ExecutionService, build_access, record_start
 from nest.db import (
     Database,
+    DatabaseError,
     IdentityStore,
     JobStore,
     PlatformStore,
@@ -212,6 +215,241 @@ class RedactionTests(unittest.TestCase):
             log.record("Not An Event", "denied")
         with self.assertRaises(ValueError):
             log.record("run.submit", "maybe")
+
+
+class _Connection:
+    """A stand-in of a pooled connection: what it did with its transaction."""
+
+    autocommit = False
+    refuses_commit = False
+    info = types.SimpleNamespace(transaction_status=1)
+
+    def __init__(self):
+        self.done: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, trace):
+        if kind is None and self.refuses_commit:
+            raise psycopg.OperationalError("commit failed")
+        self.done.append("committed" if kind is None else "rolled back")
+
+    def cursor(self, row_factory=None):
+        return _Cursor(self)
+
+
+class _Cursor:
+    """A stand-in of a cursor: it keeps each statement and its values."""
+
+    def __init__(self, conn):
+        self.connection = conn
+        self.run: list[tuple[str, dict]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *arguments) -> None:
+        return None
+
+    def execute(self, statement, values):
+        self.run.append((statement, values))
+
+
+class _Pool:
+    """A stand-in of the pool: it lends one connection, as the pool commits or
+    rolls back when the block ends."""
+
+    def __init__(self):
+        self.conn = _Connection()
+
+    @contextmanager
+    def connection(self):
+        with self.conn:
+            yield self.conn
+
+
+class RecordOnCursorTests(unittest.TestCase):
+    """[`audit.AuditLog.record_on`] and [`audit.AuditLog.log_and_seal`], with stand-ins
+    in place of the pool. How the acts use them is in `tests/test_file_set_rpc_database.py`."""
+
+    def setUp(self):
+        config = load_database_config({"NEST_DATABASE_URL": "postgresql://nest@127.0.0.1:1/nest"})
+        self.db = Database(config)
+        self.pool = _Pool()
+        self.enterContext(unittest.mock.patch.object(self.db, "_pool", self.pool))
+        self.log = AuditLog(None)
+        self.who, self.lab, self.session = (uuid.uuid4() for _ in range(3))
+        self.where: dict[str, Any] = {
+            "actor_user_id": self.who,
+            "session_id": self.session,
+            "project_id": self.lab,
+            "resource_type": "file_set",
+            "resource_id": str(self.lab),
+        }
+
+    def record(
+        self, cursor: _Cursor, event: str, outcome: str = "succeeded", **where: Any
+    ) -> PendingEvent:
+        """Records one event on the stand-in of a cursor, and answers its event."""
+        return self.log.record_on(cast(psycopg.Cursor[Any], cursor), event, outcome, **where)
+
+    def test_the_line_of_a_row_on_a_cursor_is_written_by_the_caller_after_the_commit(self):
+        """`record_on` writes the row on the cursor and no line. The act that called it
+        gives the event to `log_and_seal` after its transaction committed."""
+        events: list[PendingEvent] = []
+        with self.assertNoLogs("nest.audit", logging.INFO), self.db.connection() as conn:
+            cursor = _Cursor(conn)
+            events.append(
+                self.record(cursor, "file_set.created", details={"kind": "inputs"}, **self.where)
+            )
+            self.assertEqual(self.pool.conn.done, [])
+        self.assertEqual(self.pool.conn.done, ["committed"])
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.assertEqual(self.log.log_and_seal(events), 0)
+        [line] = logs.records
+        [statement] = cursor.run
+        record = json.loads(line.getMessage().removeprefix("Audit "))
+        self.assertEqual(record["interface"], "controller")
+        # The line and the row are the same event.
+        for column, value in statement[1].items():
+            if column != "details":
+                expected = str(value) if isinstance(value, uuid.UUID) else value
+                self.assertEqual(record.get(column), expected, column)
+        self.assertEqual(
+            (statement[1]["details"].obj, record["details"]), ({"kind": "inputs"},) * 2
+        )
+
+    def test_an_act_that_raises_after_its_record_logs_nothing(self):
+        """The row is rolled back with the block, and the act is out of its block with
+        the error: it gives no event to `log_and_seal`, and no line is written."""
+        with (
+            self.assertNoLogs("nest.audit", logging.INFO),
+            self.assertRaises(RuntimeError),
+            self.db.connection() as conn,
+        ):
+            self.record(_Cursor(conn), "file_set.created", **self.where)
+            raise RuntimeError("the act failed after its row was written")
+        self.assertEqual(self.pool.conn.done, ["rolled back"])
+
+    def test_an_act_whose_commit_fails_is_out_of_its_block_with_the_error(self):
+        """A commit that fails raises out of the block of the connection, as an error
+        in the block does: the act gives no event to `log_and_seal`."""
+        self.pool.conn.refuses_commit = True
+        with (
+            self.assertNoLogs("nest.audit", logging.INFO),
+            self.assertRaises(psycopg.OperationalError),
+            self.db.connection() as conn,
+        ):
+            self.record(_Cursor(conn), "file_set.created", **self.where)
+        self.assertEqual(self.pool.conn.done, [])
+
+    def test_an_act_whose_transaction_is_in_error_at_its_end_raises_before_the_commit(
+        self,
+    ):
+        """The helper that opens the transaction of an act looks before the connection
+        goes back and commits. A transaction left in error by a statement whose error
+        the block caught ends the act with an error: the pool then rolls back, where
+        its commit would have been a rollback that says nothing. A transaction that
+        is open, as one is after a statement ran, is committed as before."""
+        service = FileSetService(self.db)
+
+        def status(name: TransactionStatus) -> None:
+            self.pool.conn.info = types.SimpleNamespace(transaction_status=name)
+
+        status(TransactionStatus.IDLE)
+        with service._transaction("make a file set") as (conn, cursor):
+            self.assertIs(cursor.connection, conn)
+            # A statement of the act ran: its transaction is open.
+            status(TransactionStatus.INTRANS)
+        self.assertEqual(self.pool.conn.done, ["committed"])
+
+        status(TransactionStatus.IDLE)
+        with self.assertRaises(DatabaseError) as caught, service._transaction("make a file set"):
+            # A statement failed in the block, and the block caught its error.
+            status(TransactionStatus.INERROR)
+        self.assertIn("make a file set", str(caught.exception))
+        self.assertEqual(self.pool.conn.done, ["committed", "rolled back"])
+
+    def test_an_act_whose_transaction_is_not_open_at_its_end_raises_the_same_way(self):
+        """A transaction that is not in error and is not open either: the block rolled
+        it back by hand (the connection is idle) or the connection was lost (its status
+        is unknown). The driver would commit nothing and raise nothing. Both end the
+        act with the error of a transaction in error, and the pool rolls back."""
+        service = FileSetService(self.db)
+        for name in (TransactionStatus.IDLE, TransactionStatus.UNKNOWN):
+            with self.subTest(status=name):
+                self.pool.conn.info = types.SimpleNamespace(
+                    transaction_status=TransactionStatus.IDLE
+                )
+                with (
+                    self.assertRaises(DatabaseError) as caught,
+                    service._transaction("make a file set"),
+                ):
+                    self.pool.conn.info = types.SimpleNamespace(transaction_status=name)
+                self.assertIn(
+                    "its transaction is not open at the end of the block", str(caught.exception)
+                )
+        self.assertEqual(self.pool.conn.done, ["rolled back"] * 2)
+
+    def test_a_line_that_cannot_be_written_is_an_error_and_does_not_stop_the_next(self):
+        """The line of an event whose row cannot be turned into JSON is not written: an
+        error names its event, the lines after it are written, and no error is raised."""
+        events = [
+            PendingEvent({"event": "file_set.created", "details": object()}),
+            PendingEvent({}),
+        ]
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.assertEqual(self.log.log_and_seal(events), 0)
+        [error, line] = logs.records
+        self.assertEqual(
+            (error.levelname, line.levelname, line.getMessage()),
+            ("ERROR", "INFO", "Audit {}"),
+        )
+        self.assertIn("file_set.created", error.getMessage())
+        self.assertIn("could not be written", error.getMessage())
+
+    def test_the_details_of_a_row_on_a_cursor_are_checked_before_they_are_written(self):
+        """`redact_details` stands between what an act proposes and its row: a key that
+        names a secret, and a value that looks like one, never reach the database as
+        the act wrote them."""
+        link = "https://store.invalid/AbCdEf0123456789AbCdEf0123456789?sig"
+        with self.assertNoLogs("nest.audit", logging.INFO), self.db.connection() as conn:
+            cursor = _Cursor(conn)
+            self.record(
+                cursor, "file_set.created", details={"token": "a value", "url": link}, **self.where
+            )
+
+        self.assertEqual(cursor.run[0][1]["details"].obj, {"token": "***", "url": "***"})
+
+    def test_a_row_on_a_cursor_says_where_the_call_came_from_and_checks_its_name(self):
+        """Over gRPC the row has the interface, the request and the client, as a refusal does."""
+        request = uuid.uuid4().hex
+        events: list[PendingEvent] = []
+        with (
+            audit_interface("grpc"),
+            _logging.request_context(request),
+            _logging.client_context("192.0.2.5"),
+            self.db.connection() as conn,
+        ):
+            cursor = _Cursor(conn)
+            events.append(
+                self.record(cursor, "file_set.links.issued", details={"page": 0}, **self.where)
+            )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.log.log_and_seal(events)
+        [line] = logs.records
+        record = json.loads(line.getMessage().removeprefix("Audit "))
+        self.assertEqual(
+            (record["interface"], record["request_id"], record["details"]),
+            ("grpc", request, {"page": 0, "client_address": "192.0.2.5"}),
+        )
+        # A name, an outcome or an interface that is not valid writes nothing.
+        for event, outcome in (("Not An Event", "succeeded"), ("file_set.created", "maybe")):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                cursor = _Cursor(_Connection())
+                self.record(cursor, event, outcome, **self.where)
+            self.assertEqual(cursor.run, [])
 
 
 class ClientMetadataTests(unittest.TestCase):

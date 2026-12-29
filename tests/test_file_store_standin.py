@@ -50,6 +50,25 @@ def store():
         yield held
 
 
+@pytest.fixture(autouse=True)
+def nest_logs_reach_the_root():
+    """The records of the loggers of Nest reach the root logger for a test, and
+    what was found at the start is put back after it.
+
+    A test that calls the real `configure_logging()` and ran before in the same
+    process leaves two things on the `nest` logger: `propagate` at `False`, and
+    a level of its own (INFO unless `NEST_LOG_LEVEL` says otherwise) that stops
+    a DEBUG record. The tests here that hold every record on the root logger
+    would then miss their own."""
+    logger = logging.getLogger("nest")
+    was = logger.propagate, logger.level
+    logger.propagate, logger.level = True, logging.NOTSET
+    try:
+        yield
+    finally:
+        logger.propagate, logger.level = was
+
+
 def client(store, **changes):
     settings = {
         "bucket": BUCKET,

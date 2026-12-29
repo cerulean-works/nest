@@ -147,8 +147,19 @@ SERVICE_RPC_ACTIONS = {
     "ListPartitions": "run.read",
     "ListGpuTypes": "run.read",
     "GetProjectLimits": "run.read",
+    "CreateFileSet": Action.FILE_SET_CREATE,
+    "GetFileSet": Action.FILE_SET_SEE,
+    "PutFileSetPage": Action.FILE_SET_PAGE_PUT,
+    "GetFileSetUploadLinks": Action.FILE_SET_PAGE_PUT,
+    "GetFileSetMissingFiles": Action.FILE_SET_PAGE_PUT,
+    "SealFileSet": Action.FILE_SET_SEAL,
 }
-"""The audit event recorded when a service principal calls each RPC."""
+"""The audit event recorded when a service principal calls each RPC.
+
+Each row is the action the call asks for, so a service principal refused and
+a User refused get the same event. `GetFileSet` asks to see a file set
+(`file_set.see`); the right to read a file set only decides whether its label
+is shown."""
 
 
 class ProjectRequiredError(ValueError):
