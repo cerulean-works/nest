@@ -584,8 +584,6 @@ class CallsTests(_Base):
         nothing. The helper of the transaction sees that it is in error and raises:
         the call ends as one of a database that is unavailable, nothing stays and no
         line is written. The call made after it makes the change and writes its line."""
-        ident = self.create().file_set_id
-        self.send_page(ident)
         request = execution_pb2.CreateFileSetRequest(kind="inputs")
         record = FileSetService._record
 
