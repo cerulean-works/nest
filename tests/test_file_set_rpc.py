@@ -50,6 +50,7 @@ from nest.file_set_rpc import (
     AUTHENTICATION_OFF,
     COUNT_METADATA,
     DATABASE_MESSAGE,
+    FAILED_MESSAGE,
     FILE_SETS_UNAVAILABLE,
     FILE_STORE,
     MANIFEST_MESSAGE,
@@ -431,7 +432,8 @@ def test_a_controller_started_with_no_database_refuses_the_six_calls_on_the_wire
             with pytest.raises(grpc.RpcError) as caught:
                 getattr(stub, name)(make(), timeout=10)
 
-            error = caught.value
+            # `pytest.raises` says no more than `RpcError`; a call has these three.
+            error = cast(grpc.Call, caught.value)
             assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
             assert error.details() == NO_DATABASE
             assert dict(error.trailing_metadata()) == {ERROR_KIND_METADATA: FILE_SETS_UNAVAILABLE}
@@ -491,6 +493,78 @@ def test_no_line_of_the_log_holds_what_the_call_took_or_answered(caplog):
     assert kept.records, "the calls write lines of the log"
     named = [record.getMessage() for record in kept.records if MARKER in record.getMessage()]
     assert named == []
+
+
+ANSWERS = {
+    "create": lambda: view(label=MARKER),
+    "get": lambda: view(label=MARKER),
+    "put_page": lambda: view(label=MARKER),
+    "upload_links": lambda: links(2),
+    "missing": lambda: [MissingFile(0, MARKER, 1, "0" * 64)],
+    "seal": lambda: view(label=MARKER),
+}
+"""What the service answers to each act, with the marker in it."""
+
+
+def _held(caplog, name, make, service):
+    """Makes the call with every record of the loggers of Nest kept as it would be
+    written, traceback included. Answers the call and every line that was written."""
+    logger, kept = logging.getLogger("nest"), _Kept()
+    logger.addHandler(kept)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="nest"):
+            answer, context, _ = call(name, make(), service=service)
+    finally:
+        logger.removeHandler(kept)
+    return answer, context, [kept.format(record) for record in kept.records]
+
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_an_unexpected_error_of_the_service_ends_the_call_with_one_fixed_sentence(
+    name, act, make, caplog
+):
+    """An error outside those a call ends on by itself: the answer is one fixed
+    sentence, and the log has the type of the error. Neither holds the text of the
+    error, in a message or in a traceback; here the text holds a link with the marker."""
+    service = FileSetServiceStandIn()
+    service.raises[act] = RuntimeError(f"https://store.invalid/{MARKER}?sig={MARKER}")
+
+    answer, context, written = _held(caplog, name, make, service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INTERNAL,
+        FAILED_MESSAGE,
+    )
+    assert context.trailers == ()
+    assert any("error=RuntimeError" in line for line in written), written
+    assert [line for line in written if MARKER in line] == []
+    assert [line for line in caplog.text.splitlines() if MARKER in line] == []
+
+
+@pytest.mark.parametrize("name, act, make", CALLS)
+def test_an_error_made_while_the_answer_is_built_ends_the_call_the_same_way(
+    name, act, make, monkeypatch, caplog
+):
+    """The same when the service answers and the answer cannot be built."""
+    service = FileSetServiceStandIn()
+    service.answers[act] = ANSWERS[act]()
+
+    def breaking(*arguments):
+        raise RuntimeError(f"a key of the object store: {MARKER}")
+
+    for name_of_the_builder in ("_answer", "_cut", "_files"):
+        monkeypatch.setattr(file_set_rpc, name_of_the_builder, breaking)
+    answer, context, written = _held(caplog, name, make, service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.INTERNAL,
+        FAILED_MESSAGE,
+    )
+    assert any("error=RuntimeError" in line for line in written), written
+    assert [line for line in written if MARKER in line] == []
+    assert [line for line in caplog.text.splitlines() if MARKER in line] == []
 
 
 # PutFileSetPage ---------------------------------------------------------------------------
