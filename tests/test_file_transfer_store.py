@@ -326,6 +326,29 @@ def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_p
     assert store.made == 0
 
 
+def test_a_header_with_a_line_break_names_the_file_and_nothing_else(store, tmp_path):
+    """A header of the link that holds a line break is refused when the request
+    is built, before any byte is sent. Its error holds the value of the header."""
+    body = body_of(10)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    headers = {**link.headers, "x-nest-canary": "canary\nin-the-header"}
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(dataclasses.replace(link, headers=headers), where)
+
+    error = failed.value
+    assert str(error) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (error.path, error.place, error.status) == ("a.bin", 0, None)
+    assert "canary" not in everything_of(error)
+    assert "in-the-header" not in everything_of(error)
+    assert error.__cause__ is None and error.__context__ is None
+    assert store.made == 0
+
+
 def test_a_file_whose_round_stops_ends_between_two_reads_and_the_store_holds_nothing(
     store, tmp_path
 ):
