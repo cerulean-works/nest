@@ -964,8 +964,9 @@ class AdmissionTests(_LimitsBase):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             waiting = self.sql(
-                "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-                "AND query LIKE %s",
+                "SELECT count(*) AS n FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                "AND pid <> pg_backend_pid() AND query LIKE %s",
                 "%project_usage_limits%FOR SHARE%",
             )[0]["n"]
             if waiting:

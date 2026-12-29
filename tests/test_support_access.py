@@ -577,7 +577,7 @@ class ConcurrentIssuanceTests(_Support):
         while time.monotonic() < deadline:
             [(waiting,)] = self.sql(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
-                "AND wait_event_type = 'Lock'"
+                "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
             )
             if waiting:
                 return
