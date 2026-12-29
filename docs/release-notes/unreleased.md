@@ -689,11 +689,15 @@
   (the days that apply to a file set of the Project, for every member) and
   `DeleteFileSet` (with or without the names of the set). They run
   `nest.authz.FileSetService` under the rights of the parts before, and each
-  refusal sets `nest-error-kind`. `ListFileSets` and `GetProjectFileDays`
-  write no row in the audit log when they are allowed, and `GetFileSetPages`
-  writes none either, since its answer holds no name of a file; the other
-  four write the rows the parts before named, with where the call came
-  from. No migration.
+  refusal sets `nest-error-kind`. As the six calls before them, the seven
+  end with `FAILED_PRECONDITION` and the kind `file_sets_unavailable` on a
+  Controller that has no database or has authentication off, and an error
+  the Controller did not expect ends them with `INTERNAL` and one fixed
+  sentence. `ListFileSets` and `GetProjectFileDays` write no row in the audit
+  log when they are allowed, and `GetFileSetPages` writes none either, since
+  its answer holds no name of a file; the other four write the rows the parts
+  before named, with where the call came from, and their lines are written
+  after the transaction of the act. No migration.
 - **File transfer, part 4b-1b: a deletion asked again (#527).** `DeleteFileSet`
   on a file set whose deletion was asked answers the set as it stands and writes
   no row in the audit log, as nothing changed. With `remove_names`, when the

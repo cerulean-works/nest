@@ -383,6 +383,13 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | `INTERNAL` | None | An error of the Controller that is none of those above: the service was asked and could not finish, or the answer could not be built. The message is one fixed sentence, "The Controller could not finish the call. Try again later."; the log of the Controller has the type of the error and never its text |
 | `UNIMPLEMENTED` | None | The Controller predates these calls |
 
+The thirteen calls stand under the same two rules. A Controller that has no
+database, or that has authentication off, takes none of them: each ends with
+`FAILED_PRECONDITION` and `file_sets_unavailable` before any part of its request
+is read. In each of them, an error outside those the call ends on by itself,
+from the service or made while its answer was built, ends the call with
+`INTERNAL` and the one fixed sentence.
+
 ### The three trailers of a file fault
 
 A file fault is the one error of these calls that answers more than its kind.
