@@ -1381,14 +1381,14 @@ def _sent(
             return
         except FileSetBusyError:
             # A link refused once more ends the send: no other file is to start.
-            # A refusal that does not count does not end it, but closes the
-            # gate: the link may have run out while its file waited, and so
-            # may the links of the files that wait still.
-            if link.place in last and counts(link.place):
-                stopped.set()
-            else:
+            if not counts(link.place):
+                # A refusal that does not count does not end the send, but
+                # closes the gate: the link may have run out while its file
+                # waited, and so may the links of the files that wait still.
                 with gate:
                     no_start.set()
+            elif link.place in last:
+                stopped.set()
             raise
         except BaseException:
             stopped.set()
