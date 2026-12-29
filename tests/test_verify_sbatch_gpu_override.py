@@ -159,8 +159,10 @@ def do_scontrol():
     if not hanging: record(job_id=job["id"], state=job["state"], ok=True)
     field = CFG.get("tres_field", "ReqTRES")
     bad = [job["case"], job["candidate"]] in CFG.get("bad_tres_pairs", [])
-    lines = [f"JobId={job['id']} JobName={job['job_name']}", f"JobState={job['state']} Reason=None",
-             f"{field}={HOST if bad else job['tres']}"]
+    lines = [f"JobId={job['id']} JobName={job['job_name']}",
+             "   SubmitLine=sbatch --parsable --hold /tmp/path with space/case.sbatch",
+             f"   JobState={job['state']} Reason=None",
+             f"   {field}={HOST if bad else job['tres']}"]
     lines.extend(f"{k}={v}" for k, v in job.get("fields", {}).items())
     lines.append(f"Account={ACCOUNT} Command={SECRET_PATH} NodeList={HOST}"); print("\n".join(lines)); sys.exit(0)
 def do_scancel():
@@ -477,21 +479,63 @@ def test_sbatch_failure_classification_is_conservative() -> None:
             "site",
         ),
         (result(1, "", "unexpected site failure"), "unclear", "other"),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Requested node configuration is not available\n"
+                "site filter: extra warning line",
+            ),
+            "refused",
+            "gres",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Some unknown refusal text\n"
+                "site filter: extra warning line",
+            ),
+            "unclear",
+            "other",
+        ),
+        (
+            result(1, "", "sbatch: error: Batch job submission failed: Some unknown refusal text"),
+            "unclear",
+            "other",
+        ),
+        (
+            result(
+                1,
+                "",
+                "sbatch: error: Batch job submission failed: Invalid generic resource (gres) specification\n"
+                "sbatch: error: Batch job submission failed: Requested node configuration is not available",
+            ),
+            "unclear",
+            "other",
+        ),
+        (
+            result(
+                1, "", "sbatch: error: invalid option '--gpus=0'\nsite filter: extra warning line"
+            ),
+            "refused",
+            "option",
+        ),
     ]
     for command, kind, reason in cases:
         got = script._classify_submit(command)
-        assert (got.kind, got.reason, got.job) == (kind, reason, None), command
+        assert (got.result, got.reason, got.job) == (kind, reason, None), command
     accepted = script._classify_submit(result(0, "123\n", ""))
-    assert (accepted.kind, accepted.job) == ("accepted", script.JobRef(123))
+    assert (accepted.result, accepted.job) == ("accepted", script.JobRef(123))
     id_then_fail = script._classify_submit(result(1, "123\n", "invalid option '--gpus=0'"))
-    assert (id_then_fail.kind, id_then_fail.job) == ("unclear", script.JobRef(123))
+    assert (id_then_fail.result, id_then_fail.job) == ("unclear", script.JobRef(123))
     cluster = script._classify_submit(result(1, "123;cluster.example\n", "Socket timed out"))
-    assert (cluster.kind, cluster.job) == ("unclear", script.JobRef(123, "cluster.example"))
-    assert script._classify_submit(result(0, "", "")).kind == "unclear"
-    assert script._classify_submit(result(0, "Submitted batch job 1", "")).kind == "unclear"
+    assert (cluster.result, cluster.job) == ("unclear", script.JobRef(123, "cluster.example"))
+    assert script._classify_submit(result(0, "", "")).result == "unclear"
+    assert script._classify_submit(result(0, "Submitted batch job 1", "")).result == "unclear"
     assert script._classify_submit(result(None, "123\n", "", True)).job == script.JobRef(123)
-    assert script._classify_submit(result(None, "", "")).kind == "unclear"
-    assert script._classify_submit(result(-9, "", "")).kind == "unclear"
+    assert script._classify_submit(result(None, "", "")).result == "unclear"
+    assert script._classify_submit(result(-9, "", "")).result == "unclear"
 
 
 @pytest.mark.parametrize("reason", ("limit", "site", "other"))
@@ -823,6 +867,43 @@ def test_main_catches_unexpected_exception_and_keyboard_interrupt(
     assert script.main(["--approved"]) == 130
     err = capsys.readouterr().err
     assert "Interrupted" in err
+
+
+def test_main_catches_stop_cleans_up_and_prints_name_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = prepare(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    job = {
+        "id": 1001,
+        "case": "no GPU request",
+        "candidate": "",
+        "job_name": "x",
+        "state": "PENDING",
+        "held": True,
+        "cluster": None,
+        "tres": "cpu=1",
+        "fields": {},
+    }
+    (tmp_path / "state" / "jobs" / "1001.json").write_text(json.dumps(job), encoding="utf-8")
+
+    def stop(_timeout: float, _site_args: object) -> int:
+        run = script.Run("nest-gpu-check-stop-test", 5, ())
+        run.started = True
+        run.current = script.JobRef(1001)
+        script.__dict__["_active_run"] = run
+        raise script._Stop(signal.SIGTERM)
+
+    monkeypatch.setattr(script, "_check", stop)
+    assert script.main(["--approved", "--timeout", "5"]) == 128 + signal.SIGTERM
+    captured = capsys.readouterr()
+    outcome = Outcome(0, captured.out, captured.err, tmp_path / "state")
+    jobs = outcome.jobs()
+    assert jobs[0]["state"] == "CANCELLED"
+    assert "List jobs: squeue --me --name=nest-gpu-check-stop-test" in outcome.stderr
+    assert 'Cancel jobs: scancel --user="$USER" --name=nest-gpu-check-stop-test' in outcome.stderr
+    assert "Traceback" not in outcome.stderr
 
 
 @pytest.mark.parametrize("bad", ("nan", "inf", "-inf", "0", "-1"))
@@ -1272,23 +1353,43 @@ def test_invalid_job_id_response_counts_as_gone(monkeypatch: pytest.MonkeyPatch)
     assert calls == ["scancel", "scontrol"]
 
 
-def test_unclear_override_control_gets_a_row_and_reason(tmp_path: Path) -> None:
+def test_failed_squeue_after_refusal_is_not_no_job(tmp_path: Path) -> None:
     outcome = run_check(
         tmp_path,
-        config={"refuse_pairs": [["no GPU request", "", "limit"]]},
+        config={
+            "refuse_pairs": [["no GPU request", "--gres=none", "gres"]],
+            "squeue_fail": True,
+        },
         args=("--approved", "--timeout", "5"),
     )
 
     assert outcome.returncode == 1
-    assert len(outcome.calls("sbatch")) == 1
     assert len(outcome.calls("squeue")) == 1
     rows = table_rows(outcome.stdout)
     assert len(rows) == 1
-    assert rows[0]["Case"] == "no GPU request"
-    assert rows[0]["Command-line candidate"] == ""
     assert rows[0]["Result"] == "could not tell"
-    assert rows[0]["Reason"] == "limit"
+    assert rows[0]["Reason"] == "gres"
+    assert "A held job may remain" in outcome.stderr
+    assert "List jobs: squeue --me --name=" in outcome.stderr
+    assert 'Cancel jobs: scancel --user="$USER" --name=' in outcome.stderr
     assert_no_private(outcome)
+
+
+def test_running_state_is_not_cancel_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_run(argv: tuple[str, ...], _timeout: float) -> script.CommandResult:
+        calls.append(argv[0])
+        if argv[0] == "scancel":
+            return script.CommandResult(0, "", "")
+        return script.CommandResult(0, "JobId=7 JobName=x\n   JobState=RUNNING Reason=None\n", "")
+
+    monkeypatch.setattr(script, "_run", fake_run)
+    monkeypatch.setattr(script.time, "sleep", lambda _seconds: None)
+    assert script._cancel_and_confirm(script.JobRef(7), 5) is False
+    assert calls == ["scancel", "scontrol"] * 3
 
 
 def test_run_job_name_is_unique_per_run(tmp_path: Path) -> None:
@@ -1437,20 +1538,21 @@ def test_tres_job_and_state_parsing() -> None:
         "   JobState=PENDING Reason=None\n"
         "   ReqTRES=cpu=1,mem=1G,node=1,gres/gpu=0\n"
     )
-    assert script.parse_tres(output) == "cpu=1,mem=1G,node=1,gres/gpu=0"
-    assert script.parse_state(output) == "PENDING"
-    assert script.parse_tres("JobId=7 ReqTRES=cpu=1,gres/gpu:a100=1") == ("cpu=1,gres/gpu:a100=1")
+    data = script._parse_job(output)
+    assert data is not None
+    assert data.tres == "cpu=1,mem=1G,node=1,gres/gpu=0"
+    assert script._parse_job("JobId=7 ReqTRES=cpu=1,gres/gpu:a100=1") == script.JobData(
+        "cpu=1,gres/gpu:a100=1", ("ReqTRES=gres/gpu:a100=1",)
+    )
     old_slurm = "JobId=7 TRES=cpu=1,mem=1G,gres/gpu=1\nJobState=CANCELLED\n"
-    assert script.parse_tres(old_slurm) == "cpu=1,mem=1G,gres/gpu=1"
-    assert script.parse_job(old_slurm) == script.JobData(
+    assert script._parse_job(old_slurm) == script.JobData(
         "cpu=1,mem=1G,gres/gpu=1", ("TRES=gres/gpu=1",)
     )
-    assert script.parse_state(old_slurm) == "CANCELLED"
     old_gres = "JobId=7 TRES=cpu=1,mem=1G,node=1,gres:gpu:1\nJobState=CANCELLED\n"
-    assert script.parse_tres(old_gres) == "cpu=1,mem=1G,node=1,gres:gpu:1"
-    old_data = script.parse_job(old_gres)
-    assert old_data == script.JobData("cpu=1,mem=1G,node=1,gres:gpu:1", ("TRES=gres:gpu:1",))
-    old_field = script.parse_job(
+    assert script._parse_job(old_gres) == script.JobData(
+        "cpu=1,mem=1G,node=1,gres:gpu:1", ("TRES=gres:gpu:1",)
+    )
+    old_field = script._parse_job(
         "JobId=7 ReqTRES=cpu=1\nJobState=PENDING\nTresPerNode=gres:gpu:1\n"
     )
     assert old_field == script.JobData("cpu=1", ("TresPerNode=gres:gpu:1",))
@@ -1464,7 +1566,7 @@ def test_tres_job_and_state_parsing() -> None:
         "CpusPerTres=gres/gpu:4\n"
         "MemPerTres=gres/gpu:10G\n"
     )
-    data = script.parse_job(fields)
+    data = script._parse_job(fields)
     assert data is not None
     assert data.tres == "cpu=1,gres/gpu=1"
     assert data.gpu_items == (
@@ -1486,14 +1588,28 @@ def test_tres_job_and_state_parsing() -> None:
         f"ReqTRES=cpu=1,mem={'1' * 200}",
         "ReqTRES=cpu=1\nTresPerNode=bad,,x",
     ):
-        assert script.parse_tres(bad) is None, bad
+        assert script._parse_job(bad) is None, bad
+    job = script.JobRef(7)
+    submit_line = (
+        "JobId=7 JobName=survey\n"
+        "   SubmitLine=sbatch --parsable --hold /tmp/with space/case.sbatch\n"
+        "   JobState=CANCELLED Reason=None\n"
+        "   ReqTRES=cpu=1\n"
+    )
+    assert script._confirmed_cancelled(submit_line, job) is True
+    assert script._confirmed_cancelled(output, job) is False
     for bad in (
         "JobId=7",
-        "JobState=PENDING\nJobState=RUNNING",
-        "JobState=NOT SAFE",
-        "JobState=bad-state",
+        "JobId=7\nJobState=RUNNING\n",
+        "JobId=7\nJobState=PENDING\nJobState=RUNNING\n",
+        "JobId=7\nJobId=7\nJobState=CANCELLED\n",
+        "JobState=CANCELLED\nJobId=7\n",
+        "JobId=8\nJobState=CANCELLED\n",
+        "JobId=7\nJobState=NOT SAFE\n",
+        "JobId=7\nJobState=bad-state\n",
+        "JobId=7\nJobState=NOT=CANCELLED\n",
     ):
-        assert script.parse_state(bad) is None, bad
+        assert script._confirmed_cancelled(bad, job) is False, bad
 
 
 def test_task_and_socket_cases_include_required_companion_directives() -> None:

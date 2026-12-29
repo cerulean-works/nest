@@ -2,22 +2,20 @@
 """
 Held-job site check for the command-line GPU overrides considered in #468.
 
-Run this manually on a login node only after the maintainer approves it; never
-run it from tests or CI (tests use fake Slurm commands). Nothing is submitted
-without `--approved`. Each job is held with `sbatch --hold`, read with
-`scontrol show job`, cancelled with `scancel`, and confirmed `CANCELLED` before
-the next submission; only one held job is ever pending at a time. A unique job
-name, with squeue/scancel recovery commands, is printed before the first
-submission. A control job without any override is checked for every case. On
-an unclear submission, timeout, signal, or failed confirmation the script
-stops, prints any known job id and cancel command (or the run's job name
-commands), prints rows collected so far, and exits non-zero. Raw Slurm output,
-host names, accounts and paths are never printed.
+Run manually on a login node only after maintainer approval; never from tests
+or CI. Nothing is submitted without `--approved`. Jobs are held with
+`sbatch --hold`, read with `scontrol show job`, cancelled with `scancel`, and
+confirmed `CANCELLED` before the next; only one is pending at a time. A unique
+job name with squeue/scancel recovery commands is printed before the first
+submission, and each case checks a no-override control. On an unclear
+submission, timeout, signal or failed confirmation the script stops, prints
+known job ids or the job name commands and rows so far, and exits non-zero.
+Raw Slurm output, host names, accounts and paths are never printed.
 
 Usage: python3 scripts/verify-sbatch-gpu-override.py --approved
 [--partition PARTITION] [--account ACCOUNT] [--qos QOS] [--timeout SECONDS]
 Exit codes: 0 success; 1 problem or signal; 2 usage/approval/tool error.
-Needs only Python 3.9+ and the standard library.
+Python 3.9+ standard library only.
 """
 
 from __future__ import annotations
@@ -36,7 +34,6 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 
 @dataclass(frozen=True)
@@ -98,17 +95,13 @@ TRES_FIELDS = (
 TRES_ITEM = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]*=[A-Za-z0-9][A-Za-z0-9_./:+-]*")
 OTHER_ITEM = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]*(?:[=:][A-Za-z0-9][A-Za-z0-9_./:+-]*)?")
 GPU_ITEM = re.compile(r"gres[/:](?:gpu|shard|mps)(?::[a-z0-9_.-]+)*(?:=[a-z0-9_.+-]+)?")
-OLD_GRES_ITEM = re.compile(r"gres:(?:gpu|shard|mps)(?::[a-z0-9_.-]+)*(?:=[a-z0-9_.+-]+)?")
-FIELD_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_/:.-]*")
-STATE_VALUE = re.compile(r"[A-Z_]+")
+JOB_ID_LINE = re.compile(r"^\s*JobId=(\d+)(?:\s|$)")
+JOB_STATE_LINE = re.compile(r"^\s*JobState=([A-Z_]+)(?:\s|$)")
 LIMIT_STDERR = re.compile(r"MaxSubmit\w*|submit\s+limit|limit.*submit", re.IGNORECASE)
 SITE_STDERR = re.compile(
-    r"invalid\s+(?:account|partition|qos)|"
-    r"missing\s+.*(?:account|partition|qos)|"
-    r"time\s*limit|Invalid account|Invalid partition|Invalid QOS|"
+    r"invalid\s+(?:account|partition|qos)|missing\s+.*(?:account|partition|qos)|time\s*limit|"
     r"Socket timed out|slurm_receive_msg|unable to contact|"
-    r"connection (?:refused|timed out|reset)|no route to host|"
-    r"cluster.*not found",
+    r"connection (?:refused|timed out|reset)|no route to host|cluster.*not found",
     re.IGNORECASE,
 )
 SERVER_REFUSALS = {
@@ -118,38 +111,26 @@ SERVER_REFUSALS = {
     "Requested GRES option unsupported by configured SelectType plugin": "gres",
     "Invalid Trackable RESource (TRES) specification": "gres",
 }
+SBATCH_PREFIX = r"^(?:sbatch:\s*(?:error:\s*)?)?"
 SUBMISSION_FAILED = re.compile(
-    r"^(?:sbatch:\s*(?:error:\s*)?)?Batch job submission failed:\s*(?P<message>.+?)\s*$"
+    SBATCH_PREFIX + r"Batch job submission failed:\s*(?P<message>.+?)\s*$"
 )
 OPTION_REFUSAL = re.compile(
-    r"^(?:sbatch:\s*(?:error:\s*)?)?(?:"
-    r"invalid option (?:-- )?['\"][^'\"]*['\"]|"
-    r"unrecognized option ['\"][^'\"]*['\"]|"
-    r"unrecognised option ['\"][^'\"]*['\"]|"
-    r"option '[^']*' requires an argument|"
-    r"option requires an argument -- '[^']*'|"
-    r"invalid directive\b.*|bad option\b.*|"
-    r'Invalid numeric value ".*" for --(?:gpus|gpus-per-node|gpus-per-socket|'
-    r"gpus-per-task|gres|tres-per-task|mem-per-gpu|cpus-per-gpu|ntasks|sockets-per-node)\.|"
-    r"Invalid --(?:gpus|gpus-per-node|gpus-per-socket|gpus-per-task|gres|"
-    r"tres-per-task|mem-per-gpu|cpus-per-gpu) specification\.?|"
-    r"Invalid --gpu-bind argument: .*|Invalid --gpu-freq argument: .*|"
-    r"Invalid --gres-flags(?: specification:| combo:).*|"
-    r"--gres-flags=allow-task-sharing is only used with srun\.|"
-    r"In order to use --gres-flags=one-task-per-sharing .*|"
-    r"Invalid --tres-per-task=.*|Invalid TRES for --tres-per-task: .*|"
-    r"--tres-per-task is mutually exclusive .*|"
-    r"--gpus-per-task is mutually exclusive .*|"
-    r"--gpus-per-socket is mutually exclusive .*|"
-    r"--cpus-per-task, --tres-per-task=cpu:#, and --cpus-per-gpu are mutually exclusive|"
-    r"--[a-z]+-per-socket option requires --sockets-per-node specification|"
-    r"--gpus-per-task or --tres-per-task used without either --gpus or -n/--ntasks is not allowed\.|"
-    r"--tres-per-task used without -n/--ntasks is not allowed\.|"
-    r"Failed to ensure --.*|Failed to validate job spec.*|"
-    r"Requested mem_per_tres=.* did not request any GPU\.|"
-    r"Requested cpus_per_tres=.* did not request any GPU\.|"
-    r"cpus_per_gres also requires specifying the same gres|"
-    r"Not enough gres to bind .*|Not enough shared gres to bind .*"
+    SBATCH_PREFIX + r"(?:"
+    r"(?:(?:invalid|unrecognized|unrecognised) option|bad option|option (?:'[^']*' )?"
+    r"requires an argument)\b.*|"
+    r"[Ii]nvalid directive found in batch script: .*|"
+    r'Invalid (?:numeric value ".*" for --(?:gpus|gpus-per-node|gpus-per-task|'
+    r"gpus-per-socket|gres|tres-per-task|mem-per-gpu|cpus-per-gpu|ntasks|"
+    r"sockets-per-node|time)\.|"
+    r"--(?:gpus|gpus-per-node|gpus-per-task|gpus-per-socket|gres|tres-per-task|"
+    r"mem-per-gpu|cpus-per-gpu|time) specification\.?|"
+    r"--tres-per-task=.*|TRES for --tres-per-task: .*)|"
+    r"--(?:gpus-per-task or --tres-per-task|tres-per-task) used without .*is not allowed\.|"
+    r"--gpus-per-socket option requires --sockets-per-node specification|"
+    r"Failed to (?:ensure --.*|validate job spec.*)|"
+    r"Requested (?:mem|cpus)_per_tres=.* did not request any GPU\.|"
+    r"cpus_per_gres also requires specifying the same gres"
     r")$"
 )
 INVALID_JOB_GONE = re.compile(
@@ -157,6 +138,7 @@ INVALID_JOB_GONE = re.compile(
 )
 CANCEL_TRIES = 3
 CANCEL_PAUSE = 0.2
+ERROR_MESSAGE = "Site check failed before completion; no raw tool output is shown."
 
 
 @dataclass(frozen=True)
@@ -206,16 +188,10 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
-class SubmitResult:
-    kind: str
-    reason: str = "-"
-    job: JobRef | None = None
-
-
-@dataclass(frozen=True)
 class Attempt:
     result: str
     reason: str = "-"
+    job: JobRef | None = None
     data: JobData | None = None
     stop: bool = False
 
@@ -240,6 +216,7 @@ class _Stop(BaseException):
 
 _stop_signal: int | None = None
 _defer_signals = False
+_active_run: Run | None = None
 
 
 def _signal_handler(signum: int, _frame: object) -> None:
@@ -276,8 +253,7 @@ def _valid_items(value: str, pattern: re.Pattern[str]) -> bool:
         bool(value)
         and len(value) <= 200
         and all(
-            pattern.fullmatch(item) or OLD_GRES_ITEM.fullmatch(item.lower())
-            for item in value.split(",")
+            pattern.fullmatch(item) or GPU_ITEM.fullmatch(item.lower()) for item in value.split(",")
         )
     )
 
@@ -310,41 +286,17 @@ def _parse_job(output: str) -> JobData | None:
     return JobData(primary, tuple(gpu))
 
 
-def parse_tres(output: str) -> str | None:
-    data = _parse_job(output)
-    return data.tres if data is not None else None
-
-
-parse_job = _parse_job
-
-
-def parse_state(output: str) -> str | None:
-    states: list[str] = []
-    for line in output.splitlines():
-        tokens = line.split()
-        if not tokens:
-            continue
-        for token in tokens:
-            key, sep, value = token.partition("=")
-            if not sep or FIELD_KEY.fullmatch(key) is None:
-                return None
-            if key == "JobState":
-                if STATE_VALUE.fullmatch(value) is None:
-                    return None
-                states.append(value)
-    return states[0] if len(states) == 1 else None
-
-
 def _confirmed_cancelled(output: str, job: JobRef) -> bool:
-    if parse_state(output) != "CANCELLED":
+    lines = output.splitlines()
+    if not lines:
         return False
-    ids = [
-        token.partition("=")[2]
-        for line in output.splitlines()
-        for token in line.split()
-        if token.startswith("JobId=")
-    ]
-    return ids == [str(job.number)]
+    ids = [m.group(1) for line in lines if (m := JOB_ID_LINE.match(line))]
+    states = [m.group(1) for line in lines if (m := JOB_STATE_LINE.match(line))]
+    return (
+        JOB_ID_LINE.match(lines[0]) is not None
+        and ids == [str(job.number)]
+        and states == ["CANCELLED"]
+    )
 
 
 def _invalid_job_gone(result: CommandResult) -> bool:
@@ -370,79 +322,57 @@ def _decode(value: str | bytes | None) -> str:
 
 def _run(argv: Sequence[str], timeout: float) -> CommandResult:
     try:
-        proc = subprocess.Popen(
+        done = subprocess.run(
             list(argv),
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=_scrubbed_env(),
+            timeout=timeout,
+            check=False,
         )
     except OSError:
         return CommandResult(None, "", "")
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return CommandResult(proc.returncode, _decode(stdout), _decode(stderr))
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            stdout, stderr = proc.communicate(timeout=2)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            stdout, stderr = "", ""
-        return CommandResult(None, _decode(stdout), _decode(stderr), True)
-    except BaseException:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.communicate(timeout=2)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        raise
+    except subprocess.TimeoutExpired as exc:
+        return CommandResult(None, _decode(exc.stdout), _decode(exc.stderr), True)
+    return CommandResult(done.returncode, _decode(done.stdout), _decode(done.stderr))
 
 
 def _refusal_reason(stderr: str) -> str | None:
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    if not lines:
-        return None
-    reasons: set[str] = set()
-    for line in lines:
-        match = SUBMISSION_FAILED.fullmatch(line)
-        if match:
-            reason = SERVER_REFUSALS.get(match.group("message"))
-            if reason is None:
-                return None
-        elif OPTION_REFUSAL.fullmatch(line):
-            reason = "option"
-        else:
+    batch = [
+        match.group("message")
+        for line in lines
+        if (match := SUBMISSION_FAILED.fullmatch(line)) is not None
+    ]
+    if batch:
+        if len(batch) != 1:
             return None
-        reasons.add(reason)
-    return reasons.pop() if len(reasons) == 1 else None
+        return SERVER_REFUSALS.get(batch[0])
+    if sum(OPTION_REFUSAL.fullmatch(line) is not None for line in lines) == 1:
+        return "option"
+    return None
 
 
-def _classify_submit(result: CommandResult) -> SubmitResult:
+def _classify_submit(result: CommandResult) -> Attempt:
     job = parse_job_id(result.stdout) if result.stdout else None
     if result.timed_out or result.code is None or result.code < 0:
-        return SubmitResult("unclear", "other", job)
+        return Attempt("unclear", "other", job=job)
     if result.code == 0:
-        return SubmitResult("accepted", "-", job) if job else SubmitResult("unclear", "other")
+        return Attempt("accepted", "-", job=job) if job else Attempt("unclear", "other")
     if job is not None:
-        return SubmitResult("unclear", "other", job)
+        return Attempt("unclear", "other", job=job)
     stderr = result.stderr
     if LIMIT_STDERR.search(stderr):
-        return SubmitResult("unclear", "limit")
+        return Attempt("unclear", "limit")
     if SITE_STDERR.search(stderr):
-        return SubmitResult("unclear", "site")
+        return Attempt("unclear", "site")
     reason = _refusal_reason(stderr)
     if reason is not None:
-        return SubmitResult("refused", reason)
-    return SubmitResult("unclear", "other")
+        return Attempt("refused", reason)
+    return Attempt("unclear", "other")
 
 
 def _submit_argv(run: Run, script: Path, candidate: Sequence[str]) -> tuple[str, ...]:
@@ -459,18 +389,9 @@ def _submit_argv(run: Run, script: Path, candidate: Sequence[str]) -> tuple[str,
     )
 
 
-def _announce(run: Run) -> None:
+def _name_commands(run: Run, lead: str) -> None:
     print(
-        f"Run job name: {run.job_name}\n"
-        f"List jobs: squeue --me --name={run.job_name}\n"
-        f'Cancel jobs: scancel --user="$USER" --name={run.job_name}',
-        file=sys.stderr,
-    )
-
-
-def _report_name(run: Run) -> None:
-    print(
-        f"A held job may remain. List jobs: squeue --me --name={run.job_name}\n"
+        f"{lead}\nList jobs: squeue --me --name={run.job_name}\n"
         f'Cancel jobs: scancel --user="$USER" --name={run.job_name}',
         file=sys.stderr,
     )
@@ -546,42 +467,32 @@ def _finish_job(run: Run, job: JobRef) -> tuple[JobData | None, bool]:
     return data, cleaned
 
 
-def _cleanup_unclear(
-    run: Run,
-    submitted: SubmitResult,
-    found: list[JobRef] | None = None,
-    *,
-    looked_up: bool = False,
-) -> Attempt:
+def _cleanup_unclear(run: Run, submitted: Attempt, found: list[JobRef] | None) -> Attempt:
     run.failed = run.stopped = True
-    if not looked_up:
-        found = _lookup_by_name(run)
     refs = [submitted.job] if submitted.job is not None else []
     if found is not None:
         refs.extend(ref for ref in found if ref not in refs)
     if found is None or not refs:
-        _report_name(run)
+        _name_commands(run, "A held job may remain.")
     for ref in refs:
         _cleanup_ref(run, ref)
-    return Attempt("could not tell", submitted.reason, None, True)
+    return Attempt("could not tell", submitted.reason, stop=True)
 
 
 def _attempt(run: Run, script: Path, candidate: Sequence[str]) -> Attempt:
     run.started = True
     submitted = _classify_submit(_run(_submit_argv(run, script, candidate), run.timeout))
-    if submitted.kind == "refused":
-        found = _lookup_by_name(run)
-        if found is not None and not found:
-            return Attempt("refused", submitted.reason)
-        return _cleanup_unclear(run, submitted, found, looked_up=True)
-    if submitted.kind == "unclear":
-        return _cleanup_unclear(run, submitted)
-    assert submitted.job is not None
-    run.current = submitted.job
-    data, cleaned = _finish_job(run, submitted.job)
-    if data is None:
-        return Attempt("could not tell", "other", None, True)
-    return Attempt("accepted", "-", data, not cleaned)
+    if submitted.result == "accepted":
+        assert submitted.job is not None
+        run.current = submitted.job
+        data, cleaned = _finish_job(run, submitted.job)
+        if data is None:
+            return Attempt("could not tell", "other", stop=True)
+        return Attempt("accepted", "-", data=data, stop=not cleaned)
+    found = _lookup_by_name(run)
+    if submitted.result == "refused" and found == []:
+        return Attempt("refused", submitted.reason)
+    return _cleanup_unclear(run, submitted, found)
 
 
 def _baseline_rows(run: Run, case: Case) -> None:
@@ -599,55 +510,52 @@ def _run_matrix(run: Run) -> None:
             path = Path(tmp) / f"case-{number:02d}.sbatch"
             path.write_text(case.script(), encoding="utf-8")
             scripts.append((case, path))
-        _announce(run)
+        _name_commands(run, f"Run job name: {run.job_name}")
+        steps = [("", ())]
+        steps.extend((" ".join(candidate), candidate) for candidate in CANDIDATES)
         for case, script in scripts:
             if run.stopped:
                 break
-            control = _attempt(run, script, ())
-            baseline_refusal = control.result == "refused" and case.label == "no GPU request"
-            if control.result == "could not tell":
-                run.rows.append(Row(case.label, "", control.result, control.reason))
-                run.failed = run.stopped = True
-                break
-            if control.stop or baseline_refusal:
-                if baseline_refusal:
-                    print(
-                        "The script without an override was refused; stopping.",
-                        file=sys.stderr,
-                    )
-                run.failed = run.stopped = True
-                break
-            if control.result == "accepted":
-                if control.data is None:
-                    run.failed = run.stopped = True
-                    break
-                if case.label != "no GPU request" and not control.data.gpu_items:
-                    _baseline_rows(run, case)
-                    continue
-            elif control.result == "refused":
-                _baseline_rows(run, case)
-                continue
-            else:
-                run.stopped = True
-                break
-            for candidate in CANDIDATES:
+            for label, candidate in steps:
                 if run.stopped:
                     break
                 attempt = _attempt(run, script, candidate)
-                label = " ".join(candidate)
-                if attempt.result == "accepted" and attempt.data is not None:
-                    run.rows.append(
-                        Row(
-                            case.label,
-                            label,
-                            "accepted",
-                            "-",
-                            attempt.data.tres,
-                            attempt.data.gpu_items,
-                        )
+                if label == "":
+                    if attempt.result == "could not tell":
+                        run.rows.append(Row(case.label, "", attempt.result, attempt.reason))
+                        run.failed = run.stopped = True
+                        break
+                    if attempt.result == "refused":
+                        if case.label == "no GPU request":
+                            print(
+                                "The script without an override was refused; stopping.",
+                                file=sys.stderr,
+                            )
+                            run.failed = run.stopped = True
+                        else:
+                            _baseline_rows(run, case)
+                        break
+                    assert attempt.result == "accepted" and attempt.data is not None
+                    if attempt.stop:
+                        run.failed = run.stopped = True
+                        break
+                    if case.label != "no GPU request" and not attempt.data.gpu_items:
+                        _baseline_rows(run, case)
+                        break
+                    continue
+                if attempt.result == "accepted":
+                    assert attempt.data is not None
+                    row = Row(
+                        case.label,
+                        label,
+                        "accepted",
+                        "-",
+                        attempt.data.tres,
+                        attempt.data.gpu_items,
                     )
                 else:
-                    run.rows.append(Row(case.label, label, attempt.result, attempt.reason))
+                    row = Row(case.label, label, attempt.result, attempt.reason)
+                run.rows.append(row)
                 if attempt.stop:
                     run.failed = run.stopped = True
                     break
@@ -662,7 +570,7 @@ def _cleanup_current(run: Run) -> None:
     found = _lookup_by_name(run)
     if found is None or not found:
         run.failed = True
-        _report_name(run)
+        _name_commands(run, "A held job may remain.")
         return
     for ref in found:
         _cleanup_ref(run, ref)
@@ -697,10 +605,9 @@ def _site_value(raw: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Held-job site check for #468. Maintainer approval is required and "
-            "it is for manual login-node use only; never run from tests or CI. "
-            "Jobs use sbatch --hold, scontrol show job and scancel with "
-            "confirmation; no job is released."
+            "Held-job site check for #468; maintainer approval required, manual "
+            "login-node use only, never from tests or CI; jobs use sbatch --hold, "
+            "scontrol show job and scancel; no job is released."
         )
     )
     parser.add_argument(
@@ -726,53 +633,43 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _check(timeout: float, site_args: Sequence[str]) -> int:
-    global _stop_signal, _defer_signals
+    global _active_run, _stop_signal, _defer_signals
     _stop_signal = None
     _defer_signals = False
-    old_handlers: dict[int, Any] = {}
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
-            old_handlers[sig] = signal.signal(sig, _signal_handler)
+            signal.signal(sig, _signal_handler)
         except (ValueError, OSError):
             pass
     run = Run(f"nest-gpu-check-{secrets.token_hex(4)}", timeout, tuple(site_args))
+    _active_run = run
     exit_code: int | None = None
     try:
         try:
             _run_matrix(run)
             if not any(row.result == "accepted" for row in run.rows):
                 run.failed = True
-        except _Stop as exc:
+        except (_Stop, Exception) as exc:  # noqa: BLE001 - never print raw exception text
             _defer_signals = True
             _cleanup_current(run)
             run.failed = True
-            exit_code = 128 + exc.signum
-        except Exception:  # noqa: BLE001 - never print raw exception text
-            _defer_signals = True
-            _cleanup_current(run)
-            run.failed = True
-            print(
-                "Site check failed before completion; no raw tool output is shown.",
-                file=sys.stderr,
-            )
+            if isinstance(exc, _Stop):
+                exit_code = 128 + exc.signum
+            else:
+                print(ERROR_MESSAGE, file=sys.stderr)
         _defer_signals = True
         _print_table(run.rows)
         if _stop_signal is not None:
             exit_code = 128 + _stop_signal
     finally:
         _defer_signals = False
-        for sig, previous in old_handlers.items():
-            try:
-                signal.signal(sig, previous)
-            except (ValueError, OSError):
-                pass
-        _stop_signal = None
     if exit_code is not None:
         return exit_code
     return 1 if run.failed else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _active_run, _defer_signals
     args = build_parser().parse_args(argv)
     if not args.approved:
         print(
@@ -795,18 +692,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         if value is not None:
             site_args.append(f"--{flag}={value}")
     try:
-        return _check(args.timeout, site_args)
-    except KeyboardInterrupt:
-        print(
-            "Interrupted; stopping. Rows collected so far were printed above.",
-            file=sys.stderr,
-        )
-        return 130
-    except Exception:  # noqa: BLE001 - never print raw exception text
-        print(
-            "Site check failed before completion; no raw tool output is shown.",
-            file=sys.stderr,
-        )
+        code = _check(args.timeout, site_args)
+        _active_run = None
+        return code
+    except (_Stop, KeyboardInterrupt, Exception) as exc:  # noqa: BLE001
+        _defer_signals = True
+        run = _active_run
+        _active_run = None
+        if run is not None:
+            _cleanup_current(run)
+        if isinstance(exc, _Stop):
+            if run is None:
+                run = Run(
+                    f"nest-gpu-check-{secrets.token_hex(4)}",
+                    args.timeout,
+                    tuple(site_args),
+                )
+            _name_commands(run, "A held job may remain.")
+            _print_table(run.rows)
+            return 128 + exc.signum
+        if isinstance(exc, KeyboardInterrupt):
+            print(
+                "Interrupted; stopping. Rows collected so far were printed above.", file=sys.stderr
+            )
+            return 130
+        print(ERROR_MESSAGE, file=sys.stderr)
         return 1
 
 
