@@ -652,7 +652,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         tile = page.get_by_label("Your CPU-hours", exact=True)
         tile.wait_for()
         self.assertIn("26", tile.inner_text())
-        self.assertIn("6", page.get_by_label("Your GPU-hours", exact=True).inner_text())
+        self.assertEqual(
+            page.get_by_label("Your GPU-hours", exact=True).inner_text(), "6\nGPU-hours"
+        )
         page.get_by_text("The CPU-hours are CPUs allocated", exact=False).wait_for()
         # One Platform: no table that would repeat the total.
         self.assertEqual(page.get_by_role("table", name="CPU-hours by Platform").count(), 0)
@@ -1261,7 +1263,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         again.click()
         page.get_by_role("table", name=self.TABLE).wait_for()
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_role("button", name="Try again", exact=True).count(), 0)
         self.assertEqual(self.reads(), 2)
         self.assertEqual(self.problems, [])
@@ -1289,7 +1291,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.get_by_role("button", name="Try again", exact=True).click()
         page.get_by_role("table", name=self.TABLE).wait_for()
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(self.reads(), 2)
         self.assertEqual(self.problems, [])
 
@@ -1303,7 +1305,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.set_viewport_size({"width": 360, "height": 800})
         self.go("/usage", "GPU usage", page)
         page.get_by_role("table", name=self.TABLE).wait_for()
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_role("alert").count(), 0)
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
         asked: list[str] = []
@@ -1312,7 +1314,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         self.wait_for_reads(page, asked, 1)
         old = page.get_by_text(self.OLD, exact=False)
         old.wait_for()
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(asked, ["/api/usage?from=2026-12-01"])
         self.assertEqual(page.get_by_role("alert").count(), 0)
         self.snapshot("old-pending", page)
@@ -1320,14 +1322,14 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         error = page.get_by_role("alert")
         error.wait_for()
         self.assertIn("These figures couldn’t be read for that range.", error.inner_text())
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 1)
         self.snapshot("old-failed", page)
         self.release(page, held)
         page.get_by_role("button", name="Try again", exact=True).click()
         old.wait_for(state="hidden")
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertNotIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "0\nGPU-hours")
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
         # Both reads of that range were made: the one never answered and the retry.
         self.assertEqual(
