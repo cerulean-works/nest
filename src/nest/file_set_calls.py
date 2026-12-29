@@ -32,6 +32,7 @@ from . import client
 from ._logging import request_context
 from .errors import (
     ERROR_KIND_METADATA,
+    AuthenticationRequiredError,
     ControllerRefusalError,
     FileSetBusyError,
     FileSetError,
@@ -466,6 +467,9 @@ _rate = _Rate()
 """The rate of the calls of the SDK in this process, shared by every act."""
 
 
+_LISTING_CHANGED = "The Nest session that began this act ended or changed; no Project is listed"
+
+
 class _Ended(Exception):
     """A call of an act that has an end was not sent: nothing was left to that end.
     Only the act's own caller catches it."""
@@ -497,7 +501,7 @@ class _Act:
         try:
             self.stub = execution_pb2_grpc.ExecutionServiceStub(self.channel)
             token = self.session.access_token if self.session is not None else None
-            self.metadata = client.call_metadata(self.config, token, self._project(token))
+            self.metadata = client.call_metadata(self.config, token, self._project())
         except BaseException:
             self._open.close()
             raise
@@ -506,12 +510,26 @@ class _Act:
     def __exit__(self, *_: object) -> None:
         self._open.close()
 
-    def _project(self, token: str | None) -> str | None:
+    def _token(self) -> str | None:
+        """The token of the session as it stands now, for the listing of the Projects.
+        `None` when the act has no session. `AuthenticationRequiredError` when the
+        session ended or is another User's now: nothing is sent then, as for a call
+        that [`client.poll_metadata`] finds without its session."""
+        if self.session is None:
+            return None
+        current = client._session(self.config, interactive=False)
+        if current is None or current.user_id != self.session.user_id:
+            raise AuthenticationRequiredError(_LISTING_CHANGED)
+        return current.access_token
+
+    def _project(self) -> str | None:
         """The Project the calls of the act name, or `None` when no Project is chosen
         here: `NEST_PROJECT_ID` is set, or there is no session. Else the Controller is
         asked for its Projects, as `client.session_metadata` asks. That call is a call
         like those of `send`: it takes a place in the rate of the process, and it is
-        sent again after a refusal for the rate, with the same bounds."""
+        sent again after a refusal for the rate, with the same bounds. Before each of
+        its calls the session is read again: nothing is sent after it changed or
+        ended, and the call carries the token as it stands then."""
         if self.config.project_id is not None or self.session is None:
             return None
         tries = _Tries()
@@ -523,7 +541,7 @@ class _Act:
                 choice = select_project(
                     self.config,
                     self.channel,
-                    token,
+                    self._token(),
                     self.session.user_id,
                     interactive=is_interactive(),
                 )

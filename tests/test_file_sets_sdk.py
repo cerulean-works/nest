@@ -1091,10 +1091,13 @@ def test_a_call_that_ends_another_way_is_not_asked_again(refusing, monkeypatch, 
 
 class Listing(Refusing):
     """A stand-in Controller that also answers the listing of the Projects, as
-    `endings` says: one Project a User may run in, or the refusal of a test."""
+    `endings` says: one Project a User may run in, or the refusal of a test. `tokens`
+    holds what each listing of a test carried as its sign-in."""
 
     def ListEligibleProjects(self, request, context):
         endings = self.endings.get("ListEligibleProjects", [])
+        carried = dict(context.invocation_metadata() or ())
+        self.tokens.append(carried.get(client.AUTHORIZATION_METADATA))
         self.requests.append(("ListEligibleProjects", request))
         done = sum(name == "ListEligibleProjects" for name, _ in self.requests)
         if done <= len(endings):
@@ -1115,6 +1118,7 @@ def listing(monkeypatch):
     session = SimpleNamespace(access_token="a-token-of-the-test", user_id=PRINCIPAL)
     serve = contextlib.contextmanager(_serve)
     with serve(Listing()) as stand_in:
+        stand_in.tokens = []
         monkeypatch.setattr(client, "_session", lambda config, interactive: session)
         monkeypatch.delenv("NEST_PROJECT_ID")
         monkeypatch.setenv("NEST_AUTH_URL", "https://nest.example.test")
@@ -2174,6 +2178,55 @@ def test_a_listing_always_refused_with_no_kind_raises_the_refusal_at_the_fourth_
     assert error.message == file_set_calls._UNNAMED.format(status="RESOURCE_EXHAUSTED")
     assert len(asked(listing, "ListEligibleProjects")) == 4
     assert waits == [2, 4, 8] and listing.service.calls == []
+
+
+LISTING_CHANGED = "The Nest session that began this act ended or changed; no Project is listed"
+
+
+@pytest.mark.parametrize("then", [ANOTHER, None], ids=["another user", "no session"])
+def test_a_listing_is_not_sent_when_the_sign_in_changed_before_it(listing, monkeypatch, then):
+    """The session is A when the act begins and another one, or none, before the
+    listing of the Projects is sent: the listing is not sent, and the error says
+    why. No call on the file set is sent."""
+    signed_in(monkeypatch, [A_SESSION, then])
+
+    with pytest.raises(AuthenticationRequiredError) as raised:
+        nest.file_set(str(SET))
+
+    assert type(raised.value) is AuthenticationRequiredError
+    assert str(raised.value) == LISTING_CHANGED
+    assert (listing.requests, listing.service.calls) == ([], [])
+
+
+@pytest.mark.parametrize("then", [ANOTHER, None], ids=["another user", "no session"])
+def test_a_listing_made_again_is_not_sent_when_the_sign_in_changed_after_a_refusal(
+    listing, monkeypatch, then
+):
+    """The listing is refused once for its rate, and the session is another one, or
+    none, before it is sent again: nothing is sent then, and the error says why."""
+    signed_in(monkeypatch, [A_SESSION, A_SESSION, then])
+    listing.endings["ListEligibleProjects"] = [RATE_LIMITED] * 2
+
+    with pytest.raises(AuthenticationRequiredError) as raised:
+        nest.file_set(str(SET))
+
+    assert type(raised.value) is AuthenticationRequiredError
+    assert str(raised.value) == LISTING_CHANGED
+    assert len(asked(listing, "ListEligibleProjects")) == 1
+    assert listing.service.calls == []
+
+
+def test_the_listing_is_sent_with_the_token_as_it_stands_then(listing, monkeypatch):
+    """The token of the session was made new between the beginning of the act and
+    the listing: the listing carries the token as it stands then."""
+    anew = SimpleNamespace(access_token="a-token-made-again", user_id=PRINCIPAL)
+    signed_in(monkeypatch, [A_SESSION, anew])
+    listing.service.answers["get"] = view()
+
+    nest.file_set(str(SET))
+
+    assert listing.tokens == ["Bearer a-token-made-again"]
+    assert len(asked(listing, "ListEligibleProjects")) == 1
 
 
 def deadlines(act, name, given):
