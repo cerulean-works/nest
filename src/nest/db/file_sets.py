@@ -462,15 +462,19 @@ class FileSetStore:
             ).fetchall()
         return [_file_set(row) for row in rows]
 
-    def held_bytes(self, project_id: UUID | str) -> int:
+    def held_bytes(self, project_id: UUID | str, *, conn: psycopg.Connection | None = None) -> int:
         """
         The bytes the file sets of a Project hold together: the files and the
         pages of their manifests, of every file set that is not `deleted`. A
         file set whose deletion was asked still counts: its files can be in the
         store until it is `deleted`.
+
+        Args:
+            project_id: The Project.
+            conn (`psycopg.Connection`, *optional*): The caller's transaction.
         """
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "read the bytes a Project holds") as cursor:
+        with transaction(self.database, conn, "read the bytes a Project holds") as cursor:
             return self._held(cursor, pid)
 
     def create(

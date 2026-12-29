@@ -119,9 +119,15 @@ class _Base(PostgresTestCase):
         self.limits = FileLimits(1_000_000, 30)
         # The service the calls reach is kept: a test stands in for one of its acts.
         self.service = FileSetService(self.db, objects=self.objects)
+        self.stub = self.serve(FileSetRpc(self.service, self.limits))
+        self.token_maker = self.token(self.maker)
+
+    def serve(self, file_sets) -> execution_pb2_grpc.ExecutionServiceStub:
+        """A server of the test on a port of its own, with `file_sets` as its calls on
+        file sets, with session authentication. Answers a stub that reaches it."""
         controller = ExecutionService(
             access=ExecutionAccess(self.db, AllowedProjects([str(self.lab)])),
-            file_sets=FileSetRpc(self.service, self.limits),
+            file_sets=file_sets,
         )
         server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=4), interceptors=[RpcGuard(RpcPolicy())]
@@ -132,8 +138,7 @@ class _Base(PostgresTestCase):
         self.addCleanup(server.stop, None)
         channel = grpc.insecure_channel(f"127.0.0.1:{port}")
         self.addCleanup(channel.close)
-        self.stub = execution_pb2_grpc.ExecutionServiceStub(channel)
-        self.token_maker = self.token(self.maker)
+        return execution_pb2_grpc.ExecutionServiceStub(channel)
 
     def token(self, user_id) -> str:
         """A token of a new CLI session of `user_id`, which has both scopes: `jobs:run`
@@ -776,6 +781,28 @@ class SevenCallsTests(_Base):
         self.assertEqual([found.file_set_id for found in seen.file_sets], [newer, older])
         self.assertFalse(any(found.HasField("label") for found in seen.file_sets))
         self.assertEqual(len(self.events()), before)
+
+    def test_list_answers_the_first_page_with_a_pool_of_one_connection(self):
+        """The first review of #573: the bytes the Project holds were read on a
+        second connection while the act held one, so a database with a pool of
+        one connection ended the first page in `UNAVAILABLE`. The service of
+        this server has a pool of one connection, and the first page is
+        answered with the bytes held."""
+        one = Database(
+            load_database_config(
+                {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "1"}
+            )
+        )
+        one.open()
+        self.addCleanup(one.close)
+        ident = self.sealed((FILE,))
+        stub = self.serve(FileSetRpc(FileSetService(one, objects=self.objects), self.limits))
+        request = execution_pb2.ListFileSetsRequest()
+
+        page = stub.ListFileSets(request, timeout=30, metadata=self.metadata(self.token_maker))
+
+        self.assertEqual([found.file_set_id for found in page.file_sets], [ident])
+        self.assertGreater(page.held_bytes, 0)
 
     def test_list_names_the_set_to_start_from_only_when_the_page_is_full(self):
         """The page is made small here, so that a page holds two sets: the constant

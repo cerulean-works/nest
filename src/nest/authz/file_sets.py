@@ -1274,7 +1274,9 @@ class FileSetService:
         ):
             role = self._role_in(cursor, pid, principal.user_id)
             seen = decide(principal, role, Action.FILE_SET_SEE)
-            held = self.store.held_bytes(pid)
+            if seen:
+                # On the connection of the act: a second one is not taken.
+                held = self.store.held_bytes(pid, conn=cursor.connection)
         if not seen:
             self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
         return held
