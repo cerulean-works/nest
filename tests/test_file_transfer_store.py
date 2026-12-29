@@ -2037,28 +2037,31 @@ def test_a_link_of_a_file_the_store_has_got_is_answered_412_and_counts_as_sent(
     assert held_bodies(store) == [b"faces"] * 4
 
 
-def test_an_answer_that_the_file_was_taken_before_the_whole_file_was_sent_is_no_send(
-    store, tmp_path
+@pytest.mark.parametrize("held", [0.0, 3.0], ids=["closed at once", "held open"])
+def test_an_answer_that_the_file_was_taken_after_the_body_broke_off_is_no_answer(
+    store, tmp_path, monkeypatch, held
 ):
-    """The store answers 200 after it read the first block of a file of three
-    blocks, and closes the connection. The body breaks off before its end, so
-    what the store holds is not the file: the answer that the file was taken
-    does not count, and the send ends with `FileTransferError` that tells the
-    status."""
-    body = body_of(3 * BLOCK)
+    """The store answers 200 after it read the first block of a large file. It
+    closes the connection at once, so that the body breaks off while it is
+    sent, or holds the connection open without reading on until the call ran
+    out of time, one second here. The body broke off, so the store is not
+    known to hold the file: the answer that the file was taken, read after
+    that, is no answer. The call ends as one the store could not be reached,
+    and the file is not taken as sent."""
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 1.0)
+    body = body_of(40 * 1024 * 1024)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
     link = link_for(store, body)
-    store.early = (200, BLOCK, 0.0)
+    store.early = (200, BLOCK, held)
 
     with pytest.raises(FileTransferError) as refused:
         file_transfer.send_file(link, where.parent)
 
     assert str(refused.value) == (
-        "The file a.bin (place 0) could not be sent: the file store answered HTTP 200 before "
-        "the whole file was sent."
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
     )
-    assert (refused.value.status, store.made) == (200, 0)
+    assert (refused.value.status, store.made) == (None, 0)
     assert versions_at(store, link) == []
 
 
@@ -2091,6 +2094,31 @@ def test_an_answer_the_store_gave_while_the_body_waited_is_read_once_the_call_ti
     where.write_bytes(body)
     link = link_for(store, body)
     store.early = (403, 0, 3.0)
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_transfer.send_file(link, where.parent)
+
+    assert str(refused.value) == (
+        "The link of the file a.bin (place 0) was refused once by the file store; ask again later."
+    )
+    assert (store.made, store.early) == (0, None)
+
+
+@pytest.mark.parametrize("held", [0.0, 3.0], ids=["closed at once", "held open"])
+def test_a_refusal_read_after_the_body_broke_off_ends_the_call_as_before(
+    store, tmp_path, monkeypatch, held
+):
+    """The store answers 403 after it read nothing of a large body, and closes
+    the connection at once, or holds it open without reading on until the
+    call ran out of time, one second here. The answer is read in both cases:
+    the call ends as one the store refused, as before, and the file gets a
+    new link."""
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 1.0)
+    body = body_of(40 * 1024 * 1024)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.early = (403, 0, held)
 
     with pytest.raises(FileSetBusyError) as refused:
         file_transfer.send_file(link, where.parent)

@@ -432,8 +432,9 @@ class _Answering(http.client.HTTPConnection):
     before reading it and close the connection; the socket then breaks while the
     body is sent, and the answer is still there to be read. It may answer and
     then neither read on nor close: the body then runs out of time, and an
-    answer that is there already is read. The answer is read only when the
-    connection was made. When there is none, the error of the socket stands."""
+    answer that is there already is read, unless it says that the file was
+    taken ([`_kept`]). The answer is read only when the connection was made.
+    When there is none, the error of the socket stands."""
 
     _early: http.client.HTTPResponse | None = None
     """The answer read after the body broke off, waiting for the call that
@@ -452,7 +453,7 @@ class _Answering(http.client.HTTPConnection):
                 # Bytes may wait on the connection that are no answer, as the
                 # tickets of a TLS 1.3 session: the look ends soon by itself.
                 self.sock.settimeout(LOOK_SECONDS)
-                self._early = self.getresponse()
+                self._early = self._kept()
             except OSError, http.client.HTTPException:
                 raise error from None
             finally:
@@ -464,9 +465,22 @@ class _Answering(http.client.HTTPConnection):
                 # error of the socket is the one that ends the call.
                 raise error from None
             try:
-                self._early = self.getresponse()
+                self._early = self._kept()
             except OSError, http.client.HTTPException:
                 raise error from None
+
+    def _kept(self) -> http.client.HTTPResponse:
+        """The answer of the store read after the body broke off, when it is one
+        to read: an error, as 401, 403 or 412. An answer that the file was taken
+        (`2xx`) is no answer then: the body broke off, so the store is not known
+        to hold the file, and that answer never counts as one that took it. It
+        is closed, and reading it ends with an error, so that the error of the
+        body stands."""
+        answer = super().getresponse()
+        if 200 <= answer.status < 300:
+            answer.close()
+            raise OSError(errno.EIO, "The file store answered that the file was taken.")
+        return answer
 
     def getresponse(self) -> http.client.HTTPResponse:
         if self._early is not None:
