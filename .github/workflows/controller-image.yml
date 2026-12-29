@@ -16,21 +16,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-24.04
+      evergreen: evergreen-ci-2vcpu-4gbram
 
   # The smoke groups are independent, so each runs on its own runner with its own
-  # image build (about 10 seconds). On GitHub-hosted runners each job has a Docker
-  # daemon of its own; so does each self-hosted job (inside its disposable runner
-  # container), and NEST_SMOKE_ID still gives every Compose project, network, container
-  # and image tag a name of this run and group. Groups are balanced by measured duration.
+  # image build (about 10 seconds). On GitHub-hosted runners and Evergreen Kata VMs
+  # each job has a Docker daemon of its own, and NEST_SMOKE_ID still gives every
+  # Compose project, network, container and image tag a name of this run and group.
+  # Groups are sized to their memory and container concurrency needs on Evergreen.
   smoke:
     needs: route
     name: smoke (${{ matrix.group }})
-    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
+    runs-on: ${{ needs.route.outputs.self-hosted == 'true' && matrix.evergreen || 'ubuntu-24.04' }}
     timeout-minutes: 20
     env:
       NEST_SMOKE_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
@@ -40,6 +41,7 @@ jobs:
       matrix:
         include:
           - group: controller
+            evergreen: evergreen-ci-4vcpu-8gbram
             title: Validate Compose files; test Controller RPCs and Compose SSH credentials
             script: |
               docker compose -f compose.tailscale.yaml config --quiet
@@ -96,30 +98,39 @@ jobs:
               # The HPC runtime image is built and smoke-tested once, as the exact
               # image it publishes, in hpc-runtime-image.yml.
           - group: postgres
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test Compose default and local-db PostgreSQL deployments, persistence, and backups
             script: bash tests/smoke_compose_postgres.sh
           - group: env-only
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test the environment-only (Dokploy) deployment without mounted credentials
             script: bash tests/smoke_compose_env.sh
           - group: postgres-upgrade
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test the documented PostgreSQL 17 to 18 upgrade and rollback
             script: bash tests/smoke_compose_postgres_upgrade.sh
           - group: postgres-tls
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test the operator certificate override of the local-db PostgreSQL TLS (#127, #432)
             script: bash tests/smoke_compose_postgres_tls.sh
           - group: postgres-internal-ca
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test the local-db internal CA, leaf and CA rotation without downtime (#432)
             script: bash tests/smoke_compose_postgres_internal_ca.sh
           - group: tailnet-ssh
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test Controller-to-Login-Node SSH through the Tailnet proxy path
             script: bash tests/smoke_tailnet_ssh.sh
           - group: public-grpc-networks
+            evergreen: evergreen-ci-4vcpu-8gbram
             title: Test the public gRPC gateway on a Dokploy-like multi-network host (#109)
             script: bash tests/smoke_public_grpc_networks.sh
           - group: two-environments
+            evergreen: evergreen-ci-4vcpu-8gbram
             title: Test Main and Release side by side behind one real Traefik (#118)
             script: bash tests/smoke_two_environments.sh
           - group: redeploy-reclone
+            evergreen: evergreen-ci-2vcpu-4gbram
             title: Test that a re-cloned checkout leaves the running gRPC services intact (#246)
             script: bash tests/smoke_redeploy_reclone.sh
     steps:
@@ -143,8 +154,8 @@ jobs:
   # smoke group succeeded, including when a group failed, was cancelled or never ran.
   test:
     if: always()
-    needs: smoke
-    runs-on: ubuntu-24.04
+    needs: [route, smoke]
+    runs-on: ${{ fromJSON(needs.route.outputs.runs-on) }}
     timeout-minutes: 5
     steps:
       - name: Require every smoke group to pass
