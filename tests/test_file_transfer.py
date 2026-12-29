@@ -6,6 +6,7 @@ is in `tests/test_file_transfer_store.py`."""
 import errno
 import hashlib
 import os
+import resource
 import socket
 import stat
 from pathlib import Path
@@ -404,21 +405,40 @@ def test_the_root_is_opened_without_following_a_link(tmp_path, monkeypatch):
 
 def test_bytes_are_seen_on_a_socket_whose_handle_is_a_high_number():
     """`select.select` takes no handle from 1024 on: the check for bytes
-    waiting is asked through `selectors`, which takes a handle of any number."""
+    waiting is asked through `selectors`, which takes a handle of any number.
+    A handle is given to the socket only under the soft limit of open files,
+    which is 1024 on some systems: the test raises that limit while it runs
+    and puts it back, or is skipped where the hard limit is too low."""
     ours, theirs = socket.socketpair()
-    for number in range(1024, 1100):
+    try:
+        for number in range(1024, 1100):
+            try:
+                os.fstat(number)
+            except OSError:
+                break
+        else:
+            raise AssertionError("no free handle from 1024 on")
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= number:
+            pytest.skip(f"the hard limit of open files is {hard}, too low for this test")
+        lifted = soft != resource.RLIM_INFINITY and soft <= number
+        if lifted:
+            # 1100 is the first handle the test does not use.
+            wanted = 1100 if hard == resource.RLIM_INFINITY else min(hard, 1100)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
         try:
-            os.fstat(number)
-        except OSError:
-            break
-    else:
-        raise AssertionError("no free handle from 1024 on")
-    with socket.socket(fileno=os.dup2(ours.fileno(), number, inheritable=False)) as handle:
-        assert not file_transfer._waiting(handle)
-        theirs.send(b"x")
-        assert file_transfer._waiting(handle)
-    ours.close()
-    theirs.close()
+            copied = os.dup2(ours.fileno(), number, inheritable=False)
+            with socket.socket(fileno=copied) as handle:
+                assert not file_transfer._waiting(handle)
+                theirs.send(b"x")
+                assert file_transfer._waiting(handle)
+        finally:
+            if lifted:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        assert resource.getrlimit(resource.RLIMIT_NOFILE) == (soft, hard)
+    finally:
+        ours.close()
+        theirs.close()
 
 
 def test_an_error_of_a_folder_sent_as_a_relative_path_names_it_as_given(tmp_path, monkeypatch):
