@@ -49,6 +49,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -68,7 +69,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
-from ._logging import LOG_LEVELS, parse_log_level, register_secret
+from ._logging import LOG_LEVELS, MASKED_LENGTH, parse_log_level, register_secret
 from .compute_network import COMPUTE_NETWORK_MODES, DEFAULT_COMPUTE_NETWORK, NO_NETWORK
 from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
@@ -661,6 +662,19 @@ SECRET_SETTINGS = (
 )
 """Variables whose values are never echoed in errors or logs, and never passed to
 SSH, local workers, or other child processes (see [`config.child_environ`])."""
+
+SECRET_FILE_SETTINGS = (
+    "NEST_DATABASE_PASSWORD_FILE",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_SSH_IDENTITY_FILE",
+    "NEST_TLS_KEY_FILE",
+    "NEST_SMTP_PASSWORD_FILE",
+    "NEST_GOOGLE_CLIENT_SECRET_FILE",
+    "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE",
+    "NEST_FILES_S3_SECRET_ACCESS_KEY_FILE",
+)
+"""The settings that name a file with a secret. Errors name the setting and leave its value
+out, because the value can be the secret itself, set in the wrong variable."""
 
 PLATFORMS_ENV = "NEST_PLATFORMS_ENV"
 """Inline HPC Platform settings: the lines of a `platforms.env` file in one value."""
@@ -1343,6 +1357,29 @@ class SSHPolicy:
     private_key: Secret | None = None
 
 
+def read_secret_file(setting: str, path: str) -> bytes:
+    """
+    Reads the file that `setting`, one of [`config.SECRET_FILE_SETTINGS`], names.
+
+    Raises:
+        `OSError`: If it can't be read. The message names the setting, not the path.
+    """
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        message = f"{setting}: the file cannot be read: {exc.strerror}"
+        raise OSError(exc.errno, message) from None
+
+
+def read_secret_line(setting: str, path: str) -> str:
+    """[`config.read_secret_file`] for a one-line secret: its text, without blank space around it."""
+    try:
+        return read_secret_file(setting, path).decode().strip()
+    except UnicodeDecodeError:
+        raise OSError(errno.EINVAL, f"{setting}: the file is not UTF-8 text") from None
+
+
 @dataclass(frozen=True)
 class TLSConfig:
     """
@@ -1366,8 +1403,7 @@ class TLSConfig:
         if self.key_pem is not None:
             key = self.key_pem.reveal().encode()
         else:
-            with open(str(self.key_file), "rb") as handle:
-                key = handle.read()
+            key = read_secret_file("NEST_TLS_KEY_FILE", str(self.key_file))
         if self.cert_pem is not None:
             cert = self.cert_pem.encode()
         else:
@@ -1499,8 +1535,7 @@ class SMTPConfig:
     def read_password(self) -> str | None:
         """Returns the current password, reading the file when one is set. Never log it."""
         if self.password_file is not None:
-            with open(self.password_file) as handle:
-                return handle.read().strip()
+            return read_secret_line("NEST_SMTP_PASSWORD_FILE", self.password_file)
         return self.password.reveal() if self.password is not None else None
 
 
@@ -1713,8 +1748,7 @@ class GoogleAuthConfig:
     def read_client_secret(self) -> str:
         """Returns the current client secret, reading the file when one is set. Never log it."""
         if self.client_secret_file is not None:
-            with open(self.client_secret_file) as handle:
-                return handle.read().strip()
+            return read_secret_line("NEST_GOOGLE_CLIENT_SECRET_FILE", self.client_secret_file)
         assert self.client_secret is not None
         return self.client_secret.reveal()
 
@@ -2805,6 +2839,7 @@ class _Reader:
     def __init__(self, environ: Mapping[str, str] | None):
         self.environ = os.environ if environ is None else environ
         self.problems: list[str] = []
+        self.warnings: list[str] = []
 
     def get(self, name: str) -> str | None:
         value = self.environ.get(name, "").strip()
@@ -2858,10 +2893,22 @@ class _Reader:
         if path is None:
             return None
         if not os.path.isabs(path):
-            self.fail(f"{name} must be an absolute path, got {path!r}")
+            shown = " (value not shown)" if name in SECRET_FILE_SETTINGS else f", got {path!r}"
+            self.fail(f"{name} must be an absolute path{shown}")
         elif not os.path.isfile(path) or not os.access(path, os.R_OK):
-            self.fail(f"{name} points to {path!r}, which is not a readable file")
+            shown = "a path (not shown)" if name in SECRET_FILE_SETTINGS else repr(path)
+            self.fail(f"{name} points to {shown}, which is not a readable file")
         return path
+
+    @staticmethod
+    def _file(name: str, path: str) -> str:
+        """The file that setting `name` names, for a message: a secret's without the path."""
+        return f"The file of {name}" if name in SECRET_FILE_SETTINGS else f"{name} {path!r}"
+
+    def warn_if_short(self, what: str, secret: str) -> None:
+        """Warns, without the secret or its length, that the log handler can't mask it."""
+        if len(secret.strip()) < MASKED_LENGTH:
+            self.warnings.append(f"{what} is too short to be masked in the logs; use a longer one")
 
     def integer(self, name: str, default: int, minimum: int) -> int:
         raw = self.get(name)
@@ -2875,7 +2922,7 @@ class _Reader:
     def private_file(self, name: str) -> str | None:
         path = self.readable_file(name)
         if path and os.path.isfile(path) and os.stat(path).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            self.fail(f"{name} {path!r} is readable by other users; chmod 600 it")
+            self.fail(f"{self._file(name, path)} is readable by other users; chmod 600 it")
         return path
 
     def _file_text(self, name: str, path: str) -> str | None:
@@ -2884,10 +2931,10 @@ class _Reader:
             with open(path, encoding="utf-8") as handle:
                 text = handle.read()
         except OSError, UnicodeDecodeError:
-            self.fail(f"{name} {path!r} cannot be read as UTF-8 text")
+            self.fail(f"{self._file(name, path)} cannot be read as UTF-8 text")
             return None
         if not text.strip():
-            self.fail(f"{name} {path!r} is empty")
+            self.fail(f"{self._file(name, path)} is empty")
             return None
         return text
 
@@ -2897,7 +2944,8 @@ class _Reader:
 
         Unset and blank values mean unset; surrounding blank space is trimmed. Setting
         both is an error, as is an empty file or a value with a line break. Messages
-        name the variables and paths, never the value.
+        name the variables, never a value or a path. A secret too short to be masked in
+        the logs is a warning.
 
         Returns:
             `tuple[str | None, str | None, bool]`: The direct value, the file path, and
@@ -2912,6 +2960,7 @@ class _Reader:
             if "\n" in raw or "\r" in raw:
                 self.fail(f"{direct} must be a single line; remove the line break")
                 return None, None, True
+            self.warn_if_short(direct, raw)
             return raw, None, True
         if not file_set:
             return None, None, False
@@ -2921,7 +2970,9 @@ class _Reader:
             return None, None, True
         text = self._file_text(file, path)
         if text is not None and "\n" in text.strip():
-            self.fail(f"{file} {path!r} must hold the secret on one line")
+            self.fail(f"{self._file(file, path)} must hold the secret on one line")
+        elif text is not None:
+            self.warn_if_short(f"The secret in the file of {file}", text)
         return None, (path if len(self.problems) == before else None), True
 
     def content_source(
@@ -3798,6 +3849,9 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "Set the database password in only one of NEST_DATABASE_URL, "
             "NEST_DATABASE_PASSWORD and NEST_DATABASE_PASSWORD_FILE"
         )
+    for secret in (parts.password, *query.get("password", ())):
+        if secret:
+            reader.warn_if_short("The password in NEST_DATABASE_URL", secret)
 
     url_sslmode = query.get("sslmode", [None])[-1]
     if url_sslmode is not None and url_sslmode not in DATABASE_SSLMODES:
@@ -4750,7 +4804,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         log_level=level,
         platforms=platforms,
         default_platform=default_platform,
-        warnings=platform_warnings,
+        warnings=(*platform_warnings, *reader.warnings),
         ssh=ssh,
         tls=tls,
         public_url=public_url,

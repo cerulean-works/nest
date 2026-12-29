@@ -35,6 +35,7 @@ from .config import (
     PARTITION_SHAPE_SETTINGS,
     PLATFORM_FIELDS,
     PLATFORMS_ENV,
+    SECRET_FILE_SETTINGS,
     SECRET_SETTINGS,
     ConfigError,
     partition_setting_key,
@@ -828,11 +829,18 @@ def apply(resolution: Resolution, environ: MutableMapping[str, str]) -> None:
 
 
 def shown_value(name: str, value: str) -> str:
-    """A variable's value as `config show` prints it: secrets redacted."""
+    """
+    A variable's value as `config show` prints it: secrets redacted. The path of a
+    secret's file is shown only if that file exists; any other value could be the secret.
+    """
     if _secret_env(name) and name != "NEST_DATABASE_URL":
         return REDACTED
     if name == "NEST_DATABASE_URL":
         return redact_url(value)
+    if name in SECRET_FILE_SETTINGS and not os.path.isabs(value):
+        return "<set, but not an absolute path>"
+    if name in SECRET_FILE_SETTINGS and not os.path.isfile(value):
+        return "<set, but no such file>"
     return value.replace("\r", "").replace("\n", "\\n")
 
 

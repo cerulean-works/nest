@@ -24,13 +24,16 @@ def parse_log_level(raw):
     return (level, True) if level in LOG_LEVELS else ("INFO", False)
 
 
+MASKED_LENGTH = 8
+"""The fewest characters a secret needs to be masked: a shorter one could be part of any word."""
+
 _secrets: set[str] = set()
 
 
 def register_secret(value: str) -> None:
     """Mask `value`, and each of its lines, in every record Nest's handler writes."""
     for part in (value, *value.splitlines()):
-        if len(part.strip()) >= 8:
+        if len(part.strip()) >= MASKED_LENGTH:
             _secrets.add(part.strip())
 
 

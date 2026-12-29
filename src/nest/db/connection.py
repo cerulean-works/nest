@@ -17,7 +17,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from .._logging import get_logger, register_secret
-from ..config import DatabaseConfig
+from ..config import DatabaseConfig, read_secret_line
 from ..runtime_files import private_directory, write_private_file
 
 logger = get_logger("nest.db")
@@ -118,8 +118,7 @@ class Database:
         if config.password is not None:
             self._password = config.password.reveal()
         elif config.password_file:
-            with open(config.password_file) as handle:
-                self._password = handle.read().strip()
+            self._password = read_secret_line("NEST_DATABASE_PASSWORD_FILE", config.password_file)
         self._ssl_files = self._ssl_paths(config)
         parts = urlsplit(config.url.reveal())
         self._secrets = [
