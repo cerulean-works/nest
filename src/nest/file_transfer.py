@@ -1,0 +1,832 @@
+"""The sending of a folder to a file set, on the machine of the user (#527, PR 4b-2b).
+
+What is sent: every regular file under the folder given, under the path it has
+from that folder. A symbolic link inside the folder, a file that is not a
+regular file and a file over the limit of a file set are refused, and the error
+names the path. A folder that holds no file sends nothing and names nothing. The
+folder given may be a link: it is opened once, before the walk, as it was given,
+and the links on its way are followed there and nowhere else.
+
+No link to the file store leaves this module in a log, an error or a line told to
+a user. The errors made here are the three that `nest.errors` names for a folder
+on the machine of the user.
+"""
+
+from __future__ import annotations
+
+import errno
+import fnmatch
+import functools
+import hashlib
+import http.client
+import os
+import selectors
+import socket
+import ssl
+import stat
+import sys
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any, NamedTuple
+from urllib.request import OpenerDirector
+
+from . import manifest, no_redirect
+from .errors import FileChangedError, FileSetBusyError, FileTransferError, InvalidManifestError
+from .file_objects import LARGEST_FILE_BYTES
+from .file_set_calls import FileLink
+
+BLOCK = 1024 * 1024
+"""How many bytes of a file are read at one time while it is sent."""
+
+
+def _shown(given: object) -> str:
+    """`given` as text for an error: a path as it was given, anything else as `str`."""
+    if isinstance(given, str | bytes | os.PathLike):
+        return os.fsdecode(os.fspath(given))
+    return str(given)
+
+
+def _unread(what: str, path: str, error: OSError) -> str:
+    """What an error of the system says about a path that could not be read: the
+    reason of the system, and never the text of the error, which may hold more."""
+    reason = error.strerror or type(error).__name__
+    told = manifest.shown(path)
+    return f"The {what} {told} could not be read: {reason[0].lower() + reason[1:]}."
+
+
+def _folder(directory) -> Path:
+    """The folder `directory` names, resolved once, for a system where no handle
+    can be used: a link is followed here and nowhere else, and the files are
+    reached by their paths under the folder resolved. What is not a folder
+    raises `ValueError`, naming the folder as it was given."""
+    real = os.path.realpath(os.fspath(directory))
+    if not os.path.isdir(real):
+        raise ValueError(f"The folder {manifest.shown(_shown(directory))} is not a folder.")
+    return Path(real)
+
+
+def open_root(directory) -> manifest.Root:
+    """The folder `directory` names, opened once as the caller gave it, as the
+    root a send keeps.
+
+    Where a handle can be used ([`manifest.BY_HANDLE`]), the folder is opened
+    by the path given, once, following the links on its way: what that path
+    leads to at that moment is the folder of the root. Nothing is resolved
+    before the opening. Its handle stays open while the folder is walked and
+    its files are sent, and the send closes it at its end. Where no handle can
+    be used, the folder is resolved once as `_folder` resolves it, and its
+    files are reached by their paths.
+
+    Raises `ValueError`, before anything is opened, when `directory` is empty
+    text; and `TypeError` when it is no path. Raises `ValueError`, naming the
+    folder as it was given, when it is missing, is not a folder or is a loop
+    of links. Raises `InvalidManifestError`, naming the folder as it was
+    given, when it cannot be opened, as when it cannot be read.
+
+    `directory` may be text, bytes or any path object, as the functions of the
+    system take a path: a folder whose name is not UTF-8 may be given as
+    bytes."""
+    if not isinstance(directory, str | bytes | os.PathLike):
+        raise TypeError(
+            f"The folder is given as text or as a path, not as {type(directory).__name__}."
+        )
+    shown = _shown(directory)
+    if not shown:
+        raise ValueError("The folder to send is named by an empty text.")
+    try:
+        if manifest.BY_HANDLE:
+            return manifest.Root(Path(shown), shown)
+        return manifest.Root(_folder(directory), shown)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise ValueError(f"The folder {manifest.shown(shown)} is not a folder.") from None
+        raise InvalidManifestError(_unread("folder", shown, error)) from None
+
+
+def _under(
+    root: manifest.Root, top: str, leaving: _Leaving | None = None
+) -> Iterator[tuple[str, _Seen]]:
+    """Every entry under `root` that is not a folder, folder by folder, each
+    with the path it has from the folder given. A folder is opened through a
+    handle, as [`manifest.open_folder`] says, and listed through it, so a
+    link put in the place of a folder is refused and never followed; where no
+    handle can be used, it is listed by its path. A folder is walked into and
+    a link is never followed. A folder that `leaving` leaves out is not
+    opened: it is answered as its one entry. A folder that is not left out
+    and cannot be read raises [`errors.InvalidManifestError`]; `top` names the
+    first folder in that error."""
+    folders = [""]
+    while folders:
+        prefix = folders.pop()
+        try:
+            folder = manifest.open_folder(root, prefix)
+        except manifest.ManifestRefused as refused:
+            raise InvalidManifestError(str(refused)) from None
+        except OSError as error:
+            raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
+        try:
+            with os.scandir(folder) as found:
+                entries = []
+                for entry in sorted(found, key=lambda entry: entry.name):
+                    # What the walk asks of an entry is read while the handle of
+                    # its folder is open: an entry says nothing once it is closed.
+                    link = entry.is_symlink()
+                    below = entry.is_dir(follow_symlinks=False)
+                    size = -1 if link or below else entry.stat(follow_symlinks=False).st_size
+                    entries.append((entry.name, _Seen(link, below, size)))
+        except OSError as error:
+            raise InvalidManifestError(_unread("folder", prefix or top, error)) from None
+        finally:
+            # By path the answer is the path of the folder, not a handle.
+            if isinstance(folder, int):
+                os.close(folder)
+        for name, seen in entries:
+            path = f"{prefix}/{name}" if prefix else name
+            # A folder that is left out is answered as its one entry and is not
+            # opened: what cannot be read there does not stop the walk.
+            left_out = leaving is not None and leaving(path)
+            if seen.link or not seen.folder or left_out:
+                yield path, seen
+            else:
+                folders.append(path)
+
+
+def _patterns(exclude) -> tuple[str, ...]:
+    """The patterns of `exclude` as text, or `TypeError` for the patterns given
+    as one text and for anything else that is not text."""
+    if isinstance(exclude, str):
+        raise TypeError("exclude takes its patterns in a list or a tuple, not as text alone.")
+    given = tuple(exclude)
+    if any(not isinstance(pattern, str) for pattern in given):
+        raise TypeError("Every pattern of exclude is text.")
+    return given
+
+
+class _Leaving:
+    """Says whether the file at a path is left out by `exclude`.
+
+    A file is left out when its path, or the path of a folder of its path,
+    matches a pattern with `fnmatchcase` on the whole path, where `*` also
+    matches `/`. So a pattern that matches the path of a folder leaves the
+    folder out with all that is under it.
+    """
+
+    def __init__(self, patterns: tuple[str, ...]) -> None:
+        self.patterns = patterns
+        self.matched: set[str] = set()
+        """The patterns that matched a path so far."""
+        self.folders: dict[str, bool] = {}
+        """For each folder met: whether a file under it is left out."""
+
+    def _matches(self, path: str) -> bool:
+        hit = {pattern for pattern in self.patterns if fnmatch.fnmatchcase(path, pattern)}
+        self.matched.update(hit)
+        return bool(hit)
+
+    def __call__(self, path: str) -> bool:
+        names = path.split("/")
+        out = False
+        for count in range(1, len(names)):
+            folder = "/".join(names[:count])
+            if folder not in self.folders:
+                self.folders[folder] = out or self._matches(folder)
+            out = self.folders[folder]
+        return out or self._matches(path)
+
+    def nothing(self) -> tuple[str, ...]:
+        """The patterns that matched no path, in the order they were given."""
+        return tuple(p for p in self.patterns if p not in self.matched)
+
+
+@dataclass(frozen=True)
+class Walked:
+    """A folder as it was walked: what a send of it sends.
+
+    Attributes:
+        entries (`tuple[manifest.Entry, ...]`): The files by the path of their
+            record in the manifest, in the order of the pages.
+        pages (`tuple[bytes, ...]`): The pages of their manifest, by number.
+        dotted (`int`): How many of the files have a name, or are in a folder,
+            that starts with a dot.
+        root (`manifest.Root`): The folder that was walked, opened once before
+            the walk as it was given, with the handle of it that the files are
+            hashed and sent through. A walk alone closes that handle before it
+            answers; a send keeps it until the send ends.
+    """
+
+    entries: tuple[manifest.Entry, ...]
+    pages: tuple[bytes, ...]
+    dotted: int
+    root: manifest.Root
+
+    @property
+    def size(self) -> int:
+        """How many bytes the files hold together."""
+        return sum(entry.size for entry in self.entries)
+
+
+def _dotted(path: str) -> bool:
+    """Whether a path has a name, or a folder of its path has a name, that starts
+    with a dot."""
+    return any(name.startswith(".") for name in path.split("/"))
+
+
+class _Seen(NamedTuple):
+    """What the walk read of one entry while the handle of its folder was open:
+    whether it is a link, whether it is a folder, and the size of a regular
+    file, or `-1` for any other entry."""
+
+    link: bool
+    folder: bool
+    size: int
+
+
+def _file(path: str, seen: _Seen, root: manifest.Root) -> manifest.Entry:
+    """The record of one entry under the folder given, as the walk saw it:
+    `manifest.hash_file` for a regular file under the limit. The file is opened
+    through `manifest.open_under`, by a handle of `root`: a folder of its path
+    that was changed into a link, or into a file, after the walk is refused by
+    its path in the folder.
+
+    Raises [`errors.InvalidManifestError`]: The entry is a symbolic link or is
+        not a regular file, the file is over the limit of a file set, its path
+        is one the manifest does not take, it could not be read, or it changed
+        while it was hashed.
+    """
+    told = manifest.shown(path)
+    if seen.link:
+        raise InvalidManifestError(f"The path {told} is a symbolic link, which is not sent.")
+    if seen.folder or seen.size < 0:
+        raise InvalidManifestError(f"The path {told} is not a regular file.")
+    try:
+        if seen.size > LARGEST_FILE_BYTES:
+            raise InvalidManifestError(
+                f"The file {manifest.shown(path)} is over {LARGEST_FILE_BYTES // BLOCK} MiB."
+            )
+        return manifest.hash_file(root, path)
+    except manifest.ManifestRefused as refused:
+        raise InvalidManifestError(str(refused)) from None
+    except OSError as error:
+        raise InvalidManifestError(_unread("file", path, error)) from None
+
+
+def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
+    """The folder `directory` as it is on this machine: every regular file under
+    it that `exclude` leaves out is skipped, each other one is hashed once, and
+    the pages of their manifest are made. The folder may be a link; no link
+    inside it is followed. Nothing is sent to any Controller. The answer holds
+    the folder that was walked (`Walked.root`): the folder is opened once,
+    here, as it was given, and a send reads the files through the handle of
+    it. A walk of a folder alone closes that handle before it answers. A send
+    gives the root it keeps open instead, as [`open_root`] answers it, and
+    closes the handle when the send ends. Where no handle can be used, the
+    folder is resolved once, here, and a send reads the files from that one by
+    their paths.
+
+    `exclude` holds patterns on the whole path of a file, where `*` also
+    matches `/`. A file is left out when its path, or the path of a folder of
+    its path, matches a pattern.
+
+    Raises [`errors.InvalidManifestError`]: What is not left out cannot be
+        read, is a link, is not a regular file or is over the limit of a file
+        set, has a path the manifest does not take, changed while it was
+        hashed; or the folder is over the limits of a file set.
+    Raises `ValueError`: `directory` is no folder, a pattern matches no file,
+        or no file is left to send.
+    Raises `TypeError`: `exclude` is one text, or holds something not text.
+    """
+    given = isinstance(directory, manifest.Root)
+    root = directory if given else open_root(directory)
+    try:
+        # A root a send keeps says what the caller gave: an error names that,
+        # in the escaped form of `manifest.shown` when the name holds a
+        # control character.
+        shown = manifest.shown(directory.given if given else _shown(directory))
+        patterns = _patterns(exclude)
+        leaving = _Leaving(patterns) if patterns else None
+        entries: list[manifest.Entry] = []
+        dotted = 0
+        met = 0
+        for path, entry in _under(root, shown, leaving):
+            met += 1
+            if leaving is not None and leaving(path):
+                continue
+            entries.append(_file(path, entry, root))
+            dotted += _dotted(path)
+        if not met:
+            raise ValueError(f"The folder {shown} holds no file to send.")
+        if leaving is not None:
+            for pattern in leaving.nothing():
+                raise ValueError(
+                    f'The pattern "{pattern}" of exclude matches no file in the folder.'
+                )
+        if not entries:
+            if patterns:
+                raise ValueError(
+                    f"exclude took every file of the folder {shown}, so there is no file to send."
+                )
+            raise ValueError(f"The folder {shown} holds no file to send.")
+        entries.sort(key=lambda entry: entry.path.encode("utf-8"))
+        try:
+            made = tuple(manifest.pages(entries))
+        except manifest.ManifestRefused as refused:
+            raise InvalidManifestError(str(refused)) from None
+        return Walked(tuple(entries), made, dotted, root)
+    finally:
+        # A walk of a folder alone closes the handle it opened. A send that
+        # gave its own root keeps that handle open until the send ends.
+        if not given:
+            root.close()
+
+
+KIB = 1024
+"""How many bytes make one KiB, and each next unit 1024 of the one before."""
+
+UNITS = ("KiB", "MiB", "GiB", "TiB")
+"""The units a number of bytes is told in, over a byte."""
+
+
+def _size_text(size: int) -> str:
+    """A number of bytes as a whole number with the unit that fits, or with
+    one decimal under ten of a unit: `912 bytes`, `18 KiB`, `4.1 GiB`."""
+    number = float(size)
+    unit = "byte"
+    for name in UNITS:
+        # A number that would be told as 1024 of a unit is told in the next one.
+        if number < KIB - 0.5:
+            break
+        number /= KIB
+        unit = name
+    if unit == "byte":
+        return f"{size} byte" + ("s" if size != 1 else "")
+    shown = f"{number:.1f}".rstrip("0").rstrip(".") if number < 10 else f"{number:.0f}"
+    return f"{shown} {unit}"
+
+
+def _tell(line: str) -> None:
+    """Writes one line to `sys.stderr`. A stderr that is closed, or that has
+    no descriptor, does not end the send."""
+    try:
+        print(line, file=sys.stderr)
+    except OSError, ValueError:
+        # The stream is closed or its descriptor is gone: nothing can be told.
+        pass
+
+
+def tell(walked: Walked, ident: str) -> None:
+    """Write the line told once the Controller made the file set `ident` of a
+    send, before any page of the folder is sent, to `sys.stderr`: how many
+    files are sent and their bytes together, the ID of the file set, then,
+    when some files have a name, or are in a folder, that starts with a dot,
+    how many, and that `exclude=` leaves them out, and at the end how a send
+    that ends before the seal is taken up again. With no such file the
+    sentence on the files left out is left out."""
+    count = len(walked.entries)
+    dotted = (
+        f" {walked.dotted} of them have a name, or are in a folder, that starts"
+        " with a dot; exclude= leaves them out."
+        if walked.dotted
+        else ""
+    )
+    _tell(
+        f"nest: sending {count:,} file{'s' if count != 1 else ''} "
+        f"({_size_text(walked.size)}) as the file set {ident}.{dotted} "
+        f"A send that ends before the seal is taken up again with "
+        f"{TAKE_UP.format(ident=ident)}."
+    )
+
+
+TAKE_UP = 'file_set_id="{ident}"'
+"""How a send that ended before the seal is taken up again, in the lines told."""
+
+
+def tell_stopped(ident: str) -> None:
+    """Write one line to `sys.stderr` when Ctrl+C ends the send of the file set
+    `ident` before its seal: how the send is taken up again."""
+    _tell(
+        f"nest: the send of the file set {ident} stopped before the seal. Take it "
+        f"up again with {TAKE_UP.format(ident=ident)}."
+    )
+
+
+SEND_SECONDS = 30.0
+"""How many seconds one call to the file store may take, as on the Controller
+(`files.SEND_SECONDS`), which this module does not read: it is the module of
+the server."""
+
+LOOK_SECONDS = 1.0
+"""How many seconds at most each read of the second look takes: the answer of
+the file store that is looked for after the body ran out of time. The limit is
+on one read of the socket, not on the whole look: a read that gets nothing ends
+after it, so bytes that wait on the connection and are no answer, as the
+tickets of a TLS 1.3 session, do not make the call take a second
+`SEND_SECONDS`. A store that keeps sending bytes that are no answer keeps the
+look going."""
+
+
+def _waiting(sock: socket.socket) -> bool:
+    """Whether the socket has bytes to read at once, without waiting for any.
+    Asked through `selectors`, which takes a handle of any number, where
+    `select.select` fails from 1024 on, and which works on Windows too."""
+    with selectors.DefaultSelector() as waiting:
+        waiting.register(sock, selectors.EVENT_READ)
+        return bool(waiting.select(0.0))
+
+
+class _Answering(http.client.HTTPConnection):
+    """A connection to the file store that reads the answer of the store when
+    the body could not be sent to its end. The store may refuse a large body
+    before reading it and close the connection; the socket then breaks while the
+    body is sent, and the answer is still there to be read. It may answer and
+    then neither read on nor close: the body then runs out of time, and an
+    answer that is there already is read, unless it says that the file was
+    taken ([`_kept`]). The answer is read only when the connection was made.
+    When there is none, the error of the socket stands."""
+
+    _early: http.client.HTTPResponse | None = None
+    """The answer read after the body broke off, waiting for the call that
+    asks for the answer."""
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            super().request(*args, **kwargs)
+        except TimeoutError as error:
+            # The body could not be sent to its end in time. The store may have
+            # answered while the body waited and read on no more: an answer
+            # that is there already is read, and else the call ran out of time.
+            if self.sock is None or not _waiting(self.sock):
+                raise
+            try:
+                # Bytes may wait on the connection that are no answer, as the
+                # tickets of a TLS 1.3 session. The limit is on each read of
+                # the look, not on the whole of it: a read that gets nothing
+                # ends soon, and a store that keeps sending bytes that are no
+                # answer keeps the look going.
+                self.sock.settimeout(LOOK_SECONDS)
+                self._early = self._kept()
+            except OSError, http.client.HTTPException:
+                raise error from None
+            finally:
+                if self.sock is not None:
+                    self.sock.settimeout(self.timeout)
+        except OSError as error:
+            if self.sock is None:
+                # No connection was made, so there is no answer to read: the
+                # error of the socket is the one that ends the call.
+                raise error from None
+            try:
+                self._early = self._kept()
+            except OSError, http.client.HTTPException:
+                raise error from None
+
+    def _kept(self) -> http.client.HTTPResponse:
+        """The answer of the store read after the body broke off, when it is one
+        to read: an error, as 401, 403 or 412. An answer that the file was taken
+        (`2xx`) is no answer then: the body broke off, so the store is not known
+        to hold the file, and that answer never counts as one that took it. It
+        is closed, and reading it ends with an error, so that the error of the
+        body stands."""
+        answer = super().getresponse()
+        if 200 <= answer.status < 300:
+            answer.close()
+            raise OSError(errno.EIO, "The file store answered that the file was taken.")
+        return answer
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        if self._early is not None:
+            answer, self._early = self._early, None
+            return answer
+        return super().getresponse()
+
+
+class _AnsweringSecure(_Answering, http.client.HTTPSConnection):
+    """[`_Answering`] over TLS."""
+
+
+class _EarlyAnswer(urllib.request.HTTPHandler):
+    """The request of HTTP over a connection that reads an early answer."""
+
+    def http_open(self, req):
+        return self.do_open(_Answering, req)
+
+
+class _EarlyAnswerSecure(urllib.request.HTTPSHandler):
+    """The request of HTTPS over a connection that reads an early answer."""
+
+    _given: ssl.SSLContext | None = None
+    """The context given to the handler; none, as in the handler of `urllib`,
+    which leaves the context to `http.client`."""
+
+    def https_open(self, req):
+        return self.do_open(_AnsweringSecure, req, context=self._given)
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    """What [`no_redirect.opener`] is, with the handlers of HTTP and HTTPS that
+    read an early answer of the file store."""
+    return urllib.request.build_opener(
+        no_redirect._NoRedirect, _EarlyAnswer(), _EarlyAnswerSecure()
+    )
+
+
+def _changed(path: str) -> FileChangedError:
+    """The error of a file that is no longer the one the link was made for."""
+    return FileChangedError(
+        f"The file {path} changed while the folder was sent. Send the folder as a new file set."
+    )
+
+
+def checked(link: FileLink, entries: Sequence[manifest.Entry]) -> FileLink:
+    """`link` when it is the link of the file at its place in `entries`, the
+    files of the folder as they were walked: the path, the size and the SHA-256
+    are those of that file. Any other link, also one whose place is outside
+    the files of the walk, raises `FileTransferError` before a file is opened
+    for it. So a link that names another path, as one that leads out of the
+    folder, is never used."""
+    where = entries[link.place] if 0 <= link.place < len(entries) else None
+    if where is None or (where.path, where.size, where.sha256) != (
+        link.path,
+        link.size,
+        link.sha256,
+    ):
+        shown = manifest.shown(link.path)
+        raise FileTransferError(
+            f"The link of the file {shown} (place {link.place}) is not the link of the file "
+            "at that place in the folder as it was walked; nothing was sent through it.",
+            link.path,
+            link.place,
+        )
+    return link
+
+
+def _opened(root: manifest.Root | Path, path: str) -> tuple[IO[bytes], os.stat_result]:
+    """The file at `path` under the folder `root`, opened as `manifest.hash_file`
+    opens one, through `manifest.open_under`, and what `fstat` says of it then.
+    What is not a regular file, or cannot be opened, raises
+    [`errors.InvalidManifestError`] that names `path`, the path of the file in
+    the folder. The file is opened without waiting, so that a FIFO does not
+    hold the caller until something writes to it. A folder of `path` that is a
+    link, or is not a folder, is refused by its path in the folder: nothing of
+    the place a link points to is opened."""
+    try:
+        handle = manifest.open_under(root, path)
+    except manifest.ManifestRefused as refused:
+        raise InvalidManifestError(str(refused)) from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise InvalidManifestError(
+                f"The path {manifest.shown(path)} is a symbolic link, which is not sent."
+            ) from None
+        raise InvalidManifestError(_unread("file", path, error)) from None
+    try:
+        before = os.fstat(handle)
+        if not stat.S_ISREG(before.st_mode):
+            told = manifest.shown(path)
+            raise InvalidManifestError(f"The path {told} is not a regular file.")
+        source = os.fdopen(handle, "rb")
+    except BaseException:
+        os.close(handle)
+        raise
+    return source, before
+
+
+class _Stopped(Exception):
+    """The body of a file stopped between two of its reads, because the round
+    that sends it was stopped. What went to the store before is a part of the
+    file with its last block left out, and the store keeps nothing of a body
+    shorter than the length of its link. Only the round that stopped catches
+    it."""
+
+
+class _Body:
+    """The body of the `PUT` that sends a file: the bytes of the open file,
+    read by blocks of `BLOCK`. The SHA-256 is made as the bytes pass, and the
+    last block is held back until the bytes read, their SHA-256 and `fstat` of
+    the file agree with what the link was made for. So the store never gets a
+    whole body of a file that changed: it lacks the last block.
+
+    When `stop` is given and says so, `read` stops between two of its reads
+    and raises `_Stopped`: what was read to then went to the store, and no
+    last block did.
+
+    Raises [`errors.FileChangedError`]: from `read`, when the file is not the
+        one the link was made for. The store then gets no last block.
+    """
+
+    def __init__(
+        self,
+        source: IO[bytes],
+        before: os.stat_result,
+        link: FileLink,
+        stop: Callable[[], bool] | None = None,
+    ) -> None:
+        self._source = source
+        self._stop = stop
+        """Says whether the body is to stop; never asked when unset."""
+        self._before = (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        self._link = link
+        self._whole = hashlib.sha256()
+        self._read = 0
+        self._block = b""
+        """The bytes that the next `read` answers."""
+        self._held = b""
+        """The bytes read last, which may be the last block of the file."""
+
+    def _pass(self, fresh: bytes) -> None:
+        """Counts and hashes one block as it was read from the file."""
+        self._read += len(fresh)
+        if self._read > self._link.size:
+            raise _changed(self._link.path)
+        self._whole.update(fresh)
+
+    @property
+    def whole(self) -> bool:
+        """Whether every byte of the file was handed over, the last block too,
+        which is held back until the file is still the one the link was made
+        for. An answer of the store that came before is no proof that the
+        store has the file."""
+        return self._read == self._link.size and not self._block and not self._held
+
+    def _check(self) -> None:
+        """Says, at the last byte of the file, whether it is still the one the
+        link was made for: as many bytes as the link says, their SHA-256, and
+        the size and times of `fstat` as they were read first."""
+        after = os.fstat(self._source.fileno())
+        if (
+            self._read != self._link.size
+            or self._whole.hexdigest() != self._link.sha256
+            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != self._before
+        ):
+            raise _changed(self._link.path)
+
+    def _fill(self) -> None:
+        """Reads on until a block may be answered: one that is not held back."""
+        while not self._block:
+            fresh = self._source.read(BLOCK)
+            self._pass(fresh)
+            self._block, self._held = self._held, fresh
+            if fresh == b"":
+                # Nothing follows the block that was held back: it is the last.
+                self._check()
+                return
+
+    def read(self, size: int = -1) -> bytes:
+        """The next bytes, at most `size` of them when `size` is not negative,
+        and `b""` after the last byte. Raises `_Stopped` between two reads
+        when `stop` says so."""
+        if self._stop is not None and self._stop():
+            raise _Stopped
+        self._fill()
+        take = self._block if size is None or size < 0 else self._block[:size]
+        self._block = self._block[len(take) :]
+        return take
+
+
+def _refused(link: FileLink, times: int) -> FileSetBusyError:
+    """The error of a file whose link the store refused `times` times. It names
+    the file and its place, and it never holds the link or a part of it."""
+    said = "once" if times == 1 else f"{times} times"
+    return FileSetBusyError(
+        f"The link of the file {link.path} (place {link.place}) was refused {said}"
+        " by the file store; ask again later."
+    )
+
+
+def send_file(
+    link: FileLink,
+    root,
+    *,
+    opener: OpenerDirector | None = None,
+    stop: Callable[[], bool] | None = None,
+) -> tuple[int, str]:
+    """Send the file at `link.path` under the folder `root` through `link`, with
+    its last block held back until the file is still the one the link was made
+    for. Nothing here asks for a new link: the one given is used once.
+
+    Args:
+        link (`FileLink`): The link of the file and what it was made for.
+        root: The folder that was walked, as `walk` resolved it. The file at
+            `link.path` under it is opened through `manifest.open_under`, by a
+            handle of `root`, as the hashing opened it.
+        opener (`OpenerDirector`, *optional*): What makes the `PUT`; the one
+            that follows no redirect when unset.
+        stop (`Callable[[], bool]`, *optional*): Says whether the send is to
+            stop. The body then stops between two of its reads and raises
+            `_Stopped`; what went to the store before is not kept there.
+
+    Returns:
+        `tuple[int, str]`: The size and the SHA-256 of the bytes that were sent,
+        or that the store had already: its answer 412 says the file is there,
+        as the link lets no file be replaced and is signed for both.
+    Raises:
+        [`errors.InvalidManifestError`]: The file is a link, is not a regular
+            file or cannot be opened. Nothing was sent.
+        [`errors.FileChangedError`]: The file is not the one the link was made
+            for. The store got no last block of it.
+        [`errors.FileSetBusyError`]: The store refused the link.
+        [`errors.FileTransferError`]: The store answered another status, or
+            could not be reached; or its answer could not be read, or the link
+            is one that `urllib` refuses. Also when the store answered that
+            the file was taken before the whole file was sent.
+    """
+    place = f"The file {link.path} (place {link.place}) could not be sent"
+    source, before = _opened(root, link.path)
+    with source:
+        if before.st_size != link.size:
+            raise _changed(link.path)
+        body = _Body(source, before, link, stop)
+        status, failed, stopped = None, False, False
+        try:
+            # Made here: a link that urllib refuses raises ValueError, with the link
+            # in the text of that error.
+            request = urllib.request.Request(
+                link.url, data=body, headers=link.headers, method="PUT"
+            )
+            ask = opener if opener is not None else _opener()
+            with ask.open(request, timeout=SEND_SECONDS) as answer:
+                status = answer.status
+        except FileChangedError:
+            # That error says what it is and names the file: it is not an error of
+            # the store.
+            raise
+        except _Stopped:
+            # Raised again below, outside this block: its frames keep the
+            # connection to the store open until they are gone.
+            stopped = True
+        except urllib.error.HTTPError as error:
+            status = error.code
+            error.close()
+        except http.client.HTTPException, ValueError:
+            # An answer of the store with a bad status line raises HTTPException,
+            # and its text holds the line the store wrote.
+            failed = True
+        except OSError:
+            failed = True
+        # The errors are made here and not in the blocks above: an error of
+        # `urllib` holds the link, and no error of the SDK may keep it.
+        if stopped:
+            raise _Stopped
+        if failed:
+            raise FileTransferError(
+                f"{place}: the file store could not be reached.", link.path, link.place
+            )
+        if status in (401, 403):
+            raise _refused(link, 1)
+        if status == 412:
+            # The link does not let its file be replaced, and is signed for the
+            # size and the SHA-256: the store has this file already. It counts as
+            # sent.
+            return link.size, link.sha256
+        if status is None or not 200 <= status < 300:
+            raise FileTransferError(
+                f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
+            )
+        if not body.whole:
+            # The store answered before the whole file was sent: what it holds
+            # is not the file, or not all of it.
+            raise FileTransferError(
+                f"{place}: the file store answered HTTP {status} before the whole file was sent.",
+                link.path,
+                link.place,
+                status,
+            )
+    return link.size, link.sha256
+
+
+def compare_pages(pages: Sequence[bytes], accepted: Iterable[str], whole: bool = False) -> None:
+    """Say whether the first pages of a folder, as it is now, are the pages the
+    Controller accepted for a file set. A page agrees when the SHA-256 of its
+    bytes is the hash the Controller accepted for it. The comparison makes no
+    call: the hashes accepted are those `GetFileSetPages` answered. Pages the
+    Controller did not accept yet are not compared: they are sent after. With
+    `whole`, the folder must have as many pages as the set accepted and no page
+    more: a set that is `ready` has every page of the folder it was sealed from.
+
+    Raises [`errors.FileChangedError`]: The folder has fewer pages than were
+        accepted, or a page differs; the error then names the first file of
+        the first page that differs, as the folder holds it now. Nothing of
+        the folder is sent to the file set then: send it as a new one. The
+        text fits a page that another sender put into the file set too: what
+        was compared says only that the folder is not the one of that page.
+    """
+    made = [manifest.page_hash(data) for data in pages]
+    taken = tuple(accepted)
+    again = "Send the folder again as a new file set."
+    if len(made) < len(taken) or (whole and len(made) != len(taken)):
+        raise FileChangedError(
+            "The folder is not the one of every page the file set accepted: it has "
+            f"{len(made)} page{'' if len(made) == 1 else 's'} now and the file set "
+            f"accepted {len(taken)}. {again}"
+        )
+    for number, (was, is_now) in enumerate(zip(taken, made)):
+        if was != is_now:
+            [first, *_] = manifest.check_page(pages[number])
+            raise FileChangedError(
+                f"The folder is not the one of page {number} that the file set accepted: "
+                f"{manifest.shown(first.path)} is the first file of that page in the "
+                f"folder as it is now. {again}"
+            )

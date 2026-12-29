@@ -108,6 +108,291 @@ and the headers out: a link is a key to your files, so it is written nowhere.
 
 [[autodoc]] file_set_calls.FileLink
 
+### Send a folder
+
+`nest.send_files(directory)` sends a folder of your machine as a file set of
+inputs of your Project and answers the `FileSet` in the state `ready`. A
+Member, an Owner or an Admin of the Project may send one, and a Viewer may
+not ([File sets](../projects#file-sets)). The call needs a session of a User
+and names the Project in its call as the three calls above do; it opens one
+connection for the whole send and closes it at its end.
+
+```python
+import nest
+
+sent = nest.send_files(
+    "data", label="faces of the test", jobs=4, exclude=(".git", "*/.git", ".env")
+)
+print(sent.file_set_id, sent.files)
+```
+
+`label` is the name of a new file set. It is not given with `file_set_id`: a
+file set that is taken up again has its name, and the send ends with
+`ValueError` before any call.
+
+[[autodoc]] file_set_calls.send_files
+
+The folder is opened once, before the walk, as you give it: a link on the way
+of its path is followed at that opening, and what the path leads to then is
+the folder that is sent. A folder that is missing, that is a file or whose
+path is a loop of links ends the send with `ValueError`, which names the
+folder as you gave it; an empty name ends it the same way. A folder that
+cannot be read ends it with `InvalidManifestError`. A link inside the folder
+is never followed; it ends the send with `InvalidManifestError` before any
+call is made:
+
+> The path .venv/bin/python is a symbolic link, which is not sent.
+
+An error names the folder as you gave it, and a file by its path in the
+folder. A control character in that name, as a line break, is written as an
+escape, so that the error stays one line:
+
+> The folder a\x0ab holds no file to send.
+
+The same holds for a file that is not a regular file, for a file or a folder
+that cannot be read, for a file over 64 MiB and for a file that changed while
+it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
+says what each class means.
+
+**A folder changed during the send.** Each folder is listed through a handle
+of the folder above it, and each file is opened through a handle of its
+folder, both to hash it and to send it. A folder that is changed into a link,
+or into a file, before or after the walk lists it leads nowhere: the walk
+ends with `InvalidManifestError` that names the folder in your folder and
+nothing of the place the link points to:
+
+> The folder data is a symbolic link, which is not sent.
+
+The folder you give is opened once, before the walk, and stays open until the
+send ends: a folder above it that is moved, or changed into a link, during the
+send changes nothing of what is sent. What was under the folder at its
+opening is sent, whatever happens to the path by which you gave it.
+
+On a system where a folder cannot be used through a handle, as on Windows,
+each folder is listed by its path and each file is opened by its path. There,
+nobody else should be able to change the folder during a send.
+
+**A file changed just before the send.** Some file systems keep the times of a
+file in whole seconds, so a rewrite of the same size inside the second of the
+last change cannot be told from the file that was looked at first. The SDK
+therefore waits until a file is two seconds old before it reads it the first
+time: at most three seconds for one file, and no wait for an older file. A
+file that is still too new then ends the send with `InvalidManifestError`, as
+a file that changed while it was hashed does. The wait does not close every
+case: a write made through a memory mapping moves no time of the file, and a
+write from another NFS client can be hidden by the attributes this machine
+has cached. For both, the SHA-256 that the link of each file is signed for is
+the second line of defence: the file store refuses an upload with other bytes.
+
+**What is left out.** Every regular file under the folder is sent, also a file
+whose name starts with a dot, such as `.env`. `exclude=` takes patterns on the
+whole path of a file, from the folder given, with `/` between its names; `*`
+also matches `/`. A file is left out when its path matches a pattern, or when
+the path of a folder of its path does. So `.git` leaves out `.git` at the top
+of the folder alone, and `*/.git` leaves out a `.git` in a folder below it. A
+folder that is left out is not opened, so one that cannot be read does not
+stop the send:
+
+```python
+nest.send_files("data", exclude=(".git", "*/.git"))
+```
+
+To leave out every file and folder whose name starts with a dot, give both
+patterns:
+
+```python
+nest.send_files("data", exclude=(".*", "*/.*"))
+```
+
+A pattern that matches no file ends the send before any call, with
+`ValueError`:
+
+> The pattern "*.pyc" of exclude matches no file in the folder.
+
+When `exclude` takes every file of the folder, no call is made either:
+
+> exclude took every file of the folder data, so there is no file to send.
+
+**The line once the file set is made.** After the folder was walked and its
+pages made, the SDK makes the file set and then writes one line to stderr:
+how many files are sent and their bytes together, the ID of the file set, and
+how a send that ends before the seal is taken up again. The line comes before
+any page or file is sent:
+
+```text
+nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
+```
+
+When some files have a name, or are in a folder, that starts with a dot, the
+line says how many between the two sentences:
+
+```text
+nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
+```
+
+An error that ends the send after the file set was made, or after its ID was
+given to `file_set_id`, has the ID of the set as `file_set_id` and names it in
+its last sentence:
+
+```python
+try:
+    nest.send_files("data")
+except nest.errors.FileTransferError as error:
+    print(error.file_set_id)
+```
+
+**How the send goes.** The SDK makes a file set, puts the pages of the
+manifest in it one by one, asks each page which of its files the file store
+has not got and, for a page with a file missing, asks for its links. The
+Controller gives a link for every file of the page; the SDK sends only the
+files the store has not got. Should the store answer 412 for a file, it has
+that file already and the file counts as sent. The files go through their
+links, at most `jobs` at a time (from 1
+to 16, 4 by default), and then the set is sealed. Its calls are paced as
+[The rate of the calls](#the-rate-of-the-calls) says. At every step before the
+seal the set stays in the state `uploading` and keeps what was accepted; the
+SDK never asks for its deletion by itself.
+
+**A file that changed.** Each file is read a second time as it is sent, and
+what is sent must be the file of its record: a file that changed after the
+walk ends the send with `FileChangedError`, and the seal is not asked:
+
+> The file data/faces.bin changed while the folder was sent. Send the folder as
+> a new file set.
+
+When a file ends the send with an error, or you press Ctrl+C while the files
+are sent, the files being sent stop at their next block and the files of
+that round that have not started are not sent, so nothing half sent is left
+in the file store. A send that takes the file set up again sends them then.
+The SDK waits for an answer of the file store with no limit of its own: each
+wait on the connection, to send bytes of a file or to read an answer, is at
+most 30 seconds. With a store that is silent, whether after a file was sent
+or after one that failed, the send normally ends within about 30 seconds,
+also when you press Ctrl+C; a second Ctrl+C does not make it shorter. A store
+that keeps sending single bytes, each within those 30 seconds, keeps the
+send waiting longer, with no fixed maximum.
+Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
+to stderr, which names the file set and says how to take the send up again:
+
+> nest: the send of the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12 stopped
+> before the seal. Take it up again with
+> file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
+
+**A link the file store refused.** The file store may refuse the link of a
+file, as a link runs out. The file then gets a new link in a new round and is
+sent again, three links in all. The SDK uses every link of one answer before
+it asks for the next, from the first file that waits on. The pass over the
+answers of a round ends after the first answer after which a file was
+refused, whether that refusal counts or not: the files that still wait get
+new links in a new round. A refusal counts towards the three only when the
+request began less than 30 seconds after the link was given. A file that
+waited longer in the queue may hold a link that ran out meanwhile: that
+refusal is not counted, and after the first such refusal no more file of that
+round starts. When the third refusal that counts is refused too, the send ends
+with `FileSetBusyError` and the seal is not asked:
+
+> The link of the file data/faces.bin (place 4) was refused 3 times by the
+> file store; ask again later.
+
+Three rounds in a row that store no file and count no refusal end the send
+the same way:
+
+> The file store stored no file of page 0 in 3 rounds in a row, and no
+> refusal of a link counted: the links run out before their files are sent, or
+> the store refuses them. Ask again later.
+
+The store may refuse a link before it reads a large file, and close the
+connection while the file is still being sent. The SDK reads that answer as
+well, and the file gets a new link like any other whose link was refused.
+
+When the store answers another status to a file, or cannot be reached, the
+send ends with `FileTransferError`:
+
+> The file data/faces.bin (place 4) could not be sent: the file store answered
+> HTTP 503.
+
+An answer that the file was taken (`2xx`) counts only when the whole file was
+sent before. The store may answer before it read the whole body of a large
+file, and close the connection or hold it open without reading on. The SDK
+reads that answer after the body broke off, and it never counts as one that
+took the file: the send then ends with `FileTransferError`:
+
+> The file data/faces.bin (place 4) could not be sent: the file store could not
+> be reached.
+
+An answer of 401, 403, 412 or of another error is read after the body broke
+off as before. A file small enough to be handed over in its whole before the
+store answered cannot be told from one the store took: the seal of the file set
+then finds the file missing. A store that answers a refusal and then neither
+reads on nor closes the connection is answered as one that refused: the SDK
+reads that answer once its call ran out of time.
+
+The SDK compares each link the Controller gives with the file of the folder
+at its place, as the walk found it: the path, the size and the SHA-256. A
+link that differs ends the send with `FileTransferError` before a file is
+opened for it:
+
+> The link of the file ../outside.bin (place 0) is not the link of the file at
+> that place in the folder as it was walked; nothing was sent through it.
+
+**A file set taken up again.** A send that ends before the seal, by an error
+or by a lost connection, leaves its file set in the state `uploading` with the
+pages it accepted and the files it received. To go on, give the ID of the set
+and send the folder again:
+
+```python
+sent = nest.send_files("data", file_set_id=file_set_id)
+```
+
+The folder is walked again, and the pages made are compared with those the
+Controller accepted. When they differ, nothing is sent and the send ends with
+`FileChangedError`:
+
+> The folder is not the one of page 1 that the file set accepted:
+> data/faces.bin is the first file of that page in the folder as it is now.
+> Send the folder again as a new file set.
+
+The same comparison is made during every send: after the answer to a page
+was lost, the SDK reads the pages the Controller accepted and compares them
+with the folder before anything more is sent. The file set may then hold a
+page of another sender, one that is not of this folder. The send ends with
+the same error, which also fits that case:
+
+> The folder is not the one of page 0 that the file set accepted:
+> data/faces.bin is the first file of that page in the folder as it is now.
+> Send the folder again as a new file set.
+
+When they agree, only the pages the set did not accept and the files it has
+not got are sent, then the seal is asked. A set that is `ready` is answered as
+it stands when every page of the folder is one the set accepted, as many pages
+as it accepted and no page more: no page is put, no file is sent and the seal
+is not asked. Any other folder ends the send with `FileChangedError`.
+
+**A fault found at the seal.** The seal checks that the file store holds the
+pages and the files of the set. When it does not, the send ends with
+`FileSetFilesError` and the seal is asked once. The error names what is wrong,
+and its `start_again` says whether a send of the folder again can help:
+
+- `False`: a file of the manifest is missing from the store. Send the folder
+  again with `file_set_id`: only the files the set has not got are sent, and
+  the seal is asked again.
+
+  > 1 file of the manifest is not in the file store: at place 1. Send it and
+  > ask for the seal again; the list of the files missing gives the rest.
+
+- `True`: the store does not hold the manifest of the set, as when a page is
+  not the one that was accepted or the manifest breaks a rule over its pages.
+  Sending again does not help: delete the file set and start a new one.
+
+  > The manifest of the file set breaks a rule over its pages: its pages are
+  > together larger than a file set takes. Sending again does not help: delete
+  > the file set and start a new one.
+
+The errors of the arguments end a send before any call. A `label`, a
+`file_set_id`, a `jobs` or an `exclude` of a wrong type is `TypeError`; a
+field over its bound, a folder that holds no file and a pattern that matches
+no file are `ValueError`.
+
 ## Errors, the rate of calls and the seal on file sets
 
 A call on a file set that the Controller refuses raises one of the classes
@@ -155,14 +440,17 @@ refusal was raised, before counts for nothing, in the thread that made it and
 in any other.
 
 Then the call raises `ControllerRefusalError`. A call that ended in any other
-way is not sent again by the SDK.
+way is not sent again by the SDK. A read that comes to its deadline raises
+`RpcTimeoutError`, and its text names the call that did not answer.
 
 When a call that changes something ends in any other way, because its answer
 was lost, it came to its deadline, or a refusal came that does not say whether
 anything ran, the SDK raises `FileSetUnknownError`. The SDK writes that text
 itself. It names the change, and a read to look with first when the SDK has one;
 it says that the answer of that read is no proof of what the call did. It asks
-for no call to be made again, and holds nothing of the call that ended.
+for no call to be made again, and holds nothing of the call that ended. When
+gRPC reports that no connection was made, nothing was sent, and the SDK raises
+`ConnectionError` instead.
 
 ### The seal
 
@@ -192,15 +480,11 @@ the audit log when it is allowed, as its answer holds no name of a file.
 
 ### What is not there yet
 
-Before the next part of file transfer, no file goes through a link: the three
-calls above send no file, read none and list no file, so a folder cannot be
-sent from end to end. Today a file set is made only by a client that speaks
-the protocol of the Controller itself; [File sets](../projects#file-sets) on
-the page of Projects says who may do what with one.
-
-The lower calls that make a file set, send its pages, read its files and seal
-it are in `nest.file_set_calls`, for the code that sends a folder. That code
-and the command `nest files` come with the next parts.
+A folder is sent from end to end by `nest.send_files()`. No command of
+`nest` sends one, and a file of a set that is `ready` cannot be read
+back through the SDK: both come with later parts of file transfer.
+[File sets](../projects#file-sets) on the page of Projects says who may do
+what with one.
 
 ## Source packaging
 

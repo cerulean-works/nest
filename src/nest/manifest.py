@@ -15,6 +15,7 @@ import json
 import os
 import re
 import stat
+import time
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,10 @@ NAME_BYTES = 255
 MiB = 1024 * 1024
 
 _CHUNK = MiB
+SETTLE_NS = 2 * 1_000_000_000
+"""How old the change time of a file is when it is looked at the first time."""
+SETTLE_MOST_NS = 3 * 1_000_000_000
+"""The most one file is waited for: `SETTLE_NS` and one second of margin."""
 _NOT_BYTES = "A page of the manifest is bytes and nothing else."
 _PAGE_KEYS = frozenset({"files", "page", "version"})
 _RECORD_KEYS = frozenset({"path", "sha256", "size"})
@@ -106,6 +111,22 @@ def has_control(text: str) -> bool:
     return _CONTROL.search(text) is not None
 
 
+def shown(path: str) -> str:
+    """`path` as text that can be told in an error. A control character, as a
+    line break, and a character that is no text, as the surrogate of a name
+    that is not UTF-8, are written as an escape; every other character stays
+    as it is."""
+    told = []
+    for char in path:
+        number = ord(char)
+        if has_control(char) or 0xD800 <= number <= 0xDFFF:
+            # As Python writes them: `\x01` under 256, `\u00e9` above.
+            told.append(f"\\x{number:02x}" if number < 0x100 else f"\\u{number:04x}")
+        else:
+            told.append(char)
+    return "".join(told)
+
+
 def check_path(path: str) -> str:
     """A path a manifest may hold: relative, `/` between names, no control character.
 
@@ -117,21 +138,22 @@ def check_path(path: str) -> str:
     """
     if not isinstance(path, str) or not path:
         raise ValueError("A path in a manifest is empty.")
+    told = shown(path)
     try:
         encoded = path.encode("utf-8")
     except UnicodeEncodeError:
-        raise ValueError("A path in a manifest is not UTF-8 text.") from None
+        raise ValueError(f"The path {told} is not UTF-8 text.") from None
     if len(encoded) > PATH_BYTES:
-        raise ValueError(f"The path {path} is over {PATH_BYTES} bytes.")
+        raise ValueError(f"The path {told} is over {PATH_BYTES} bytes.")
     if "\\" in path or path.startswith("/"):
-        raise ValueError(f"The path {path} does not lead from the root of the file set.")
+        raise ValueError(f"The path {told} does not lead from the root of the file set.")
     if has_control(path):
-        raise ValueError(f"The path {path} has a control character in it.")
+        raise ValueError(f"The path {told} has a control character in it.")
     for name in encoded.split(b"/"):
         if name in (b"", b".", b".."):
-            raise ValueError(f"The path {path} has an empty name, `.` or `..` in it.")
+            raise ValueError(f"The path {told} has an empty name, `.` or `..` in it.")
         if len(name) > NAME_BYTES:
-            raise ValueError(f"A name of the path {path} is over {NAME_BYTES} bytes.")
+            raise ValueError(f"A name of the path {told} is over {NAME_BYTES} bytes.")
     return path
 
 
@@ -250,39 +272,329 @@ def pages(entries: Iterable[Entry]) -> Iterator[bytes]:
     return iter(made)
 
 
-def hash_file(path: Path, relative: str) -> Entry:
+def _settle(handle: int, relative: str) -> None:
+    """Waits until the change time of the open file is `SETTLE_NS` old.
+
+    Some file systems keep the times of a file in whole seconds. A rewrite of
+    the same size inside the second of the last change then leaves the size and
+    the two times as they were, and `hash_file` would not see that its read
+    caught the file in the middle of that rewrite. Two seconds after the
+    second of the change time began, every write lands in another second. So a
+    file changed less than two seconds ago is waited for before the first look
+    at it; an older file is not. Nothing is read from the file during the wait.
+
+    The change time is read and not the modification time: a rewrite that puts
+    the old modification time back still moves the change time.
+
+    The wait is at most `SETTLE_MOST_NS`, counted on the clock that never
+    steps. A file whose change time is still too new at the end, because it
+    was written again or because its time is ahead of the clock of this
+    machine, raises `ManifestRefused`, naming `relative`.
+    """
+    began = _tick()
+    while (left := os.fstat(handle).st_ctime_ns + SETTLE_NS - _now()) > 0:
+        if left > SETTLE_MOST_NS - (_tick() - began):
+            raise ManifestRefused(
+                f"The file {relative} changed less than {SETTLE_NS // 1_000_000_000} seconds ago. "
+                "Send it again later."
+            )
+        _sleep(left / 1_000_000_000)
+
+
+_now = time.time_ns
+"""The clock the change time of a file is read against; a test stands in for
+it."""
+_tick = time.monotonic_ns
+"""The clock the bound of a wait is counted on, which never steps back."""
+_sleep = time.sleep
+
+
+BY_HANDLE = os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+"""Whether a folder can be used through a handle here: `os.open` takes
+`dir_fd` and `os.scandir` takes a handle. Both hold: a folder is listed
+through a handle, and a file of a folder is opened through a handle of the
+folder's root, folder by folder. One does not, as on Windows: a folder is
+listed by its path and the file is opened by its path, and nobody else should
+be able to change the folder during a send."""
+
+_DIR_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_FILE_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+_ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+"""The flags of the one opening of the root of a send: the folder as the
+caller gave it, with the links on its way followed. It is opened once, and
+what is under it is reached through the handle of it, where each folder is
+opened without following a link ([`_DIR_FLAGS`])."""
+
+
+def _leads_out(part: str, folder: int) -> bool:
+    """Whether `part`, in the open folder `folder`, is a link. Asked through the
+    handle of the folder when that part cannot be opened as a folder: the
+    system refuses a link there as one that is not a folder."""
+    try:
+        os.readlink(part, dir_fd=folder)
+    except OSError:
+        return False
+    return True
+
+
+def _no_folder(relative: str, error: OSError, link: bool) -> ManifestRefused:
+    """What ends the opening when a folder of the path cannot be opened through
+    the handle of the folder above it. The path in the folder is named; where a
+    link points is neither read nor named. `link` says that the folder is one."""
+    # The root itself is named as the folder given.
+    told = shown(relative) if relative else "given"
+    if link or error.errno == errno.ELOOP:
+        return ManifestRefused(f"The folder {told} is a symbolic link, which is not sent.")
+    if error.errno == errno.ENOTDIR:
+        return ManifestRefused(f"The path {told} is not a folder.")
+    reason = error.strerror or type(error).__name__
+    return ManifestRefused(
+        f"The folder {told} could not be read: {reason[0].lower() + reason[1:]}."
+    )
+
+
+class Root:
+    """The folder a send walks and sends its files from, with the one handle of
+    it that the send keeps from before its walk to after its end. Every folder is
+    listed, and every file is hashed and sent, through this handle: a folder
+    above the root that is moved, or changed into a link, during the send
+    changes nothing of what is sent. Where no handle can be used
+    ([`BY_HANDLE`] is false) there is none, and the files are opened by their
+    paths.
+
+    Where a handle can be used, the folder is opened once, as the caller gave
+    it: the links on its way are followed, and what the path leads to at that
+    moment is the folder of the root. The opening raises `OSError` when the
+    folder cannot be opened; [`file_transfer.open_root`] makes the errors of
+    the SDK of it.
+
+    Attributes:
+        path (`Path`): The folder as the caller gave it, where a handle can be
+            used; as it was resolved once before the walk, where none can.
+        given (`str`): The text of the folder as the caller gave it. An error
+            names this, not the resolved path.
+        handle (`int | None`): The handle; `None` where none can be used, and
+            after `close`.
+    """
+
+    def __init__(self, path: Path, given: str) -> None:
+        self.path = path
+        self.given = given
+        self.handle = os.open(path, _ROOT_FLAGS) if BY_HANDLE else None
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    @property
+    def closed(self) -> bool:
+        """Whether the handle is closed, or was never opened."""
+        return self.handle is None
+
+    def close(self) -> None:
+        """Closes the handle. A send closes it at its end, also when an error
+        ends the send and on Ctrl+C. Closing a closed handle changes nothing."""
+        if self.handle is not None:
+            os.close(self.handle)
+            self.handle = None
+
+
+def _opening(root) -> int:
+    """A handle to open what is under `root` from, which the caller closes: a
+    double of the handle a send keeps, when it keeps one that can be used; else
+    the folder given by its path, opened by it. A [`Root`] is used through its
+    handle only: one that is closed raises `OSError` (`EBADF`) and nothing is
+    opened by its path."""
+    if isinstance(root, Root):
+        # A root is used through its handle and never through its path: one
+        # that is closed has no handle to give, and nothing under it is opened.
+        if root.handle is None:
+            raise OSError(errno.EBADF, "the handle of the root is closed")
+        return os.dup(root.handle)
+    return os.open(os.fspath(root), _DIR_FLAGS)
+
+
+def open_under(root, relative: str) -> int:
+    """The handle of the file at `relative` under the folder `root`, open to
+    read only, without waiting and without following a link. The hashing and
+    the upload open a file of a folder through this one helper.
+
+    Each folder of `relative` is opened through the handle of the folder above
+    it, and the file through the handle of its folder. A link, or a file, put
+    in the place of a folder after the walk leads nowhere: the error names that
+    folder by its path under `root`, and no file of the place it points to is
+    read. The caller closes the handle.
+
+    Args:
+        root: The folder the path is under, as `file_transfer.walk` resolved
+            it, or the [`Root`] a send keeps: its handle is used then, and no
+            folder above it is opened by its path.
+        relative: The path of the file under it, with `/` between its names.
+
+    Returns:
+        `int`: The handle of the file.
+    Raises:
+        `ManifestRefused`: A folder of the path is a link, is not a folder or
+            cannot be opened.
+        `OSError`: The file itself cannot be opened; `ELOOP` says it is a link.
+            Where `os.open` takes no `dir_fd`, the file is opened by its path
+            under `root`, and a link is refused by its path before that.
+    """
+    parts = relative.split("/")
+    if not BY_HANDLE:
+        return _open_by_path(os.fspath(root), parts)
+    try:
+        folder = _opening(root)
+    except OSError as error:
+        raise _no_folder("", error, False) from None
+    try:
+        for depth, part in enumerate(parts[:-1], start=1):
+            try:
+                below = os.open(part, _DIR_FLAGS, dir_fd=folder)
+            except OSError as error:
+                to_open = "/".join(parts[:depth])
+                raise _no_folder(to_open, error, _leads_out(part, folder)) from None
+            os.close(folder)
+            folder = below
+        return os.open(parts[-1], _FILE_FLAGS, dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def open_folder(root, relative: str) -> int | str:
+    """The handle of the folder at `relative` under the folder `root`, open to
+    read only and without following a link. The walk of a folder lists each
+    folder through the handle this answers, so a link put in the place of a
+    folder is refused and never followed. Each folder of `relative` is opened
+    through the handle of the folder above it. The caller closes the handle.
+    Where no handle can be used ([`BY_HANDLE`] is false), no folder is opened:
+    a link in the place of a folder of the path is refused by its path, and
+    the path of the folder is the answer, to be listed by its path.
+
+    Args:
+        root: The folder the path is under, as `file_transfer.walk` resolved
+            it, or the [`Root`] a send keeps: its handle is used then, and no
+            folder above it is opened by its path.
+        relative: The path of the folder under it, with `/` between its names;
+            empty for `root` itself.
+
+    Returns:
+        `int | str`: The handle of the folder, or its path where no handle can
+        be used.
+    Raises:
+        `ManifestRefused`: A folder of the path is a link, is not a folder or
+            cannot be opened. `OSError` when `root` itself cannot be opened,
+            or is a [`Root`] that is closed.
+    """
+    parts = relative.split("/") if relative else []
+    where = os.path.join(os.fspath(root), *parts)
+    if not BY_HANDLE:
+        # By path: no folder is opened and no handle is given. A link in the
+        # place of a folder of the path is refused by its path, as the system
+        # refuses a link opened as a folder without following it.
+        for depth in range(1, len(parts) + 1):
+            if os.path.islink(os.path.join(os.fspath(root), *parts[:depth])):
+                told = "/".join(parts[:depth])
+                raise _no_folder(told, OSError(errno.ELOOP, "symbolic link loop"), True)
+        try:
+            mode = os.stat(where).st_mode
+        except OSError as error:
+            if relative:
+                raise _no_folder(relative, error, False) from None
+            raise
+        if not stat.S_ISDIR(mode):
+            error = OSError(errno.ENOTDIR, "Not a directory")
+            if relative:
+                raise _no_folder(relative, error, False) from None
+            raise error
+        return where
+    if not parts:
+        return _opening(root)
+    folder = _opening(root)
+    try:
+        for depth, part in enumerate(parts, start=1):
+            try:
+                below = os.open(part, _DIR_FLAGS, dir_fd=folder)
+            except OSError as error:
+                to_open = "/".join(parts[:depth])
+                raise _no_folder(to_open, error, _leads_out(part, folder)) from None
+            os.close(folder)
+            folder = below
+    except BaseException:
+        os.close(folder)
+        raise
+    return folder
+
+
+def _open_by_path(where: str, parts: list[str]) -> int:
+    """`open_under` where `os.open` takes no `dir_fd`: the file is opened by its
+    path, as before. Each link put in the place of a folder of the path, and
+    one put in the place of the file, is refused by its path before the file is
+    opened."""
+    checked = where
+    for depth, part in enumerate(parts, start=1):
+        checked = os.path.join(checked, part)
+        if os.path.islink(checked):
+            told = shown("/".join(parts[:depth]))
+            what = "The path" if depth == len(parts) else "The folder"
+            raise ManifestRefused(f"{what} {told} is a symbolic link, which is not sent.")
+    return os.open(checked, _FILE_FLAGS)
+
+
+def hash_file(root: Path | Root, relative: str) -> Entry:
     """The entry of one regular file, read once, without following a link.
 
     The whole file and every part are hashed in that one pass. Raises
     `ManifestRefused`, naming `relative`, for a path the manifest allows no, a
     symbolic link, a file that is not a regular file, a file over the largest
-    size and a file that changes while it is read.
+    size and a file that changes while it is read. The file is known to be
+    regular before any wait: a FIFO put in the place of a regular file is
+    refused at once. A file changed less than two seconds ago is waited for
+    before it is read. One that is still too new after that wait is refused.
 
-    The entry describes the file as it was opened. A file put under the same
-    path during the read is not seen here. The caller sends the bytes of the same
+    The entry describes the file as it was after the wait: a file written again
+    during the wait is hashed as it is after it. A file put under the same path
+    during the read is not seen here. The caller sends the bytes of the same
     open file, or looks at the path again before it sends.
+
+    The file is opened through `open_under`, by a handle of `root`: a folder of
+    `relative` that is a link, or is not a folder, is refused by its path
+    under `root`, and no file of the place it points to is hashed.
     """
     try:
         check_path(relative)
     except ValueError as refused:
         raise ManifestRefused(str(refused)) from None
+    told = shown(relative)
 
     def link() -> ManifestRefused:
-        return ManifestRefused(f"The path {relative} is a symbolic link, which is not sent.")
+        return ManifestRefused(f"The path {told} is a symbolic link, which is not sent.")
 
-    if os.path.islink(path):
-        raise link()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        handle = os.open(path, flags)
+        handle = open_under(root, relative)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise link() from None
         raise
     try:
+        # The file is known to be regular before any wait: a FIFO put in the
+        # place of a regular file is refused at once.
         before = os.fstat(handle)
         if not stat.S_ISREG(before.st_mode):
-            raise ManifestRefused(f"The path {relative} is not a regular file.")
+            raise ManifestRefused(f"The path {told} is not a regular file.")
+        _settle(handle, told)
+        # The file may have been written again during the wait: what it is
+        # now is read again after the wait, and its bytes are read to that size.
+        before = os.fstat(handle)
         source = os.fdopen(handle, "rb")
     except BaseException:
         os.close(handle)
@@ -291,14 +603,14 @@ def hash_file(path: Path, relative: str) -> Entry:
         try:
             count, part_size = cut(before.st_size)
         except ValueError as refused:
-            raise ManifestRefused(f"The path {relative}: {refused}") from None
+            raise ManifestRefused(f"The path {told}: {refused}") from None
         whole, part = hashlib.sha256(), hashlib.sha256()
         parts: list[str] = []
         in_part = total = 0
         for chunk in iter(lambda: source.read(_CHUNK), b""):
             if total + len(chunk) > before.st_size:
                 # No byte past the size read first is hashed, and the reading stops here.
-                raise ManifestRefused(f"The file {relative} changed while it was read.")
+                raise ManifestRefused(f"The file {told} changed while it was read.")
             whole.update(chunk)
             while chunk:
                 take = min(len(chunk), part_size - in_part)
@@ -321,7 +633,7 @@ def hash_file(path: Path, relative: str) -> Entry:
         or total != before.st_size
         or len(parts) != count
     ):
-        raise ManifestRefused(f"The file {relative} changed while it was read.")
+        raise ManifestRefused(f"The file {told} changed while it was read.")
     if count == 1:
         return Entry(relative, total, whole.hexdigest())
     return Entry(relative, total, whole.hexdigest(), part_size, tuple(parts))

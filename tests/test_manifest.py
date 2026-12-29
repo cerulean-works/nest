@@ -5,6 +5,7 @@ only for the reading of a file and for the reader of a page."""
 
 import hashlib
 import os
+import threading
 import tracemalloc
 from types import SimpleNamespace
 from typing import cast
@@ -438,9 +439,10 @@ def sparse(path, size):
 
 def test_hash_file_reads_a_small_file(tmp_path):
     data = b"Meet at noon.\n"
-    path = tmp_path / "notes.txt"
+    path = tmp_path / "data" / "notes.txt"
+    path.parent.mkdir()
     path.write_bytes(data)
-    found = manifest.hash_file(path, "data/notes.txt")
+    found = manifest.hash_file(path.parent.parent, "data/notes.txt")
     assert found == manifest.Entry("data/notes.txt", 14, hashlib.sha256(data).hexdigest())
     assert found.part_size is None and found.parts == ()
 
@@ -448,18 +450,18 @@ def test_hash_file_reads_a_small_file(tmp_path):
 def test_hash_file_reads_an_empty_file(tmp_path):
     path = tmp_path / "empty"
     path.write_bytes(b"")
-    found = manifest.hash_file(path, "empty")
+    found = manifest.hash_file(path.parent, "empty")
     assert found == manifest.Entry("empty", 0, hashlib.sha256(b"").hexdigest())
 
 
 def test_hash_file_cuts_at_64_mib(tmp_path):
-    found = manifest.hash_file(sparse(tmp_path / "one.part", PART), "one.part")
+    found = manifest.hash_file(sparse(tmp_path / "one.part", PART).parent, "one.part")
     assert found == manifest.Entry("one.part", PART, zeros(PART))
-    found = manifest.hash_file(sparse(tmp_path / "two.parts", PART + 1), "two.parts")
+    found = manifest.hash_file(sparse(tmp_path / "two.parts", PART + 1).parent, "two.parts")
     assert found == manifest.Entry(
         "two.parts", PART + 1, zeros(PART + 1), PART, (zeros(PART), zeros(1))
     )
-    found = manifest.hash_file(sparse(tmp_path / "three.parts", 2 * PART + 7), "three.parts")
+    found = manifest.hash_file(sparse(tmp_path / "three.parts", 2 * PART + 7).parent, "three.parts")
     assert (found.part_size, found.parts) == (PART, (zeros(PART), zeros(PART), zeros(7)))
 
 
@@ -468,8 +470,8 @@ def test_hash_file_refuses_a_file_over_the_largest_size(tmp_path, monkeypatch):
     # largest size is lowered to 1 MiB. The file is real, and so is its look.
     monkeypatch.setattr(manifest, "MAX_FILE_BYTES", MIB)
     with pytest.raises(manifest.ManifestRefused, match="No file over 1048576 bytes"):
-        manifest.hash_file(sparse(tmp_path / "too.big", MIB + 1), "too.big")
-    assert manifest.hash_file(sparse(tmp_path / "fits", MIB), "fits").size == MIB
+        manifest.hash_file(sparse(tmp_path / "too.big", MIB + 1).parent, "too.big")
+    assert manifest.hash_file(sparse(tmp_path / "fits", MIB).parent, "fits").size == MIB
 
 
 def test_hash_file_refuses_a_link(tmp_path):
@@ -477,23 +479,167 @@ def test_hash_file_refuses_a_link(tmp_path):
     link = tmp_path / "link.txt"
     link.symlink_to(tmp_path / "inside.txt")
     with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
-        manifest.hash_file(link, "link.txt")
+        manifest.hash_file(link.parent, "link.txt")
     broken = tmp_path / "broken.txt"
     broken.symlink_to(tmp_path / "gone.txt")
     with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
-        manifest.hash_file(broken, "broken.txt")
-    assert manifest.hash_file(tmp_path / "inside.txt", "inside.txt").size == 6
+        manifest.hash_file(broken.parent, "broken.txt")
+    assert manifest.hash_file((tmp_path / "inside.txt").parent, "inside.txt").size == 6
+
+
+@pytest.mark.parametrize("by_handle", [True, False], ids=["by handle", "by path"])
+def test_a_folder_of_the_path_that_is_a_link_or_a_file_is_refused_by_its_path(
+    tmp_path, monkeypatch, by_handle
+):
+    """A folder of the path changed into a link to a folder outside, or into a
+    file: the file of the same name in the folder outside is not opened. The
+    error names the folder in the folder and nothing of the place the link
+    points to. The same by path, for a system where a file cannot be opened
+    through a handle of a folder."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", by_handle)
+    root = tmp_path / "folder"
+    (root / "data").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+    opened: list[str] = []
+    real = os.open
+
+    def opening(path, *args, **kwargs):
+        opened.append(os.path.basename(os.fspath(path)))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    (root / "notes.txt").write_bytes(b"notes")
+    assert manifest.hash_file(root, "notes.txt").size == 5
+    opened.clear()
+
+    (root / "data").rmdir()
+    (root / "data").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data is a symbolic link"
+    ) as refused:
+        manifest.hash_file(root, "data/notes.txt")
+
+    assert "outside" not in str(refused.value) and "notes.txt" not in opened
+
+    (root / "data").unlink()
+    (root / "data").write_bytes(b"now a file")
+    opened.clear()
+    if by_handle:
+        with pytest.raises(manifest.ManifestRefused, match="^The path data is not a folder.$"):
+            manifest.hash_file(root, "data/notes.txt")
+    else:
+        # By path the system says it, as before.
+        with pytest.raises(NotADirectoryError):
+            manifest.hash_file(root, "data/notes.txt")
+    # By path the file is opened by its name; by handle the folder before it ends it.
+    assert ("notes.txt" in opened) is (not by_handle)
+
+
+def test_a_link_two_levels_under_the_root_is_refused_by_its_path_where_no_handle_can_be_used(
+    tmp_path, monkeypatch
+):
+    """By path, each folder of the path is looked at for a link, not the first
+    one only. A folder two levels under the root, with a folder under it, is
+    changed into a link to a folder outside: it is refused by its path, and
+    the link is not followed to the folder under it. The error names the
+    folder in the folder and nothing of the place the link points to."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", False)
+    root = tmp_path / "folder"
+    (root / "data" / "more" / "leaf").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "leaf" / "notes.txt").parent.mkdir(parents=True)
+    (outside / "leaf" / "notes.txt").write_bytes(b"outside")
+    leaf = os.fspath(root / "data" / "more" / "leaf")
+    assert manifest.open_folder(root, "data/more/leaf") == leaf
+    looked: list[str] = []
+    real = os.stat
+
+    def stating(path, *args, **kwargs):
+        looked.append(os.path.basename(os.fspath(path)))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stating)
+    (root / "data" / "more").rename(tmp_path / "moved")
+    (root / "data" / "more").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data/more is a symbolic link"
+    ) as refused:
+        manifest.open_folder(root, "data/more/leaf")
+
+    assert "outside" not in str(refused.value)
+    # The folder under the link is not looked for through the link.
+    assert "leaf" not in looked and leaf not in looked
+    with pytest.raises(manifest.ManifestRefused, match="^The folder data/more is a symbolic link"):
+        manifest.hash_file(root, "data/more/leaf/notes.txt")
+    # The folder above the link is still opened by its path.
+    assert manifest.open_folder(root, "data") == os.fspath(root / "data")
+
+
+@pytest.mark.parametrize("by_handle", [True, False], ids=["by handle", "by path"])
+def test_a_folder_is_opened_through_a_handle_by_which_its_entries_are_listed(
+    tmp_path, monkeypatch, by_handle
+):
+    """`open_folder` answers the handle of a folder under the root, through
+    which its entries are listed. A link in the place of that folder, and a
+    file, are refused by the path of the folder, and nothing of the place the
+    link points to is named. The same by path, for a system where a folder
+    cannot be opened through a handle."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", by_handle)
+    root = tmp_path / "folder"
+    (root / "data" / "more").mkdir(parents=True)
+    (root / "data" / "more" / "notes.txt").write_bytes(b"notes")
+    (root / "data" / "empty").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+
+    for relative, names in [
+        ("", ["data"]),
+        ("data", ["empty", "more"]),
+        ("data/more", ["notes.txt"]),
+    ]:
+        folder = manifest.open_folder(root, relative)
+        assert isinstance(folder, int) is by_handle
+        try:
+            with os.scandir(folder) as found:
+                assert sorted(entry.name for entry in found) == names
+        finally:
+            # By handle the answer is closed; by path it is the path of the folder.
+            if isinstance(folder, int):
+                os.close(folder)
+
+    # The folder with no file in it is changed into a link, then into a file.
+    more = root / "data" / "empty"
+    more.rmdir()
+    more.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data/empty is a symbolic link"
+    ) as refused:
+        manifest.open_folder(root, "data/empty")
+    assert "outside" not in str(refused.value)
+
+    more.unlink()
+    more.write_bytes(b"now a file")
+    with pytest.raises(manifest.ManifestRefused, match="^The path data/empty is not a folder.$"):
+        manifest.open_folder(root, "data/empty")
+
+    with pytest.raises(manifest.ManifestRefused, match="^The folder data/none could not be read"):
+        manifest.open_folder(root, "data/none")
+    with pytest.raises(OSError, match="No such file"):
+        manifest.open_folder(root.parent / "gone", "")
 
 
 def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
     with pytest.raises(manifest.ManifestRefused, match="not a regular file"):
-        manifest.hash_file(tmp_path, "folder")
+        manifest.hash_file(tmp_path.parent, tmp_path.name)
     path = tmp_path / "notes.txt"
     path.write_bytes(b"notes")
     with pytest.raises(manifest.ManifestRefused, match="empty name"):
-        manifest.hash_file(path, "data//notes.txt")
+        manifest.hash_file(path.parent, "data//notes.txt")
     with pytest.raises(FileNotFoundError):
-        manifest.hash_file(tmp_path / "gone.txt", "gone.txt")
+        manifest.hash_file(tmp_path, "gone.txt")
 
 
 def test_the_keys_of_a_file_set_pass_the_key_check():
@@ -641,7 +787,7 @@ def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(fine_path
     monkeypatch.setattr(manifest.os, "fdopen", fdopen)
     assert path.read_bytes()[:MIB] == bytes(MIB)
     with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "rewritten.bin")
+        manifest.hash_file(path.parent, "rewritten.bin")
     assert reading.reads == 4  # two blocks of 1 MiB, 5 bytes, then the end of the file
     assert path.stat().st_mtime_ns == before.st_mtime_ns
     assert path.stat().st_ctime_ns != before.st_ctime_ns
@@ -681,9 +827,185 @@ def test_hash_file_stops_reading_when_the_file_grows_during_the_read(tmp_path, m
 
     monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Growing(handle))
     with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "growing.txt")
+        manifest.hash_file(path.parent, "growing.txt")
     assert reads == [b"ab", b"cde"]
     assert path.read_bytes() == b"abcde"
+
+
+NANOS = 1_000_000_000
+
+
+class Clock:
+    """A stand-in for the clock of the machine and for the wait of `hash_file`:
+    a wait moves the clock on and is kept in `waits`."""
+
+    def __init__(self, monkeypatch, start):
+        self.at = start
+        self.waits = []
+        self.after_wait = None
+        """Called at the end of each wait, as a write during the wait would be."""
+        self.ticks = start
+        """The clock that never steps; only a wait moves it."""
+        monkeypatch.setattr(manifest, "_now", lambda: self.at)
+        monkeypatch.setattr(manifest, "_tick", lambda: self.ticks)
+        monkeypatch.setattr(manifest, "_sleep", self.sleep)
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.at += round(seconds * NANOS)
+        self.ticks += round(seconds * NANOS)
+        if self.after_wait is not None:
+            self.after_wait()
+
+
+class WholeSeconds:
+    """A stand-in for what `fstat` says of the two times of a file: both are the
+    second in which the file was last changed, as some file systems keep them,
+    with no fraction. `rewrite` moves them to the second of the clock."""
+
+    def __init__(self, monkeypatch, changed):
+        self.changed = changed
+        real = os.fstat
+
+        def fstat(handle):
+            found = real(handle)
+            return SimpleNamespace(
+                st_mode=found.st_mode,
+                st_size=found.st_size,
+                st_mtime_ns=self.changed,
+                st_ctime_ns=self.changed,
+            )
+
+        monkeypatch.setattr(manifest.os, "fstat", fstat)
+
+    def rewrite(self, clock):
+        self.changed = clock.at // NANOS * NANOS
+
+
+real_fdopen = os.fdopen
+
+
+class Reading:
+    """A stand-in for the reading of the file: the clock is kept at each read,
+    and `change` is called after the first block was read."""
+
+    def __init__(self, handle, clock, change=None):
+        self.handle = real_fdopen(handle, "rb")
+        self.clock, self.change, self.reads_at = clock, change, []
+
+    def read(self, count):
+        self.reads_at.append(self.clock.at)
+        data = self.handle.read(count)
+        if len(self.reads_at) == 1 and self.change is not None:
+            self.change()
+        return data
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def __enter__(self):
+        self.handle.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.handle.__exit__(*args)
+
+
+def read_with(monkeypatch, clock, change=None):
+    """From now on a file is read through `Reading`. The list of the readings
+    made is answered: the first is the one `hash_file` made."""
+    reading = []
+
+    def fdopen(handle, mode):
+        reading.append(Reading(handle, clock, change))
+        return reading[-1]
+
+    monkeypatch.setattr(manifest.os, "fdopen", fdopen)
+    return reading
+
+
+def test_a_rewrite_inside_the_second_of_a_change_is_seen_on_whole_second_times(
+    tmp_path, monkeypatch
+):
+    # The file changed inside the fifth second and is looked at 0.4 s later, as a
+    # folder sent right after it was written is. The same number of bytes is
+    # written over the file in the middle of the read: with the two times in
+    # whole seconds, that rewrite leaves the size and the times as they were.
+    # The first look waits for the file to be two seconds old, so the rewrite
+    # lands in another second and is seen.
+    path = tmp_path / "rewritten.bin"
+    data = b"first bytes"
+    path.write_bytes(data)
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+
+    def rewrite():
+        with open(path, "r+b") as writer:
+            writer.write(b"x" * len(data))
+        times.rewrite(clock)
+
+    reading = read_with(monkeypatch, clock, rewrite)
+    with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
+        manifest.hash_file(path.parent, "rewritten.bin")
+    assert clock.waits == [1.6]
+    assert path.read_bytes() == b"x" * len(data)
+    assert reading[0].reads_at == [7 * NANOS] * 2  # the bytes, then the end of the file
+
+
+def test_no_byte_is_read_during_the_wait(tmp_path, monkeypatch):
+    path = tmp_path / "fresh.txt"
+    path.write_bytes(b"fresh")
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    WholeSeconds(monkeypatch, changed=5 * NANOS)
+    reading = read_with(monkeypatch, clock)
+
+    assert (
+        manifest.hash_file(path.parent, "fresh.txt").sha256 == hashlib.sha256(b"fresh").hexdigest()
+    )
+
+    assert clock.waits == [1.6]
+    # The bytes, then the end of the file: both were asked for once the wait ended.
+    assert reading[0].reads_at == [7 * NANOS, 7 * NANOS]
+
+
+def test_a_file_two_seconds_old_is_not_waited_for_and_one_younger_is(tmp_path, monkeypatch):
+    path = tmp_path / "old.txt"
+    path.write_bytes(b"old")
+    entry = manifest.Entry("old.txt", 3, hashlib.sha256(b"old").hexdigest())
+    changed = 8 * NANOS
+
+    clock = Clock(monkeypatch, changed + 2 * NANOS)
+    WholeSeconds(monkeypatch, changed=changed)
+    assert manifest.hash_file(path.parent, "old.txt") == entry
+    assert clock.waits == []
+
+    clock = Clock(monkeypatch, changed + 2 * NANOS - 1)
+    WholeSeconds(monkeypatch, changed=changed)
+    assert manifest.hash_file(path.parent, "old.txt") == entry
+    assert clock.waits == [1e-9]
+
+
+def test_a_wait_longer_than_three_seconds_ends_with_the_file_refused(tmp_path, monkeypatch):
+    path = tmp_path / "still.bin"
+    path.write_bytes(b"still")
+    refused = "changed less than 2 seconds ago. Send it again later"
+
+    # The change time of the file is an hour ahead of the clock: the wait would
+    # stand for an hour, and none stands.
+    clock = Clock(monkeypatch, 10 * NANOS)
+    WholeSeconds(monkeypatch, changed=(10 + 3600) * NANOS)
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path.parent, "still.bin")
+    assert clock.waits == []
+
+    # The file is written again during its wait: the wait that follows would
+    # stand past the bound. The first wait stood and is the only one.
+    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+    clock.after_wait = lambda: times.rewrite(clock)
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path.parent, "still.bin")
+    assert clock.waits == [1.6]
 
 
 def test_a_page_of_deep_paths_is_read_and_the_rule_of_a_file_and_its_folder_holds():
@@ -826,3 +1148,99 @@ def test_two_paths_that_differ_only_after_normalization_are_refused_under_two_sp
     two = [manifest.page(paths[:1], 0), manifest.page(paths[1:], 1)]
     with pytest.raises(manifest.InvalidManifest, match="twice after Unicode normalization"):
         manifest.check_manifest(two)
+
+
+def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeypatch):
+    """During the first wait the clock of the machine steps back one hour, and
+    the file is written again. The wait that follows would stand for an hour
+    on that clock: it is cut by the bound, which is counted on a clock that
+    does not step. On the clock of the machine the wait that follows is but
+    two seconds long, too short for a bound counted on it to cut: a bound
+    counted there would let the wait stand for the hour."""
+    path = tmp_path / "still.bin"
+    path.write_bytes(b"still")
+    refused = "changed less than 2 seconds ago. Send it again later"
+    clock = Clock(monkeypatch, 5 * NANOS + 1_600_000_000)
+    times = WholeSeconds(monkeypatch, changed=5 * NANOS)
+
+    def during_wait():
+        times.rewrite(clock)
+        clock.at -= 3600 * NANOS
+
+    clock.after_wait = during_wait
+
+    with pytest.raises(manifest.ManifestRefused, match=refused):
+        manifest.hash_file(path.parent, "still.bin")
+
+    assert clock.waits == [0.4]
+
+
+def test_a_name_that_is_no_utf_8_text_or_holds_a_line_break_is_named_in_an_escaped_form():
+    """A name that is not UTF-8 text, or that holds a line break, is named in
+    an error as an escape, so that the error stays one line and names the path."""
+    with pytest.raises(ValueError) as refused:
+        manifest.check_path("a\udcffb")
+
+    assert str(refused.value) == "The path a\\udcffb is not UTF-8 text."
+
+    with pytest.raises(ValueError) as refused:
+        manifest.check_path("a\nb")
+
+    assert str(refused.value) == "The path a\\x0ab has a control character in it."
+    assert manifest.shown("data/_faces.txt") == "data/_faces.txt"
+
+
+def test_a_fifo_is_refused_at_once_without_waiting(tmp_path):
+    """A FIFO put in the place of a regular file: `hash_file` opens it without
+    waiting and refuses it as not regular. The open ends within five seconds
+    when it does not wait; one that waits holds the thread past that bound."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    outcome = []
+
+    def hash_it():
+        try:
+            manifest.hash_file(pipe.parent, "pipe")
+        except manifest.ManifestRefused as refused:
+            outcome.append(str(refused))
+
+    worker = threading.Thread(target=hash_it, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "the open of the FIFO waited"
+    assert outcome == ["The path pipe is not a regular file."]
+
+
+def test_a_fifo_is_refused_before_the_sdk_waits_for_a_new_file(tmp_path, monkeypatch):
+    """A FIFO made just now is refused as not a regular file before the SDK
+    waits for a file that changed less than two seconds ago: the wait is never
+    reached."""
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    waits = []
+    monkeypatch.setattr(manifest, "_settle", lambda handle, told: waits.append(told))
+
+    with pytest.raises(manifest.ManifestRefused) as refused:
+        manifest.hash_file(pipe.parent, "pipe")
+
+    assert str(refused.value) == "The path pipe is not a regular file."
+    assert waits == []
+
+
+def test_a_file_written_again_during_the_wait_is_hashed_as_it_is_after_it(tmp_path, monkeypatch):
+    """The file is written again, with another size, while `hash_file` waits
+    for it: the size and the SHA-256 of the entry are those of the file as it
+    is after the wait, and the file is not refused as one that changed while
+    it was read."""
+    where = tmp_path / "a.bin"
+    where.write_bytes(b"faces")
+
+    def settle(handle, told):
+        where.write_bytes(b"other faces")
+
+    monkeypatch.setattr(manifest, "_settle", settle)
+
+    assert manifest.hash_file(tmp_path, "a.bin") == manifest.Entry(
+        "a.bin", 11, hashlib.sha256(b"other faces").hexdigest()
+    )

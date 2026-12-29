@@ -21,14 +21,18 @@ import dataclasses
 import threading
 import time
 from collections import deque
+from collections.abc import Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any, Self, cast
 from uuid import UUID
 
 import grpc
 
-from . import client
+from . import client, manifest
 from ._logging import request_context
 from .errors import (
     _FAILED_RPC_ATTRIBUTE,
@@ -622,33 +626,36 @@ class _Act:
             if left == 0.0:
                 raise _Ended
             deadline = limit if left is None else min(limit, left)
-            with rpc_context(f"the file set call ({name})", deadline):
-                try:
+            try:
+                # The error of a call is handled outside the block of `rpc_context`, so
+                # that block names the call on it: a read that came to its deadline then
+                # says which call that was.
+                with rpc_context(f"the file set call ({name})", deadline):
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
-                except grpc.RpcError as exc:
-                    wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
-                    if wait is None:
-                        # A write that was never sent reached the Controller not: it
-                        # says so as a lost connection, not as an outcome not known.
-                        # That is read only with `UNAVAILABLE`: on another status the
-                        # words of gRPC for a connection never made say nothing.
-                        lost = unknown is not None and _unclear(exc)
-                        call = cast(grpc.Call, exc)
-                        unsent = call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(
-                            call.details()
-                        )
-                        if lost and unsent:
-                            error = _failed(exc, self, deadline, unknown)
-                        elif lost:
-                            status = cast(grpc.Call, exc).code().name
-                            error = FileSetUnknownError(unknown, status=status)
-                        else:
-                            error = _failed(exc, self, deadline, unknown)
-                        break
-                    self._pause(wait)
-                    continue
-                else:
-                    return answer
+            except grpc.RpcError as exc:
+                wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
+                if wait is None:
+                    # A write that was never sent reached the Controller not: it
+                    # says so as a lost connection, not as an outcome not known.
+                    # That is read only with `UNAVAILABLE`: on another status the
+                    # words of gRPC for a connection never made say nothing.
+                    lost = unknown is not None and _unclear(exc)
+                    call = cast(grpc.Call, exc)
+                    unsent = call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(
+                        call.details()
+                    )
+                    if lost and unsent:
+                        error = _failed(exc, self, deadline, unknown)
+                    elif lost:
+                        status = cast(grpc.Call, exc).code().name
+                        error = FileSetUnknownError(unknown, status=status)
+                    else:
+                        error = _failed(exc, self, deadline, unknown)
+                    break
+                self._pause(wait)
+                continue
+            else:
+                return answer
         # Raised outside the block of the `except`, so that the error handled there
         # is not the context of this one.
         raise error
@@ -1199,3 +1206,436 @@ def project_file_days() -> ProjectFileDays:
     """
     with _Act() as act:
         return days(act)
+
+
+LARGEST_JOBS = 16
+"""The most files a send of a folder sends at once."""
+
+LINK_TRIES = 3
+"""How many links of one file a send tries: the store may refuse a link that ran
+out, and the file then gets a new one, at most so many in all. Only a refusal
+that comes soon after the link was given counts, as [`LINK_COUNTED_SECONDS`]
+says."""
+
+LINK_COUNTED_SECONDS = 30.0
+"""How many seconds may lie between the giving of a link and the beginning of
+the request that uses it for the refusal of that link to count as one of the
+[`LINK_TRIES`] tries. A link whose request began later may have run out while
+its file waited: its refusal is not counted, and the file gets a new link in a
+new round."""
+
+
+EMPTY_ROUNDS = 3
+"""How many rounds in a row over one page that store no file of it and count
+no refusal end the send of that page, as [`_no_store`] says."""
+
+
+def _no_store(number: int) -> FileSetBusyError:
+    """The error that ends the send of page `number` when [`EMPTY_ROUNDS`]
+    rounds in a row stored no file of it: each link of it ran out before its
+    file was sent, or the store refused it, and no refusal counted."""
+    return FileSetBusyError(
+        f"The file store stored no file of page {number} in {EMPTY_ROUNDS} rounds in a"
+        " row, and no refusal of a link counted: the links run out before their files"
+        " are sent, or the store refuses them. Ask again later."
+    )
+
+
+def _whole(name: str, value: object) -> int:
+    """`value` as a whole number named `name`, or `TypeError`."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} is a whole number.")
+    return value
+
+
+def _text(name: str, value: object) -> str:
+    """`value` as text named `name`, or `TypeError`."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} is text.")
+    return value
+
+
+LOST_ANSWERS = 5
+"""How many answers of one page may be lost in a row before the send ends with
+[`PAGE_LOST`]."""
+
+PAGE_LOST = (
+    "Nest cannot say whether page {number} of the manifest of the file set {file_set_id} "
+    "was added: the answers of {count} calls that send it in a row were lost. Send the "
+    'folder again with file_set_id="{file_set_id}" to take the send up again.'
+)
+"""What the SDK says when the answers of [`LOST_ANSWERS`] calls that put one
+page in a row were lost."""
+
+
+def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None:
+    """Puts the pages of a manifest in the file set from `first` on, one by one.
+    When the answer of a call was lost, the pages the Controller accepted are
+    read, the SDK waits as it does after a refusal with no kind, and a page is
+    sent again only when it was not accepted. After [`LOST_ANSWERS`] answers of
+    one page lost in a row, the send ends with `FileSetUnknownError`, which
+    names the file set. A page the Controller accepted starts the count again.
+    The pages accepted are compared with those of the folder after each lost
+    answer, before anything more is sent: a page that is not one of the folder,
+    as one another sender put into the file set, ends the send with
+    `FileChangedError`.
+    The error is raised outside the block that holds the calls that ended: the
+    last of their errors is not the cause of it."""
+    number = first
+    lost = 0
+    error: FileSetUnknownError | None = None
+    while number < len(made) and error is None:
+        page = number
+        try:
+            put_page(act, ident, made[page])
+        except ConnectionError, FileSetUnknownError:
+            lost += 1
+            if lost == LOST_ANSWERS:
+                error = FileSetUnknownError(
+                    PAGE_LOST.format(number=page, file_set_id=ident, count=LOST_ANSWERS)
+                )
+                continue
+            # A page whose answer was lost is not known to be in the file set: the
+            # pages the Controller accepted are read before any page is sent again,
+            # and they are compared with those of the folder before anything more
+            # is sent: one that was accepted meanwhile may be another sender's.
+            from . import file_transfer
+
+            accepted = pages(act, ident)
+            file_transfer.compare_pages(made, accepted)
+            number = max(page, len(accepted))
+            act._pause(2.0**lost)
+            lost = 0 if number != page else lost
+        else:
+            lost = 0
+            number = page + 1
+    if error is not None:
+        raise error
+
+
+def _sent(
+    links: Iterable[FileLink],
+    root: manifest.Root | Path,
+    jobs: int,
+    tries: dict[int, int],
+    entries: Sequence[manifest.Entry],
+    issued: dict[int, float],
+) -> tuple[FileLink, ...]:
+    """Sends the files of `links` from `root`, at most `jobs` at a time, and
+    answers the links of the files that were not stored: those whose link the
+    store refused and those that did not start. The third refusal of a file
+    that counts, any other error, and Ctrl+C in the thread of the caller end
+    the round: the files of the round that have not started are then dropped,
+    the files being sent stop at their next read and nothing of them is kept
+    by the store, and the error is raised then. After the first refusal that
+    does not count no more file of the round starts: its link may have run out
+    while its file waited, and so may the links of the files that wait still.
+    The files being sent go on. Nothing
+    of a dropped file reaches the store. A link that is not the link of the
+    file at its place in `entries`, the files of the folder as they were
+    walked, ends the send before any file is opened.
+
+    `issued` says when the link of each place was given, on the clock of
+    [`_now`]. A refusal counts towards [`LINK_TRIES`] only when the request
+    began less than [`LINK_COUNTED_SECONDS`] after that: a link whose file
+    waited longer may have run out, and its refusal sends the file to a new
+    round with a new link.
+    The gate to start files of the round is closed by the worker that sees
+    the first refusal that does not count, in its own `except` and before
+    its error reaches the thread of the caller: no file starts after that
+    refusal, whatever the thread of the caller does then. One lock holds
+    while a file is checked against the gate and begun, and while the gate
+    is closed."""
+    from . import file_transfer
+
+    for link in links:
+        file_transfer.checked(link, entries)
+    began: dict[int, float] = {}
+    failure: Exception | None = None
+    stored: set[int] = set()
+    stopped = Event()
+    no_start = Event()
+    """The gate to start files: closed after the first refusal that does not
+    count. It is read, and closed, with `gate` held."""
+    gate = Lock()
+    last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
+
+    def counts(place: int) -> bool:
+        """Whether a refusal of the link of `place` counts: its request began
+        soon after the link was given."""
+        return began[place] - issued.get(place, began[place]) < LINK_COUNTED_SECONDS
+
+    def send(link: FileLink) -> None:
+        """Sends one file, unless the round stopped, or the gate to start files
+        was closed, before it started."""
+        with gate:
+            if stopped.is_set() or no_start.is_set():
+                return
+            began[link.place] = _now()
+        try:
+            file_transfer.send_file(link, root, stop=stopped.is_set)
+            stored.add(link.place)
+        except file_transfer._Stopped:
+            # The round stopped, as another file failed or Ctrl+C came: the error
+            # of that ends the send, and this file is not one that was sent.
+            return
+        except FileSetBusyError:
+            # A link refused once more ends the send: no other file is to start.
+            if not counts(link.place):
+                # A refusal that does not count does not end the send, but
+                # closes the gate: the link may have run out while its file
+                # waited, and so may the links of the files that wait still.
+                with gate:
+                    no_start.set()
+            elif link.place in last:
+                stopped.set()
+            raise
+        except BaseException:
+            stopped.set()
+            raise
+
+    sent: dict[Future[None], FileLink] = {}
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        sent = {pool.submit(send, link): link for link in links}
+        for future in as_completed(sent):
+            if future.cancelled():
+                continue
+            link = sent[future]
+            try:
+                future.result()
+            except FileSetBusyError:
+                if not counts(link.place):
+                    # The link may have run out while its file waited: the refusal
+                    # is not one of the tries of the file. The worker that saw it
+                    # closed the gate to start files already: the files that wait
+                    # got their links at the same time and start no more. What
+                    # did not start is dropped here.
+                    for other in sent:
+                        other.cancel()
+                    continue
+                tries[link.place] = tries.get(link.place, 0) + 1
+                if tries[link.place] == LINK_TRIES:
+                    failure = failure or file_transfer._refused(link, LINK_TRIES)
+            except (OSError, ValueError) as error:
+                failure = failure or error
+            if failure is not None:
+                stopped.set()
+                for other in sent:
+                    other.cancel()
+    except BaseException:
+        # The error of the thread of the caller, as Ctrl+C: the files that have
+        # not started are dropped, and the files being sent stop at their next
+        # read.
+        stopped.set()
+        for other in sent:
+            other.cancel()
+        raise
+    finally:
+        # The pool ends here, and not in a `with`: its end waits for the files
+        # being sent, which stop only once the round is told to stop.
+        pool.shutdown(wait=True, cancel_futures=True)
+    if failure is not None:
+        raise failure
+    return tuple(link for link in links if link.place not in stored)
+
+
+def _files_sent(
+    act: _Act,
+    ident: str,
+    number: int,
+    absent: Iterable[FileRecord],
+    root: manifest.Root | Path,
+    jobs: int,
+    entries: Sequence[manifest.Entry],
+) -> None:
+    """Sends the files of page `number` that `absent`, the answer of the files
+    missing, names, through the links the Controller gives for the page, which
+    are a link for every file of it. The links are checked against `entries`,
+    the files of the folder as they were walked, before a file is opened.
+
+    A round is one pass over the files still waiting on the page, from the
+    first of them on, over each answer of the links. Every needed link of an
+    answer is used before the next answer is asked for. The pass ends after
+    the first answer after which a file was refused, whether that refusal
+    counts or not: going on after a refusal made a store that refuses
+    everything take 252 seconds instead of 26, and healthy sends gained
+    nothing. This replaces what was said of a pass in point 4 of ruling
+    8195343418. A file whose link the store refused, and one that did not
+    start, waits for the next round, which asks for new links from the
+    first file waiting on. A refusal that comes
+    soon after its link was given counts towards [`LINK_TRIES`]. When
+    [`EMPTY_ROUNDS`] rounds in a row store no file and count no refusal, the
+    send ends: a page whose links run out before its files are sent would
+    else be asked for without end."""
+    waiting = {record.place for record in absent}
+    tries: dict[int, int] = {}
+    issued: dict[int, float] = {}
+    empty = 0
+    while True:
+        kept = counted = 0
+        links, after = upload_links(act, ident, number, after=min(waiting))
+        while True:
+            for link in links:
+                issued[link.place] = _now()
+            before = sum(tries.values())
+            needed = [link for link in links if link.place in waiting]
+            again = _sent(needed, root, jobs, tries, entries, issued)
+            waiting -= {link.place for link in needed} - {link.place for link in again}
+            kept += len(needed) - len(again)
+            counted += sum(tries.values()) - before
+            if after is None or again:
+                # The last answer of the page, or one after a refusal that does
+                # not count: no more file starts with the links of that answer.
+                break
+            links, after = upload_links(act, ident, number, after=after)
+        if not waiting:
+            return
+        empty = empty + 1 if not kept and not counted else 0
+        if empty == EMPTY_ROUNDS:
+            raise _no_store(number)
+
+
+def _finished(
+    act: _Act,
+    ident: str,
+    made: Sequence[bytes],
+    first: int,
+    root: manifest.Root | Path,
+    jobs: int,
+    entries: Sequence[manifest.Entry],
+) -> FileSet:
+    """Puts the pages of `made` in the file set from `first` on, sends the files
+    the store has not got, page by page, and seals the set. A page is asked for
+    its links only when it has a file missing."""
+    _put_pages(act, ident, made, first)
+    for number in range(len(made)):
+        absent = missing(act, ident, number)
+        if absent:
+            _files_sent(act, ident, number, absent, root, jobs, entries)
+    whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
+    return seal(act, ident, whole)
+
+
+def _names(error: Exception, ident: str) -> None:
+    """Makes an error that ends a send name the file set `ident` of that send:
+    the attribute `file_set_id` is its ID, and a last sentence names it when
+    the text of the error is one text that does not name it already. The text
+    of an error of the system, which is not one text, is left as it is."""
+    vars(error)["file_set_id"] = ident
+    first = error.args[0] if error.args else None
+    if isinstance(first, str) and ident not in first:
+        error.args = (f"{first} The ID of the file set is {ident}.", *error.args[1:])
+
+
+def send_files(
+    directory, *, label: str = "", file_set_id: str | None = None, jobs: int = 4, exclude=()
+) -> FileSet:
+    """Sends the folder `directory` as a file set of inputs of your Project and
+    answers the set, in the state `ready`. With `file_set_id`, the file set that
+    was not sealed is taken up again: only the pages it did not accept and the
+    files it has not got are sent. Once the file set was made, one line on
+    stderr says how many files and how many bytes are sent, the ID of the file
+    set, and how a send that ends before the seal is taken up again. An error
+    that ends the send after the file set was made, or was given, has its ID
+    as `file_set_id` and names it in its last sentence. A file set that is
+    `ready` already is answered as it was read: no page is put, no file is
+    sent and the seal is not asked. A folder that is not the one of every page
+    of that set ends the send with [`errors.FileChangedError`].
+
+    Args:
+        directory: The folder, as text, as bytes or as a path object. It may
+            be a link: the folder is opened once, before the walk, as it was
+            given, with the links on its way followed, and the files are read
+            through that one handle. No link inside it is sent. The handle
+            stays open until the send ends.
+        label (`str`, *optional*): The name of a new file set. It is not given
+            with `file_set_id`: the send ends with `ValueError` before any call.
+        file_set_id (`str`, *optional*): The file set to take up again.
+        jobs (`int`, *optional*): How many files are sent at once, from 1 to
+            [`LARGEST_JOBS`].
+        exclude: Patterns on the paths of the files; a file is left out when its
+            path, or the path of a folder of its path, matches one.
+
+    Returns:
+        `FileSet`: The file set, ready.
+
+    Raises:
+        `TypeError`: If `label`, `file_set_id`, `jobs` or `exclude` is of a wrong
+            type; nothing was sent then.
+        `ValueError`: If a field is over its bound, `directory` is no folder, no
+            file is left to send, or the folder has changed since the pages the
+            file set accepted. Nothing was sent to the store then. Also when a
+            file changed while the files were sent: the send ends before the
+            seal, and the files sent before and those being sent then stay in
+            the file store; send the folder as a new file set.
+        `KeyboardInterrupt`: When Ctrl+C ends the send. The files being sent
+            stop at their next block and the files of that round that have not
+            started are not sent; the set is not sealed.
+        [`errors.FileSetError`]: If the Controller refused a call; the class
+            says which. [`errors.FileSetBusyError`] also ends the send when the
+            file store refused the link of a file three times.
+        [`errors.FileTransferError`]: If the file store answered another status
+            than the one that takes the file, or could not be reached.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+
+    from . import file_transfer  # here: that module takes `FileLink` from this one
+
+    name = _label(_text("label", label))
+    taken = None if file_set_id is None else _id(_text("file_set_id", file_set_id))
+    if name and taken is not None:
+        # A file set taken up again has its name already: no second name is kept.
+        raise ValueError("label names a new file set, so it is not given with file_set_id.")
+    count = _whole("jobs", jobs)
+    if not 1 <= count <= LARGEST_JOBS:
+        raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
+    # The root is opened once, here, and its handle is kept for the walk and
+    # the upload: it is closed when the send ends, however it ends.
+    try:
+        opened = file_transfer.open_root(directory)
+        try:
+            walked = file_transfer.walk(opened, exclude=exclude)
+        except BaseException:
+            opened.close()
+            raise
+    except Exception as error:
+        # An error before any call ends a send of a set given too: it names
+        # that set already.
+        if taken is not None:
+            _names(error, taken)
+        raise
+    root = walked.root
+    # The file set of the send: the one given, or `None` until a new one is
+    # made; and whether it is ready already. An error of the first read of a
+    # set taken up again names that set already.
+    known: str | None = taken
+    ready = False
+    try:
+        with _Act() as act:
+            if taken is None:
+                made = create(act, label=name)
+                known = made.file_set_id
+                file_transfer.tell(walked, known)
+                return _finished(act, known, walked.pages, 0, root, count, walked.entries)
+            found = get(act, taken)
+            ready = found.state == "ready"
+            accepted = pages(act, taken)
+            file_transfer.compare_pages(walked.pages, accepted, whole=ready)
+            if ready:
+                # The set that was read is the answer: every page of the folder
+                # is one the set accepted, and it has them all. No page is put,
+                # no file is sent and the seal is not asked.
+                return found
+            return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
+    except KeyboardInterrupt:
+        # A set that is ready already is not one to take up again.
+        if known is not None and not ready:
+            file_transfer.tell_stopped(known)
+        raise
+    except Exception as error:
+        if known is not None:
+            _names(error, known)
+        raise
+    finally:
+        opened.close()

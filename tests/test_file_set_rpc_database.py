@@ -12,11 +12,16 @@ the resource.
 
 import json
 import logging
+import os
 import secrets
+import tempfile
 import unittest.mock
 import urllib.request
 from concurrent import futures
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
@@ -37,7 +42,8 @@ from test_file_set_access import (
     page_of,
 )
 
-from nest import file_set_rpc, manifest
+import nest
+from nest import client, file_set_calls, file_set_rpc, file_transfer, manifest
 from nest.audit import AuditLog
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
 from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
@@ -55,6 +61,7 @@ from nest.db import (
 )
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_objects import FileSetObjects
+from nest.file_set_calls import FileLink
 from nest.file_set_rpc import (
     COUNT_METADATA,
     FAILED_MESSAGE,
@@ -85,6 +92,9 @@ class _Base(PostgresTestCase):
         self.addCleanup(self.db.close)
         self.conn = connect(self.url)
         self.addCleanup(self.conn.close)
+        self.folder = tempfile.TemporaryDirectory()
+        """The folder a send of the SDK reads in a test."""
+        self.addCleanup(self.folder.cleanup)
         self.identities = IdentityStore(self.db)
         self.maker, self.member, self.stranger = (
             self.identities.create_user(display_name=name).id for name in ("maker", "member", "out")
@@ -134,6 +144,8 @@ class _Base(PostgresTestCase):
         )
         execution_pb2_grpc.add_ExecutionServiceServicer_to_server(controller, server)
         port = server.add_insecure_port("127.0.0.1:0")
+        # The SDK of a test reaches this server: it reads the port.
+        self.port = port
         server.start()
         self.addCleanup(server.stop, None)
         channel = grpc.insecure_channel(f"127.0.0.1:{port}")
@@ -377,6 +389,163 @@ class CallsTests(_Base):
         self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
         self.assertEqual(len(self.call("GetFileSetMissingFiles", request).files), 0)
         self.assertEqual([row[0] for row in self.events()[before:]], ["file_set.links.issued"])
+
+    def test_a_page_half_sent_is_taken_up_with_a_link_for_each_file_and_a_412(self):
+        """A page of two files is half sent: the store has the first, and the
+        service lists the second alone as missing while the links answer names
+        both, as the service does. The folder is then sent by `nest.send_files`
+        with the ID of that set, against the real service. Another sender puts
+        the second file in the store after the service said it was missing, so
+        the one upload the SDK makes is answered 412 and counts as sent: the
+        store is not changed by it. The first file is not sent again, and the
+        set is sealed."""
+        ident = self.create().file_set_id
+        other = "b.txt"
+        data = page_of(0, FILE, other)
+        for path in (FILE, other):
+            (Path(self.folder.name) / path).write_bytes(body_of(path))
+        self.call(
+            "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+        )
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+
+        asked = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident, number=0)
+        self.assertEqual(
+            [record.place for record in self.call("GetFileSetMissingFiles", asked).files], [1]
+        )
+        asked = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        links = [FileLink._read(link) for link in self.call("GetFileSetUploadLinks", asked).links]
+        self.assertEqual([link.place for link in links], [0, 1])
+        listings = len(self.events())
+
+        real = file_set_calls.missing
+
+        def late(act, ident, number):
+            answer = real(act, ident, number)
+            # Another sender puts the second file in the store after the
+            # service said it was missing.
+            self.bucket.put(f"sets/{ident}/files/000001", body_of(other))
+            return answer
+
+        with self.sdk_of(self.maker), mock.patch.object(file_set_calls, "missing", late):
+            sent = nest.send_files(Path(self.folder.name), file_set_id=ident)
+
+        self.assertEqual((sent.file_set_id, sent.state, sent.files), (ident, "ready", 2))
+        # For the send, the links of one call were issued and the seal was asked
+        # once; the other rows are those of its reads.
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.events()[listings:]
+                # The session of `sdk_of` writes its own row.
+                if row[0] not in ("session.created", "file_set.see", "file_set.read")
+            ],
+            ["file_set.links.issued", "file_set.sealed"],
+        )
+        # No object was changed by an upload: the store holds the two the test
+        # put, whole.
+        self.assertEqual(self.objects.listed(ident), {0: len(body_of()), 1: len(body_of(other))})
+
+    def test_a_set_that_is_ready_answers_the_pages_of_its_folder_and_no_file_missing(self):
+        """A folder is sent and its file set is sealed. When the folder is sent
+        again with the ID of that set, the calls the SDK makes are answered as the
+        service answers them for a set that is `ready`: the pages are those of the
+        folder, so the comparison of the SDK passes; the call for the missing files
+        is refused, as the service answers it for a set that is not uploading; and
+        the seal, asked again, answers the set as it stands. The SDK asks for
+        neither, as the test after this one says."""
+        ident = self.create().file_set_id
+        data = page_of(0, FILE)
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        (Path(files.name) / FILE).write_bytes(body_of())
+        self.call(
+            "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
+        )
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+        asked = execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=SEALED)
+        sealed = self.call("SealFileSet", asked)
+        self.assertEqual(sealed.state, "ready")
+        before = len(self.events())
+
+        found = self.call("GetFileSet", execution_pb2.GetFileSetRequest(file_set_id=ident))
+        pages = self.call(
+            "GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
+        ).page_sha256
+        refused = self.refused(
+            "GetFileSetMissingFiles", execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident)
+        )
+        again = self.call("SealFileSet", asked)
+
+        self.assertEqual(found.state, "ready")
+        self.assertEqual(list(pages), [manifest.page_hash(data)])
+        file_transfer.compare_pages(file_transfer.walk(Path(files.name)).pages, list(pages))
+        # The service lists no missing file for a set that is not uploading.
+        self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(
+            refused.details(),
+            "A file set that is ready is given no upload link and lists no missing file",
+        )
+        self.assertEqual(
+            (again.state, again.file_set_id, again.created_at), ("ready", ident, sealed.created_at)
+        )
+        # A seal asked again on a set that is ready makes no second event.
+        self.assertEqual(len(self.events()), before)
+
+    def test_the_sdk_answers_a_ready_set_as_it_was_read_when_its_folder_is_sent_again(self):
+        """A file set is made `ready` by the calls. `nest.send_files` then runs with
+        the ID of that set and the folder it was sealed from, against the real
+        service: the set is answered as it was read. After its pages were read the
+        SDK makes no call that changes the set: no page is put, no link is issued,
+        no file is sent and the seal is not asked, as the audit log says."""
+        ident = self.create().file_set_id
+        (Path(self.folder.name) / FILE).write_bytes(body_of())
+        self.call(
+            "PutFileSetPage",
+            execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=page_of(0, FILE)),
+        )
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+        sealed = self.call(
+            "SealFileSet",
+            execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=SEALED),
+        )
+        before = len(self.events())
+        sealed_rows = len(self.events("file_set.sealed"))
+
+        with self.sdk_of(self.maker):
+            sent = nest.send_files(Path(self.folder.name), file_set_id=ident)
+
+        self.assertEqual((sent.file_set_id, sent.state), (ident, "ready"))
+        self.assertEqual(sent.created_at, datetime.fromisoformat(sealed.created_at))
+        # Every row written by the send is that of a read.
+        self.assertLessEqual(
+            {row[0] for row in self.events()[before:]},
+            {"session.created", "file_set.see", "file_set.read"},
+        )
+        self.assertEqual(self.events("file_set.sealed")[sealed_rows:], [])
+        self.assertEqual(self.events("file_set.links.issued"), [])
+        self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
+
+    @contextmanager
+    def sdk_of(self, user_id):
+        """The environment of the SDK for a send to the server of the test, signed
+        in as `user_id`: the address of that server, the Project of the test and a
+        session of the User whose token the real service accepts."""
+        token = self.token(user_id)
+        session = SimpleNamespace(access_token=token, user_id=user_id)
+        environ = {key: value for key, value in os.environ.items() if not key.startswith("NEST_")}
+        with tempfile.TemporaryDirectory() as home:
+            environ.update(
+                HOME=home,
+                XDG_CONFIG_HOME=home,
+                NEST_CONTROLLER_ADDRESS=f"127.0.0.1:{self.port}",
+                NEST_PROJECT_ID=str(self.lab),
+            )
+            with (
+                mock.patch.dict(os.environ, environ, clear=True),
+                mock.patch.object(client, "_session", lambda config, *, interactive: session),
+            ):
+                yield
 
     def test_seal_file_set_answers_the_sealed_set_and_records_the_seal(self):
         ident = self.create().file_set_id

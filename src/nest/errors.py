@@ -860,9 +860,14 @@ class FileSetError(RuntimeError):
     one that the error comes as says what the Controller answered.
 
     The text is the message of the Controller as it was sent. The SDK adds no
-    address, no status and no kind to it.
+    address, no status and no kind to it. One sentence is added by
+    `nest.send_files`: an error it raises after the Controller made its file
+    set, or after the ID of one was given, names that set in its last sentence.
 
     Attributes:
+        file_set_id (`str`): On an error of `nest.send_files` after the
+            Controller made its file set, or after the ID of one was given:
+            the ID of that set.
         reason (`str | None`): The kind the Controller answered, such as
             `not_found`, or `None` when it answered none.
         status (`str | None`): The name of the status the Controller answered,
@@ -953,7 +958,12 @@ class FileSetBusyError(FileSetError):
     Another seal is being checked in the Controller. Nothing was changed;
     ask again later.
 
-    The kind is `busy`.
+    The kind is `busy`. The error also ends a send of a folder
+    (`nest.send_files`) when the file store refused the link of a file three
+    times: its message then names the file and its place in the file set, and
+    no kind is given. It ends the send as well when three rounds in a row over
+    a page stored no file and counted no refusal: the message then names the
+    page, and no kind is given either.
     """
 
 
@@ -983,6 +993,70 @@ class FileSetUnknownError(FileSetError):
 
     No text asks for the same call again. A file set made twice is two file sets.
     """
+
+
+class InvalidManifestError(ValueError):
+    """
+    A folder on the machine of the user cannot be made into a manifest: a file or
+    a folder that cannot be read, a symbolic link inside the folder, a file that
+    is not a regular file, a file over the limit of a file set, a path the
+    manifest does not take, or a file that changed while it was hashed.
+
+    The message names the file or the folder by its path in the folder that was
+    given. No call was made to the Controller when this error is raised.
+    """
+
+
+class FileChangedError(ValueError):
+    """
+    A file of the folder changed while the folder was hashed or sent, the
+    folder is no longer the one the file set was made from, when a send takes
+    the set up again, or the file set holds a page that is not one of the
+    folder, as one that another sender put into it after the answer to a page
+    was lost.
+
+    The message names the file or the page that changed. Nothing was sealed:
+    send the folder as a new file set. A send that takes a file set up again
+    is for a folder that did not change.
+    """
+
+
+class FileTransferError(OSError):
+    """
+    A file could not be sent to the file store through its link: the store
+    answered another status than the one that takes the file, it could not be
+    reached, its answer could not be read, the link is one that `urllib` refuses,
+    or the link is not the link of a file of the folder as it was walked.
+    Nothing was changed in the file set by the error.
+
+    The message names the file and its place in the file set, and says what
+    the store answered: its HTTP status, that it could not be reached, or that
+    its answer could not be read; or that the link is not one of the folder.
+    It never holds a link, a header sent with it, or what the store wrote in
+    its answer.
+
+    Attributes:
+        path (`str`): The path of the file as the caller gave it.
+        place (`int`): The place of the file in the file set.
+        status (`int | None`): The HTTP status the store answered, or `None`
+            when the store answered none.
+        file_set_id (`str`): On an error of `nest.send_files` after the
+            Controller made its file set, or after the ID of one was given:
+            the ID of that set.
+    """
+
+    def __init__(self, message: str, path: str, place: int, status: int | None = None):
+        super().__init__(message)
+        self.path = path
+        self.place = place
+        self.status = status
+
+    def __reduce__(self):
+        """A copy of the error through `pickle` keeps its text and its
+        attributes, as one that comes back from a worker process does. The
+        arguments of the error name the file, the place and the status: an
+        `OSError` is made again from its arguments alone."""
+        return (type(self), (self.args[0], self.path, self.place, self.status), vars(self))
 
 
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"

@@ -2680,6 +2680,46 @@ THE_READS = (
 )
 
 
+THE_TIMEOUT_END = (
+    "did not reply to {call} within 30 seconds. That request submits nothing, so it is "
+    "safe to try again."
+)
+"""The end of the text of a timeout: the name of the call comes before it."""
+
+
+@pytest.mark.parametrize(("call", "name"), THE_READS)
+def test_the_timeout_of_a_read_names_its_call(refusing, call, name):
+    """A read that came to its deadline says which call did not answer, in the
+    words `rpc_context` names a call with, and that it is safe to try again."""
+    refusing.endings[name] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ())]
+
+    with pytest.raises(RpcTimeoutError) as raised:
+        call()
+
+    address = os.environ["NEST_CONTROLLER_ADDRESS"]
+    assert str(raised.value) == (
+        f"Nest Controller at {address} "
+        + THE_TIMEOUT_END.format(call=f"the file set call ({name})")
+    )
+
+
+def test_the_timeout_of_the_listing_of_projects_names_its_call(listing):
+    """The call that lists the Projects before a call on file sets came to its
+    deadline: its error says which call did not answer, as a read does."""
+    listing.endings["ListEligibleProjects"] = [
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded", ())
+    ]
+
+    with pytest.raises(RpcTimeoutError) as raised:
+        nest.file_set(str(SET))
+
+    address = os.environ["NEST_CONTROLLER_ADDRESS"]
+    assert str(raised.value) == (
+        f"Nest Controller at {address} "
+        + THE_TIMEOUT_END.format(call="the Project listing (ListEligibleProjects)")
+    )
+
+
 @pytest.mark.parametrize(("read", "args", "name"), READS)
 def test_a_read_waits_30_seconds_at_most_for_one_call(refusing, read, args, name):
     """With the `rpc_timeout` by default, which is longer, one call that reads is
@@ -2715,7 +2755,9 @@ def test_the_deadline_of_a_read_is_30_seconds_or_the_one_of_the_config(
         call()
 
     assert type(raised.value) is RpcTimeoutError
-    assert f"did not reply to a read-only request within {waited} seconds" in str(raised.value)
+    assert f"did not reply to the file set call ({name}) within {waited} seconds" in str(
+        raised.value
+    )
     assert len(asked(refusing, name)) == 1
 
 
