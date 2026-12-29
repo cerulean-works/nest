@@ -439,9 +439,10 @@ def sparse(path, size):
 
 def test_hash_file_reads_a_small_file(tmp_path):
     data = b"Meet at noon.\n"
-    path = tmp_path / "notes.txt"
+    path = tmp_path / "data" / "notes.txt"
+    path.parent.mkdir()
     path.write_bytes(data)
-    found = manifest.hash_file(path, "data/notes.txt")
+    found = manifest.hash_file(path.parent.parent, "data/notes.txt")
     assert found == manifest.Entry("data/notes.txt", 14, hashlib.sha256(data).hexdigest())
     assert found.part_size is None and found.parts == ()
 
@@ -449,18 +450,18 @@ def test_hash_file_reads_a_small_file(tmp_path):
 def test_hash_file_reads_an_empty_file(tmp_path):
     path = tmp_path / "empty"
     path.write_bytes(b"")
-    found = manifest.hash_file(path, "empty")
+    found = manifest.hash_file(path.parent, "empty")
     assert found == manifest.Entry("empty", 0, hashlib.sha256(b"").hexdigest())
 
 
 def test_hash_file_cuts_at_64_mib(tmp_path):
-    found = manifest.hash_file(sparse(tmp_path / "one.part", PART), "one.part")
+    found = manifest.hash_file(sparse(tmp_path / "one.part", PART).parent, "one.part")
     assert found == manifest.Entry("one.part", PART, zeros(PART))
-    found = manifest.hash_file(sparse(tmp_path / "two.parts", PART + 1), "two.parts")
+    found = manifest.hash_file(sparse(tmp_path / "two.parts", PART + 1).parent, "two.parts")
     assert found == manifest.Entry(
         "two.parts", PART + 1, zeros(PART + 1), PART, (zeros(PART), zeros(1))
     )
-    found = manifest.hash_file(sparse(tmp_path / "three.parts", 2 * PART + 7), "three.parts")
+    found = manifest.hash_file(sparse(tmp_path / "three.parts", 2 * PART + 7).parent, "three.parts")
     assert (found.part_size, found.parts) == (PART, (zeros(PART), zeros(PART), zeros(7)))
 
 
@@ -469,8 +470,8 @@ def test_hash_file_refuses_a_file_over_the_largest_size(tmp_path, monkeypatch):
     # largest size is lowered to 1 MiB. The file is real, and so is its look.
     monkeypatch.setattr(manifest, "MAX_FILE_BYTES", MIB)
     with pytest.raises(manifest.ManifestRefused, match="No file over 1048576 bytes"):
-        manifest.hash_file(sparse(tmp_path / "too.big", MIB + 1), "too.big")
-    assert manifest.hash_file(sparse(tmp_path / "fits", MIB), "fits").size == MIB
+        manifest.hash_file(sparse(tmp_path / "too.big", MIB + 1).parent, "too.big")
+    assert manifest.hash_file(sparse(tmp_path / "fits", MIB).parent, "fits").size == MIB
 
 
 def test_hash_file_refuses_a_link(tmp_path):
@@ -478,23 +479,73 @@ def test_hash_file_refuses_a_link(tmp_path):
     link = tmp_path / "link.txt"
     link.symlink_to(tmp_path / "inside.txt")
     with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
-        manifest.hash_file(link, "link.txt")
+        manifest.hash_file(link.parent, "link.txt")
     broken = tmp_path / "broken.txt"
     broken.symlink_to(tmp_path / "gone.txt")
     with pytest.raises(manifest.ManifestRefused, match="symbolic link"):
-        manifest.hash_file(broken, "broken.txt")
-    assert manifest.hash_file(tmp_path / "inside.txt", "inside.txt").size == 6
+        manifest.hash_file(broken.parent, "broken.txt")
+    assert manifest.hash_file((tmp_path / "inside.txt").parent, "inside.txt").size == 6
+
+
+@pytest.mark.parametrize("by_handle", [True, False], ids=["by handle", "by path"])
+def test_a_folder_of_the_path_that_is_a_link_or_a_file_is_refused_by_its_path(
+    tmp_path, monkeypatch, by_handle
+):
+    """A folder of the path changed into a link to a folder outside, or into a
+    file: the file of the same name in the folder outside is not opened. The
+    error names the folder in the folder and nothing of the place the link
+    points to. The same by path, for a system where a file cannot be opened
+    through a handle of a folder."""
+    monkeypatch.setattr(manifest, "BY_HANDLE", by_handle)
+    root = tmp_path / "folder"
+    (root / "data").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+    opened: list[str] = []
+    real = os.open
+
+    def opening(path, *args, **kwargs):
+        opened.append(os.path.basename(os.fspath(path)))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    (root / "notes.txt").write_bytes(b"notes")
+    assert manifest.hash_file(root, "notes.txt").size == 5
+    opened.clear()
+
+    (root / "data").rmdir()
+    (root / "data").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(
+        manifest.ManifestRefused, match="^The folder data is a symbolic link"
+    ) as refused:
+        manifest.hash_file(root, "data/notes.txt")
+
+    assert "outside" not in str(refused.value) and "notes.txt" not in opened
+
+    (root / "data").unlink()
+    (root / "data").write_bytes(b"now a file")
+    opened.clear()
+    if by_handle:
+        with pytest.raises(manifest.ManifestRefused, match="^The path data is not a folder.$"):
+            manifest.hash_file(root, "data/notes.txt")
+    else:
+        # By path the system says it, as before.
+        with pytest.raises(NotADirectoryError):
+            manifest.hash_file(root, "data/notes.txt")
+    # By path the file is opened by its name; by handle the folder before it ends it.
+    assert ("notes.txt" in opened) is (not by_handle)
 
 
 def test_hash_file_refuses_a_folder_and_a_path_that_is_refused(tmp_path):
     with pytest.raises(manifest.ManifestRefused, match="not a regular file"):
-        manifest.hash_file(tmp_path, "folder")
+        manifest.hash_file(tmp_path.parent, tmp_path.name)
     path = tmp_path / "notes.txt"
     path.write_bytes(b"notes")
     with pytest.raises(manifest.ManifestRefused, match="empty name"):
-        manifest.hash_file(path, "data//notes.txt")
+        manifest.hash_file(path.parent, "data//notes.txt")
     with pytest.raises(FileNotFoundError):
-        manifest.hash_file(tmp_path / "gone.txt", "gone.txt")
+        manifest.hash_file(tmp_path, "gone.txt")
 
 
 def test_the_keys_of_a_file_set_pass_the_key_check():
@@ -642,7 +693,7 @@ def test_hash_file_refuses_a_rewrite_of_the_first_part_during_the_read(fine_path
     monkeypatch.setattr(manifest.os, "fdopen", fdopen)
     assert path.read_bytes()[:MIB] == bytes(MIB)
     with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "rewritten.bin")
+        manifest.hash_file(path.parent, "rewritten.bin")
     assert reading.reads == 4  # two blocks of 1 MiB, 5 bytes, then the end of the file
     assert path.stat().st_mtime_ns == before.st_mtime_ns
     assert path.stat().st_ctime_ns != before.st_ctime_ns
@@ -682,7 +733,7 @@ def test_hash_file_stops_reading_when_the_file_grows_during_the_read(tmp_path, m
 
     monkeypatch.setattr(manifest.os, "fdopen", lambda handle, mode: Growing(handle))
     with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "growing.txt")
+        manifest.hash_file(path.parent, "growing.txt")
     assert reads == [b"ab", b"cde"]
     assert path.read_bytes() == b"abcde"
 
@@ -801,7 +852,7 @@ def test_a_rewrite_inside_the_second_of_a_change_is_seen_on_whole_second_times(
 
     reading = read_with(monkeypatch, clock, rewrite)
     with pytest.raises(manifest.ManifestRefused, match="changed while it was read"):
-        manifest.hash_file(path, "rewritten.bin")
+        manifest.hash_file(path.parent, "rewritten.bin")
     assert clock.waits == [1.6]
     assert path.read_bytes() == b"x" * len(data)
     assert reading[0].reads_at == [7 * NANOS] * 2  # the bytes, then the end of the file
@@ -814,7 +865,9 @@ def test_no_byte_is_read_during_the_wait(tmp_path, monkeypatch):
     WholeSeconds(monkeypatch, changed=5 * NANOS)
     reading = read_with(monkeypatch, clock)
 
-    assert manifest.hash_file(path, "fresh.txt").sha256 == hashlib.sha256(b"fresh").hexdigest()
+    assert (
+        manifest.hash_file(path.parent, "fresh.txt").sha256 == hashlib.sha256(b"fresh").hexdigest()
+    )
 
     assert clock.waits == [1.6]
     # The bytes, then the end of the file: both were asked for once the wait ended.
@@ -829,12 +882,12 @@ def test_a_file_two_seconds_old_is_not_waited_for_and_one_younger_is(tmp_path, m
 
     clock = Clock(monkeypatch, changed + 2 * NANOS)
     WholeSeconds(monkeypatch, changed=changed)
-    assert manifest.hash_file(path, "old.txt") == entry
+    assert manifest.hash_file(path.parent, "old.txt") == entry
     assert clock.waits == []
 
     clock = Clock(monkeypatch, changed + 2 * NANOS - 1)
     WholeSeconds(monkeypatch, changed=changed)
-    assert manifest.hash_file(path, "old.txt") == entry
+    assert manifest.hash_file(path.parent, "old.txt") == entry
     assert clock.waits == [1e-9]
 
 
@@ -848,7 +901,7 @@ def test_a_wait_longer_than_three_seconds_ends_with_the_file_refused(tmp_path, m
     clock = Clock(monkeypatch, 10 * NANOS)
     WholeSeconds(monkeypatch, changed=(10 + 3600) * NANOS)
     with pytest.raises(manifest.ManifestRefused, match=refused):
-        manifest.hash_file(path, "still.bin")
+        manifest.hash_file(path.parent, "still.bin")
     assert clock.waits == []
 
     # The file is written again during its wait: the wait that follows would
@@ -857,7 +910,7 @@ def test_a_wait_longer_than_three_seconds_ends_with_the_file_refused(tmp_path, m
     times = WholeSeconds(monkeypatch, changed=5 * NANOS)
     clock.after_wait = lambda: times.rewrite(clock)
     with pytest.raises(manifest.ManifestRefused, match=refused):
-        manifest.hash_file(path, "still.bin")
+        manifest.hash_file(path.parent, "still.bin")
     assert clock.waits == [1.6]
 
 
@@ -1021,7 +1074,7 @@ def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeyp
     clock.after_wait = during_wait
 
     with pytest.raises(manifest.ManifestRefused, match=refused):
-        manifest.hash_file(path, "still.bin")
+        manifest.hash_file(path.parent, "still.bin")
 
     assert clock.waits == [1.6]
 
@@ -1051,7 +1104,7 @@ def test_a_fifo_is_refused_at_once_without_waiting(tmp_path):
 
     def hash_it():
         try:
-            manifest.hash_file(pipe, "pipe")
+            manifest.hash_file(pipe.parent, "pipe")
         except manifest.ManifestRefused as refused:
             outcome.append(str(refused))
 

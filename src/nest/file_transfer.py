@@ -170,9 +170,11 @@ def _dotted(path: str) -> bool:
     return any(name.startswith(".") for name in path.split("/"))
 
 
-def _file(path: str, entry: os.DirEntry[str]) -> manifest.Entry:
+def _file(path: str, entry: os.DirEntry[str], root: Path) -> manifest.Entry:
     """The record of one entry under the folder given: `manifest.hash_file` for a
-    regular file under the limit.
+    regular file under the limit. The file is opened through `manifest.open_under`,
+    by a handle of `root`: a folder of its path that was changed into a link, or
+    into a file, after the walk is refused by its path in the folder.
 
     Raises [`errors.InvalidManifestError`]: The entry is a symbolic link or is
         not a regular file, the file is over the limit of a file set, its path
@@ -189,7 +191,7 @@ def _file(path: str, entry: os.DirEntry[str]) -> manifest.Entry:
             raise InvalidManifestError(
                 f"The file {manifest.shown(path)} is over {LARGEST_FILE_BYTES // BLOCK} MiB."
             )
-        return manifest.hash_file(Path(entry.path), path)
+        return manifest.hash_file(root, path)
     except manifest.ManifestRefused as refused:
         raise InvalidManifestError(str(refused)) from None
     except OSError as error:
@@ -227,7 +229,7 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
         met += 1
         if leaving is not None and leaving(path):
             continue
-        entries.append(_file(path, entry))
+        entries.append(_file(path, entry, root))
         dotted += _dotted(path)
     if not met:
         raise ValueError(f"The folder {shown} holds no file to send.")
@@ -415,16 +417,19 @@ def checked(link: FileLink, entries: Sequence[manifest.Entry]) -> FileLink:
     return link
 
 
-def _opened(where, path: str) -> tuple[IO[bytes], os.stat_result]:
-    """The file at `where`, opened as `manifest.hash_file` opens one, and what
-    `fstat` says of it then. What is not a regular file, or cannot be opened,
-    raises [`errors.InvalidManifestError`] that names `path`, the path of the
-    file in the folder. The file is opened without waiting, so that a FIFO
-    does not hold the caller until something writes to it."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    flags |= getattr(os, "O_NONBLOCK", 0)
+def _opened(root: Path, path: str) -> tuple[IO[bytes], os.stat_result]:
+    """The file at `path` under the folder `root`, opened as `manifest.hash_file`
+    opens one, through `manifest.open_under`, and what `fstat` says of it then.
+    What is not a regular file, or cannot be opened, raises
+    [`errors.InvalidManifestError`] that names `path`, the path of the file in
+    the folder. The file is opened without waiting, so that a FIFO does not
+    hold the caller until something writes to it. A folder of `path` that is a
+    link, or is not a folder, is refused by its path in the folder: nothing of
+    the place a link points to is opened."""
     try:
-        handle = os.open(os.fspath(where), flags)
+        handle = manifest.open_under(root, path)
+    except manifest.ManifestRefused as refused:
+        raise InvalidManifestError(str(refused)) from None
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise InvalidManifestError(
@@ -539,18 +544,20 @@ def _refused(link: FileLink, times: int) -> FileSetBusyError:
 
 def send_file(
     link: FileLink,
-    path,
+    root,
     *,
     opener: OpenerDirector | None = None,
     stop: Callable[[], bool] | None = None,
 ) -> tuple[int, str]:
-    """Send the file at `path` through `link`, with its last block held back
-    until the file is still the one the link was made for. Nothing here asks
-    for a new link: the one given is used once.
+    """Send the file at `link.path` under the folder `root` through `link`, with
+    its last block held back until the file is still the one the link was made
+    for. Nothing here asks for a new link: the one given is used once.
 
     Args:
         link (`FileLink`): The link of the file and what it was made for.
-        path: Where the file is on this machine.
+        root: The folder that was walked, as `walk` resolved it. The file at
+            `link.path` under it is opened through `manifest.open_under`, by a
+            handle of `root`, as the hashing opened it.
         opener (`OpenerDirector`, *optional*): What makes the `PUT`; the one
             that follows no redirect when unset.
         stop (`Callable[[], bool]`, *optional*): Says whether the send is to
@@ -572,7 +579,7 @@ def send_file(
             is one that `urllib` refuses.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
-    source, before = _opened(path, link.path)
+    source, before = _opened(root, link.path)
     with source:
         if before.st_size != link.size:
             raise _changed(link.path)

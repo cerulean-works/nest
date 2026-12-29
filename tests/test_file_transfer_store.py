@@ -105,7 +105,9 @@ def test_the_bytes_of_the_open_file_are_sent_as_they_are_with_the_length_of_the_
     link = link_for(store, body)
     seeing = _Seeing()
 
-    assert file_transfer.send_file(link, where, opener=urllib.request.build_opener(seeing)) == (
+    assert file_transfer.send_file(
+        link, where.parent, opener=urllib.request.build_opener(seeing)
+    ) == (
         len(body),
         hashlib.sha256(body).hexdigest(),
     )
@@ -143,7 +145,7 @@ def test_a_file_that_is_not_the_one_of_its_link_is_refused_before_any_byte_is_se
     with pytest.raises(
         FileChangedError, match="^The file a.bin changed while the folder was sent"
     ) as changed:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     # A folder that changed is sent as a new file set: one that did not change
     # is taken up again with its ID.
@@ -160,7 +162,7 @@ def test_a_file_of_the_same_size_and_other_bytes_ends_with_no_object_in_the_stor
     link = link_for(store, body)
 
     with pytest.raises(FileChangedError, match="changed while the folder was sent"):
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     assert versions_at(store, link) == []
 
@@ -170,7 +172,7 @@ def test_an_empty_file_is_sent_as_no_byte_and_the_store_holds_it(store, tmp_path
     where.write_bytes(b"")
     link = link_for(store, b"", name="empty", place=3)
 
-    assert file_transfer.send_file(link, where) == (0, hashlib.sha256(b"").hexdigest())
+    assert file_transfer.send_file(link, where.parent) == (0, hashlib.sha256(b"").hexdigest())
     assert versions_at(store, link) == [b""]
 
 
@@ -191,7 +193,7 @@ def test_a_link_that_the_store_refused_ends_with_an_error_that_holds_no_part_of_
     store.refuse_links = 1
 
     with pytest.raises(FileSetBusyError) as refused:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     error = refused.value
     assert str(error) == (
@@ -220,7 +222,7 @@ def test_another_status_of_the_store_is_an_os_error_that_names_the_file(store, t
     store.redirect = 507
 
     with pytest.raises(FileTransferError) as failed:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     error = failed.value
     assert str(error) == (
@@ -238,7 +240,7 @@ def test_a_store_that_cannot_be_reached_is_an_os_error_that_names_the_file(store
     link = link_for(store, body)
 
     with pytest.raises(FileTransferError) as failed:
-        file_transfer.send_file(link, where, opener=urllib.request.build_opener(_Down()))
+        file_transfer.send_file(link, where.parent, opener=urllib.request.build_opener(_Down()))
 
     error = failed.value
     assert str(error) == (
@@ -289,7 +291,7 @@ def test_an_answer_of_the_store_that_is_no_http_answer_names_the_file_and_nothin
     link = link_for(store, body)
 
     with pytest.raises(FileTransferError) as failed:
-        file_transfer.send_file(link, where, opener=urllib.request.build_opener(_Garbled()))
+        file_transfer.send_file(link, where.parent, opener=urllib.request.build_opener(_Garbled()))
 
     error = failed.value
     assert str(error) == (
@@ -313,7 +315,7 @@ def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_p
     link = dataclasses.replace(link_for(store, body), url="canary-in-the-link")
 
     with pytest.raises(FileTransferError) as failed:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     error = failed.value
     assert str(error) == (
@@ -336,7 +338,7 @@ def test_a_header_with_a_line_break_names_the_file_and_nothing_else(store, tmp_p
     headers = {**link.headers, "x-nest-canary": "canary\nin-the-header"}
 
     with pytest.raises(FileTransferError) as failed:
-        file_transfer.send_file(dataclasses.replace(link, headers=headers), where)
+        file_transfer.send_file(dataclasses.replace(link, headers=headers), where.parent)
 
     error = failed.value
     assert str(error) == (
@@ -366,7 +368,7 @@ def test_a_file_whose_round_stops_ends_between_two_reads_and_the_store_holds_not
         return len(reads) == 300
 
     with pytest.raises(file_transfer._Stopped):
-        file_transfer.send_file(link, where, stop=stop)
+        file_transfer.send_file(link, where.parent, stop=stop)
 
     assert len(reads) == 300
     assert versions_at(store, link) == [] and store.made == 0
@@ -391,7 +393,7 @@ def test_what_cannot_be_opened_as_a_regular_file_is_refused_and_nothing_is_sent(
         said = "The file a.bin could not be read: no such file or directory."
 
     with pytest.raises(InvalidManifestError) as refused:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     assert str(refused.value) == said
     assert store.made == 0 and store.versions == []
@@ -441,7 +443,7 @@ def test_a_store_that_takes_anything_keeps_the_bytes_of_a_file_that_did_not_chan
     keeping = _Keeping()
 
     file_transfer.send_file(
-        link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+        link_for(store, body), where.parent, opener=cast(urllib.request.OpenerDirector, keeping)
     )
 
     assert keeping.kept == body
@@ -460,7 +462,7 @@ def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_
 
     with pytest.raises(FileChangedError, match="changed while the folder was sent"):
         file_transfer.send_file(
-            link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+            link_for(store, body), where.parent, opener=cast(urllib.request.OpenerDirector, keeping)
         )
 
     # The store got all but the last block: neither the file nor what it became.
@@ -482,7 +484,7 @@ def test_a_block_already_sent_that_is_written_again_with_the_same_bytes_ends_the
 
     with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
         file_transfer.send_file(
-            link_for(store, body), where, opener=cast(urllib.request.OpenerDirector, keeping)
+            link_for(store, body), where.parent, opener=cast(urllib.request.OpenerDirector, keeping)
         )
 
     # What the store got is the file itself, but its last block is held back.
@@ -501,7 +503,7 @@ def test_what_send_file_answers_when_the_store_refuses_before_it_reads_the_body(
     store.refuse_unread = 1
 
     with pytest.raises(FileSetBusyError) as refused:
-        file_transfer.send_file(link, where)
+        file_transfer.send_file(link, where.parent)
 
     assert str(refused.value) == (
         "The link of the file a.bin (place 0) was refused once by the file store; ask again later."
@@ -563,7 +565,7 @@ def test_the_stand_in_seals_a_set_whose_files_the_store_holds(served, tmp_path):
 
     with _Act() as act:
         links, _ = file_set_calls.upload_links(act, ident, 0)
-        file_transfer.send_file(links[0], tmp_path / "a.bin")
+        file_transfer.send_file(links[0], tmp_path)
         sealed = file_set_calls.seal(act, ident, manifest.manifest_hash(hashes))
 
     assert (sealed.file_set_id, sealed.state, sealed.files) == (IDENT, "ready", 1)
@@ -795,6 +797,45 @@ def test_the_files_are_sent_from_the_folder_that_was_walked_and_it_is_resolved_o
     assert held_bodies(store) == [b"faces"]
 
 
+def test_a_folder_changed_into_a_link_between_the_walk_and_the_upload_sends_nothing(
+    store, served, tmp_path, monkeypatch
+):
+    """A folder of the walked folder is changed into a link to a folder outside
+    after the walk and before the upload. The file of the same name in the
+    folder outside is not sent: the file is opened through a handle of the
+    walked folder. The error names the folder in the folder and nothing of the
+    place the link points to."""
+    where = folder(tmp_path, ("a.bin", b"faces"), ("data/notes.txt", b"inside"))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+    real = file_transfer.send_file
+    swapped: list[str] = []
+
+    def send_file(link, root, **kwargs):
+        swapped.append(link.path)
+        if len(swapped) == 1:
+            (where / "data" / "notes.txt").unlink()
+            (where / "data").rmdir()
+            (where / "data").symlink_to(outside, target_is_directory=True)
+        return real(link, root, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "send_file", send_file)
+
+    with pytest.raises(InvalidManifestError) as refused:
+        file_set_calls.send_files(where, jobs=1)
+
+    # The file before it in the order was sent; the file behind the link was not.
+    assert swapped == ["a.bin", "data/notes.txt"]
+    said = str(refused.value)
+    assert said.startswith(
+        "The folder data is a symbolic link, which is not sent. The ID of the file set is "
+    )
+    assert "outside" not in said and "inside" not in said
+    assert held_bodies(store) == [b"faces"]
+    assert "SealFileSet" not in names_of(served)
+
+
 LOST = (grpc.StatusCode.UNAVAILABLE, "connection reset")
 """How a call ends when the connection to the Controller was lost."""
 
@@ -892,8 +933,8 @@ def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_f
     tried = []
 
     def first_changed(link, path, **kwargs):
-        tried.append(path.name)
-        if path.name == "f0":
+        tried.append(link.path.rsplit("/", 1)[-1])
+        if link.path.rsplit("/", 1)[-1] == "f0":
             raise FileChangedError("The file f0 changed while the folder was sent.")
         return real(link, path, **kwargs)
 
@@ -940,14 +981,14 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
     started, let_go = Event(), Event()
 
     def one_fails_and_one_waits(link, path, **kwargs):
-        if path.name == "f0":
+        if link.path.rsplit("/", 1)[-1] == "f0":
             # The second file is being sent when the first fails.
             assert started.wait(30)
             # The second file goes on a third of a second later: the round is
             # stopped by then, whatever the order of the two threads.
             Timer(0.3, let_go.set).start()
             raise FileChangedError("The file f0 changed while the folder was sent.")
-        if path.name == "f1":
+        if link.path.rsplit("/", 1)[-1] == "f1":
             started.set()
             assert let_go.wait(30)
         return real(link, path, **kwargs)
@@ -1298,7 +1339,7 @@ CHILD = (
 
 
 def send(link, path, **kwargs):
-    started.append(path.name)
+    started.append(link.path.rsplit("/", 1)[-1])
     return real_send(link, path, **kwargs)
 
 
@@ -1543,10 +1584,10 @@ def test_send_file_answers_the_size_and_the_sha256_of_a_link_the_store_answers_4
     where.write_bytes(body)
     link = link_for(store, body)
 
-    assert file_transfer.send_file(link, where) == (len(body), link.sha256)
+    assert file_transfer.send_file(link, where.parent) == (len(body), link.sha256)
     again = link_for(store, body)
 
-    assert file_transfer.send_file(again, where) == (len(body), again.sha256)
+    assert file_transfer.send_file(again, where.parent) == (len(body), again.sha256)
     assert versions_at(store, link) == [body]
 
 
@@ -1615,12 +1656,12 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
     order; an empty name is one it takes."""
 
     def took(link, path, **kwargs):
-        store.refuse_links += path.name == refused[len(asked)]
-        asked.append(path.name)
+        store.refuse_links += link.path.rsplit("/", 1)[-1] == refused[len(asked)]
+        asked.append(link.path.rsplit("/", 1)[-1])
         try:
             return real(link, path, **kwargs)
         finally:
-            if path.name == slow:
+            if link.path.rsplit("/", 1)[-1] == slow:
                 moved[0] += step
 
     monkeypatch.setattr(file_transfer, "send_file", took)

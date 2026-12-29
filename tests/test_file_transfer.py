@@ -289,9 +289,9 @@ def test_what_a_pattern_leaves_out_is_never_opened(tmp_path, monkeypatch):
     hashed = []
     real = file_transfer._file
 
-    def kept(path, entry):
+    def kept(path, entry, root):
         hashed.append(path)
-        return real(path, entry)
+        return real(path, entry, root)
 
     monkeypatch.setattr(file_transfer, "_file", kept)
 
@@ -549,6 +549,59 @@ def test_a_folder_that_is_left_out_is_not_opened(tmp_path, monkeypatch):
         file_transfer.walk(root)
 
     assert str(refused.value) == "The folder locked could not be read: permission denied."
+
+
+class Listed:
+    """The entries a listing gave, read after the folder was changed."""
+
+    def __init__(self, entries):
+        self.entries = entries
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __enter__(self):
+        return iter(self.entries)
+
+    def __exit__(self, *args):
+        return False
+
+
+@pytest.mark.parametrize("as_what", ["link", "file"], ids=["a link", "a file"])
+def test_a_folder_changed_into_a_link_or_a_file_after_it_was_listed_ends_the_walk(
+    tmp_path, monkeypatch, as_what
+):
+    """A folder is changed after the walk listed it, before its files are
+    hashed: into a link to a folder outside, or into a file. The file of the
+    same name in the folder outside is not hashed. The error names the folder
+    in the folder and nothing of the place the link points to."""
+    root = tree(tmp_path / "folder", "a.txt", "data/notes.txt")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "notes.txt").write_bytes(b"outside")
+    real = os.scandir
+
+    def scandir(path="."):
+        found = list(real(path))
+        if str(path) == str(root / "data"):
+            (root / "data" / "notes.txt").unlink()
+            (root / "data").rmdir()
+            if as_what == "link":
+                (root / "data").symlink_to(outside, target_is_directory=True)
+            else:
+                (root / "data").write_bytes(b"now a file")
+        return Listed(found)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(root)
+
+    # A file in the place of the folder is told as what the walk sees in it.
+    said = "The folder data is a symbolic link, which is not sent."
+    if as_what == "file":
+        said = "The file data/notes.txt could not be read: not a directory."
+    assert str(refused.value) == said
 
 
 def test_a_link_whose_name_holds_a_line_break_is_named_in_an_escaped_form(tmp_path):

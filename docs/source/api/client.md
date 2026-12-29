@@ -143,6 +143,18 @@ that cannot be read, for a file over 64 MiB and for a file that changed while
 it was hashed; [Errors made on your machine](errors#errors-made-on-your-machine)
 says what each class means.
 
+**A folder changed during the send.** Each file is opened through a handle of
+the folder that was walked, folder by folder, both to hash it and to send it.
+A folder that is changed into a link, or into a file, after the walk leads
+nowhere: the send ends with `InvalidManifestError` that names the folder in
+your folder and nothing of the place the link points to:
+
+> The folder data is a symbolic link, which is not sent.
+
+On a system where a file cannot be opened through a handle of a folder, the
+file is opened by its path. There, nobody else should be able to change the
+folder during a send.
+
 **A file changed just before the send.** Some file systems keep the times of a
 file in whole seconds, so a rewrite of the same size inside the second of the
 last change cannot be told from the file that was looked at first. The SDK

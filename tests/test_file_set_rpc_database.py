@@ -406,7 +406,7 @@ class CallsTests(_Base):
 
         [first, second] = links_of()
         self.assertEqual((first.place, second.place), (0, 1))
-        file_transfer.send_file(first, root / FILE)
+        file_transfer.send_file(first, root)
         self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
 
         asked = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident, number=0)
@@ -414,10 +414,8 @@ class CallsTests(_Base):
             [record.place for record in self.call("GetFileSetMissingFiles", asked).files], [1]
         )
         [first, second] = links_of()
-        self.assertEqual(
-            file_transfer.send_file(first, root / FILE), (len(body_of()), first.sha256)
-        )
-        file_transfer.send_file(second, root / other)
+        self.assertEqual(file_transfer.send_file(first, root), (len(body_of()), first.sha256))
+        file_transfer.send_file(second, root)
         self.assertEqual(self.objects.listed(ident), {0: len(body_of()), 1: len(body_of(other))})
         sealed = self.call(
             "SealFileSet",

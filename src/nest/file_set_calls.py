@@ -1341,7 +1341,7 @@ def _sent(
             return
         began[link.place] = _now()
         try:
-            file_transfer.send_file(link, root / link.path, stop=stopped.is_set)
+            file_transfer.send_file(link, root, stop=stopped.is_set)
         except file_transfer._Stopped:
             # The round stopped, as another file failed or Ctrl+C came: the error
             # of that ends the send, and this file is not one that was sent.

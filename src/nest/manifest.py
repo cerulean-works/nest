@@ -309,7 +309,114 @@ _tick = time.monotonic_ns
 _sleep = time.sleep
 
 
-def hash_file(path: Path, relative: str) -> Entry:
+BY_HANDLE = os.open in os.supports_dir_fd
+"""Whether `os.open` takes `dir_fd` here. It does: a file of a folder is opened
+through a handle of the folder's root, folder by folder. It does not: the file
+is opened by its path, and nobody else should be able to change the folder
+during a send."""
+
+_DIR_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_FILE_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+def _leads_out(part: str, folder: int) -> bool:
+    """Whether `part`, in the open folder `folder`, is a link. Asked through the
+    handle of the folder when that part cannot be opened as a folder: the
+    system refuses a link there as one that is not a folder."""
+    try:
+        os.readlink(part, dir_fd=folder)
+    except OSError:
+        return False
+    return True
+
+
+def _no_folder(relative: str, error: OSError, link: bool) -> ManifestRefused:
+    """What ends the opening when a folder of the path cannot be opened through
+    the handle of the folder above it. The path in the folder is named; where a
+    link points is neither read nor named. `link` says that the folder is one."""
+    # The root itself is named as the folder given.
+    told = shown(relative) if relative else "given"
+    if link or error.errno == errno.ELOOP:
+        return ManifestRefused(f"The folder {told} is a symbolic link, which is not sent.")
+    if error.errno == errno.ENOTDIR:
+        return ManifestRefused(f"The path {told} is not a folder.")
+    reason = error.strerror or type(error).__name__
+    return ManifestRefused(
+        f"The folder {told} could not be read: {reason[0].lower() + reason[1:]}."
+    )
+
+
+def open_under(root, relative: str) -> int:
+    """The handle of the file at `relative` under the folder `root`, open to
+    read only, without waiting and without following a link. The hashing and
+    the upload open a file of a folder through this one helper.
+
+    Each folder of `relative` is opened through the handle of the folder above
+    it, and the file through the handle of its folder. A link, or a file, put
+    in the place of a folder after the walk leads nowhere: the error names that
+    folder by its path under `root`, and no file of the place it points to is
+    read. The caller closes the handle.
+
+    Args:
+        root: The folder the path is under, as `file_transfer.walk` resolved it.
+        relative: The path of the file under it, with `/` between its names.
+
+    Returns:
+        `int`: The handle of the file.
+    Raises:
+        `ManifestRefused`: A folder of the path is a link, is not a folder or
+            cannot be opened.
+        `OSError`: The file itself cannot be opened; `ELOOP` says it is a link.
+            Where `os.open` takes no `dir_fd`, the file is opened by its path
+            under `root`, and a link is refused by its path before that.
+    """
+    parts = relative.split("/")
+    if not BY_HANDLE:
+        return _open_by_path(os.fspath(root), parts)
+    try:
+        folder = os.open(os.fspath(root), _DIR_FLAGS)
+    except OSError as error:
+        raise _no_folder("", error, False) from None
+    try:
+        for depth, part in enumerate(parts[:-1], start=1):
+            try:
+                below = os.open(part, _DIR_FLAGS, dir_fd=folder)
+            except OSError as error:
+                to_open = "/".join(parts[:depth])
+                raise _no_folder(to_open, error, _leads_out(part, folder)) from None
+            os.close(folder)
+            folder = below
+        return os.open(parts[-1], _FILE_FLAGS, dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def _open_by_path(where: str, parts: list[str]) -> int:
+    """`open_under` where `os.open` takes no `dir_fd`: the file is opened by its
+    path, as before. Each link put in the place of a folder of the path, and
+    one put in the place of the file, is refused by its path before the file is
+    opened."""
+    checked = where
+    for depth, part in enumerate(parts, start=1):
+        checked = os.path.join(checked, part)
+        if os.path.islink(checked):
+            told = shown("/".join(parts[:depth]))
+            what = "The path" if depth == len(parts) else "The folder"
+            raise ManifestRefused(f"{what} {told} is a symbolic link, which is not sent.")
+    return os.open(checked, _FILE_FLAGS)
+
+
+def hash_file(root: Path, relative: str) -> Entry:
     """The entry of one regular file, read once, without following a link.
 
     The whole file and every part are hashed in that one pass. Raises
@@ -323,6 +430,10 @@ def hash_file(path: Path, relative: str) -> Entry:
     The entry describes the file as it was opened. A file put under the same
     path during the read is not seen here. The caller sends the bytes of the same
     open file, or looks at the path again before it sends.
+
+    The file is opened through `open_under`, by a handle of `root`: a folder of
+    `relative` that is a link, or is not a folder, is refused by its path
+    under `root`, and no file of the place it points to is hashed.
     """
     try:
         check_path(relative)
@@ -333,18 +444,8 @@ def hash_file(path: Path, relative: str) -> Entry:
     def link() -> ManifestRefused:
         return ManifestRefused(f"The path {told} is a symbolic link, which is not sent.")
 
-    if os.path.islink(path):
-        raise link()
-    # Opened without waiting: a FIFO does not hold the caller until something
-    # writes to it.
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
     try:
-        handle = os.open(path, flags)
+        handle = open_under(root, relative)
     except OSError as error:
         if error.errno == errno.ELOOP:
             raise link() from None
