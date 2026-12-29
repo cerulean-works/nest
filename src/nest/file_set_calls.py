@@ -1415,7 +1415,8 @@ def send_files(
         directory: The folder. It may be a link; it is resolved once, before
             the walk, and the files are read from the folder that was walked. No
             link inside it is sent.
-        label (`str`, *optional*): The name of a new file set.
+        label (`str`, *optional*): The name of a new file set. It is not given
+            with `file_set_id`: the send ends with `ValueError` before any call.
         file_set_id (`str`, *optional*): The file set to take up again.
         jobs (`int`, *optional*): How many files are sent at once, from 1 to
             [`LARGEST_JOBS`].
@@ -1449,6 +1450,9 @@ def send_files(
 
     name = _label(_text("label", label))
     taken = None if file_set_id is None else _id(_text("file_set_id", file_set_id))
+    if name and taken is not None:
+        # A file set taken up again has its name already: no second name is kept.
+        raise ValueError("label names a new file set, so it is not given with file_set_id.")
     count = _whole("jobs", jobs)
     if not 1 <= count <= LARGEST_JOBS:
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")

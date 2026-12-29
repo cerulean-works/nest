@@ -805,6 +805,21 @@ def test_a_link_refused_three_times_ends_the_send_and_the_seal_is_not_asked(
     assert held_bodies(store) == []
 
 
+def test_a_label_given_with_a_file_set_id_is_refused_before_any_call(store, served, tmp_path):
+    """`label` names a new file set. Given with `file_set_id`, it ends the
+    send with `ValueError` before the folder is walked and before any call."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+
+    with pytest.raises(ValueError) as refused:
+        file_set_calls.send_files(where, label="a name", file_set_id=IDENT)
+
+    assert str(refused.value) == (
+        "label names a new file set, so it is not given with file_set_id."
+    )
+    assert not hasattr(refused.value, "file_set_id")
+    assert names_of(served) == []
+
+
 def test_an_error_before_the_file_set_was_made_names_no_file_set(store, served, tmp_path):
     """A pattern of `exclude` that matches no file ends the send before any
     call: the error has no `file_set_id` and names none."""

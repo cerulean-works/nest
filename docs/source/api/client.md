@@ -126,6 +126,10 @@ sent = nest.send_files(
 print(sent.file_set_id, sent.files)
 ```
 
+`label` is the name of a new file set. It is not given with `file_set_id`: a
+file set that is taken up again has its name, and the send ends with
+`ValueError` before any call.
+
 [[autodoc]] file_set_calls.send_files
 
 The folder may be given as a link: it is followed and resolved once, before
