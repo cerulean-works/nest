@@ -264,13 +264,14 @@ When a file ends the send with an error, or you press Ctrl+C while the files
 are sent, the files being sent stop at their next block and the files of
 that round that have not started are not sent, so nothing half sent is left
 in the file store. A send that takes the file set up again sends them then.
-The SDK waits for an answer of the file store with no limit of its own: each
-wait on the connection, to send bytes of a file or to read an answer, is at
-most 30 seconds. With a store that is silent, whether after a file was sent
-or after one that failed, the send normally ends within about 30 seconds,
-also when you press Ctrl+C; a second Ctrl+C does not make it shorter. A store
-that keeps sending single bytes, each within those 30 seconds, keeps the
-send waiting longer, with no fixed maximum.
+The SDK waits for an answer of the file store in single waits: each single
+wait on the connection, to send bytes of a file or to read an answer, ends
+after 30 seconds. The whole wait for an answer has no limit: a store that
+keeps sending single bytes, each within those 30 seconds, keeps the send
+waiting, with no fixed maximum. With a store that is silent, whether after a
+file was sent or after one that failed, the send normally ends within about
+30 seconds, also when you press Ctrl+C; a second Ctrl+C does not make it
+shorter.
 Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
 to stderr, which names the file set and says how to take the send up again:
 
@@ -321,9 +322,10 @@ took the file: the send then ends with `FileTransferError`:
 > be reached.
 
 An answer of 401, 403, 412 or of another error is read after the body broke
-off as before. A file small enough to be handed over in its whole before the
-store answered cannot be told from one the store took: the seal of the file set
-then finds the file missing. A store that answers a refusal and then neither
+off too, and the send then ends as that answer says. A file small enough to be
+handed over in its whole before the store answered cannot be told from one the
+store took: the seal of the file set then finds the file missing. A store that
+answers a refusal and then neither
 reads on nor closes the connection is answered as one that refused: the SDK
 reads that answer once its call ran out of time.
 
