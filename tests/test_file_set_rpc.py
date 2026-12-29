@@ -14,6 +14,7 @@ from typing import cast
 from uuid import UUID
 
 import grpc
+import psycopg
 import pytest
 from file_set_service_standin import FileSetServiceStandIn
 from test_controller import controller_at_free_port
@@ -1162,3 +1163,123 @@ def test_a_call_that_ends_on_another_error_has_no_trailer_of_a_file_fault(error)
     answer, context, _ = call("SealFileSet", request, service=service)
 
     assert (answer, [key for key, _ in context.trailers]) == (None, [ERROR_KIND_METADATA])
+
+
+# What stood untested in the first review of #559 -------------------------------------------
+
+
+def test_a_page_of_long_links_is_cut_at_three_mib():
+    """The bound is 3 MiB as gRPC encodes the answer, on a store whose links are long.
+    A page of links over that bound together, and under 30 MiB, is cut: one call
+    answers a part of it, under the bound, and names where to ask again."""
+    wide = [
+        Link(place, f"folder/{place}", 1, "0" * 64, URL + "x" * 4000, {}) for place in range(1000)
+    ]
+    whole = execution_pb2.FileSetLinks()
+    size = sum(file_set_rpc._link_added(whole, link) for link in wide)
+    assert 3 * 1024 * 1024 < size < 30 * 1024 * 1024, size
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = wide
+    request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=str(SET), number=0)
+
+    answer, context, _ = call("GetFileSetUploadLinks", request, service=service)
+
+    assert context.status is None
+    assert 0 < len(answer.links) < 1000
+    assert answer.next_after == len(answer.links)
+    assert answer.ByteSize() <= 3 * 1024 * 1024
+
+
+def test_a_page_of_exactly_one_mib_is_taken_and_one_byte_more_is_refused():
+    """A page of 1 MiB is the most a call takes, and it is handed to the service. One
+    byte more is refused before the service is asked."""
+    service = FileSetServiceStandIn()
+    service.answers["put_page"] = view()
+    page = b"x" * 2**20
+
+    answer, context, service = call(
+        "PutFileSetPage",
+        execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=page),
+        service=service,
+    )
+
+    assert (answer is not None, context.status) == (True, None)
+    assert service.calls == [("put_page", (PRINCIPAL, SET, page), {"limits": LIMITS})]
+    answer, context, service = call(
+        "PutFileSetPage",
+        execution_pb2.PutFileSetPageRequest(file_set_id=str(SET), data=page + b"x"),
+        service=service,
+    )
+    assert (answer, context.status) == (None, grpc.StatusCode.INVALID_ARGUMENT)
+    assert len(service.calls) == 1
+
+
+def test_the_last_page_of_a_set_is_asked_for_and_the_one_after_it_is_refused():
+    """A number of a page runs from 0 to 999: the last of them reaches the service,
+    and 1000 is refused before the service is asked."""
+    service = FileSetServiceStandIn()
+    service.answers["upload_links"] = links(1)
+    service.answers["missing"] = []
+    asked = []
+
+    for name, make in (
+        (
+            "GetFileSetUploadLinks",
+            lambda number: execution_pb2.GetFileSetUploadLinksRequest(
+                file_set_id=str(SET), number=number
+            ),
+        ),
+        (
+            "GetFileSetMissingFiles",
+            lambda number: execution_pb2.GetFileSetMissingFilesRequest(
+                file_set_id=str(SET), number=number
+            ),
+        ),
+    ):
+        for number in (999, 1000):
+            answer, context, _ = call(name, make(number), service=service)
+            asked.append((answer is not None, context.status))
+    assert (
+        asked
+        == [
+            (True, None),
+            (False, grpc.StatusCode.INVALID_ARGUMENT),
+        ]
+        * 2
+    )
+    assert service.calls == [
+        ("upload_links", (PRINCIPAL, SET, 999), {}),
+        ("missing", (PRINCIPAL, SET, 999), {}),
+    ]
+
+
+def test_an_error_of_the_driver_of_the_database_ends_the_call_as_its_database():
+    """An error of `psycopg` that is not a `DatabaseError`, as one raised by a cursor
+    and not through the helper of the transaction, ends the call as the database of
+    the Controller being unavailable: its fixed sentence, and no text of the error."""
+    service = FileSetServiceStandIn()
+    service.raises["get"] = psycopg.OperationalError(f"the connection was closed: {MARKER}")
+    request = execution_pb2.GetFileSetRequest(file_set_id=str(SET))
+
+    answer, context, _ = call("GetFileSet", request, service=service)
+
+    assert (answer, context.status, context.details()) == (
+        None,
+        grpc.StatusCode.UNAVAILABLE,
+        DATABASE_MESSAGE,
+    )
+    assert context.trailers == ((ERROR_KIND_METADATA, "database_unavailable"),)
+
+
+def test_a_label_that_is_empty_is_answered_as_present_and_empty():
+    """The maker of a file set that has no label learns that they may read its names:
+    `label` is in the answer, and empty. Only a caller who may not read the names of
+    a set gets no `label` at all."""
+    service = FileSetServiceStandIn()
+    service.answers["create"] = view(label="")
+
+    answer, context, _ = call(
+        "CreateFileSet", execution_pb2.CreateFileSetRequest(kind="inputs"), service=service
+    )
+
+    assert (context.status, answer.HasField("label"), answer.label) == (None, True, "")

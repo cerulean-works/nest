@@ -386,6 +386,19 @@ class RecordOnCursorTests(unittest.TestCase):
         self.assertIn("file_set.created", error.getMessage())
         self.assertIn("could not be written", error.getMessage())
 
+    def test_the_details_of_a_row_on_a_cursor_are_checked_before_they_are_written(self):
+        """`redact_details` stands between what an act proposes and its row: a key that
+        names a secret, and a value that looks like one, never reach the database as
+        the act wrote them."""
+        link = "https://store.invalid/AbCdEf0123456789AbCdEf0123456789?sig"
+        with self.assertNoLogs("nest.audit", logging.INFO), self.db.connection() as conn:
+            cursor = _Cursor(conn)
+            self.record(
+                cursor, "file_set.created", details={"token": "a value", "url": link}, **self.where
+            )
+
+        self.assertEqual(cursor.run[0][1]["details"].obj, {"token": "***", "url": "***"})
+
     def test_a_row_on_a_cursor_says_where_the_call_came_from_and_checks_its_name(self):
         """Over gRPC the row has the interface, the request and the client, as a refusal does."""
         request = uuid.uuid4().hex
