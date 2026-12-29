@@ -13,6 +13,7 @@ the resource.
 import json
 import logging
 import secrets
+import unittest.mock
 import urllib.request
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
@@ -503,3 +504,71 @@ class CallsTests(_Base):
         )
         for hidden in (FILE, "http", "Amz", "secret", "Signature"):
             self.assertNotIn(hidden, text)
+
+    def test_an_act_whose_commit_fails_leaves_no_row_and_logs_no_line(self):
+        """The line is written after the commit. A commit that fails leaves neither the
+        row nor its line; the call made after it commits, and writes both."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'commit refused by a test'; END $$"
+        )
+        self.addCleanup(self.conn.execute, "DROP FUNCTION test_refuse_commit()")
+        self.conn.execute(
+            "CREATE CONSTRAINT TRIGGER test_refuse_commit AFTER INSERT "
+            "ON security_audit_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
+            "EXECUTE FUNCTION test_refuse_commit()"
+        )
+        self.addCleanup(
+            self.conn.execute, "DROP TRIGGER IF EXISTS test_refuse_commit ON security_audit_events"
+        )
+        request = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        with self.assertNoLogs("nest.audit", logging.INFO):
+            error = self.refused("GetFileSetUploadLinks", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(self.events("file_set.links.issued"), [])
+
+        self.conn.execute("DROP TRIGGER test_refuse_commit ON security_audit_events")
+        listener = _SeesTheRow(self.conn)
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            logging.getLogger("nest.audit").addHandler(listener)
+            self.call("GetFileSetUploadLinks", request)
+        [line] = logs.records
+        self.assertIn("file_set.links.issued", line.getMessage())
+        self.assertEqual(listener.rows_when_logged, [1])
+
+    def test_an_act_that_raises_after_its_record_logs_no_line_and_changes_nothing(self):
+        """An error after the row of an act was written, in its transaction, rolls the
+        row and the change back with it: no line, no row and no change stay. The call
+        made after it makes the change and writes its line."""
+        ident = self.create().file_set_id
+        self.send_page(ident)
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
+        request = execution_pb2.SealFileSetRequest(file_set_id=ident, manifest_sha256=SEALED)
+        record = FileSetService._record
+
+        def late(service, *args, **kwargs):
+            record(service, *args, **kwargs)
+            raise RuntimeError("the act failed after its row was written")
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", late),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("SealFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(
+            (self.events("file_set.sealed"), self.store.get(ident).state), ([], "uploading")
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            sealed = self.call("SealFileSet", request)
+        self.assertEqual(sealed.state, "ready")
+        self.assertEqual(
+            [
+                json.loads(line.getMessage().removeprefix("Audit "))["event"]
+                for line in logs.records
+            ],
+            ["file_set.sealed"],
+        )
+        self.assertEqual(len(self.events("file_set.sealed")), 1)

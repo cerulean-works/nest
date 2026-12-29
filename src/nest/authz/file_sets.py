@@ -59,7 +59,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
-from ..audit import AuditLog
+from ..audit import AuditLog, PendingEvent
 from ..db._transaction import as_uuid, transaction
 from ..db.connection import Database
 from ..db.file_sets import (
@@ -309,10 +309,16 @@ class FileSetService:
         *,
         resource_type: str = "file_set",
         resource_id: str | None = None,
-    ) -> None:
+    ) -> PendingEvent:
         """Records an allowed act in the transaction of it. The row says where the
-        call came from, as the row of a refusal does, and holds no secret."""
-        self.audit.record_on(
+        call came from, as the row of a refusal does, and holds no secret.
+
+        Answers the event. The act that records keeps it in the list of its
+        events and gives that list to [`audit.AuditLog.log_and_seal`] after its
+        transaction block ended without an error: its line is written then, and
+        not when the block is left with an error.
+        """
+        return self.audit.record_on(
             cursor,
             event,
             actor_user_id=principal.user_id,
@@ -459,18 +465,21 @@ class FileSetService:
         ]
         # The event is written after the read ended well, in a transaction of its
         # own that decides the right and the state again under the locks.
+        events: list[PendingEvent] = []
         with self._allowed(principal, ident, Action.FILE_SET_READ, "record a page read") as grant:
             if grant.found.state != "ready":
                 raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_READY}")
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.listed",
-                grant.found.project_id,
-                {"page": number, "files": len(records)},
-                resource_id=str(grant.found.id),
+            events.append(
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.listed",
+                    grant.found.project_id,
+                    {"page": number, "files": len(records)},
+                    resource_id=str(grant.found.id),
+                )
             )
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return records
 
     def download_links(self, principal: Principal, file_set_id: UUID | str, number: int):
@@ -507,6 +516,7 @@ class FileSetService:
         # Outside the transaction: the page is read from the bucket, then the
         # links are signed.
         placed = self._placed_page(read.found, number, accepted)
+        events: list[PendingEvent] = []
         with self._allowed(
             principal, ident, Action.FILE_SET_READ, "record download links"
         ) as grant:
@@ -515,20 +525,22 @@ class FileSetService:
             # Under the locks, after the right and the state are decided again,
             # the links are signed, as `upload_links` signs its links.
             links = self._objects().download_links(str(grant.found.id), placed)
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.links.issued",
-                grant.found.project_id,
-                {
-                    "direction": "download",
-                    "page": number,
-                    "links": len(links),
-                    "bytes": sum(entry.size for _, entry in placed),
-                },
-                resource_id=str(grant.found.id),
+            events.append(
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.links.issued",
+                    grant.found.project_id,
+                    {
+                        "direction": "download",
+                        "page": number,
+                        "links": len(links),
+                        "bytes": sum(entry.size for _, entry in placed),
+                    },
+                    resource_id=str(grant.found.id),
+                )
             )
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return links
 
     def list(
@@ -613,6 +625,7 @@ class FileSetService:
         if not allowed:
             self._refuse(principal, Action.FILE_SET_PAGE_PUT, allowed, read.found.project_id)
         placed = self._placed_page(read.found, number, accepted)
+        events: list[PendingEvent] = []
         with self._allowed(
             principal, ident, Action.FILE_SET_PAGE_PUT, "give upload links"
         ) as grant:
@@ -620,20 +633,22 @@ class FileSetService:
                 raise FileSetStateError(f"A file set that is {grant.found.state} {_NO_UPLOADING}")
             links = self._objects().upload_links(str(grant.found.id), placed)
             found = self.store.touched(grant.found.id, conn=grant.conn)
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.links.issued",
-                found.project_id,
-                {
-                    "direction": "upload",
-                    "page": number,
-                    "links": len(links),
-                    "bytes": sum(entry.size for _, entry in placed),
-                },
-                resource_id=str(found.id),
+            events.append(
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.links.issued",
+                    found.project_id,
+                    {
+                        "direction": "upload",
+                        "page": number,
+                        "links": len(links),
+                        "bytes": sum(entry.size for _, entry in placed),
+                    },
+                    resource_id=str(found.id),
+                )
             )
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return links
 
     def missing(
@@ -736,6 +751,7 @@ class FileSetService:
         """
         pid = as_uuid(project_id, "project_id")
         decision = Decision(False, "not_a_member")
+        events: list[PendingEvent] = []
         with (
             self.database.connection() as conn,
             transaction(self.database, conn, "set the days of a Project") as cursor,
@@ -752,22 +768,24 @@ class FileSetService:
                 was = self.store.retention_days(pid, conn=conn)
                 if was != days:
                     self.store.set_retention_days(pid, days, conn=conn)
-                    self._record(
-                        cursor,
-                        principal,
-                        "project.file_settings.updated",
-                        pid,
-                        {
-                            "retention_days": DEFAULT_DAYS if days is None else days,
-                            "was": DEFAULT_DAYS if was is None else was,
-                        },
-                        resource_type="project",
+                    events.append(
+                        self._record(
+                            cursor,
+                            principal,
+                            "project.file_settings.updated",
+                            pid,
+                            {
+                                "retention_days": DEFAULT_DAYS if days is None else days,
+                                "was": DEFAULT_DAYS if was is None else was,
+                            },
+                            resource_type="project",
+                        )
                     )
         if not decision:
             self._refuse(
                 principal, Action.PROJECT_FILE_SETTINGS_UPDATE, decision, pid, hidden=_NO_PROJECT
             )
-        self.audit.seal()
+        self.audit.log_and_seal(events)
 
     def create(
         self,
@@ -793,6 +811,7 @@ class FileSetService:
         pid = as_uuid(project_id, "project_id")
         decision = Decision(False, "not_a_member")
         found: FileSetView | None = None
+        events: list[PendingEvent] = []
         with (
             self.database.connection() as conn,
             transaction(self.database, conn, "make a file set") as cursor,
@@ -806,18 +825,20 @@ class FileSetService:
                 made = self.store.create(
                     pid, principal.user_id, kind, limits=limits, label=label, conn=conn
                 )
-                self._record(
-                    cursor,
-                    principal,
-                    "file_set.created",
-                    pid,
-                    {"kind": made.kind},
-                    resource_id=str(made.id),
+                events.append(
+                    self._record(
+                        cursor,
+                        principal,
+                        "file_set.created",
+                        pid,
+                        {"kind": made.kind},
+                        resource_id=str(made.id),
+                    )
                 )
                 found = FileSetView.of(made, names=True)
         if found is None:
             self._refuse(principal, Action.FILE_SET_CREATE, decision, pid, hidden=_NO_PROJECT)
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return found
 
     def put_page(
@@ -1007,6 +1028,7 @@ class FileSetService:
         # Outside any transaction and with no row locked: the check reads the bucket.
         self._objects().check(str(ident), hashes or [])
         sealed = None
+        events: list[PendingEvent] = []
         with self._allowed(principal, ident, Action.FILE_SET_SEAL, "seal a file set") as grant:
             # The refusal is recorded once the transaction has ended, so the record
             # of it is kept although nothing else is.
@@ -1028,19 +1050,21 @@ class FileSetService:
                     kept=kept,
                     conn=grant.conn,
                 )
-                self._record(
-                    grant.cursor,
-                    principal,
-                    "file_set.sealed",
-                    found.project_id,
-                    {"kept": found.kept, "retention_days": days, **_totals(found)},
-                    resource_id=str(found.id),
+                events.append(
+                    self._record(
+                        grant.cursor,
+                        principal,
+                        "file_set.sealed",
+                        found.project_id,
+                        {"kept": found.kept, "retention_days": days, **_totals(found)},
+                        resource_id=str(found.id),
+                    )
                 )
         if not under:
             self._refuse(principal, Action.FILE_SET_KEEP, under, grant.found.project_id)
         if sealed is not None:
             return sealed
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return FileSetView.of(found, names=True)
 
     def _seal_checked(
@@ -1095,6 +1119,7 @@ class FileSetService:
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `FileSetStore.set_kept`.
         """
+        events: list[PendingEvent] = []
         with self._allowed(
             principal,
             as_uuid(file_set_id, "file_set_id"),
@@ -1105,15 +1130,17 @@ class FileSetService:
                 grant.found.id, kept, retention_days=self._days(grant, limits), conn=grant.conn
             )
             if found.kept != grant.found.kept:
-                self._record(
-                    grant.cursor,
-                    principal,
-                    "file_set.keep_changed",
-                    found.project_id,
-                    {"kept": found.kept},
-                    resource_id=str(found.id),
+                events.append(
+                    self._record(
+                        grant.cursor,
+                        principal,
+                        "file_set.keep_changed",
+                        found.project_id,
+                        {"kept": found.kept},
+                        resource_id=str(found.id),
+                    )
                 )
-        self.audit.seal()
+        self.audit.log_and_seal(events)
         return FileSetView.of(found, names=True)
 
     def request_deletion(
@@ -1126,6 +1153,7 @@ class FileSetService:
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `FileSetStore.request_deletion`.
         """
+        events: list[PendingEvent] = []
         with self._allowed(
             principal,
             as_uuid(file_set_id, "file_set_id"),
@@ -1137,28 +1165,42 @@ class FileSetService:
             found = self.store.request_deletion(
                 grant.found.id, remove_names=remove_names, conn=grant.conn
             )
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.delete_requested",
-                found.project_id,
-                {"from_state": grant.found.state, "remove_names": remove_names, **_totals(found)},
-                resource_id=str(found.id),
+            events.append(
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.delete_requested",
+                    found.project_id,
+                    {
+                        "from_state": grant.found.state,
+                        "remove_names": remove_names,
+                        **_totals(found),
+                    },
+                    resource_id=str(found.id),
+                )
             )
-            self._names_removed(principal, grant, found)
-        self.audit.seal()
+            self._names_removed(principal, grant, found, events)
+        self.audit.log_and_seal(events)
         return FileSetView.of(found, names=True)
 
-    def _names_removed(self, principal: Principal, grant: _Grant, found: FileSet) -> None:
-        """Records that the names went in this act, when they did."""
+    def _names_removed(
+        self,
+        principal: Principal,
+        grant: _Grant,
+        found: FileSet,
+        events: builtins.list[PendingEvent],
+    ) -> None:
+        """Records that the names went in this act, when they did, in `events`."""
         if grant.found.names_removed_at is None and found.names_removed_at is not None:
-            self._record(
-                grant.cursor,
-                principal,
-                "file_set.names_removed",
-                found.project_id,
-                {"state": found.state, **_totals(found)},
-                resource_id=str(found.id),
+            events.append(
+                self._record(
+                    grant.cursor,
+                    principal,
+                    "file_set.names_removed",
+                    found.project_id,
+                    {"state": found.state, **_totals(found)},
+                    resource_id=str(found.id),
+                )
             )
 
     def remove_names(self, principal: Principal, file_set_id: UUID | str) -> FileSetView:
@@ -1170,6 +1212,7 @@ class FileSetService:
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: The file set is not `deleting` or `deleted`.
         """
+        events: list[PendingEvent] = []
         with self._allowed(
             principal,
             as_uuid(file_set_id, "file_set_id"),
@@ -1177,8 +1220,8 @@ class FileSetService:
             "remove the names of a file set",
         ) as grant:
             found = self.store.remove_names(grant.found.id, conn=grant.conn)
-            self._names_removed(principal, grant, found)
-        self.audit.seal()
+            self._names_removed(principal, grant, found, events)
+        self.audit.log_and_seal(events)
         return FileSetView.of(found, names=True)
 
     def held_bytes(self, principal: Principal, project_id: UUID | str) -> int:
