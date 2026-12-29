@@ -1645,6 +1645,70 @@ def test_a_link_of_a_file_the_store_has_got_is_answered_412_and_counts_as_sent(
     assert held_bodies(store) == [b"faces"] * 4
 
 
+def test_an_answer_that_the_file_was_taken_before_the_whole_file_was_sent_is_no_send(
+    store, tmp_path
+):
+    """The store answers 200 after it read the first block of a file of three
+    blocks, and closes the connection. The body breaks off before its end, so
+    what the store holds is not the file: the answer that the file was taken
+    does not count, and the send ends with `FileTransferError` that tells the
+    status."""
+    body = body_of(3 * BLOCK)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.early = (200, BLOCK, 0.0)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_transfer.send_file(link, where.parent)
+
+    assert str(refused.value) == (
+        "The file a.bin (place 0) could not be sent: the file store answered HTTP 200 before "
+        "the whole file was sent."
+    )
+    assert (refused.value.status, store.made) == (200, 0)
+    assert versions_at(store, link) == []
+
+
+def test_a_file_handed_over_before_the_store_answered_counts_as_sent(store, tmp_path):
+    """What the SDK cannot tell: a file small enough to be handed over in its
+    whole before the store answered is sent, as far as the SDK sees. The store
+    answered 200 without reading the body and closed the connection; it holds
+    nothing, and the seal of the file set finds the file missing."""
+    body = body_of(6)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.early = (200, 0, 0.0)
+
+    assert file_transfer.send_file(link, where.parent) == (len(body), link.sha256)
+    assert (store.made, versions_at(store, link)) == (0, [])
+
+
+def test_an_answer_the_store_gave_while_the_body_waited_is_read_once_the_call_timed_out(
+    store, tmp_path, monkeypatch
+):
+    """The store answers 403 at once and then neither reads the body on nor
+    closes the connection. The body waits until the call runs out of time,
+    here after one second. The answer that is there already is read then:
+    the send ends as one the store refused, not as one the store could not
+    be reached."""
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 1.0)
+    body = body_of(40 * 1024 * 1024)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.early = (403, 0, 3.0)
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_transfer.send_file(link, where.parent)
+
+    assert str(refused.value) == (
+        "The link of the file a.bin (place 0) was refused once by the file store; ask again later."
+    )
+    assert (store.made, store.early) == (0, None)
+
+
 def test_send_file_answers_the_size_and_the_sha256_of_a_link_the_store_answers_412(store, tmp_path):
     """A file is sent through its link, and then again through a new link for
     the same file: the store answers 412 and `send_file` answers as after a send."""

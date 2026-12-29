@@ -19,6 +19,8 @@ import functools
 import hashlib
 import http.client
 import os
+import select
+import socket
 import ssl
 import stat
 import sys
@@ -353,13 +355,19 @@ SEND_SECONDS = 30.0
 the server."""
 
 
+def _waiting(sock: socket.socket) -> bool:
+    """Whether the socket has bytes to read at once, without waiting for any."""
+    return bool(select.select([sock], [], [], 0.0)[0])
+
+
 class _Answering(http.client.HTTPConnection):
     """A connection to the file store that reads the answer of the store when
     the body could not be sent to its end. The store may refuse a large body
     before reading it and close the connection; the socket then breaks while the
-    body is sent, and the answer is still there to be read. The answer is read
-    only when the connection was made. When there is none, the error of the
-    socket stands."""
+    body is sent, and the answer is still there to be read. It may answer and
+    then neither read on nor close: the body then runs out of time, and an
+    answer that is there already is read. The answer is read only when the
+    connection was made. When there is none, the error of the socket stands."""
 
     _early: http.client.HTTPResponse | None = None
     """The answer read after the body broke off, waiting for the call that
@@ -368,9 +376,16 @@ class _Answering(http.client.HTTPConnection):
     def request(self, *args: Any, **kwargs: Any) -> None:
         try:
             super().request(*args, **kwargs)
-        except TimeoutError:
-            # Nothing was answered: the call ran out of time.
-            raise
+        except TimeoutError as error:
+            # The body could not be sent to its end in time. The store may have
+            # answered while the body waited and read on no more: an answer
+            # that is there already is read, and else the call ran out of time.
+            if self.sock is None or not _waiting(self.sock):
+                raise
+            try:
+                self._early = self.getresponse()
+            except OSError, http.client.HTTPException:
+                raise error from None
         except OSError as error:
             if self.sock is None:
                 # No connection was made, so there is no answer to read: the
@@ -529,6 +544,14 @@ class _Body:
             raise _changed(self._link.path)
         self._whole.update(fresh)
 
+    @property
+    def whole(self) -> bool:
+        """Whether every byte of the file was handed over, the last block too,
+        which is held back until the file is still the one the link was made
+        for. An answer of the store that came before is no proof that the
+        store has the file."""
+        return self._read == self._link.size and not self._block and not self._held
+
     def _check(self) -> None:
         """Says, at the last byte of the file, whether it is still the one the
         link was made for: as many bytes as the link says, their SHA-256, and
@@ -608,7 +631,8 @@ def send_file(
         [`errors.FileSetBusyError`]: The store refused the link.
         [`errors.FileTransferError`]: The store answered another status, or
             could not be reached; or its answer could not be read, or the link
-            is one that `urllib` refuses.
+            is one that `urllib` refuses. Also when the store answered that
+            the file was taken before the whole file was sent.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
     source, before = _opened(root, link.path)
@@ -661,6 +685,15 @@ def send_file(
         if status is None or not 200 <= status < 300:
             raise FileTransferError(
                 f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
+            )
+        if not body.whole:
+            # The store answered before the whole file was sent: what it holds
+            # is not the file, or not all of it.
+            raise FileTransferError(
+                f"{place}: the file store answered HTTP {status} before the whole file was sent.",
+                link.path,
+                link.place,
+                status,
             )
     return link.size, link.sha256
 

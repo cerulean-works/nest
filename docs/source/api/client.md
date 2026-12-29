@@ -286,6 +286,19 @@ send ends with `FileTransferError`:
 > The file data/faces.bin (place 4) could not be sent: the file store answered
 > HTTP 503.
 
+An answer that the file was taken (`2xx`) counts only when the whole file was
+sent before. The store may answer before it read the whole body of a large
+file, and close the connection; the send then ends with `FileTransferError`:
+
+> The file data/faces.bin (place 4) could not be sent: the file store answered
+> HTTP 200 before the whole file was sent.
+
+A file small enough to be handed over in its whole before the store answered
+cannot be told from one the store took: the seal of the file set then finds
+the file missing. A store that answers a refusal and then neither reads on nor
+closes the connection is answered as one that refused: the SDK reads that
+answer once its call ran out of time.
+
 The SDK compares each link the Controller gives with the file of the folder
 at its place, as the walk found it: the path, the size and the SHA-256. A
 link that differs ends the send with `FileTransferError` before a file is

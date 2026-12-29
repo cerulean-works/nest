@@ -42,6 +42,7 @@ import hashlib
 import hmac
 import os
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -136,6 +137,11 @@ class FileStore:
         were read and before the rest, with the key of the object: a test
         changes a file in the middle of its sending. The body of any other
         request is read at once."""
+        self.early: tuple[int, int, float] | None = None
+        """When set, the status the stand-in answers to the next upload through a
+        link, the bytes of its body it reads first, and for how many seconds it
+        then holds the connection open without reading on; the rest of the body
+        is not read."""
         self.refuse_unread = 0
         """How many requests through a link are refused next before their body
         is read, each with the 403 a store answers to a link that ran out. The
@@ -460,6 +466,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def answer(self) -> None:
         store = cast(_Server, self.server).store
+        early = store.early
+        if early is not None and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            status, read, held = early
+            store.early = None
+            try:
+                self.rfile.read(read)
+            except OSError:
+                pass
+            self._send(status)
+            if held:
+                # The connection stays open, with the rest of the body unread.
+                time.sleep(held)
+            return
         if store.refuse_unread and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
             store.refuse_unread -= 1
             self._send(403, _error("AccessDenied", "Access Denied."))
