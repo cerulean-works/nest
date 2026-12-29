@@ -254,6 +254,10 @@ the third refusal that counts is refused too, the send ends with
 > The link of the file data/faces.bin (place 4) was refused 3 times by the
 > file store; ask again later.
 
+The store may refuse a link before it reads a large file, and close the
+connection while the file is still being sent. The SDK reads that answer as
+well, and the file gets a new link like any other whose link was refused.
+
 When the store answers another status to a file, or cannot be reached, the
 send ends with `FileTransferError`:
 

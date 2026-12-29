@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import functools
 import hashlib
 import http.client
 import os
+import ssl
 import stat
 import sys
 import urllib.error
@@ -25,7 +27,7 @@ import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 from urllib.request import OpenerDirector
 
 from . import manifest, no_redirect
@@ -322,6 +324,67 @@ SEND_SECONDS = 30.0
 the server."""
 
 
+class _Answering(http.client.HTTPConnection):
+    """A connection to the file store that reads the answer of the store when
+    the body could not be sent to its end. The store may refuse a large body
+    before reading it and close the connection; the socket then breaks while the
+    body is sent, and the answer is still there to be read. When there is no
+    answer, the error of the socket stands."""
+
+    _early: http.client.HTTPResponse | None = None
+    """The answer read after the body broke off, waiting for the call that
+    asks for the answer."""
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            super().request(*args, **kwargs)
+        except TimeoutError:
+            # Nothing was answered: the call ran out of time.
+            raise
+        except OSError as error:
+            try:
+                self._early = self.getresponse()
+            except OSError, http.client.HTTPException:
+                raise error from None
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        if self._early is not None:
+            answer, self._early = self._early, None
+            return answer
+        return super().getresponse()
+
+
+class _AnsweringSecure(_Answering, http.client.HTTPSConnection):
+    """[`_Answering`] over TLS."""
+
+
+class _EarlyAnswer(urllib.request.HTTPHandler):
+    """The request of HTTP over a connection that reads an early answer."""
+
+    def http_open(self, req):
+        return self.do_open(_Answering, req)
+
+
+class _EarlyAnswerSecure(urllib.request.HTTPSHandler):
+    """The request of HTTPS over a connection that reads an early answer."""
+
+    _given: ssl.SSLContext | None = None
+    """The context given to the handler; none, as in the handler of `urllib`,
+    which leaves the context to `http.client`."""
+
+    def https_open(self, req):
+        return self.do_open(_AnsweringSecure, req, context=self._given)
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    """What [`no_redirect.opener`] is, with the handlers of HTTP and HTTPS that
+    read an early answer of the file store."""
+    return urllib.request.build_opener(
+        no_redirect._NoRedirect, _EarlyAnswer(), _EarlyAnswerSecure()
+    )
+
+
 def _changed(path: str) -> FileChangedError:
     """The error of a file that is no longer the one the link was made for."""
     return FileChangedError(
@@ -521,7 +584,7 @@ def send_file(
             request = urllib.request.Request(
                 link.url, data=body, headers=link.headers, method="PUT"
             )
-            ask = opener if opener is not None else no_redirect.opener()
+            ask = opener if opener is not None else _opener()
             with ask.open(request, timeout=SEND_SECONDS) as answer:
                 status = answer.status
         except FileChangedError:

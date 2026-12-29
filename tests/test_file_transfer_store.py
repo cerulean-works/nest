@@ -469,8 +469,9 @@ def test_a_block_already_sent_that_is_written_again_with_the_same_bytes_ends_the
 
 def test_what_send_file_answers_when_the_store_refuses_before_it_reads_the_body(store, tmp_path):
     """A store that answers the refusal of a link at once and closes, with the
-    body of 40 MiB not read: the SDK still reads its answer."""
-    body = body_of(40)
+    body of 40 MiB not read: the socket breaks while the body is sent, and the
+    SDK still reads the answer."""
+    body = body_of(40 * 1024 * 1024)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
     link = link_for(store, body)
@@ -1616,3 +1617,20 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
         assert held_bodies(store) == [b"faces", b"other"]
         # One ask for the page, then one for each file of the three rounds after.
         assert names_of(served).count("GetFileSetUploadLinks") == 6
+
+
+def test_a_large_file_whose_link_the_store_refused_gets_a_new_link(store, served, tmp_path):
+    """A file of 8 MiB. The store refuses its link before it reads the body
+    and closes the connection: the SDK reads that refusal while the body is
+    still being sent, asks for a new link, as after any other refusal of a
+    link, and sends the file through it."""
+    body = body_of(8 * 1024 * 1024)
+    where = folder(tmp_path, ("a.bin", body))
+    store.refuse_unread = 1
+
+    sent = file_set_calls.send_files(where)
+
+    assert (sent.state, sent.files, sent.bytes) == ("ready", 1, len(body))
+    assert names_of(served).count("GetFileSetUploadLinks") == 2
+    assert store.refuse_unread == 0
+    assert held_bodies(store) == [body]
