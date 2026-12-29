@@ -1456,9 +1456,14 @@ def _files_sent(
 
     A round is one pass over the files still waiting on the page, from the
     first of them on, over each answer of the links. Every needed link of an
-    answer is used before the next answer is asked for. A file whose link the
-    store refused, and one that did not start, waits for the next round, which
-    asks for new links from the first file waiting on. A refusal that comes
+    answer is used before the next answer is asked for. The pass ends after
+    the first answer after which a file was refused, whether that refusal
+    counts or not: going on after a refusal made a store that refuses
+    everything take 252 seconds instead of 26, and healthy sends gained
+    nothing. This replaces what was said of a pass in point 4 of ruling
+    8195343418. A file whose link the store refused, and one that did not
+    start, waits for the next round, which asks for new links from the
+    first file waiting on. A refusal that comes
     soon after its link was given counts towards [`LINK_TRIES`]. When
     [`EMPTY_ROUNDS`] rounds in a row store no file and count no refusal, the
     send ends: a page whose links run out before its files are sent would
