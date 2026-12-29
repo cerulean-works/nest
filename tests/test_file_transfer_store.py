@@ -1896,6 +1896,90 @@ def test_the_third_refusal_that_counts_stops_the_round_before_the_caller_knows(
     assert asked == ["a.bin"]
 
 
+class Asked:
+    """The call that asks for the links of a page, for a test: the links of
+    `links` from the place `after` on, and where each ask began, with the
+    number of the page it names."""
+
+    def __init__(self, links):
+        self.links = links
+        self.after = []
+
+    def __call__(self, act, ident, number, *, after=0):
+        del act, ident
+        self.after.append((number, after))
+        return tuple(link for link in self.links if link.place >= after), None
+
+
+def test_the_loop_takes_the_action_on_a_file(tmp_path):
+    """A second action goes through the way of a page, in the place of the
+    folder of a send, as a download gives one. No store is here: no link is
+    made by one, no file is sent and none is written. One file at a time, so
+    the files are taken in the order of the page.
+
+    1. Each link of the files that wait is handed to the action, with a
+       function that says whether the round stopped.
+    2. A file whose action ends with `FileSetBusyError` waits for the next
+       round: the links are asked for from its place on, and the file is
+       handed to the action again.
+    3. An action that ends with an error of the system ends the page with
+       that error.
+    4. A file whose action ends with `FileSetBusyError` three times ends the
+       page with the error of a link that was refused three times.
+    """
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b.bin", b"other"), ("c.bin", b"third"))
+    walked = file_transfer.walk(where)
+    links = [
+        FileLink(place, entry.path, entry.size, entry.sha256, "https://store.invalid/link", {})
+        for place, entry in enumerate(walked.entries)
+    ]
+    absent = tuple(
+        FileRecord(place, entry.path, entry.size, entry.sha256)
+        for place, entry in enumerate(walked.entries)
+    )
+
+    def page(asked, action):
+        """The way over the page with `action` on each file. No call leaves
+        the test: `asked` stands in for the call that asks for the links."""
+        return file_set_calls._files_sent(
+            file_set_calls._Act(), SET, 0, absent, action, 1, walked.entries, ask=asked
+        )
+
+    seen: list[tuple[int, bool]] = []
+    refused: list[int] = []
+
+    def once(link, stopped):
+        """Notes each call, and ends with `FileSetBusyError` on the second
+        file the first time it is handed to it."""
+        seen.append((link.place, stopped()))
+        if link.place == 1 and not refused:
+            refused.append(link.place)
+            raise FileSetBusyError("The store is busy.")
+
+    asked = Asked(links)
+    page(asked, once)
+
+    assert seen == [(0, False), (1, False), (2, False), (1, False)]
+    assert asked.after == [(0, 0), (0, 1)]
+
+    def no_space(link, stopped):
+        del link, stopped
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with pytest.raises(OSError, match="No space left on device") as failed:
+        page(Asked(links), no_space)
+    assert failed.value.errno == errno.ENOSPC
+
+    def busy(link, stopped):
+        del link, stopped
+        raise FileSetBusyError("The store is busy.")
+
+    asked = Asked(links)
+    with pytest.raises(FileSetBusyError, match="a.bin .* refused 3 times"):
+        page(asked, busy)
+    assert asked.after == [(0, 0), (0, 0), (0, 0)]
+
+
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
     where = folder(tmp_path, ("a.bin", b"faces"))
 

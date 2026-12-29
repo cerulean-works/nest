@@ -21,7 +21,7 @@ import dataclasses
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1313,15 +1313,21 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
         raise error
 
 
+OnFile = Callable[[FileLink, Callable[[], bool]], None]
+"""What is done on one file of a page: given its link and a function that says
+whether the round stopped. An upload sends the file from its folder; a download
+writes it into its folder."""
+
+
 def _sent(
     links: Iterable[FileLink],
-    root: manifest.Root | Path,
+    done: manifest.Root | Path | OnFile,
     jobs: int,
     tries: dict[int, int],
     entries: Sequence[manifest.Entry],
     issued: dict[int, float],
 ) -> tuple[FileLink, ...]:
-    """Sends the files of `links` from `root`, at most `jobs` at a time, and
+    """Sends the files of `links` from `done`, at most `jobs` at a time, and
     answers the links of the files that were not stored: those whose link the
     store refused and those that did not start. The third refusal of a file
     that counts, any other error, and Ctrl+C in the thread of the caller end
@@ -1345,7 +1351,13 @@ def _sent(
     its error reaches the thread of the caller: no file starts after that
     refusal, whatever the thread of the caller does then. One lock holds
     while a file is checked against the gate and begun, and while the gate
-    is closed."""
+    is closed.
+
+    `done` is the folder the files of an upload are sent from, or what is
+    done on one file of another way, as a download gives it: its link
+    and a function that says whether the round stopped. A file counts
+    as stored when what was done on it ended well.
+    """
     from . import file_transfer
 
     for link in links:
@@ -1360,20 +1372,30 @@ def _sent(
     gate = Lock()
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
 
+    if callable(done):
+        action = done
+    else:
+
+        def sending(link: FileLink, stop: Callable[[], bool]) -> None:
+            """The action of an upload: the file is sent from `done`."""
+            file_transfer.send_file(link, done, stop=stop)
+
+        action = sending
+
     def counts(place: int) -> bool:
         """Whether a refusal of the link of `place` counts: its request began
         soon after the link was given."""
         return began[place] - issued.get(place, began[place]) < LINK_COUNTED_SECONDS
 
     def send(link: FileLink) -> None:
-        """Sends one file, unless the round stopped, or the gate to start files
-        was closed, before it started."""
+        """Does the action on one file, unless the round stopped, or the
+        gate to start files was closed, before it began."""
         with gate:
             if stopped.is_set() or no_start.is_set():
                 return
             began[link.place] = _now()
         try:
-            file_transfer.send_file(link, root, stop=stopped.is_set)
+            action(link, stopped.is_set)
             stored.add(link.place)
         except file_transfer._Stopped:
             # The round stopped, as another file failed or Ctrl+C came: the error
@@ -1445,14 +1467,18 @@ def _files_sent(
     ident: str,
     number: int,
     absent: Iterable[FileRecord],
-    root: manifest.Root | Path,
+    done: manifest.Root | Path | OnFile,
     jobs: int,
     entries: Sequence[manifest.Entry],
+    *,
+    ask: Callable[..., tuple[tuple[FileLink, ...], int | None]] | None = None,
 ) -> None:
-    """Sends the files of page `number` that `absent`, the answer of the files
-    missing, names, through the links the Controller gives for the page, which
-    are a link for every file of it. The links are checked against `entries`,
-    the files of the folder as they were walked, before a file is opened.
+    """Does on the files of page `number` that `absent` names what `done`
+    says, through the links `ask` asks for, which are a link for every
+    file of the page. Given a folder, the files are sent to the store
+    from it: that is a send of a folder. The links are checked against
+    `entries`, the files of the page as they were listed, before anything
+    is done on a file.
 
     A round is one pass over the files still waiting on the page, from the
     first of them on, over each answer of the links. Every needed link of an
@@ -1468,20 +1494,26 @@ def _files_sent(
     soon after its link was given counts towards [`LINK_TRIES`]. When
     [`EMPTY_ROUNDS`] rounds in a row store no file and count no refusal, the
     send ends: a page whose links run out before its files are sent would
-    else be asked for without end."""
+    else be asked for without end.
+
+    `ask` is the call that asks for the links of the page, from a place
+    on: `upload_links` when it is left out, `download_links` for a
+    download."""
+    if ask is None:
+        ask = upload_links
     waiting = {record.place for record in absent}
     tries: dict[int, int] = {}
     issued: dict[int, float] = {}
     empty = 0
     while True:
         kept = counted = 0
-        links, after = upload_links(act, ident, number, after=min(waiting))
+        links, after = ask(act, ident, number, after=min(waiting))
         while True:
             for link in links:
                 issued[link.place] = _now()
             before = sum(tries.values())
             needed = [link for link in links if link.place in waiting]
-            again = _sent(needed, root, jobs, tries, entries, issued)
+            again = _sent(needed, done, jobs, tries, entries, issued)
             waiting -= {link.place for link in needed} - {link.place for link in again}
             kept += len(needed) - len(again)
             counted += sum(tries.values()) - before
@@ -1489,7 +1521,7 @@ def _files_sent(
                 # The last answer of the page, or one after a refusal that does
                 # not count: no more file starts with the links of that answer.
                 break
-            links, after = upload_links(act, ident, number, after=after)
+            links, after = ask(act, ident, number, after=after)
         if not waiting:
             return
         empty = empty + 1 if not kept and not counted else 0
