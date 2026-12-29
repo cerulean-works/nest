@@ -802,8 +802,12 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
 
         def on_the_row_of_the_title(m, box):
             # One row of 44 px: the actions and the title are on its middle
-            # line. The actions end at the header's right padding of 20 px.
+            # line, 21.5 px down the 43 px content box above the border (the
+            # library's own centring). The actions end at the header's right
+            # padding of 20 px.
             self.assertEqual(m["header"]["height"], 44)
+            line = lambda r: (r["top"] + r["bottom"]) / 2
+            self.assertAlmostEqual(line(m["title"]), m["header"]["top"] + 21.5, delta=0.25)
             self.assertAlmostEqual(centre(m, box), 0, delta=1)
             self.assertAlmostEqual(centre(m, m["title"]), 0, delta=1)
             self.assertAlmostEqual(box["right"], m["header"]["right"] - 20, delta=1)
@@ -907,7 +911,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             self.assertLessEqual(m["cut"], 1)
             self.assertAlmostEqual(m["actions"]["right"], m["header"]["right"] - 20, delta=1)
         else:
-            # The actions fit: the header is as on any page whose actions fit.
+            # The actions fit: the header is as on any page whose actions fit,
+            # with the crumbs whole too (this branch failed on dev when they were cut).
+            self.assertLessEqual(m["cut"], 1)
             on_the_row_of_the_title(m, m["actions"])
         page.screenshot(
             path=os.path.join(_evidence(), "header-actions-execution-768.png"),
@@ -999,12 +1005,24 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             )
                             self.assertGreaterEqual(m["fields"][0]["left"], 0)
                             self.assertAlmostEqual(m["fields"][1]["right"], 340, delta=1)
-                            self.assertGreaterEqual(m["choice"]["top"], m["fields"][0]["bottom"])
+                            self.assertAlmostEqual(
+                                m["choice"]["top"] - m["fields"][0]["bottom"], 4, delta=0.5
+                            )
                         if width == 1024:
+                            line = lambda r: (r["top"] + r["bottom"]) / 2
+                            # From 1024 px up the title is centred in the same
+                            # 43 px above the border as on the library's header.
+                            self.assertAlmostEqual(
+                                line(m["title"]), m["row"]["top"] + 21.5, delta=0.25
+                            )
                             if choice == "default":
                                 # From 1024 px up a header without custom dates is one
-                                # row of 44 px.
+                                # row of 44 px; the picker is centred exactly like the
+                                # title (not 0.5 px below the library's centring).
                                 self.assertEqual(m["row"]["height"], 44)
+                                self.assertAlmostEqual(
+                                    line(m["choice"]), m["row"]["top"] + 21.5, delta=0.25
+                                )
                                 continue
                             # From 1024 px up the picker is on the row of the title
                             # where it fits: the header is one row of 44 px. Where it
@@ -1014,17 +1032,57 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             # page the picker does not fit beside the crumbs at 1024 px.
                             wrapped = m["choice"]["top"] >= m["fields"][0]["bottom"] - 1
                             self.assertEqual(wrapped, name == "project-usage", name)
+                            self.assertAlmostEqual(
+                                line(m["fields"][0]), m["row"]["top"] + 21.5, delta=0.25
+                            )
                             if wrapped:
                                 self.assertGreater(m["row"]["height"], 44)
-                                line = lambda r: (r["top"] + r["bottom"]) / 2
                                 self.assertAlmostEqual(
                                     line(m["fields"][0]), line(m["title"]), delta=2
+                                )
+                                self.assertAlmostEqual(
+                                    m["choice"]["top"] - m["fields"][0]["bottom"], 4, delta=0.5
                                 )
                             else:
                                 self.assertEqual(m["row"]["height"], 44)
                                 self.assertAlmostEqual(
                                     m["choice"]["top"], m["fields"][0]["top"], delta=1
                                 )
+        # Playwright only sets an integer viewport width, and Chromium rounds a
+        # fractional iframe's viewport too. The two rules are exact range
+        # complements, so no fractional width (1023.5 px included) falls between
+        # them as it did with `max-width: 1023px` and `min-width: 1024px`; the
+        # boundary widths themselves are checked active on each side.
+        media = page.evaluate("""() => {
+            const found = [];
+            const visit = (rules) => {
+                for (const rule of rules) {
+                    if (rule instanceof CSSMediaRule) {
+                        found.push(rule.conditionText);
+                        visit(rule.cssRules);
+                    } else if (rule.cssRules) visit(rule.cssRules);
+                }
+            };
+            for (const sheet of document.styleSheets) {
+                try { visit(sheet.cssRules); } catch (error) {}
+            }
+            return found;
+        }""")
+        self.assertTrue(any("width < 1024px" in text for text in media), media)
+        self.assertTrue(any("width >= 1024px" in text for text in media), media)
+        self.assertFalse(
+            any("max-width: 1023px" in text or "min-width: 1024px" in text for text in media),
+            media,
+        )
+        for width, below in ((1023, True), (1024, False)):
+            page.set_viewport_size({"width": width, "height": 800})
+            state = page.evaluate("""() => ({
+                below: matchMedia('(width < 1024px)').matches,
+                atOrAbove: matchMedia('(width >= 1024px)').matches,
+                innerWidth,
+            })""")
+            self.assertEqual(state["innerWidth"], width)
+            self.assertEqual((state["below"], state["atOrAbove"]), (below, not below))
         self.assertEqual(self.problems, [])
 
     def test_a_member_sees_no_per_member_breakdown(self):
