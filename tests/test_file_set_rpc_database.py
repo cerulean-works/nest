@@ -43,7 +43,7 @@ from test_file_set_access import (
 )
 
 import nest
-from nest import client, file_set_rpc, file_transfer, manifest
+from nest import client, file_set_calls, file_set_rpc, file_transfer, manifest
 from nest.audit import AuditLog
 from nest.authz import AllowedProjects, ExecutionAccess, FileSetService, Principal
 from nest.config import DEFAULT_GRPC_MAX_MESSAGE_BYTES, load_database_config
@@ -391,49 +391,58 @@ class CallsTests(_Base):
         self.assertEqual([row[0] for row in self.events()[before:]], ["file_set.links.issued"])
 
     def test_a_page_half_sent_is_taken_up_with_a_link_for_each_file_and_a_412(self):
-        """A page of two files is half sent: the store has the first. The files
-        missing name the second only, while the links answer names both, as the
-        service does. The first file, sent again through its new link, is
-        answered 412 and counts as sent; the second is sent and the set seals."""
+        """A page of two files is half sent: the store has the first, and the
+        service lists the second alone as missing while the links answer names
+        both, as the service does. The folder is then sent by `nest.send_files`
+        with the ID of that set, against the real service. Another sender puts
+        the second file in the store after the service said it was missing, so
+        the one upload the SDK makes is answered 412 and counts as sent: the
+        store is not changed by it. The first file is not sent again, and the
+        set is sealed."""
         ident = self.create().file_set_id
         other = "b.txt"
         data = page_of(0, FILE, other)
-        files = tempfile.TemporaryDirectory()
-        self.addCleanup(files.cleanup)
-        root = Path(files.name)
         for path in (FILE, other):
-            (root / path).write_bytes(body_of(path))
+            (Path(self.folder.name) / path).write_bytes(body_of(path))
         self.call(
             "PutFileSetPage", execution_pb2.PutFileSetPageRequest(file_set_id=ident, data=data)
         )
-
-        def links_of() -> list:
-            asked = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
-            return [
-                FileLink._read(link) for link in self.call("GetFileSetUploadLinks", asked).links
-            ]
-
-        [first, second] = links_of()
-        self.assertEqual((first.place, second.place), (0, 1))
-        file_transfer.send_file(first, root)
-        self.assertEqual(self.objects.listed(ident), {0: len(body_of())})
+        self.bucket.put(f"sets/{ident}/files/000000", body_of())
 
         asked = execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident, number=0)
         self.assertEqual(
             [record.place for record in self.call("GetFileSetMissingFiles", asked).files], [1]
         )
-        [first, second] = links_of()
-        self.assertEqual(file_transfer.send_file(first, root), (len(body_of()), first.sha256))
-        file_transfer.send_file(second, root)
-        self.assertEqual(self.objects.listed(ident), {0: len(body_of()), 1: len(body_of(other))})
-        sealed = self.call(
-            "SealFileSet",
-            execution_pb2.SealFileSetRequest(
-                file_set_id=ident,
-                manifest_sha256=manifest.manifest_hash([manifest.page_hash(data)]),
-            ),
+        asked = execution_pb2.GetFileSetUploadLinksRequest(file_set_id=ident)
+        links = [FileLink._read(link) for link in self.call("GetFileSetUploadLinks", asked).links]
+        self.assertEqual([link.place for link in links], [0, 1])
+        listings = len(self.events())
+
+        real = file_set_calls.missing
+
+        def late(act, ident, number):
+            # Another sender puts the second file in the store after the
+            # service said it was missing.
+            self.bucket.put(f"sets/{ident}/files/000001", body_of(other))
+            return real(act, ident, number)
+
+        with self.sdk_of(self.maker), mock.patch.object(file_set_calls, "missing", late):
+            sent = nest.send_files(Path(self.folder.name), file_set_id=ident)
+
+        self.assertEqual((sent.file_set_id, sent.state, sent.files), (ident, "ready", 2))
+        # For the send, the links of one call were issued and the seal was asked
+        # once; the other rows are those of its reads.
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.events()[listings:]
+                if row[0] not in ("file_set.see", "file_set.read")
+            ],
+            ["file_set.links.issued", "file_set.sealed"],
         )
-        self.assertEqual((sealed.state, sealed.files), ("ready", 2))
+        # No object was changed by an upload: the store holds the two the test
+        # put, whole.
+        self.assertEqual(self.objects.listed(ident), {0: len(body_of()), 1: len(body_of(other))})
 
     def test_a_set_that_is_ready_answers_the_pages_of_its_folder_and_no_file_missing(self):
         """A folder is sent and its file set is sealed. When the folder is sent
