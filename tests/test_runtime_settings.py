@@ -779,7 +779,8 @@ class GuardTests(PostgresTestCase):
                     while time.monotonic() < deadline:
                         (waiting,) = watcher.execute(
                             "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND pid <> pg_backend_pid()"
                         ).fetchone() or (0,)
                         if waiting:
                             break

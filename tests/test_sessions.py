@@ -956,7 +956,7 @@ class SessionCleanUpTests(_StoreBase):
                 row[0]
                 for row in self.sql(
                     "SELECT query FROM pg_stat_activity WHERE datname = current_database() "
-                    "AND wait_event_type = 'Lock'"
+                    "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
                 )
             )
             if all(word in query for word in words)
@@ -1967,7 +1967,8 @@ class SessionMigrationTests(PostgresTestCase):
                     upgrading.execute("SELECT pg_stat_clear_snapshot()")
                     [waiting] = upgrading.execute(
                         "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "AND pid <> pg_backend_pid()"
                     ).fetchone()
                     time.sleep(0.05)
                 self.assertEqual(waiting, 1, (signed_in.is_set(), failures))
@@ -2133,7 +2134,8 @@ class SessionMigrationTests(PostgresTestCase):
             conn.execute("SELECT pg_stat_clear_snapshot()")
             [waiting] = conn.execute(
                 "SELECT count(*) FROM pg_stat_activity "
-                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                "AND pid <> pg_backend_pid()"
             ).fetchone()
             if waiting:
                 return

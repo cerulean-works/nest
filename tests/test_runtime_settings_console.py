@@ -361,8 +361,8 @@ class _SettingsServiceBase(_Base):
                 with connect(self.url) as conn:
                     row = conn.execute(
                         "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'advisory' "
-                        "AND database = (SELECT oid FROM pg_database WHERE datname = "
-                        "current_database())"
+                        "AND pid <> pg_backend_pid() AND database = (SELECT oid FROM pg_database "
+                        "WHERE datname = current_database())"
                     ).fetchone()
                 return bool(row and row[0])
             except Exception:  # noqa: BLE001 - polling only
