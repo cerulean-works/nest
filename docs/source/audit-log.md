@@ -69,9 +69,10 @@ in its details, the address of the client. An act the Controller does on its own
 says `controller` without anything more. The line on `nest.audit` is written
 after the transaction of the act commits, never when the act is rolled back. The
 act writes it itself once its transaction has ended without an error, whatever
-connection the transaction ran on. An act whose transaction is in error when its
-block ends, because a statement failed and the error was caught, ends with an error:
-nothing of it is committed and no line is written.
+connection the transaction ran on. An act whose transaction is not open when its
+block ends, because a statement failed and the error was caught, because the
+transaction was rolled back by hand or because the connection was lost, ends with an
+error: nothing of it is committed and no line is written.
 
 The days of a Project (`project_file_settings.retention_days`) are not recorded
 when they are changed with plain SQL: only a change made through the service of

@@ -23,6 +23,7 @@ import grpc
 import psycopg
 from file_store_standin import FileStore
 from postgres_fixture import PostgresTestCase, connect
+from psycopg.pq import TransactionStatus
 from test_file_set_access import FILE, LABEL, PAGE, SEALED, body_of, entry_of
 
 from nest import manifest
@@ -597,6 +598,75 @@ class CallsTests(_Base):
 
         with (
             unittest.mock.patch.object(FileSetService, "_record", catching),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())
+
+    def test_an_act_whose_connection_is_lost_in_its_block_leaves_no_row_and_no_line(
+        self,
+    ):
+        """The server ends the connection of the act after its row was written, and
+        the block catches the error of the statement that asked for it. The driver
+        then knows no status of the transaction: it commits nothing and raises
+        nothing. The helper of the transaction sees that the transaction is not
+        open and raises: the call ends as one of a database that is unavailable,
+        nothing stays and no line is written. The call made after it uses another
+        connection, makes the change and writes its line."""
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def lost(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            for _ in range(2):
+                try:
+                    # The server ends the connection this statement runs on. The
+                    # statement after it finds the connection gone.
+                    args[0].execute("SELECT pg_terminate_backend(pg_backend_pid())")
+                except psycopg.Error:
+                    pass
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.UNKNOWN)
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", lost),
+            self.assertNoLogs("nest.audit", logging.INFO),
+        ):
+            error = self.refused("CreateFileSet", request)
+        self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(
+            (self.events("file_set.created"), list(self.store.list(self.lab))), ([], [])
+        )
+        with self.assertLogs("nest.audit", logging.INFO) as logs:
+            self.call("CreateFileSet", request)
+        self.assertEqual(len(self.events("file_set.created")), 1)
+        self.assertIn("file_set.created", logs.records[0].getMessage())
+
+    def test_an_act_rolled_back_by_hand_after_its_record_leaves_no_row_and_no_line(self):
+        """The transaction of the act is rolled back by hand after its row was written,
+        and the block ends without an error. The connection is idle then: the driver
+        commits nothing and raises nothing. The helper of the transaction sees that
+        the transaction is not open and raises: the call ends as one of a database
+        that is unavailable, nothing stays and no line is written. The call made
+        after it makes the change and writes its line."""
+        request = execution_pb2.CreateFileSetRequest(kind="inputs")
+        record = FileSetService._record
+
+        def rolled_back(service, *args, **kwargs):
+            event = record(service, *args, **kwargs)
+            args[0].connection.rollback()
+            self.assertIs(args[0].connection.info.transaction_status, TransactionStatus.IDLE)
+            return event
+
+        with (
+            unittest.mock.patch.object(FileSetService, "_record", rolled_back),
             self.assertNoLogs("nest.audit", logging.INFO),
         ):
             error = self.refused("CreateFileSet", request)

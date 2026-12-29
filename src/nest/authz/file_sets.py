@@ -336,20 +336,24 @@ class FileSetService:
         """Opens the transaction of an act that records: a connection of the pool, and
         the transaction on it.
 
-        Raises [`db.DatabaseError`]: The transaction is in error when the block
-            ends. A statement that failed and whose error the block caught leaves
-            it so, and the commit that ends the block is then a rollback that says
-            nothing. So the helper looks before the connection goes back and
-            commits: the act ends with an error, reports no change that was not
-            made and writes no line.
+        Raises [`db.DatabaseError`]: The transaction is not open (`INTRANS`)
+            when the block ends. Three cases leave it so: a statement failed and
+            the block caught its error (the transaction is in error); the
+            transaction was rolled back by hand or its connection was closed
+            (the connection is idle); the connection was lost (its status is
+            unknown to the driver). In none of them can the commit that ends
+            the block commit the work of the act, and the driver raises nothing.
+            So the helper looks before the connection goes back and commits: the
+            act ends with an error, reports no change that was not made and
+            writes no line.
         """
         with self.database.connection() as conn:
             with transaction(self.database, conn, what) as cursor:
                 yield conn, cursor
-            if conn.info.transaction_status == TransactionStatus.INERROR:
+            if conn.info.transaction_status != TransactionStatus.INTRANS:
                 raise DatabaseError(
-                    f"Cannot {what} in {self.database.describe()}: a statement of the "
-                    "transaction failed, and nothing of it was committed"
+                    f"Cannot {what} in {self.database.describe()}: its transaction is "
+                    "not open at the end of the block, and nothing of it was committed"
                 )
 
     @contextmanager

@@ -458,10 +458,11 @@ class AuditLog:
         then seals as [`audit.AuditLog.seal`] does, and answers as it does.
 
         An act calls it after its transaction block ended without an error: the
-        rows of `events` are committed then. After a rollback, a commit that
-        failed or an error in the block, the act is out of the block with an
-        error and does not call it, so no line is written for a row that is not
-        there. A line that cannot be written is logged as an error; the lines
+        rows of `events` are committed then. After a rollback, a connection
+        that was lost, a commit that failed or an error in the block, the act
+        is out of the block with an error and does not call it, so no line is
+        written for a row that is not there. A line that cannot be written is
+        logged as an error; the lines
         after it are written, and the rows are sealed.
         """
         for event in events:

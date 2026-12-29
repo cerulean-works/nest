@@ -351,7 +351,7 @@ class RecordOnCursorTests(unittest.TestCase):
         goes back and commits. A transaction left in error by a statement whose error
         the block caught ends the act with an error: the pool then rolls back, where
         its commit would have been a rollback that says nothing. A transaction that
-        is not in error is committed as before."""
+        is open, as one is after a statement ran, is committed as before."""
         service = FileSetService(self.db)
 
         def status(name: TransactionStatus) -> None:
@@ -360,6 +360,8 @@ class RecordOnCursorTests(unittest.TestCase):
         status(TransactionStatus.IDLE)
         with service._transaction("make a file set") as (conn, cursor):
             self.assertIs(cursor.connection, conn)
+            # A statement of the act ran: its transaction is open.
+            status(TransactionStatus.INTRANS)
         self.assertEqual(self.pool.conn.done, ["committed"])
 
         status(TransactionStatus.IDLE)
@@ -368,6 +370,27 @@ class RecordOnCursorTests(unittest.TestCase):
             status(TransactionStatus.INERROR)
         self.assertIn("make a file set", str(caught.exception))
         self.assertEqual(self.pool.conn.done, ["committed", "rolled back"])
+
+    def test_an_act_whose_transaction_is_not_open_at_its_end_raises_the_same_way(self):
+        """A transaction that is not in error and is not open either: the block rolled
+        it back by hand (the connection is idle) or the connection was lost (its status
+        is unknown). The driver would commit nothing and raise nothing. Both end the
+        act with the error of a transaction in error, and the pool rolls back."""
+        service = FileSetService(self.db)
+        for name in (TransactionStatus.IDLE, TransactionStatus.UNKNOWN):
+            with self.subTest(status=name):
+                self.pool.conn.info = types.SimpleNamespace(
+                    transaction_status=TransactionStatus.IDLE
+                )
+                with (
+                    self.assertRaises(DatabaseError) as caught,
+                    service._transaction("make a file set"),
+                ):
+                    self.pool.conn.info = types.SimpleNamespace(transaction_status=name)
+                self.assertIn(
+                    "its transaction is not open at the end of the block", str(caught.exception)
+                )
+        self.assertEqual(self.pool.conn.done, ["rolled back"] * 2)
 
     def test_a_line_that_cannot_be_written_is_an_error_and_does_not_stop_the_next(self):
         """The line of an event whose row cannot be turned into JSON is not written: an
