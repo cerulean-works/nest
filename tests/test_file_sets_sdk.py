@@ -19,7 +19,7 @@ from test_file_set_rpc import LIMITS, PRINCIPAL, SET, URL, links, page, record, 
 from test_project_limits_rpc import _serve
 
 import nest
-from nest import client, db, file_objects, file_set_calls
+from nest import client, db, file_objects, file_set_calls, file_set_rpc
 from nest.authz.file_sets import MissingFile
 from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
@@ -42,7 +42,13 @@ from nest.errors import (
     UnsupportedFeatureError,
 )
 from nest.file_objects import Link
-from nest.file_set_calls import LABEL_CHARACTERS, PACE_BURST, PACE_CALLS_A_SECOND, _Act, _failed
+from nest.file_set_calls import (
+    LABEL_CHARACTERS,
+    PACE_BURST,
+    PACE_CALLS_A_SECOND,
+    _Act,
+    _failed,
+)
 from nest.file_set_rpc import (
     COUNT_METADATA,
     DATABASE_MESSAGE,
@@ -604,6 +610,13 @@ def test_a_call_that_no_row_and_no_rule_of_the_client_names_is_raised_as_it_came
         assert _failed(inside, act, 900.0) is None
 
 
+@pytest.fixture(autouse=True)
+def rate_of_the_process(monkeypatch):
+    """The rate of the calls is one for the process; a test starts with a fresh one, as
+    an act started with a fresh rate before the rate was shared."""
+    monkeypatch.setattr(file_set_calls, "_rate", file_set_calls._Rate())
+
+
 class Clock:
     """The clock of the pacing as a test moves it: a wait moves the clock and takes no
     real second. It keeps when each call was sent."""
@@ -766,6 +779,112 @@ def test_an_answer_makes_the_count_of_the_refusals_in_a_row_start_again(refusing
     # One refusal by the rate, then a call answered, then three with no kind.
     assert len(waits) == 4 and 1 <= waits[0] < 2
     assert waits[1:] == [2, 4, 8]
+
+
+def test_public_calls_made_one_by_one_are_paced_after_the_first_twenty(controller, monkeypatch):
+    """The rate is one for the process, not one for an act. A user makes fifty calls in
+    a plain loop of the three public calls, and each call opens its own act: twenty go
+    at once, then twenty by five seconds, which is four calls a second."""
+    controller.service.answers["get"] = view()
+    controller.service.answers["list"] = sets(1)
+    controller.service.answers["held_bytes"] = 0
+    controller.service.answers["days"] = 7
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    calls = (
+        lambda: nest.file_set(str(SET)),
+        lambda: nest.file_sets(),
+        nest.project_file_days,
+    )
+
+    for number in range(50):
+        calls[number % 3]()
+        clock.sent_at.append(clock.now)
+
+    # Fifty calls of the protocol; the bytes held are read in the act of each first page.
+    assert sum(name != "held_bytes" for name, *_ in controller.service.calls) == 50
+    assert clock.waits == [PACE_BURST / PACE_CALLS_A_SECOND] * 2
+    assert clock.now == 2 * PACE_BURST / PACE_CALLS_A_SECOND
+    # Any twenty calls made one after another span five seconds.
+    assert all(
+        later - earlier >= PACE_BURST / PACE_CALLS_A_SECOND
+        for earlier, later in zip(clock.sent_at, clock.sent_at[PACE_BURST:])
+    )
+
+
+def test_the_listing_page_by_page_is_paced_after_its_first_twenty_pages(controller, monkeypatch):
+    """A user lists a Project page by page with `after`; each page is a call of its own
+    and opens its own act. The pages are made small here, so that a page holds one file
+    set: fifty pages are asked for, and the fiftieth is empty and the last."""
+    listed = mock.Mock(side_effect=[sets(1)] * 49 + [[]])
+    monkeypatch.setattr(controller.service, "list", listed)
+    monkeypatch.setattr(file_set_rpc, "LIST_ROWS", 1)
+    controller.service.answers["held_bytes"] = 0
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    pages, after = 0, None
+
+    while True:
+        found = nest.file_sets(after=after)
+        pages += 1
+        if found.next_after is None:
+            break
+        after = found.next_after
+
+    assert (pages, found.file_sets) == (50, ())
+    assert clock.waits == [PACE_BURST / PACE_CALLS_A_SECOND] * 2
+    assert [called.kwargs["after"] for called in listed.call_args_list] == [None] + [SET] * 49
+
+
+def test_a_public_call_refused_by_the_rate_is_asked_again_after_the_time_it_names(
+    refusing, monkeypatch
+):
+    """A call a user makes is sent again after a refusal by the rate, as a call of an
+    act is: once the Controller named a second, and the same call again."""
+    refusing.endings["ListFileSets"] = [RATE_LIMITED]
+    refusing.service.answers["list"] = []
+    refusing.service.answers["held_bytes"] = 0
+    waits = waits_of(monkeypatch)
+
+    found = nest.file_sets()
+
+    assert (found.file_sets, len(asked(refusing, "ListFileSets"))) == ((), 2)
+    assert len(waits) == 1 and 1 <= waits[0] < 2
+
+
+def test_a_public_call_refused_with_no_kind_is_asked_again_two_four_eight_seconds_apart(
+    refusing, monkeypatch
+):
+    """A call a user makes that the gateway or gRPC refuses, with no kind, is sent again
+    after 2, 4 and 8 seconds, as a call of an act is."""
+    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 3
+    refusing.service.answers["days"] = 7
+    waits = waits_of(monkeypatch)
+
+    found = nest.project_file_days()
+
+    assert found == file_set_calls.ProjectFileDays(7, True)
+    assert (len(asked(refusing, "GetProjectFileDays")), waits) == (4, [2, 4, 8])
+
+
+def test_the_refusals_in_a_row_are_counted_over_the_calls_a_user_makes(refusing, monkeypatch):
+    """The refusals in a row are counted for the process, not for an act. A call the
+    Controller refused four times with no kind raises; the call a user makes after it,
+    refused the same way once, raises at once, as no call was answered between the two."""
+    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 4
+    refusing.service.answers["days"] = 7
+    waits = waits_of(monkeypatch)
+
+    with pytest.raises(ControllerRefusalError) as first:
+        nest.project_file_days()
+    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 5
+    with pytest.raises(ControllerRefusalError) as second:
+        nest.project_file_days()
+
+    assert [error.status for error in (first.value, second.value)] == ["RESOURCE_EXHAUSTED"] * 2
+    assert (len(asked(refusing, "GetProjectFileDays")), waits) == (5, [2, 4, 8])
 
 
 OTHER_ENDINGS = [

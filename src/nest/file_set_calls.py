@@ -17,6 +17,7 @@ its call, as `nest.usage.project_limits` opens a channel for one call.
 from __future__ import annotations
 
 import dataclasses
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -92,10 +93,11 @@ _HEX = "0123456789abcdef"
 """The letters of a hash as the Controller takes it: lowercase."""
 
 PACE_BURST = 20
-"""How many calls an act sends before its calls are paced."""
+"""How many calls the SDK sends in a process before its calls are paced."""
 
 PACE_CALLS_A_SECOND = 4
-"""How many calls an act makes in a second after the first `PACE_BURST`."""
+"""How many calls the SDK makes in a second after the first `PACE_BURST`, in a
+process. The rate is one for every act, as `_Rate` says."""
 
 UNMARKED_TRIES = 3
 """How many times a call refused with `RESOURCE_EXHAUSTED` and no kind of the Controller
@@ -329,13 +331,15 @@ def _page(data: bytes) -> bytes:
     return data
 
 
-class _Act:
-    """One channel and one session for a whole act on the file sets of a Project."""
+class _Rate:
+    """The rate of the calls of the SDK in this process, and its waits after a refusal.
+    One for every act, as a user may make a hundred calls one by one and each opens its
+    own act: a rate held by one act would hold for its calls alone. A lock keeps the
+    state safe for calls from several threads: a call waits and is noted under the lock,
+    so two threads never wait for the same call and then send both."""
 
-    def __init__(self, config: ClientConfig | None = None) -> None:
-        from .config import load_client_config
-
-        self.config = config if config is not None else load_client_config()
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._sent: deque[float] = deque(maxlen=PACE_BURST)
         """When the last `PACE_BURST` calls were sent, oldest first."""
         self._pacer = Pacer()
@@ -343,7 +347,7 @@ class _Act:
         self._unmarked = 0
         """The refusals with `RESOURCE_EXHAUSTED` and no kind, in a row."""
 
-    def _again(self, exc: grpc.RpcError) -> float | None:
+    def again(self, exc: grpc.RpcError) -> float | None:
         """How long to wait before the same call is sent again, or `None` when it is not
         sent again. A call refused with `RESOURCE_EXHAUSTED` did nothing: the limit of
         the Controller, of its gateway or of gRPC refused it before the act. With the
@@ -351,26 +355,43 @@ class _Act:
         [`polling.MAX_REFUSALS`] refusals in a row. With no kind it waits 2, 4 and 8
         seconds, for at most [`UNMARKED_TRIES`]. A call that ended another way is not
         sent again."""
-        if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
-            return None
-        if is_rate_limited(exc):
-            return self._pacer.after_refusal(exc)
-        self._unmarked += 1
-        return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
+        with self._lock:
+            if cast(grpc.Call, exc).code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+                return None
+            if is_rate_limited(exc):
+                return self._pacer.after_refusal(exc)
+            self._unmarked += 1
+            return 2.0**self._unmarked if self._unmarked <= UNMARKED_TRIES else None
 
-    def _answered(self) -> None:
+    def answered(self) -> None:
         """The Controller answered a call: the refusals in a row start again."""
-        self._pacer.refusals = 0
-        self._unmarked = 0
+        with self._lock:
+            self._pacer.refusals = 0
+            self._unmarked = 0
 
-    def _pace(self) -> None:
-        """Waits before a call when the act sent `PACE_BURST` calls in less time than
-        they take at `PACE_CALLS_A_SECOND`; then notes the call."""
-        if self._sent.maxlen == len(self._sent):
-            wait = self._sent[0] + PACE_BURST / PACE_CALLS_A_SECOND - _now()
-            if wait > 0:
-                _sleep(wait)
-        self._sent.append(_now())
+    def pace(self) -> None:
+        """Waits before a call when the SDK sent `PACE_BURST` calls in less time than they
+        take at `PACE_CALLS_A_SECOND`; then notes the call."""
+        with self._lock:
+            if self._sent.maxlen == len(self._sent):
+                wait = self._sent[0] + PACE_BURST / PACE_CALLS_A_SECOND - _now()
+                if wait > 0:
+                    _sleep(wait)
+            self._sent.append(_now())
+
+
+_rate = _Rate()
+"""The rate of the calls of the SDK in this process, shared by every act."""
+
+
+class _Act:
+    """One channel and one session for a whole act on the file sets of a Project. The
+    rate of its calls is [`_rate`], that of the process."""
+
+    def __init__(self, config: ClientConfig | None = None) -> None:
+        from .config import load_client_config
+
+        self.config = config if config is not None else load_client_config()
 
     def __enter__(self) -> Self:
         self.metadata = client.session_metadata(self.config, interactive=is_interactive())
@@ -387,13 +408,13 @@ class _Act:
         sent. The answer is the message of the protocol as it came."""
         deadline = self.config.rpc_timeout if timeout is None else timeout
         while True:
-            self._pace()
+            _rate.pace()
             metadata = client.poll_metadata(self.config, self.metadata, self.session)
             with rpc_context(f"the file set call ({name})", deadline):
                 try:
                     answer = getattr(self.stub, name)(request, timeout=deadline, metadata=metadata)
                 except grpc.RpcError as exc:
-                    wait = self._again(exc)
+                    wait = _rate.again(exc)
                     if wait is None:
                         error = _failed(exc, self, deadline)
                         if error is None:
@@ -401,7 +422,7 @@ class _Act:
                         raise error from exc
                     _sleep(wait)
                     continue
-            self._answered()
+            _rate.answered()
             return answer
 
 
