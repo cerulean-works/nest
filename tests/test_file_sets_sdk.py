@@ -57,7 +57,7 @@ from nest.file_set_rpc import (
     START_AGAIN_METADATA,
     STORE_OFF_MESSAGE,
 )
-from nest.manifest import PAGE_BYTES, SET_PAGES
+from nest.manifest import PAGE_BYTES
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 NOT_FOUND = "No file set with that ID"
@@ -85,28 +85,47 @@ def test_the_error_holds_none_where_no_kind_and_no_status_are_given():
     assert error.status is None
 
 
-def test_a_fresh_import_of_nest_loads_no_module_of_the_controller():
-    """`import nest` is how a script that uses the SDK starts: it loads neither the
-    modules of the database of the Controller nor the driver of the database. Those
-    need not be where the SDK runs, and they are loaded by the calls that need them."""
-    asked = (
-        "import json, sys, nest, nest.file_set_calls; "
-        "print(json.dumps(sorted(m for m in sys.modules if m == 'psycopg' "
-        "or m.startswith(('psycopg.', 'nest.db')))))"
-    )
+CONTROLLER_MODULES = (
+    "nest.db",
+    "nest.authz",
+    "nest.admission",
+    "nest.audit",
+    "nest.archive",
+    "nest.backends",
+    "psycopg",
+)
+"""The modules of the Controller and the driver of its database, with the modules
+below each. `import nest` loads none of them: they need not be where the SDK runs."""
 
+
+def loaded_of_the_controller(what):
+    """The modules of `CONTROLLER_MODULES`, each with its modules below, that a fresh
+    process loads for `import <what>`."""
+    asked = (
+        "import json, sys, " + what + "; "
+        "print(json.dumps(sorted(m for m in sys.modules if any(m == n or "
+        "m.startswith(n + '.') for n in " + json.dumps(CONTROLLER_MODULES) + "))))"
+    )
     loaded = subprocess.run(
         [sys.executable, "-c", asked], check=False, capture_output=True, text=True, timeout=120
     )
 
     assert (loaded.returncode, loaded.stderr) == (0, "")
-    assert json.loads(loaded.stdout) == []
+    return json.loads(loaded.stdout)
 
 
-def test_the_bounds_of_a_page_are_those_the_controller_names():
-    """The SDK names the bounds of a page in its own module and loads no module of the
-    Controller: the two must say the same numbers."""
-    assert (file_set_calls.PAGE_BYTES, file_set_calls.SET_PAGES) == (PAGE_BYTES, SET_PAGES)
+def test_a_fresh_import_of_nest_loads_no_module_of_the_controller():
+    """`import nest` is how a script that uses the SDK starts: it loads neither the
+    modules of the Controller nor the driver of its database. Those need not be where
+    the SDK runs, and they are loaded by the code that needs them."""
+    assert loaded_of_the_controller("nest, nest.file_set_calls") == []
+
+
+def test_a_fresh_import_of_the_manifest_loads_no_module_of_the_controller():
+    """The SDK reads a manifest on the client, so `nest.manifest` loads no module of the
+    Controller either: the one it needed for a key is read inside the function that
+    makes a key."""
+    assert loaded_of_the_controller("nest.manifest") == []
 
 
 STATE = "A file set that is uploading gives no file list and no download link"

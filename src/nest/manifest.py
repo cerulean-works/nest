@@ -20,8 +20,6 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from nest import archive
-
 VERSION = 1
 PART_BYTES = 64 * 1024 * 1024
 MAX_PARTS = 10_000
@@ -545,6 +543,10 @@ def _key(set_id: str, kind: str, number: int, limit: int, *, width: int = 0) -> 
     `ValueError` for another ID, for a place that is not a whole number from 0,
     and for a place past the largest one the format allows (`limit`).
     """
+    # Read here and not at the top of the module: `nest.archive` loads the modules of
+    # the Controller's database, which the SDK does not need to read a manifest.
+    from nest import archive
+
     archive.check_key(set_id)
     if "/" in set_id:
         raise ValueError("The ID of a file set is one segment of a key.")
