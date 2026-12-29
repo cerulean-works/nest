@@ -1697,6 +1697,11 @@ THE_WRITES = [
         file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=""),
     ),
 ]
+NO_CONNECTION_MADE = "failed to connect to all addresses"
+"""The words of gRPC that say no connection was made. They say so only with the
+status `UNAVAILABLE`."""
+
+
 LOST_WAYS = [
     ((grpc.StatusCode.UNAVAILABLE, "overloaded", ()), "UNAVAILABLE"),
     (UNMARKED, "RESOURCE_EXHAUSTED"),
@@ -1706,10 +1711,17 @@ LOST_WAYS = [
         "INTERNAL",
     ),
     ((grpc.StatusCode.ABORTED, "aborted", ()), "ABORTED"),
+    # The words of gRPC for a connection that was never made, on a status that is
+    # not `UNAVAILABLE`: they do not say then that nothing was sent.
+    ((grpc.StatusCode.DEADLINE_EXCEEDED, NO_CONNECTION_MADE, ()), "DEADLINE_EXCEEDED"),
+    ((grpc.StatusCode.INTERNAL, NO_CONNECTION_MADE, ()), "INTERNAL"),
+    ((grpc.StatusCode.ABORTED, NO_CONNECTION_MADE, ()), "ABORTED"),
 ]
 """Five ways a call can end that do not say whether the Controller ran it: its
 answer is lost, it is refused with no kind, it comes to its deadline, or the
-Controller could not finish the call (`INTERNAL`, `ABORTED`)."""
+Controller could not finish the call (`INTERNAL`, `ABORTED`). The last three hold
+the words gRPC uses for a connection that was never made, on a status that is not
+`UNAVAILABLE`: they say nothing there, so the outcome is not known."""
 
 
 STORE_OFF = (
@@ -2367,8 +2379,8 @@ def test_the_text_of_a_deletion_whose_outcome_is_not_known_says_it_for_the_names
 
 
 A_BEARER = "a-bearer-of-the-test"
-A_LINK = "https://files.example.test/a?X-Amz-Signature=a-signature-of-the-test"
-WITH_SECRETS = f"failed to connect to all addresses; bearer {A_BEARER} {A_LINK}"
+A_SIGNED_LINK = "https://files.example.test/a?X-Amz-Signature=a-signature-of-the-test"
+WITH_SECRETS = f"failed to connect to all addresses; bearer {A_BEARER} {A_SIGNED_LINK}"
 THE_PHASES = [
     ("failed to connect to all addresses; SSL handshake failed", "the TLS handshake failed"),
     (
@@ -2435,7 +2447,7 @@ def test_a_bearer_or_a_signed_link_in_the_details_of_a_lost_connection_reaches_n
 
     error = raised.value
     for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
-        assert A_BEARER not in text and A_LINK not in text
+        assert A_BEARER not in text and A_SIGNED_LINK not in text
     assert ("did not reach the Controller" in str(error)) is change
 
 

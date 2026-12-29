@@ -628,8 +628,14 @@ class _Act:
                     if wait is None:
                         # A write that was never sent reached the Controller not: it
                         # says so as a lost connection, not as an outcome not known.
+                        # That is read only with `UNAVAILABLE`: on another status the
+                        # words of gRPC for a connection never made say nothing.
                         lost = unknown is not None and _unclear(exc)
-                        if lost and never_sent(cast(grpc.Call, exc).details()):
+                        call = cast(grpc.Call, exc)
+                        unsent = call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(
+                            call.details()
+                        )
+                        if lost and unsent:
                             error = _failed(exc, self, deadline, unknown)
                         elif lost:
                             status = cast(grpc.Call, exc).code().name
