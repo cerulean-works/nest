@@ -4,7 +4,8 @@ What is sent: every regular file under the folder given, under the path it has
 from that folder. A symbolic link inside the folder, a file that is not a
 regular file and a file over the limit of a file set are refused, and the error
 names the path. A folder that holds no file sends nothing and names nothing. The
-folder given may be a link: it is resolved once, before the walk.
+folder given may be a link: it is opened once, before the walk, as it was given,
+and the links on its way are followed there and nowhere else.
 
 No link to the file store leaves this module in a log, an error or a line told to
 a user. The errors made here are the three that `nest.errors` names for a folder
@@ -57,9 +58,10 @@ def _unread(what: str, path: str, error: OSError) -> str:
 
 
 def _folder(directory) -> Path:
-    """The folder `directory` names, resolved once: a link is followed here and
-    nowhere else. What is not a folder raises `ValueError`, naming the folder as
-    it was given."""
+    """The folder `directory` names, resolved once, for a system where no handle
+    can be used: a link is followed here and nowhere else, and the files are
+    reached by their paths under the folder resolved. What is not a folder
+    raises `ValueError`, naming the folder as it was given."""
     real = os.path.realpath(os.fspath(directory))
     if not os.path.isdir(real):
         raise ValueError(f"The folder {_shown(directory)} is not a folder.")
@@ -67,23 +69,32 @@ def _folder(directory) -> Path:
 
 
 def open_root(directory) -> manifest.Root:
-    """The folder `directory` names, resolved once as `_folder` resolves it, as
-    the root a send keeps: its one handle is opened here and stays open while
-    the folder is walked and its files are sent. The send closes it at its end.
-    Raises `ValueError` as `_folder` does, before anything is opened. Raises
-    `InvalidManifestError`, naming the folder as it was given, when its handle
-    cannot be opened: the folder cannot be read, or it was changed into a link
-    between its resolving and its opening."""
+    """The folder `directory` names, opened once as the caller gave it, as the
+    root a send keeps.
+
+    Where a handle can be used ([`manifest.BY_HANDLE`]), the folder is opened
+    by the path given, once, following the links on its way: what that path
+    leads to at that moment is the folder of the root. Nothing is resolved
+    before the opening. Its handle stays open while the folder is walked and
+    its files are sent, and the send closes it at its end. Where no handle can
+    be used, the folder is resolved once as `_folder` resolves it, and its
+    files are reached by their paths.
+
+    Raises `ValueError`, before anything is opened, when `directory` is empty
+    text; and `TypeError` when it is no path. Raises `ValueError`, naming the
+    folder as it was given, when it is missing, is not a folder or is a loop
+    of links. Raises `InvalidManifestError`, naming the folder as it was
+    given, when it cannot be opened, as when it cannot be read."""
     shown = _shown(directory)
-    real = _folder(directory)
+    if not shown:
+        raise ValueError("The folder to send is named by an empty text.")
     try:
-        return manifest.Root(real, shown)
+        if manifest.BY_HANDLE:
+            return manifest.Root(Path(shown), shown)
+        return manifest.Root(_folder(directory), shown)
     except OSError as error:
-        if os.path.islink(real):
-            told = manifest.shown(shown)
-            raise InvalidManifestError(
-                f"The folder {told} is a symbolic link, which is not sent."
-            ) from None
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise ValueError(f"The folder {shown} is not a folder.") from None
         raise InvalidManifestError(_unread("folder", shown, error)) from None
 
 
@@ -192,8 +203,8 @@ class Walked:
         pages (`tuple[bytes, ...]`): The pages of their manifest, by number.
         dotted (`int`): How many of the files have a name, or are in a folder,
             that starts with a dot.
-        root (`manifest.Root`): The folder that was walked, as it was resolved
-            once before the walk, with the handle of it that the files are
+        root (`manifest.Root`): The folder that was walked, opened once before
+            the walk as it was given, with the handle of it that the files are
             hashed and sent through. A walk alone closes that handle before it
             answers; a send keeps it until the send ends.
     """
@@ -259,11 +270,13 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     it that `exclude` leaves out is skipped, each other one is hashed once, and
     the pages of their manifest are made. The folder may be a link; no link
     inside it is followed. Nothing is sent to any Controller. The answer holds
-    the folder that was walked (`Walked.root`): the folder is resolved once,
-    here, and a send reads the files from that one, through the handle of it
-    that is opened here. A walk of a folder alone closes that handle before it
-    answers. A send gives the root it keeps open instead, as [`open_root`]
-    answers it, and closes the handle when the send ends.
+    the folder that was walked (`Walked.root`): the folder is opened once,
+    here, as it was given, and a send reads the files through the handle of
+    it. A walk of a folder alone closes that handle before it answers. A send
+    gives the root it keeps open instead, as [`open_root`] answers it, and
+    closes the handle when the send ends. Where no handle can be used, the
+    folder is resolved once, here, and a send reads the files from that one by
+    their paths.
 
     `exclude` holds patterns on the whole path of a file, where `*` also
     matches `/`. A file is left out when its path, or the path of a folder of

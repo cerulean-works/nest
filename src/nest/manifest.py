@@ -329,6 +329,11 @@ _FILE_FLAGS = (
     | getattr(os, "O_BINARY", 0)
     | getattr(os, "O_NONBLOCK", 0)
 )
+_ROOT_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+"""The flags of the one opening of the root of a send: the folder as the
+caller gave it, with the links on its way followed. It is opened once, and
+what is under it is reached through the handle of it, where each folder is
+opened without following a link ([`_DIR_FLAGS`])."""
 
 
 def _leads_out(part: str, folder: int) -> bool:
@@ -367,8 +372,15 @@ class Root:
     ([`BY_HANDLE`] is false) there is none, and the files are opened by their
     paths.
 
+    Where a handle can be used, the folder is opened once, as the caller gave
+    it: the links on its way are followed, and what the path leads to at that
+    moment is the folder of the root. The opening raises `OSError` when the
+    folder cannot be opened; [`file_transfer.open_root`] makes the errors of
+    the SDK of it.
+
     Attributes:
-        path (`Path`): The folder, as it was resolved once before the walk.
+        path (`Path`): The folder as the caller gave it, where a handle can be
+            used; as it was resolved once before the walk, where none can.
         given (`str`): The text of the folder as the caller gave it. An error
             names this, not the resolved path.
         handle (`int | None`): The handle; `None` where none can be used, and
@@ -378,7 +390,7 @@ class Root:
     def __init__(self, path: Path, given: str) -> None:
         self.path = path
         self.given = given
-        self.handle = os.open(path, _DIR_FLAGS) if BY_HANDLE else None
+        self.handle = os.open(path, _ROOT_FLAGS) if BY_HANDLE else None
 
     def __fspath__(self) -> str:
         return os.fspath(self.path)
@@ -399,9 +411,16 @@ class Root:
 def _opening(root) -> int:
     """A handle to open what is under `root` from, which the caller closes: a
     double of the handle a send keeps, when it keeps one that can be used; else
-    the folder opened by its path."""
-    kept = getattr(root, "handle", None)
-    return os.dup(kept) if kept is not None else os.open(os.fspath(root), _DIR_FLAGS)
+    the folder given by its path, opened by it. A [`Root`] is used through its
+    handle only: one that is closed raises `OSError` (`EBADF`) and nothing is
+    opened by its path."""
+    if isinstance(root, Root):
+        # A root is used through its handle and never through its path: one
+        # that is closed has no handle to give, and nothing under it is opened.
+        if root.handle is None:
+            raise OSError(errno.EBADF, "the handle of the root is closed")
+        return os.dup(root.handle)
+    return os.open(os.fspath(root), _DIR_FLAGS)
 
 
 def open_under(root, relative: str) -> int:
@@ -473,7 +492,8 @@ def open_folder(root, relative: str) -> int | str:
         be used.
     Raises:
         `ManifestRefused`: A folder of the path is a link, is not a folder or
-            cannot be opened. `OSError` when `root` itself cannot be opened.
+            cannot be opened. `OSError` when `root` itself cannot be opened,
+            or is a [`Root`] that is closed.
     """
     parts = relative.split("/") if relative else []
     where = os.path.join(os.fspath(root), *parts)

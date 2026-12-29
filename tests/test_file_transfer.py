@@ -88,17 +88,37 @@ def test_every_regular_file_under_the_folder_is_walked_under_its_path(tmp_path):
     ]
 
 
-def test_a_folder_given_as_a_link_is_followed_once_and_its_files_keep_their_paths(tmp_path):
+def test_a_folder_given_as_a_link_is_followed_once_and_its_files_keep_their_paths(
+    tmp_path, monkeypatch
+):
+    """The folder is opened once, as it was given: the link on its way is
+    followed at that opening and nowhere else. The files keep their paths from
+    the folder given, and nothing resolves the path that was given."""
     real = tree(tmp_path / "real", "a.txt", "inner/b.txt")
     given = tmp_path / "given"
     given.symlink_to(real, target_is_directory=True)
+    resolved, opened = [], []
+    realpath, real_open = os.path.realpath, os.open
+
+    def counting(path, *args, **kwargs):
+        resolved.append(os.fspath(path))
+        return realpath(path, *args, **kwargs)
+
+    def opening(name, *args, **kwargs):
+        if os.fspath(name) == os.fspath(given):
+            opened.append(name)
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", counting)
+    monkeypatch.setattr(os, "open", opening)
 
     walked = file_transfer.walk(given)
 
     assert [entry.path for entry in walked.entries] == ["a.txt", "inner/b.txt"]
     assert not any(str(real) in entry.path for entry in walked.entries)
-    # The answer holds the folder that was walked, resolved once.
-    assert walked.root.path == real
+    # The folder given was opened once, by the path given, and nothing resolved it.
+    assert opened == [given] and resolved == []
+    assert walked.root.path == given
 
 
 def test_a_link_to_what_is_not_a_folder_is_not_a_folder(tmp_path):
@@ -380,26 +400,30 @@ def test_the_handle_of_the_root_is_closed_after_a_walk_that_failed(tmp_path, mon
             os.fstat(handle)
 
 
-def test_the_root_is_opened_without_following_a_link(tmp_path, monkeypatch):
-    """The folder of the root is opened once, with `O_NOFOLLOW` and
-    `O_DIRECTORY`: a link in its place is refused by the system and never
-    followed. The handle is closed when a walk alone ends."""
+def test_the_root_is_opened_once_as_given_with_the_links_on_its_way_followed(tmp_path, monkeypatch):
+    """The folder of the root is opened once, by the path given and with
+    `O_DIRECTORY` and `O_CLOEXEC`: a link on the way of that path is followed
+    at the opening, as `O_NOFOLLOW` is not set. The handle is closed when a
+    walk alone ends."""
     root = tree(tmp_path / "folder", "a.txt")
+    given = tmp_path / "given"
+    given.symlink_to(root, target_is_directory=True)
     flags = []
     real = os.open
 
-    def opening(name, given, *args, **kwargs):
-        if os.fspath(name) == os.fspath(root):
-            flags.append(given)
-        return real(name, given, *args, **kwargs)
+    def opening(name, given_flags, *args, **kwargs):
+        if os.fspath(name) == os.fspath(given):
+            flags.append(given_flags)
+        return real(name, given_flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", opening)
 
-    walked = file_transfer.walk(root)
+    walked = file_transfer.walk(given)
 
     assert [entry.path for entry in walked.entries] == ["a.txt"]
     assert len(flags) == 1
-    assert flags[0] & (os.O_NOFOLLOW | os.O_DIRECTORY) == os.O_NOFOLLOW | os.O_DIRECTORY
+    following = os.O_DIRECTORY | os.O_CLOEXEC
+    assert flags[0] & following == following and not flags[0] & os.O_NOFOLLOW
     assert walked.root.closed
 
 
@@ -478,27 +502,35 @@ def test_a_folder_that_cannot_be_read_ends_a_send_with_its_error(tmp_path):
     assert str(refused.value) == f"The folder {root} could not be read: permission denied."
 
 
-def test_a_folder_changed_into_a_link_before_it_is_opened_ends_a_send(tmp_path, monkeypatch):
-    """After the folder was resolved and before its handle was opened, the
-    folder is changed into a link to a folder outside: the send ends with the
-    error of the folder, which names the folder as it was given."""
+def test_a_folder_changed_into_a_link_before_it_is_opened_is_followed_at_that_opening(
+    tmp_path, monkeypatch
+):
+    """After the send began and before the folder was opened, the folder is
+    changed into a link to a folder outside. What the path leads to at the
+    moment of the one opening is the folder the caller named: the link is
+    followed there, and the files of the folder it points to are walked, with
+    no error."""
     root = tree(tmp_path / "folder", "a.txt")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "other.txt").write_bytes(b"outside")
-    real = file_transfer._folder
+    real = os.open
 
-    def resolving(directory):
-        found = real(directory)
-        root.rename(tmp_path / "moved")
-        root.symlink_to(outside, target_is_directory=True)
-        return found
+    def opening(name, *args, **kwargs):
+        if os.fspath(name) == os.fspath(root):
+            root.rename(tmp_path / "moved")
+            root.symlink_to(outside, target_is_directory=True)
+        return real(name, *args, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "_folder", resolving)
+    monkeypatch.setattr(os, "open", opening)
+    opened = file_transfer.open_root(root)
+    try:
+        walked = file_transfer.walk(opened)
+    finally:
+        opened.close()
 
-    with pytest.raises(errors.InvalidManifestError) as refused:
-        nest.send_files(root)
-    assert str(refused.value) == f"The folder {root} is a symbolic link, which is not sent."
+    assert [entry.path for entry in walked.entries] == ["other.txt"]
+    assert walked.entries[0].sha256 == hashlib.sha256(b"outside").hexdigest()
 
 
 def test_a_pattern_that_names_a_link_saves_the_walk_from_that_link(tmp_path):
@@ -932,3 +964,71 @@ def test_a_link_whose_name_holds_a_line_break_is_named_in_an_escaped_form(tmp_pa
         file_transfer.walk(root)
 
     assert str(refused.value) == ("The path a\\x0ab is a symbolic link, which is not sent.")
+
+
+def test_a_loop_of_links_given_as_the_folder_is_no_folder(tmp_path):
+    """The path given leads through links to itself: nothing is opened and the
+    folder is no folder, as one that is missing or that is a file."""
+    root = tmp_path / "folder"
+    root.mkdir()
+    loop = tmp_path / "loop"
+    loop.symlink_to(tmp_path / "step")
+    (tmp_path / "step").symlink_to(loop)
+
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(loop)
+
+    assert str(refused.value) == f"The folder {loop} is not a folder."
+
+
+@pytest.mark.parametrize("empty", ["", b""], ids=["text", "bytes"])
+def test_a_folder_given_as_an_empty_text_is_no_folder_before_anything_is_opened(
+    tmp_path, monkeypatch, empty
+):
+    """An empty text names no folder: the send ends with `ValueError` before
+    anything is opened. It does not walk the folder the caller is in."""
+    monkeypatch.chdir(tmp_path)
+    tree(tmp_path, "a.txt")
+    opened = []
+    real = os.open
+
+    def opening(name, *args, **kwargs):
+        opened.append(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+    with pytest.raises(ValueError) as refused:
+        nest.send_files(empty)
+
+    assert str(refused.value) == "The folder to send is named by an empty text."
+    assert opened == []
+
+
+def test_a_root_that_is_closed_raises_and_nothing_is_opened_by_its_path(tmp_path, monkeypatch):
+    """The root of a send is used through its handle only. One that is closed
+    has none: a walk and a hashing under it end with an error, and nothing
+    under the folder is opened by its path instead."""
+    root = tree(tmp_path / "folder", "a.txt")
+    opened = []
+    real = os.open
+
+    def opening(name, *args, **kwargs):
+        opened.append(os.fspath(name))
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    kept = file_transfer.open_root(root)
+    assert opened == [os.fspath(root)]
+    kept.close()
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        file_transfer.walk(kept)
+
+    assert (
+        str(refused.value)
+        == f"The folder {root} could not be read: the handle of the root is closed."
+    )
+    with pytest.raises(manifest.ManifestRefused, match="handle of the root is closed"):
+        manifest.hash_file(kept, "a.txt")
+    assert opened == [os.fspath(root)]

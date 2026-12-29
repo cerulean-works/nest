@@ -1539,10 +1539,11 @@ def send_files(
     of that set ends the send with [`errors.FileChangedError`].
 
     Args:
-        directory: The folder. It may be a link; it is resolved once, before
-            the walk, and the files are read from the folder that was walked. No
-            link inside it is sent. The folder is opened once, before the walk,
-            and its handle stays open until the send ends.
+        directory: The folder, as text or as a path. It may be a link: the
+            folder is opened once, before the walk, as it was given, with the
+            links on its way followed, and the files are read through that one
+            handle. No link inside it is sent. The handle stays open until the
+            send ends.
         label (`str`, *optional*): The name of a new file set. It is not given
             with `file_set_id`: the send ends with `ValueError` before any call.
         file_set_id (`str`, *optional*): The file set to take up again.

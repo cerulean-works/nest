@@ -132,9 +132,14 @@ file set that is taken up again has its name, and the send ends with
 
 [[autodoc]] file_set_calls.send_files
 
-The folder may be given as a link: it is followed and resolved once, before
-the walk of the folder. A link inside the folder is never followed; it ends
-the send with `InvalidManifestError` before any call is made:
+The folder is opened once, before the walk, as you give it: a link on the way
+of its path is followed at that opening, and what the path leads to then is
+the folder that is sent. A folder that is missing, that is a file or whose
+path is a loop of links ends the send with `ValueError`, which names the
+folder as you gave it; an empty name ends it the same way. A folder that
+cannot be read ends it with `InvalidManifestError`. A link inside the folder
+is never followed; it ends the send with `InvalidManifestError` before any
+call is made:
 
 > The path .venv/bin/python is a symbolic link, which is not sent.
 
@@ -154,7 +159,8 @@ nothing of the place the link points to:
 
 The folder you give is opened once, before the walk, and stays open until the
 send ends: a folder above it that is moved, or changed into a link, during the
-send changes nothing of what is sent.
+send changes nothing of what is sent. What was under the folder at its
+opening is sent, whatever happens to the path by which you gave it.
 
 On a system where a folder cannot be used through a handle, as on Windows,
 each folder is listed by its path and each file is opened by its path. There,

@@ -818,12 +818,12 @@ def test_a_file_missing_at_the_seal_ends_the_send_and_a_send_taken_up_again_seal
     assert held_bodies(store) == sorted([b"faces", b"of the test"])
 
 
-def test_the_files_are_sent_from_the_folder_that_was_walked_and_it_is_resolved_once(
+def test_the_files_are_sent_from_the_folder_that_was_opened_once_as_given(
     store, served, tmp_path, monkeypatch
 ):
-    """The folder is resolved once, before the walk. When the link that was
-    given is made to point elsewhere after the walk, the files are still read
-    from the folder that was walked."""
+    """The folder is opened once, as it was given, and nothing resolves its
+    path. When the link that was given is made to point elsewhere after the
+    walk, the files are still read from the folder that was opened."""
     real = folder(tmp_path, ("a.bin", b"faces"))
     other = tmp_path / "other"
     other.mkdir()
@@ -851,7 +851,7 @@ def test_the_files_are_sent_from_the_folder_that_was_walked_and_it_is_resolved_o
     sent = file_set_calls.send_files(given)
 
     assert (sent.state, sent.files) == ("ready", 1)
-    assert resolved == [str(given)]
+    assert resolved == []
     assert held_bodies(store) == [b"faces"]
 
 
