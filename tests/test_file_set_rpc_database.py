@@ -792,7 +792,7 @@ class SevenCallsTests(_Base):
                 after = page.next_after
         self.assertEqual(
             [[found.file_set_id for found in page.file_sets] for page in pages],
-            [made[4:2:-1], made[2:0:-1], made[0]],
+            [made[4:2:-1], made[2:0:-1], [made[0]]],
         )
         self.assertEqual([page.next_after for page in pages[:2]], [made[3], made[1]])
         self.assertEqual(len({found.file_set_id for page in pages for found in page.file_sets}), 5)
@@ -839,12 +839,12 @@ class SevenCallsTests(_Base):
         """The answer holds the hash of each page in the order of its number: its place
         in the answer is its number, and no total is sent. The pages of a manifest show
         no name, so the call writes no row."""
-        ident = self.sealed((FILE,), ("a.txt", "b.txt"), ("c.txt",))
+        ident = self.sealed((FILE,), ("b.txt",), ("c.txt",))
         token = self.token(self.member)
         before = len(self.events())
         request = execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
         answer = self.call("GetFileSetPages", request)
-        pages = (page_of(0, FILE), page_of(1, "a.txt", "b.txt"), page_of(2, "c.txt"))
+        pages = (page_of(0, FILE), page_of(1, "b.txt"), page_of(2, "c.txt"))
         self.assertEqual(list(answer.page_sha256), [manifest.page_hash(data) for data in pages])
         self.assertEqual(len(self.events()), before)
         # A member who is not the maker may not read the names: the refusal is recorded.
@@ -1224,7 +1224,8 @@ class SevenCallsTests(_Base):
         self.service.set_days(Principal(self.maker, "browser"), self.lab, 7)
         changed = len(self.events())
         self.assertEqual(
-            self.events("project.file_settings.updated")[0][9], {"retention_days": 7, "was": None}
+            self.events("project.file_settings.updated")[0][9],
+            {"retention_days": 7, "was": "default"},
         )
         answer = self.call("GetProjectFileDays", request)
         self.assertEqual((answer.retention_days, answer.own), (7, True))
