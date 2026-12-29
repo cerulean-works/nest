@@ -566,6 +566,18 @@ class _Act:
             return None
         return max(0.0, self.end - _now())
 
+    def _pause(self, wait: float) -> None:
+        """Sleeps `wait` seconds before a call is sent again. What is left to the end
+        of this act is read right before the sleep, never taken from before a call
+        that took time: the sleep is cut to what is left. [`_Ended`] when nothing is
+        left, then or when the sleep used up the rest: no sleep is taken then."""
+        left = self._left()
+        if left == 0.0:
+            raise _Ended
+        _sleep(wait if left is None else min(wait, left))
+        if self._left() == 0.0:
+            raise _Ended
+
     def change(self, name: str, request: Any, unknown: str) -> Any:
         """One call that changes something, sent as `send` sends it. `unknown` is what
         the error says when the call ended and the SDK cannot say whether the
@@ -591,11 +603,12 @@ class _Act:
                 raise _Ended
             wait = _rate.pace()
             if wait > 0:
-                _sleep(wait if left is None else min(wait, left))
-                left = self._left()
-                if left == 0.0:
-                    raise _Ended
+                self._pause(wait)
             metadata = client.poll_metadata(self.config, self.metadata, self.session)
+            # Read after the session was read again: making its token new takes time.
+            left = self._left()
+            if left == 0.0:
+                raise _Ended
             deadline = limit if left is None else min(limit, left)
             with rpc_context(f"the file set call ({name})", deadline):
                 try:
@@ -607,7 +620,7 @@ class _Act:
                             status = cast(grpc.Call, exc).code().name
                             raise FileSetUnknownError(unknown, status=status) from None
                         raise _failed(exc, self, deadline) from None
-                    _sleep(wait if left is None else min(wait, left))
+                    self._pause(wait)
                     continue
             return answer
 

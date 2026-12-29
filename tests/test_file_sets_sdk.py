@@ -2229,6 +2229,68 @@ def test_the_listing_is_sent_with_the_token_as_it_stands_then(listing, monkeypat
     assert len(asked(listing, "ListEligibleProjects")) == 1
 
 
+def timed_call(act, clock, name, *, slow=0):
+    """Stands in for the call `name` on the act and keeps each call: when it was sent
+    and the seconds it was given. The call number `slow` (from 1) takes 9 seconds on
+    the clock of the test, after it was sent."""
+    real = getattr(act.stub, name)
+
+    def send(request, timeout=None, metadata=None):
+        clock.calls.append((clock.now, timeout))
+        if len(clock.calls) == slow:
+            clock.now += 9.0
+        return real(request, timeout=timeout, metadata=metadata)
+
+    setattr(act.stub, name, send)
+
+
+def test_the_wait_after_a_slow_call_is_cut_to_what_is_left_to_the_end(refusing, monkeypatch):
+    """The case of the review: 10 seconds are left when a call of an act with an end
+    is sent. The call takes 9 seconds and is refused with no kind, and the SDK would
+    wait 8 seconds. What is left is read again right before that wait: the wait is cut
+    to the second that is left, and no call is sent after the end."""
+    refusing.endings["GetFileSet"] = [UNMARKED] * 3
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+
+    with _Act() as act:
+        act.end = 16.0
+        timed_call(act, clock, "GetFileSet", slow=3)
+        with pytest.raises(file_set_calls._Ended):
+            act.send("GetFileSet", ASKED)
+
+    assert clock.calls == [(0.0, 16.0), (2.0, 14.0), (6.0, 10.0)]
+    assert clock.waits == [2, 4, 1]
+    assert clock.now == 16.0
+    assert len(asked(refusing)) == 3
+
+
+def test_the_time_a_new_token_takes_is_taken_off_what_a_call_may_take(controller, monkeypatch):
+    """The session is read again right before a call is sent, and making its token new
+    takes 7 seconds. What is left is read after that, so the call gets only the 3
+    seconds left to the end, not the 10 that were left before."""
+    controller.service.answers["get"] = view()
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    real = client.poll_metadata
+
+    def refreshed(config, metadata, session):
+        clock.now += 7.0
+        return real(config, metadata, session)
+
+    monkeypatch.setattr(client, "poll_metadata", refreshed)
+
+    with _Act() as act:
+        act.end = 10.0
+        timed_call(act, clock, "GetFileSet")
+        act.send("GetFileSet", ASKED)
+
+    assert clock.calls == [(7.0, 3.0)]
+    assert len(controller.service.calls) == 1
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""
