@@ -26,8 +26,9 @@ from test_file_set_rpc import LIMITS, PRINCIPAL, PROJECT, SET
 from nest import file_objects, manifest
 from nest.authz import FileSetService, FileSetView
 from nest.authz.file_sets import MissingFile
-from nest.db.file_sets import Page
-from nest.errors import FileSetHashError, FileSetStateError
+
+# The classes the service raises, which `FileSetRpc` ends as a refusal.
+from nest.db.file_sets import FileSetHashError, FileSetStateError, Page
 from nest.file_set_rpc import FileSetRpc
 from nest.files import FileBucketClient
 from nest.proto import execution_pb2_grpc
@@ -58,8 +59,20 @@ def client_of(store: FileStore) -> FileBucketClient:
     )
 
 
+# The words of the service (`authz/file_sets.py`) for a call made on a file
+# set that is not in the state it asks for.
+_NO_UPLOADING = "A file set that is {state} is given no upload link and lists no missing file"
+_NO_PAGE = "A file set that is {state} takes no page"
+_SEALED_ALREADY = (
+    "A file set that is ready is sealed already: the hash or the mark of keeping asked "
+    "is not the one it has; delete the set and start a new one"
+)
+
+
 class TransferService(FileSetServiceStandIn):
-    """The service of a send for one file set of inputs, in the memory."""
+    """The service of a send for one file set of inputs, in the memory. It
+    refuses the calls the service refuses on a file set that is not `uploading`,
+    with the words of the service."""
 
     def __init__(self, store: FileStore) -> None:
         super().__init__()
@@ -105,6 +118,8 @@ class TransferService(FileSetServiceStandIn):
 
     def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
         self._kept("put_page", principal, file_set_id, data, limits=limits)
+        if self.state != "uploading":
+            raise FileSetStateError(_NO_PAGE.format(state=self.state))
         entries, number = file_objects.check_page(data)
         if number != len(self.hashes):
             raise FileSetStateError("A page of the manifest is not the next page of the set.")
@@ -124,10 +139,12 @@ class TransferService(FileSetServiceStandIn):
 
     def missing(self, principal: Any, file_set_id: Any, number: int) -> Any:
         self._kept("missing", principal, file_set_id, number)
+        self._open()
         return self._missing(str(file_set_id), number)
 
     def upload_links(self, principal: Any, file_set_id: Any, number: int) -> Any:
         self._kept("upload_links", principal, file_set_id, number)
+        self._open()
         set_id = str(file_set_id)
         first, last = number * manifest.PAGE_FILES, (number + 1) * manifest.PAGE_FILES
         # As the service does: a link for each record of the page, also for a
@@ -136,6 +153,11 @@ class TransferService(FileSetServiceStandIn):
             (place, entry) for place, entry in enumerate(self.entries) if first <= place < last
         ]
         return self.objects_kept.upload_links(set_id, placed)
+
+    def _open(self) -> None:
+        """A call that the service answers only while the file set is `uploading`."""
+        if self.state != "uploading":
+            raise FileSetStateError(_NO_UPLOADING.format(state=self.state))
 
     def seal(
         self,
@@ -148,6 +170,9 @@ class TransferService(FileSetServiceStandIn):
     ) -> Any:
         self._kept("seal", principal, file_set_id, manifest_sha256, kept=kept, limits=limits)
         if self.state == "ready":
+            # The seal asked again must be the one the file set has.
+            if manifest_sha256 != manifest.manifest_hash(self.hashes):
+                raise FileSetStateError(_SEALED_ALREADY)
             return self._view()
         if manifest_sha256 != manifest.manifest_hash(self.hashes):
             raise FileSetHashError("The hash is not the hash of the pages accepted.")

@@ -1449,15 +1449,19 @@ def _finished(
     root: Path,
     jobs: int,
     entries: Sequence[manifest.Entry],
+    ready: bool = False,
 ) -> FileSet:
     """Puts the pages of `made` in the file set from `first` on, sends the files
     the store has not got, page by page, and seals the set. A page is asked for
-    its links only when it has a file missing."""
+    its links only when it has a file missing. A file set that is `ready` is
+    asked for no missing file: the service lists none for a set that is not
+    `uploading`. The seal is asked again, and answers the set as it stands."""
     _put_pages(act, ident, made, first)
-    for number in range(len(made)):
-        absent = missing(act, ident, number)
-        if absent:
-            _files_sent(act, ident, number, absent, root, jobs, entries)
+    if not ready:
+        for number in range(len(made)):
+            absent = missing(act, ident, number)
+            if absent:
+                _files_sent(act, ident, number, absent, root, jobs, entries)
     whole = manifest.manifest_hash(manifest.page_hash(data) for data in made)
     return seal(act, ident, whole)
 
@@ -1548,7 +1552,9 @@ def send_files(
             ready = found.state == "ready"
             accepted = pages(act, taken)
             file_transfer.compare_pages(walked.pages, accepted)
-            return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
+            return _finished(
+                act, taken, walked.pages, len(accepted), root, count, walked.entries, ready=ready
+            )
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
         if known is not None and not ready:

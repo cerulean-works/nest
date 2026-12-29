@@ -1294,13 +1294,10 @@ def test_a_set_that_is_ready_is_answered_sealed_when_its_folder_is_sent_again(
     sent = file_set_calls.send_files(where, file_set_id=IDENT)
 
     assert (sent.file_set_id, sent.state) == (IDENT, "ready")
-    assert names_of(served)[before:] == [
-        "GetFileSet",
-        "GetFileSetPages",
-        "GetFileSetMissingFiles",
-        "SealFileSet",
-    ]
+    # The service refuses the call for the missing files on a set that is ready.
+    assert names_of(served)[before:] == ["GetFileSet", "GetFileSetPages", "SealFileSet"]
     assert held_bodies(store) == [b"faces"]
+    assert served.service.state == "ready"
 
 
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):

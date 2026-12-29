@@ -313,7 +313,8 @@ the same error, which also fits that case:
 
 When they agree, only the pages the set did not accept and the files it has
 not got are sent, then the seal is asked. A set that is `ready` is answered as
-it stands when the folder is the one it was sealed from, with no change made.
+it stands when the folder is the one it was sealed from: no file is asked for
+as missing, and the seal is asked again.
 
 **A fault found at the seal.** The seal checks that the file store holds the
 pages and the files of the set. When it does not, the send ends with

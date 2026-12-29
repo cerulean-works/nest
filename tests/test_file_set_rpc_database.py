@@ -430,8 +430,9 @@ class CallsTests(_Base):
         """A folder is sent and its file set is sealed. When the folder is sent
         again with the ID of that set, the calls the SDK makes are answered as the
         service answers them for a set that is `ready`: the pages are those of the
-        folder, so the comparison of the SDK passes; no file is missing; and the
-        seal, asked with the hash the SDK gives, answers the set as it stands."""
+        folder, so the comparison of the SDK passes; the call for the missing files
+        is refused, so the SDK makes it no more; and the seal, asked again with the
+        hash the SDK gives, answers the set as it stands."""
         ident = self.create().file_set_id
         data = page_of(0, FILE)
         files = tempfile.TemporaryDirectory()
@@ -450,15 +451,20 @@ class CallsTests(_Base):
         pages = self.call(
             "GetFileSetPages", execution_pb2.GetFileSetPagesRequest(file_set_id=ident)
         ).page_sha256
-        absent = self.call(
+        refused = self.refused(
             "GetFileSetMissingFiles", execution_pb2.GetFileSetMissingFilesRequest(file_set_id=ident)
-        ).files
+        )
         again = self.call("SealFileSet", asked)
 
         self.assertEqual(found.state, "ready")
         self.assertEqual(list(pages), [manifest.page_hash(data)])
         file_transfer.compare_pages(file_transfer.walk(Path(files.name)).pages, list(pages))
-        self.assertEqual(len(absent), 0)
+        # The service lists no missing file for a set that is not uploading.
+        self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(
+            refused.details(),
+            "A file set that is ready is given no upload link and lists no missing file",
+        )
         self.assertEqual(
             (again.state, again.file_set_id, again.created_at), ("ready", ident, sealed.created_at)
         )
