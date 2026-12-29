@@ -1081,3 +1081,71 @@ def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_as_given(t
     assert str(refused.value) == (
         f"The folder {escaped(closed)} could not be read: permission denied."
     )
+
+
+class AsPath:
+    """A path object whose `__fspath__` answers what it was made with."""
+
+    def __init__(self, path: bytes) -> None:
+        self.path = path
+
+    def __fspath__(self) -> bytes:
+        return self.path
+
+
+def test_a_folder_given_as_bytes_is_opened_by_that_path(tmp_path):
+    """The folder is given as bytes, or by a path object that answers bytes:
+    the system functions take both, and so does the SDK. The folder is walked
+    as when it is given as text, and an error names it as text."""
+    root = tree(tmp_path / "folder", "a.txt")
+    raw = os.fsencode(root)
+    for given, missing in [(raw, raw + b"/missing"), (AsPath(raw), AsPath(raw + b"/missing"))]:
+        walked = file_transfer.walk(given)
+
+        assert [entry.path for entry in walked.entries] == ["a.txt"]
+        assert (walked.root.path, walked.root.given) == (root, str(root))
+        assert walked.root.closed
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(missing)
+        assert str(refused.value) == f"The folder {root / 'missing'} is not a folder."
+
+
+def test_a_folder_whose_name_is_a_byte_that_is_not_utf_8_is_walked_when_given_as_bytes(tmp_path):
+    """The name of the folder holds a byte that is no UTF-8, so the folder has
+    no name as text that the system tells apart from another. Given as bytes,
+    it is opened by that name; an error names it with that byte escaped."""
+    root = tmp_path / "folder"
+    root.mkdir()
+    named = os.fsencode(root) + b"/bad\xff name"
+    os.mkdir(named)
+    with open(named + b"/a.txt", "wb") as source:
+        source.write(b"a.txt")
+
+    walked = file_transfer.walk(named)
+
+    assert [entry.path for entry in walked.entries] == ["a.txt"]
+    with pytest.raises(ValueError) as refused:
+        file_transfer.walk(named + b"/missing")
+    assert str(refused.value) == f"The folder {root}/bad\\udcff name/missing is not a folder."
+
+
+def test_a_folder_given_as_something_that_is_no_path_is_a_type_error_before_anything_is_opened(
+    tmp_path, monkeypatch
+):
+    """What is no text, no bytes and no path object names no folder: the send
+    ends with `TypeError` before anything is opened. It does not say that a
+    number or `None` is no folder."""
+    opened = []
+    real = os.open
+
+    def opening(name, *args, **kwargs):
+        opened.append(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+    for given in (123, None, ["folder"], object()):
+        with pytest.raises(TypeError) as refused:
+            nest.send_files(given)
+        assert str(refused.value).startswith("The folder is given as text or as a path, not as")
+    assert opened == []

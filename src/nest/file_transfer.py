@@ -84,7 +84,15 @@ def open_root(directory) -> manifest.Root:
     text; and `TypeError` when it is no path. Raises `ValueError`, naming the
     folder as it was given, when it is missing, is not a folder or is a loop
     of links. Raises `InvalidManifestError`, naming the folder as it was
-    given, when it cannot be opened, as when it cannot be read."""
+    given, when it cannot be opened, as when it cannot be read.
+
+    `directory` may be text, bytes or any path object, as the functions of the
+    system take a path: a folder whose name is not UTF-8 may be given as
+    bytes."""
+    if not isinstance(directory, str | bytes | os.PathLike):
+        raise TypeError(
+            f"The folder is given as text or as a path, not as {type(directory).__name__}."
+        )
     shown = _shown(directory)
     if not shown:
         raise ValueError("The folder to send is named by an empty text.")
