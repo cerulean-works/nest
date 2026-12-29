@@ -10,8 +10,10 @@ import json
 import logging
 import os
 import pickle
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -1932,6 +1934,72 @@ def test_an_answer_the_store_gave_while_the_body_waited_is_read_once_the_call_ti
         "The link of the file a.bin (place 0) was refused once by the file store; ask again later."
     )
     assert (store.made, store.early) == (0, None)
+
+
+@pytest.mark.skipif(not ssl.HAS_TLSv1_3, reason="this Python has no TLS 1.3")
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl makes no certificate")
+def test_a_store_that_answers_nothing_over_tls_ends_the_call_near_the_limit(tmp_path, monkeypatch):
+    """Over TLS 1.3 the store holds the upload up: it reads nothing of the body
+    and answers nothing. The body runs out of time after `SEND_SECONDS`, three
+    seconds here. Bytes wait on the connection that are no answer, so the look
+    for one ends after `LOOK_SECONDS` on its own: the call ends near four
+    seconds, and not at twice the limit."""
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 3.0)
+    keys = tmp_path / "tls"
+    keys.mkdir()
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=test",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(keys / "key"),
+            "-out",
+            str(keys / "cert"),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(keys / "cert", keys / "key")
+    # The SDK of the test trusts the certificate of the store.
+    monkeypatch.setattr(
+        file_transfer._EarlyAnswerSecure, "_given", ssl.create_default_context(cafile=keys / "cert")
+    )
+    store = FileStore(bucket=BUCKET, access_key_id="testing", secret_access_key="secret")
+    store.start(context)
+    try:
+        body = body_of(40 * 1024 * 1024)
+        where = tmp_path / "a.bin"
+        where.write_bytes(body)
+        link = link_for(store, body)
+        store.silent = 8.0
+        began = time.monotonic()
+        with pytest.raises(FileTransferError) as failed:
+            file_transfer.send_file(link, where.parent)
+        held = time.monotonic() - began
+    finally:
+        store.stop()
+    assert str(failed.value) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (
+        file_transfer.SEND_SECONDS
+        <= held
+        < file_transfer.SEND_SECONDS + 2 * file_transfer.LOOK_SECONDS
+    )
 
 
 def test_send_file_answers_the_size_and_the_sha256_of_a_link_the_store_answers_412(store, tmp_path):

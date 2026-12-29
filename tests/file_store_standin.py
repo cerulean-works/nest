@@ -41,6 +41,7 @@ import base64
 import hashlib
 import hmac
 import os
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -142,12 +143,18 @@ class FileStore:
         link, the bytes of its body it reads first, and for how many seconds it
         then holds the connection open without reading on; the rest of the body
         is not read."""
+        self.silent: float = 0.0
+        """When above zero, for how many seconds the next upload through a link
+        is held with nothing of its body read and nothing answered: a store
+        that answers nothing. The count is set back to zero then."""
         self.refuse_unread = 0
         """How many requests through a link are refused next before their body
         is read, each with the 403 a store answers to a link that ran out. The
         connection is closed then, with its body unread."""
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
+        self._scheme = "http"
+        """What the server speaks: `http`, or `https` when it was started over TLS."""
 
     def _running(self) -> tuple[_Server, threading.Thread]:
         """The server and its thread; stops when the stand-in is not started."""
@@ -158,10 +165,14 @@ class FileStore:
     @property
     def endpoint_url(self) -> str:
         server, _ = self._running()
-        return f"http://{LOOPBACK}:{server.server_address[1]}"
+        return f"{self._scheme}://{LOOPBACK}:{server.server_address[1]}"
 
-    def start(self) -> None:
+    def start(self, context: ssl.SSLContext | None = None) -> None:
+        """Starts the server, over TLS when a `context` is given."""
         self._server = _Server((LOOPBACK, 0), _Handler)
+        if context is not None:
+            self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
+            self._scheme = "https"
         self._server.store = self
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -478,6 +489,10 @@ class _Handler(BaseHTTPRequestHandler):
             if held:
                 # The connection stays open, with the rest of the body unread.
                 time.sleep(held)
+            return
+        if store.silent and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            held, store.silent = store.silent, 0.0
+            time.sleep(held)
             return
         if store.refuse_unread and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
             store.refuse_unread -= 1
