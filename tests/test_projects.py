@@ -33,7 +33,6 @@ from nest.db import (
     hash_token,
     load_migrations,
     sync_providers,
-    upgrade,
 )
 from nest.db._transaction import transaction
 from nest.errors import DatabaseUnavailableError
@@ -49,9 +48,7 @@ def in_hours(hours: float) -> datetime:
 class _Base(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = Database(
             load_database_config(
                 {"NEST_DATABASE_URL": self.url, "NEST_DATABASE_POOL_MAX_SIZE": "8"}

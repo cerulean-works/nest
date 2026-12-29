@@ -45,6 +45,8 @@ from nest.wheel_store import (
 GB = 1024**3
 LIMIT = 99 * GB
 DAY = timedelta(days=1)
+TEST_SECONDS = 60.0
+"""More than any test here takes."""
 
 
 def _sha(number: int) -> str:
@@ -179,6 +181,9 @@ class World:
                     ends.append("gone")
                 elif name.partition(".")[0] in self.stuck:
                     ends.append("aside")
+                elif not delete and directory == "builds" and f"builds/{name}" in self.files:
+                    del self.files[path]
+                    ends.append("replaced")
                 elif delete:
                     del self.files[path]
                     self.deleted.append(f"{directory}/{name}")
@@ -291,8 +296,20 @@ def _together(*calls: Callable[[], Any], world: World | None = None) -> list[Any
 def world(monkeypatch):
     monkeypatch.setattr(store_cleanup, "BUSY_PAUSE", 0.0)
     made = World()
+    # A pass that never ends would keep the test, and CI, for ever. This ends it.
+    slow = threading.Event()
+
+    def end() -> None:
+        slow.set()
+        made.cleaner.close()
+
+    limit = threading.Timer(TEST_SECONDS, end)
+    limit.daemon = True
+    limit.start()
     yield made
+    limit.cancel()
     made.cleaner.close()
+    assert not slow.is_set(), "a pass or a run took too long"
     assert not made.turns._queue, "a turn was not given back"
     assert not made.space._promised and not made.space._files, "room stays reserved"
 
@@ -717,8 +734,12 @@ def test_an_answer_counts_no_more_when_the_database_is_away(world):
     assert world.ask(GB) == "nothing" and world.passes == 2
 
 
-def test_a_run_that_comes_when_a_pass_is_over_gets_the_next_one(world):
-    """The pass has decided already that nothing more has to go."""
+@pytest.mark.parametrize("silent", [False, True])
+def test_a_run_that_comes_when_a_pass_is_over_gets_the_next_one(world, silent):
+    """The pass has decided already that nothing more has to go, whatever Slurm said."""
+    if silent:
+        world.cleaner.jobs = cast(Any, _Silent())
+        world.put("builds/7")
     first, second = world.wheel(9), world.wheel(8)
     late: list[Any] = []
     thread = threading.Thread(target=lambda: late.append(world.ask(3 * GB)))
@@ -795,10 +816,10 @@ def test_nothing_goes_when_the_only_run_is_cancelled_meanwhile(world, caplog):
     assert (world.records, outcomes, world.steps.count("take")) == ([], [], 1)
 
 
-def _waiting(world: World, short: int) -> _Request:
+def _waiting(world: World, short: int, needed: int | None = None) -> _Request:
     """A run that waits for room. To cancel it, take it out of `_requests`."""
     freed = world.cleaner._freed
-    request = _Request(object(), short, freed + short, freed)
+    request = _Request(object(), needed or short, freed + short, freed)
     world.cleaner._requests.append(request)
     return request
 
@@ -1031,6 +1052,444 @@ def test_small_asks_count_too(world, asked, monkeypatch):
     world.cleaner.start()
     assert world.download(_new(1, None)) == "store_busy"
     assert asked == [small - 1] * 2 and len(world.deleted) == 2
+
+
+class _Silent:
+    """`BuildJobs` for a Slurm that gives no answer."""
+
+    silent = False
+    asked = 0
+
+    def begin(self) -> None:
+        self.silent = False
+
+    def look(self, jobs):
+        return self.states(jobs)
+
+    def states(self, jobs):
+        self.silent = True
+        self.asked += 1
+        return {}
+
+
+class _Slurm(_Silent):
+    """`BuildJobs` for a Slurm that says the same about every job."""
+
+    def __init__(self, state: str = "ended"):
+        self.state = state
+
+    def states(self, jobs):
+        return dict.fromkeys(jobs, self.state)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_build_that_ended_goes_although_that_helps_no_run(world, cancelled):
+    """Unlike other files (`_check_wanted`). It is no room for a run that needs more."""
+    world.cleaner.jobs = cast(Any, _Slurm())
+    build = world.put("builds/7", GB)
+    partial, wheel = world.partial(_sha(7)), world.wheel(9)
+    request = _waiting(world, 4 * GB if cancelled else 6 * GB)
+
+    def on(step: str) -> None:
+        if step == "take" and cancelled:
+            world.cleaner._requests.clear()
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    assert world.deleted == [build] and set(world.files) == {partial, wheel}
+    assert world.records == [
+        ("collecting", "succeeded", "space", {"builds_files": 1, "builds_bytes": GB}),
+        ("collected", "succeeded", "space", {"builds_files": 1, "builds_bytes": GB}),
+    ]
+    if cancelled:
+        assert request.answer is None and world.cleaner._nothing is None
+    else:
+        # At once, and without the build's bytes: those are free already.
+        assert request.answer == "nothing"
+        assert world.cleaner._nothing is not None and world.cleaner._nothing.possible == 4 * GB
+
+
+@pytest.mark.parametrize("short", [1, 2])
+def test_no_more_goes_than_a_build_that_ended_leaves_to_free(world, short):
+    world.cleaner.jobs = cast(Any, _Slurm())
+    build, wheel = world.put("builds/7", GB), world.wheel(9)
+    request = _waiting(world, short * GB)
+    world.cleaner.clean(room=True)
+    assert request.answer == "freed" and world.passes == 1
+    assert world.deleted == ([build] if short == 1 else [build, wheel])
+    assert world.space._promised == {request.run: short * GB}
+    world.space.end(request.run)
+
+
+def test_a_small_build_is_not_a_whole_step(world, asked):
+    """Otherwise it would count as one, and the largest wheel would seem to be reached."""
+    world.cleaner.jobs = cast(Any, _Slurm())
+    world.max_wheel_bytes = package_download.ROOM_STEP
+    build, wheel = world.put("builds/7", 10), world.wheel(2, 1000)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [500])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) is None
+    assert world.deleted == [build, wheel] and sum(asked) < 500
+
+
+@pytest.mark.parametrize(
+    ("state", "days", "remembered"),
+    [("queued", 0, False), ("queued", 2, False), ("unclear", 0.9, False), ("unclear", 1, True)],
+)
+def test_nothing_is_not_remembered_while_a_build_may_end(world, state, days, remembered):
+    """The run may be cancelled already, so nobody would see that its job ends later."""
+    world.cleaner.jobs = slurm = cast(Any, _Slurm(state))
+    build = world.put("builds/7", GB, days=days)
+    world.cleaner.start()
+    assert world.ask(GB) == "nothing"
+    slurm.state = "ended"
+    assert world.ask(GB) == ("nothing" if remembered else "freed")
+    assert world.passes == (1 if remembered else 2)
+    assert world.deleted == ([] if remembered else [build])
+
+
+@pytest.mark.parametrize("proof", [1, 2])
+@pytest.mark.parametrize("state", ["queued", "unclear", "no answer"])
+def test_nothing_is_not_remembered_when_a_build_starts_again_during_the_pass(world, state, proof):
+    """The first look says that it has ended, and only a proof right before or after it is
+    set aside says something else. The run that waits is over already."""
+    world.cleaner.jobs = slurm = cast(Any, _Slurm())
+    proofs: list[int] = []
+
+    def states(jobs):
+        proofs.append(len(proofs) + 1)
+        if proofs[-1] != proof:
+            return dict.fromkeys(jobs, "ended")
+        slurm.silent = state == "no answer"
+        return {} if slurm.silent else {job: state if job == 7 else "ended" for job in jobs}
+
+    slurm.look, slurm.states = lambda jobs: dict.fromkeys(jobs, "ended"), states
+    again, ended = world.put("builds/7", GB, days=2), world.put("builds/8", GB)
+    world.cleaner.start()
+    assert world.ask(3 * GB) == ("unsure" if state == "no answer" else "nothing")
+    kept = {again, ended} if state == "no answer" else {again}
+    assert set(world.files) == kept and world.cleaner._nothing is None
+    # Its job ends within the two minutes, and that is seen.
+    assert world.ask(GB) == "freed"
+    assert world.passes == 2 and world.files == {}
+
+
+def test_a_run_ends_at_once_when_slurm_could_have_made_the_difference(world, caplog):
+    """It isn't said to be full, and no later run hears it either."""
+    world.cleaner.jobs = jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    old = world.wheel(2)
+    world.wheel(50, LIMIT - world.used, protected=True)
+    world.cleaner.start()
+    with _signals(caplog) as outcomes:
+        assert world.download(_new(1, 4 * GB)) == "store_busy"
+    assert (world.passes, jobs.asked, outcomes) == (1, 1, [])
+    assert world.deleted == [] and world.cleaner._nothing is None
+    # When the other files are enough, it changes nothing.
+    assert world.download(_new(2)) is None
+    assert world.deleted == [old] and "builds/7" in world.files
+    # And when Slurm answers, the store is full.
+    jobs.states = lambda jobs: dict.fromkeys(jobs, "queued")
+    assert world.download(_new(3, 4 * GB)) == "store_full"
+
+
+@pytest.mark.parametrize("silent", [True, False])
+@pytest.mark.parametrize("larger", [1, 4])
+def test_without_slurm_only_the_runs_that_got_room_look_again(world, larger, silent):
+    """What was deleted is for another run, so it says nothing about this one's chances."""
+    world.cleaner.jobs = cast(Any, _Silent() if silent else _Slurm("queued"))
+    build, wheel = world.put("builds/7", 50 * GB), world.wheel(9, GB)
+    second = _waiting(world, larger * GB)
+    first = _waiting(world, GB)
+    if larger == 1:
+        first, second = second, first  # Who came first gets it.
+    world.cleaner.clean(room=True)
+    assert world.space._promised == {first.run: GB}
+    world.space.end(first.run)
+    assert (first.answer, second.answer) == ("freed", "unsure" if silent else "freed")
+    assert world.deleted == [wheel] and set(world.files) == {build}
+    assert world.cleaner._requests == [] and world.cleaner._nothing is None
+
+
+@pytest.mark.parametrize("room", [True, False])
+@pytest.mark.parametrize("silent", [True, False])
+def test_an_old_build_directory_that_is_replaced_is_seen(world, caplog, silent, room):
+    """Its job starts again while it is aside. The new one is that job's, so it may go soon,
+    and nothing is remembered."""
+    world.cleaner.jobs = slurm = cast(Any, _Slurm())
+    build = world.put("builds/7", GB, days=2)
+    world.space.removed(-10 * GB)
+
+    def on(step: str) -> None:
+        if step == "take":
+            world.on = lambda step: None
+
+            def states(jobs):
+                world.put(build, 5)
+                slurm.silent = silent
+                return {} if silent else dict.fromkeys(jobs, "queued")
+
+            slurm.states = states
+
+    world.on = on
+    slurm.look = lambda jobs: dict.fromkeys(jobs, "ended")
+    request = _waiting(world, 5 * GB) if room else None
+    with _signals(caplog) as outcomes:
+        world.cleaner.clean(room=room)
+    assert [file.disk for file in world.files.values()] == [5] and build in world.files
+    assert world.records[-1] == (
+        "collected",
+        "succeeded",
+        "ended",
+        {"builds_files": 1, "builds_bytes": GB},
+    )
+    said = [r for r in world.records if "builds_files" in r[3]]
+    assert len(said) == 1 and outcomes == ["removed"]
+    assert (world.space._used, world.cleaner._freed) == (9 * GB, GB)
+    [line] = [m for m in caplog.messages if "instead of put back" in m]
+    assert line.endswith(f"directories=1 bytes={GB}")
+    if request is not None:
+        assert request.answer == ("unsure" if silent else "nothing")
+        assert world.cleaner._nothing is None
+
+
+def test_more_leftovers_are_ended_after_replaced_ones(world):
+    """One look finds three."""
+    world.cleaner.jobs = cast(Any, _Slurm("queued"))
+    for job in (1, 2, 3, 4):
+        world.put(store_cleanup.aside_path(f"builds/{job}", "1" * 32), GB)
+        world.put(f"builds/{job}", 5)
+    world.cleaner.clean(room=True)
+    assert set(world.files) == {f"builds/{job}" for job in (1, 2, 3, 4)}
+    assert [r[3]["builds_files"] for r in world.records] == [3, 1]
+
+
+def test_without_slurm_a_larger_run_ends_in_the_pass_that_helps_a_smaller_one(world):
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    wheel = world.wheel(9, GB)
+    world.wheel(50, LIMIT - world.used, protected=True)
+    calls = [lambda size=size: world.download(_new(size, size * GB)) for size in (4, 1)]
+    assert _together(*calls, world=world) == ["store_busy", None]
+    assert world.deleted == [wheel] and world.passes == 1
+
+
+def _cancel(world: World, monkeypatch, request: _Request) -> None:
+    """Right before the runs get their answers."""
+    real = world.cleaner._answer
+
+    def answer(possible):
+        world.cleaner._requests.remove(request)
+        real(possible)
+
+    monkeypatch.setattr(world.cleaner, "_answer", answer)
+
+
+@pytest.mark.parametrize(("larger", "answered"), [(2, "freed"), (4, "unsure")])
+def test_without_slurm_a_run_may_take_the_room_of_one_that_was_cancelled(
+    world, monkeypatch, larger, answered
+):
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    world.wheel(9, 2 * GB)
+    first, second = _waiting(world, GB), _waiting(world, larger * GB)
+    _cancel(world, monkeypatch, first)
+    world.cleaner.clean(room=True)
+    assert (first.answer, second.answer) == (None, answered)
+    promised = {second.run: 2 * GB} if answered == "freed" else {}
+    assert world.space._promised == promised
+    world.space.end(second.run)
+
+
+@pytest.mark.parametrize(
+    ("third", "wheels", "answered"),
+    [
+        (1, 2, "freed"),  # Exactly the room of the cancelled one.
+        (2, 2, "unsure"),
+        (2, 3, "freed"),  # It looks again, and one more wheel can go for it.
+        (3, 3, "unsure"),
+    ],
+)
+def test_without_slurm_only_the_room_of_the_cancelled_run_is_there_for_others(
+    world, monkeypatch, third, wheels, answered
+):
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    for number in range(wheels):
+        world.wheel(9 + number, GB)
+    cancelled, helped, other = (_waiting(world, size * GB) for size in (1, 1, third))
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (cancelled.answer, helped.answer, other.answer) == (None, "freed", answered)
+    assert len(world.deleted) == 2
+    promised = {helped.run: GB} | ({other.run: GB} if third == 1 else {})
+    assert world.space._promised == promised
+    for request in (helped, other):
+        world.space.end(request.run)
+
+
+def _three_downloads(world: World, monkeypatch) -> list[Any]:
+    """Runs of 1, 1 and 2 GB wait, and Slurm is silent. The first one is cancelled when 2 GB
+    were deleted. Each of the unused wheels has 1 GB."""
+    world.put("builds/7", LIMIT - world.used)
+    cancelled = threading.Event()
+    real, requests = world.cleaner._answer, world.cleaner._requests
+
+    def answer(possible):
+        if not cancelled.is_set():
+            [first] = [r for r in requests if cast(Any, r.run).wheels == [_new(1, GB)]]
+            cancelled.set()
+            deadline = time.monotonic() + 30
+            while first in requests and time.monotonic() < deadline:
+                with world.cleaner._changed:
+                    world.cleaner._changed.notify_all()
+                time.sleep(0.001)
+        real(possible)
+
+    monkeypatch.setattr(world.cleaner, "_answer", answer)
+    return _together(
+        lambda: world.download(_new(1, GB), wanted=lambda age: not cancelled.is_set()),
+        lambda: world.download(_new(2, GB)),
+        lambda: world.download(_new(3, 2 * GB)),
+        world=world,
+    )
+
+
+def test_without_slurm_the_next_pass_makes_room_for_a_run_that_looks_again(world, monkeypatch):
+    world.cleaner.jobs = cast(Any, _Silent())
+    wheels = [world.wheel(number, GB) for number in (11, 10, 9)]
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, None]
+    assert world.deleted == wheels and world.passes == 2
+    assert {f"wheels/{_new(number).sha256}" for number in (2, 3)} < set(world.files)
+    assert world.used == LIMIT
+
+
+def test_without_slurm_a_run_looks_again_only_once_for_the_same_files(world, monkeypatch):
+    """Another run needs the last wheel by then."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    last = [world.wheel(number, GB) for number in (11, 10, 9)][-1]
+
+    def on(step: str) -> None:
+        if step == "take" and world.passes == 2:
+            world.uses[_sha(9)] = StoreUse(True, timedelta())
+
+    world.on = on
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, "store_busy"]
+    assert last in world.files and len(world.deleted) == 2
+    assert (world.passes, world.steps.count("take")) == (2, 2)
+
+
+@pytest.mark.parametrize("looked", ["silent", "ended"])
+def test_without_slurm_a_build_is_no_room_to_look_again_for(world, monkeypatch, looked):
+    """It has far more than the run needs, but nobody knows whether it can go."""
+    world.cleaner.jobs = jobs = cast(Any, _Silent())
+    if looked == "ended":  # Silent only once its directory is aside.
+        jobs.look = lambda builds: dict.fromkeys(builds, "ended")
+    for number in (11, 10):
+        world.wheel(number, GB)
+    first, *others = _three_downloads(world, monkeypatch)
+    assert isinstance(first, DownloadStopped) and others == [None, "store_busy"]
+    assert "builds/7" in world.files and world.passes == 1
+
+
+def test_without_slurm_a_run_that_has_its_room_comes_before_a_smaller_one(world, monkeypatch):
+    """The smaller one didn't fit beside the one that is cancelled."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    world.wheel(9, 5 * GB)
+    cancelled = _waiting(world, GB, 3 * GB)
+    smaller, helped = _waiting(world, 3 * GB), _waiting(world, 2 * GB, 4 * GB)
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (helped.answer, smaller.answer) == ("freed", "unsure")
+    assert world.space._promised == {helped.run: 4 * GB}
+    world.space.end(helped.run)
+
+
+def test_with_slurm_a_run_looks_again_when_another_one_was_cancelled(world, monkeypatch):
+    world.wheel(9, 2 * GB)
+    cancelled, helped, other = (_waiting(world, GB) for _ in range(3))
+    _cancel(world, monkeypatch, cancelled)
+    world.cleaner.clean(room=True)
+    assert (helped.answer, other.answer) == ("freed", "freed")
+    assert world.space._promised == {helped.run: GB}
+    world.space.end(helped.run)
+
+
+def test_without_slurm_a_run_is_not_left_out_for_one_that_got_no_room(world):
+    """The files go back each time, so the pass ends before any run has its room."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    world.wheel(9)
+    requests = world.cleaner._requests
+    larger = _waiting(world, 3 * GB)
+    _waiting(world, 2 * GB)
+
+    def on(step: str) -> None:
+        if step == "take":  # The smaller one is cancelled, and another one comes.
+            requests.pop()
+            _waiting(world, 2 * GB)
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    smaller = requests[1]
+    assert (larger.answer, smaller.answer, world.deleted) == (None, None, [])
+    world.on = lambda step: None
+    world.cleaner.clean(room=True)
+    world.space.end(smaller.run)
+    assert (larger.answer, smaller.answer) == ("unsure", "freed")
+
+
+def test_a_pass_that_fails_without_slurm_is_tried_again(world):
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 50 * GB)
+    request = _waiting(world, GB)
+
+    def on(step: str) -> None:
+        if step == "survey wheels":
+            raise SSHTimeoutError("away")
+
+    world.on = on
+    world.cleaner.clean(room=True)
+    assert request.answer == "failed"
+
+
+def test_builds_are_counted_over_several_groups(world, monkeypatch):
+    monkeypatch.setattr(store_cleanup, "ASIDE_FILES", 1)
+    world.cleaner.jobs = cast(Any, _Slurm())
+    for job in (7, 8, 9):
+        world.put(f"builds/{job}", GB)
+    request = _waiting(world, 5 * GB)
+    world.cleaner.clean(room=True)
+    # All of them are gone, so nothing may end soon.
+    assert request.answer == "nothing" and world.cleaner._nothing is not None
+    assert world.files == {} and world.steps.count("settle") == 3
+
+
+def test_a_build_that_stays_aside_does_not_stop_the_memory_for_good(world):
+    """The next pass finds it among what is aside, and deletes nothing there."""
+    world.cleaner.jobs = cast(Any, _Slurm())
+    world.put("builds/7", GB)
+    world.stuck.add("7")
+    world.cleaner.start()
+    assert [world.ask(3 * GB) for _ in range(3)] == ["nothing"] * 3
+    assert world.passes == 2
+
+
+@pytest.mark.parametrize(("size", "answer"), [(10, None), (3, "store_busy")])
+def test_a_wheel_of_unknown_size_takes_what_there_is_without_slurm(world, size, answer):
+    """A whole step isn't there, but what it needs may be."""
+    world.cleaner.jobs = cast(Any, _Silent())
+    world.put("builds/7", 10)
+    small = world.wheel(2, size)
+    world.wheel(50, LIMIT - world.used - 1, protected=True)
+    _slices(world, [5, 11])
+    world.cleaner.start()
+    assert world.download(_new(1, None)) == answer
+    assert world.deleted == ([small] if answer is None else [])
 
 
 def test_a_wheel_of_unknown_size_takes_what_there_is(world):

@@ -89,7 +89,9 @@ Failure injection, for timeout and ambiguity regressions:
   Slurm does, instead of recording it cancelled.
 """
 
+import atexit
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -99,6 +101,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import weakref
@@ -206,7 +209,7 @@ def nest_git_lock(
 
 
 _COMMON = """\
-import json, os, subprocess, sys, time
+import json, os, sys, time
 from pathlib import Path
 
 STATE = Path(os.environ["FAKE_HPC_STATE"])
@@ -234,9 +237,15 @@ def meta(job_id):
 """
 
 _SHIMS = {
+    # Two thirds of all the programs a run starts are this one, so it is the only one
+    # without `_COMMON`: without a fault it imports nothing that a bare Python has not.
     "ssh": """
+import os, sys
+from _json import encode_basestring_ascii as quote
+
 args = sys.argv[1:]
-log("ssh", argv=args)
+with open(os.environ["FAKE_HPC_STATE"] + "/calls.jsonl", "a") as f:
+    f.write('{"tool": "ssh", "argv": [' + ", ".join(map(quote, args)) + "]}\\n")
 options = []
 while args and args[0] in ("-o", "-F", "-i", "-p", "-l"):
     options.append((args[0], args[1]))
@@ -249,10 +258,17 @@ host, command = args
 if host != os.environ["FAKE_HPC_HOST"]:
     print(f"ssh: Could not resolve hostname {host}", file=sys.stderr)
     sys.exit(255)
-fault_file = STATE / "ssh-fault.json"
-fault = json.loads(fault_file.read_text()) if fault_file.exists() else None
+fault = None
+if os.path.exists(os.environ["FAKE_HPC_STATE"] + "/ssh-fault.json"):
+    import json, subprocess, time
+    from pathlib import Path
+
+    STATE = Path(os.environ["FAKE_HPC_STATE"])
+    fault = json.loads((STATE / "ssh-fault.json").read_text())
 if fault and fault["match"] in command:
-    log("ssh-fault", mode=fault["mode"], command=command)
+    with open(STATE / "calls.jsonl", "a") as f:
+        record = {"tool": "ssh-fault", "mode": fault["mode"], "command": command}
+        f.write(json.dumps(record) + "\\n")
     if fault["mode"] == "after":
         # A remote host runs the command to its end even when the SSH client is
         # killed: run it in its own session, with its output in files rather than the
@@ -290,6 +306,7 @@ os.execvp("bash", ["bash", "-c", command])
 """,
     "sbatch": """
 import fcntl
+import subprocess
 
 
 def run(job_id, info):
@@ -645,6 +662,8 @@ if (STATE / "scancel-keeps-final").exists() and path.read_text() not in (
 path.write_text("CANCELLED by 0")
 """,
     "srun": """
+import subprocess
+
 # Runs every task of the job's layout locally and at once, as srun runs one per
 # allocated slot, with the per-task variables Slurm sets.
 args = sys.argv[1:]
@@ -997,6 +1016,8 @@ else:
         print(f"[12345.678901] NVRM: Xid (PCI:0000:01:00): {code}, fake XID")
 """,
     "uv": """
+import subprocess
+
 args = sys.argv[1:]
 ENV_KEYS = (
     "HOME",
@@ -1252,14 +1273,37 @@ def _compile(directory: Path, name: str, source_text: str, purpose: str) -> Path
     return library
 
 
+@functools.cache
+def _shared() -> Path:
+    """This process's folder of files every fake cluster copies, removed when it exits."""
+    folder = tempfile.TemporaryDirectory(prefix="fake-hpc-")
+    atexit.register(folder.cleanup)
+    return Path(folder.name)
+
+
+@functools.cache
+def _shared_bundle() -> Path:
+    return build_worker_bundle(_shared() / "bundle")
+
+
+def _compile_once(directory: Path, name: str, source_text: str, purpose: str) -> Path:
+    """`_compile`, run once per process for the same source; `directory` gets its own copy."""
+    digest = hashlib.sha256(source_text.encode()).hexdigest()
+    built = _shared() / f"{name}-{digest[:16]}"
+    if not (built / f"{name}.so.1").exists():
+        _compile(built, name, source_text, purpose)
+    shutil.copytree(built, directory, dirs_exist_ok=True)
+    return directory / f"{name}.so.1"
+
+
 def build_fake_libcuda(directory: Path) -> Path:
     """Compiles the fake NVIDIA driver library into `directory`/`libcuda.so.1`."""
-    return _compile(directory, "libcuda", _FAKE_LIBCUDA, "fake NVIDIA driver")
+    return _compile_once(directory, "libcuda", _FAKE_LIBCUDA, "fake NVIDIA driver")
 
 
 def build_fake_libibverbs(directory: Path) -> Path:
     """Compiles a fake `libibverbs.so.1` listing `FAKE_IBV_DEVICES` into `directory`."""
-    return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
+    return _compile_once(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
 def _runs_hung_command(pid: int, state: Path) -> bool:
@@ -1324,7 +1368,7 @@ class FakeHpc:
             (self.base / "project").mkdir()
             shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
         # The worker bundle `controller_settings` gives the Controller.
-        self.bundle = build_worker_bundle(root / "bundle")
+        self.bundle = Path(shutil.copytree(_shared_bundle(), root / "bundle"))
         self.legacy = False
 
         self.nvidia_libs = root / "nvidia"
@@ -1338,15 +1382,21 @@ class FakeHpc:
 
         for name, body in {**_SHIMS, "singularity": _SHIMS["apptainer"]}.items():
             path = self.bin / name
+            # Most tests start dozens of these, so they start light: without `site`, whose
+            # packages only `uv` reads.
+            options = "" if name == "uv" else " -S"
             path.write_text(
-                f"#!{sys.executable}\n" + _COMMON + textwrap.dedent(body), encoding="utf-8"
+                f"#!{sys.executable}{options}\n"
+                + ("" if name == "ssh" else _COMMON)
+                + textwrap.dedent(body),
+                encoding="utf-8",
             )
             path.chmod(0o755)
         # The runtime image's interpreter, which a bundle job runs: the test interpreter.
         # It logs as `python`, with the Python variables a job sets.
         python = self.bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
         python.write_text(
-            f"#!{sys.executable}\n"
+            f"#!{sys.executable} -S\n"
             + _COMMON
             + textwrap.dedent(
                 """

@@ -21,6 +21,7 @@ from typing import Any, ClassVar, cast
 from unittest import mock
 from uuid import uuid4
 
+from nest import _logging
 from nest.archive import (
     SEGMENT_BYTES,
     ArchiveError,
@@ -305,6 +306,38 @@ class SettingsTests(unittest.TestCase):
         s3 = load_controller_config(settings).archive_s3
         assert s3 is not None
         self.assertEqual(s3.secret_access_key.reveal(), "file-secret-canary")
+
+    FILES: ClassVar[dict[str, str]] = {
+        **BASE,
+        "NEST_FILES_BACKEND": "s3",
+        "NEST_FILES_S3_ENCRYPTION_AT_REST": "true",
+        "NEST_FILES_S3_BUCKET": "nest-files-test",
+        "NEST_FILES_S3_REGION": "us-east-1",
+        "NEST_FILES_S3_ACCESS_KEY_ID": "files",
+    }
+
+    def test_the_log_filter_knows_the_secret_key_of_both_stores(self):
+        archive = {k: v for k, v in self.S3.items() if "SECRET" not in k}
+        for base, name in (
+            (archive, "NEST_ARCHIVE_S3_SECRET_ACCESS_KEY"),
+            (self.FILES, "NEST_FILES_S3_SECRET_ACCESS_KEY"),
+        ):
+            for form in ("direct", "file"):
+                with (
+                    self.subTest(name=name, form=form),
+                    mock.patch.object(_logging, "_secrets", set()),
+                    tempfile.NamedTemporaryFile() as file,
+                ):
+                    key = f"key-{uuid4().hex}"
+                    file.write(f"{key}\n".encode())
+                    file.flush()
+                    given = {name: key} if form == "direct" else {f"{name}_FILE": file.name}
+                    if base is self.FILES:
+                        # Refused until file transfer is complete, and for nothing else.
+                        self.assertEqual(self.problems(base | given).count("NEST_FILES_"), 1)
+                    else:
+                        load_controller_config(base | given)
+                    self.assertEqual(_logging.redact(f"key {key}."), "key ***.")
 
     def test_invalid_s3_settings_are_refused_without_showing_the_secret(self):
         without = dict(self.S3)

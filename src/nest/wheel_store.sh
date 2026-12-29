@@ -268,8 +268,10 @@ list_names() {
 # Everything seen counts, once: too much, never too little. If names changed during the
 # only listing there was time for, the size isn't known.
 #
-# The rest, which is `builds` above all, is slow to walk, and nothing in it is renamed. So
-# it is walked once. Half of the step's time is for all of this (WAIT_SECONDS).
+# The rest, which is `builds` above all, is slow to walk, so it is walked once. Only the
+# cleanup renames there. A build's directory that it sets aside during the walk can be
+# missed: it is deleted right after, or goes back and counts from the next measurement on.
+# Half of the step's time is for all of this (WAIT_SECONDS).
 measure() {
     local try before after settled=0 count=0 blocks sum=0
     local -a flat=("$STORE/wheels" "$STORE/partial" "$STORE/lists")
@@ -651,7 +653,8 @@ write_list() {
 
 # The cleanup's steps. The Controller decides what is unused, because only its database
 # knows: it asks for the files (`survey`), sets some aside (`take`), asks its database
-# again, and deletes them or puts them back (`settle`).
+# again, and deletes them or puts them back (`settle`). `builds` has a directory for each
+# job, and Slurm says whether that has ended. "File" means such a directory too.
 #
 # A file that is set aside is called `.gc.<token>.<name>`, in the same directory. No other
 # step uses that name. `check_final` calls its own files `.aside.*`: those had a wrong
@@ -670,13 +673,14 @@ write_list() {
 # the one for what `sweep` deletes by age. The two have no path in common.
 name_entries() {
     local hash='[0-9a-f]{64}' partial='[0-9a-f]{64}\.[0-9a-f]{32}\.[A-Za-z0-9_-]{1,64}'
-    local gc='\.gc\.[0-9a-f]{32}' id='[A-Za-z0-9_-]{1,64}\.[0-9]+'
+    local job='[1-9][0-9]{0,17}' gc='\.gc\.[0-9a-f]{32}' id='[A-Za-z0-9_-]{1,64}\.[0-9]+'
     PRIVATE="(wheels|lists)/\\.aside\\.$hash\\.$id\\.[0-9]+|lists/\\.$hash\\.$id"
     PRIVATE+="|partial/\\.checked\\.$hash\\.[0-9a-f]{32}"
-    ASIDE="(wheels|lists)/$gc\\.$hash|partial/$gc\\.$partial"
+    ASIDE="(wheels|lists)/$gc\\.$hash|partial/$gc\\.$partial|builds/$gc\\.(m\\.)?$job"
     case "$WHAT" in
         wheels | lists) ENTRIES="$WHAT/$hash" ;;
         partial) ENTRIES="partial/$partial" ;;
+        builds) ENTRIES="builds/$job" ;;
         aside) ENTRIES=$ASIDE ;;
         *) result tool_failed tool=bash ;;
     esac
@@ -708,24 +712,42 @@ set_changed() {
     CHANGED=$(( BASH_REMATCH[1] > BASH_REMATCH[3] ? BASH_REMATCH[1] : BASH_REMATCH[3] ))
 }
 
+# Sets TYPE to what an entry in the directory $1 of the store must be: `d` or `f`.
+name_type() {
+    TYPE=f
+    [[ "$1" != builds ]] || TYPE=d
+}
+
+# The blocks that deleting a build's directory frees. A wheel with another link stays, or
+# is counted when the store's own copy goes.
+build_blocks() {
+    local size sum=0
+    while read -r size; do
+        [[ ! "$size" =~ ^[0-9]+$ ]] || sum=$(( sum + size ))
+    done < <(find "$1" -ignore_readdir_race \( -type d -o -links 1 \) -printf '%b\n')
+    printf '%s' "$sum"
+}
+
 # Which files of one kind are there: at most LIMIT, by name, after the one called AFTER.
 # A name that a look misses because it is just being changed is found by the next pass.
 survey() {
     local dir found path inode time size blocks links entries="" count=0 more=0 other
-    local -a dirs=()
+    local -a dirs=() typed=()
     name_entries
     check_store
     take_lock
     read_clock
-    for dir in wheels partial lists; do
+    # Every other name in the store's path is a plain one, so no pattern.
+    typed=(\( -type f ! -path "$STORE/builds/*" -o -type d -path "$STORE/builds/*" \))
+    for dir in wheels partial lists builds; do
         [[ "$WHAT" != "$dir" && "$WHAT" != aside ]] || dirs+=("$STORE/$dir")
     done
-    found=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 -type f \
-        -user "$EUID" -regextype posix-extended -regex ".*/($ENTRIES)" \
+    found=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+        "${typed[@]}" -user "$EUID" -regextype posix-extended -regex ".*/($ENTRIES)" \
         -printf '%p %i %T@ %s %b %n\n') || result tool_failed tool=find
     # What has no name that a step gives.
     other=$(find "${dirs[@]}" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
-        -regextype posix-extended ! \( -type f -user "$EUID" \
+        -regextype posix-extended ! \( "${typed[@]}" -user "$EUID" \
         -regex ".*/($ENTRIES|$ASIDE|$PRIVATE)" \) -printf x) || result tool_failed tool=find
     found=$(printf '%s\n' "$found" | sort) || result tool_failed tool=sort
     while read -r path inode time size blocks links; do
@@ -734,6 +756,10 @@ survey() {
         if (( count == LIMIT )); then
             more=1
             break
+        fi
+        # A directory's links are its subdirectories.
+        if [[ "$path" == builds/* ]]; then
+            blocks=$(build_blocks "$STORE/$path") links=1
         fi
         entries+="${entries:+,}$path:$inode:$time:$size:$(( blocks * 512 )):$links:"
         entries+=$(( NOW > ${time%%.*} ? NOW - ${time%%.*} : 0 ))
@@ -748,11 +774,26 @@ split_path() {
     [[ "$1" =~ ^($ENTRIES)$ ]] || result tool_failed tool=bash
     NAME=${1##*/}
     DIR=$STORE/${1%%/*}
+    name_type "${1%%/*}"
+}
+
+# Deletes a build's directory that was set aside. Fails when something of it is still there,
+# for example because a process that outlived its job writes to it.
+remove_build() {
+    rm -rf --one-file-system -- "$1"
+    [[ ! -e "$1" && ! -L "$1" ]]
 }
 
 # Gives a file that was set aside its name back. Never replaces one that has it now: then
-# only that one stays. Fails when the private name is still there.
+# only that one stays. Fails when the private name is still there: with 2 for a directory
+# whose name is taken, which isn't deleted here, because that has to be reported.
 put_back() {
+    if [[ "$TYPE" == d ]]; then
+        [[ -e "$2" || -L "$2" ]] || mv -nT -- "$1" "$2"
+        [[ -e "$1" || -L "$1" ]] || return 0
+        [[ -e "$2" || -L "$2" ]] || return 1
+        return 2
+    fi
     if ! ln -T -- "$1" "$2" && [[ ! -e "$2" && ! -L "$2" ]]; then
         mv -nT -- "$1" "$2"
         [[ -e "$1" || -L "$1" ]] || return 0
@@ -763,8 +804,11 @@ put_back() {
 
 # Sets files aside, each only if it is still the one that `survey` saw. TAKE has a line
 # for each: path, inode, modification time and size.
+#
+# A directory is called `.gc.<token>.m.<name>` until it is clear that it is the one that was
+# seen. If it isn't, a job may have made it since, so `settle` treats that name differently.
 take() {
-    local path inode time size file private taken=""
+    local path inode time size file private first taken=""
     name_entries
     [[ "$WHAT" != aside && "$TOKEN" =~ ^[0-9a-f]{32}$ ]] || result tool_failed tool=bash
     check_store
@@ -774,7 +818,9 @@ take() {
     while read -r path inode time size; do
         [[ -n "$path" ]] || continue
         split_path "$path"
-        file="f $inode $size $time" private="$DIR/.gc.$TOKEN.$NAME"
+        file="$TYPE $inode $size $time" private="$DIR/.gc.$TOKEN.$NAME"
+        first=$private
+        [[ "$TYPE" == f ]] || first="$DIR/.gc.$TOKEN.m.$NAME"
         # Nobody waits for this step any more when its time is over.
         if (( SECONDS >= WAIT_SECONDS )) || [[ "$(identity "$DIR/$NAME")" != "$file" ]] ||
             [[ -e "$private" || -L "$private" ]]; then
@@ -787,27 +833,39 @@ take() {
             remove_receipts
         fi
         check_marker
-        mv -nT -- "$DIR/$NAME" "$private"
-        if [[ "$(identity "$private")" == "$file" ]]; then
-            taken+=1
-            continue
+        mv -nT -- "$DIR/$NAME" "$first"
+        if [[ "$(identity "$first")" == "$file" ]]; then
+            [[ "$first" == "$private" ]] || mv -nT -- "$first" "$private"
+            if [[ "$first" == "$private" || ! -e "$first" && ! -L "$first" ]]; then
+                taken+=1
+                continue
+            fi
         fi
         # Another file came in between, or another node was faster.
         taken+=0
-        if [[ -e "$private" || -L "$private" ]]; then
+        if [[ -e "$first" || -L "$first" ]]; then
             check_marker
-            put_back "$private" "$DIR/$NAME" || result tool_failed tool=mv
+            # A directory whose name is taken stays aside.
+            put_back "$first" "$DIR/$NAME" || (( $? == 2 )) || result tool_failed tool=mv
         fi
     done < <(printf '%s\n' "$TAKE")
     result ok "taken=${taken:--}"
 }
 
 # Ends what `take` began. SETTLE has a line for each file: `delete` or `back`, and the
-# path of the private file. The answer has a letter for each: d(eleted), b(ack), g(one),
-# when another Controller has settled it or it was never set aside, or s(till there), when
-# that failed. One such file must not keep the others from being settled.
+# path of the private file. The answer has a letter for each: d(eleted), b(ack), r(eplaced),
+# m(oved by mistake), g(one), when another Controller has settled it or it was never set
+# aside, or s(till there), when that failed. One such file must not keep the others from
+# being settled.
+#
+# m: `take` moved a build's directory that wasn't the one it had seen. It should go back, but
+# its name is taken. Nothing shows that its job has ended, so it stays until `delete` says so.
+#
+# r: a build's directory should go back, but there is a new one, so the old one was deleted.
+# No job can need it: a build only makes the name anew after the last start is over, and it
+# deletes what it finds there first.
 settle() {
-    local what path name old=0 ended=""
+    local what path name status moved old=0 ended=""
     WHAT=aside
     name_entries
     check_store
@@ -821,18 +879,31 @@ settle() {
         [[ -n "$what" ]] || continue
         split_path "$path"
         name=${NAME#.gc.}
-        name=${name#*.}
+        name=${name#*.} moved=0
+        [[ "$TYPE $name" != "d m."* ]] || name=${name#m.} moved=1
         if ! describe "$DIR/$NAME"; then
             ended+=g
             continue
         fi
         # Another link means that a build may use it.
-        [[ "$KIND $OWNER $LINKS" == "f $EUID 1" ]] && (( old )) || what=back
+        [[ "$TYPE" == f ]] || LINKS=1
+        [[ "$KIND $OWNER $LINKS" == "$TYPE $EUID 1" ]] && (( old )) || what=back
         check_marker
-        if [[ "$what" == delete ]]; then
+        if [[ "$what $TYPE" == "delete d" ]]; then
+            if remove_build "$DIR/$NAME"; then ended+=d; else ended+=s; fi
+        elif [[ "$what" == delete ]]; then
             if rm -f -- "$DIR/$NAME"; then ended+=d; else ended+=s; fi
+        elif put_back "$DIR/$NAME" "$DIR/$name"; then
+            ended+=b
         else
-            if put_back "$DIR/$NAME" "$DIR/$name"; then ended+=b; else ended+=s; fi
+            status=$?
+            if (( status == 2 && moved )); then
+                ended+=m
+            elif (( status == 2 )) && remove_build "$DIR/$NAME"; then
+                ended+=r
+            else
+                ended+=s
+            fi
         fi
     done < <(printf '%s\n' "$SETTLE")
     result ok "ended=${ended:--}"

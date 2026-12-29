@@ -101,11 +101,21 @@ set (852 tests) with coverage:
 | 8       | 88 s      |
 | 12      | 84 s      |
 
-More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
-worker per vCPU, at most 8, and buys its speed with shards instead:
-it splits the suite into four disjoint shards that run on separate runners, 4-vCPU
-GitHub-hosted ones or [self-hosted ones](ci-self-hosted-runner). `NEST_TEST_SHARD` selects one
-shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
+Many more workers than cores leave timing-sensitive tests short of CPU. Trusted CI runs
+are one job on an 8-vCPU [Evergreen runner](#where-ci-runs), with 12 workers. Measured
+there with the whole suite (8,713 tests) and coverage (12 workers: mean of three runs;
+16: of two; the others ran once):
+
+| Runner  | Workers | Test time | Whole job | vCPU-minutes |
+| ------- | ------- | --------- | --------- | ------------ |
+| 8 vCPU  | 8       | 636 s     | 709 s     | 95           |
+| 8 vCPU  | 12      | 455 s     | 536 s     | 72           |
+| 16 vCPU | 16      | 357 s     | 433 s     | 115          |
+| 16 vCPU | 24      | 325 s     | 395 s     | 105          |
+
+Fork pull requests run on 4-vCPU GitHub-hosted runners, where one job would exceed its time limit,
+so there CI splits the suite into four disjoint shards. `NEST_TEST_SHARD` selects one shard
+locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
 or by module for plain test functions, and the groups are balanced by the durations
 recorded in `tests/test_durations.json`. A group the file does not list yet counts as
 its number of tests times the median measured per-test duration. Unset, every test
@@ -116,8 +126,8 @@ NEST_TEST_SHARD=2/4 uv run pytest --numprocesses 4   # the second of four shards
 ```
 
 When `NEST_TEST_DURATIONS_OUT` names a file, pytest writes each group's measured
-seconds (setup, call and teardown) to it. Every CI run merges its shards' files into
-the `test-durations` artifact of the `coverage` job. When the shards' test step times
+seconds (setup, call and teardown) to it. Every CI run uploads
+them, merged if it was sharded, as its `test-durations` artifact. When the shards' test step times
 drift apart, replace `tests/test_durations.json` with that artifact from a recent `dev`
 run. A stale file only unbalances the shards; it never changes which tests run.
 
@@ -126,19 +136,19 @@ run. A stale file only unbalances the shards; it never changes which tests run.
 Each pull request runs the workflows its files can affect; a push to `dev` or `main`
 runs every one of them, except that `Docs` skips `dev`. A new commit cancels the pull
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
-never cancelled. Trusted events run on the Evergreen CI runners and forks on
-GitHub-hosted ones: each job's `runs-on` holds the rule, and `tests/test_ci_routing.py`
-checks that every copy is the same. Set the repository variable `NEST_CI_EVERGREEN` to
-`false` to move everything to GitHub-hosted runners.
+never cancelled. Each job's `runs-on` holds the rule for [where it runs](#where-ci-runs),
+and `tests/test_ci_routing.py` checks that every copy is the same.
 
-- **Tests** (`test (3.14, shard N/4)`, `coverage` and `windows-locks`): four parallel shard jobs,
-  each with PostgreSQL 17, a TLS PostgreSQL (both throwaway, with `fsync`,
-  `synchronous_commit` and `full_page_writes` off), the PostgreSQL 17 client tools,
-  Envoy, promtool and Chromium, running its quarter of the suite with coverage on one
-  worker per vCPU. Every shard provisions every fixture, since any test can land in any
-  shard. The `coverage` job combines the shards' coverage data and reports it, and
-  merges their measured durations into the `test-durations` artifact. `windows-locks`
-  runs only the tests of the stored login's lock, on Windows, and fails if one is skipped.
+- **Tests**: on Evergreen one job, `test (3.14, shard 1/1)`; on GitHub-hosted runners four
+  parallel shards and a `coverage` job. Each test job has PostgreSQL 17, a TLS PostgreSQL
+  (both throwaway, with `fsync`, `synchronous_commit` and `full_page_writes` off), the
+  PostgreSQL 17 client tools, Envoy, promtool and Chromium, and runs its part of the suite
+  with coverage. Every shard provisions every fixture, since any
+  test can land in any shard. The one job reports its own coverage; the `coverage` job
+  combines the shards' and merges their durations.
+- **Windows locks**: only the tests of the stored login's lock, on Windows; it fails if one
+  is skipped. A pull request runs it only when it changes the lock, the stored login,
+  those tests or what they import; every push to `dev` or `main` runs it.
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container** (`smoke (controller)`): Compose file validation, the
   in-image unittest suite, wheel selection with the image's own uv, and
@@ -181,6 +191,31 @@ Controller and database run independently, and the documented backup and restore
 commands work. `bash tests/smoke_compose_postgres_upgrade.sh` runs the documented
 PostgreSQL 17 to 18 upgrade and its rollback, and checks that records and the
 schema history survive both.
+
+### Where CI runs
+
+Pushes to `dev`, `main` and `release`, pull requests from a branch of this repository
+and manual runs use Evergreen CI (`evergreen-ci-*`). Pull requests from forks, tags and
+every job that publishes stay on GitHub-hosted runners. The repository variable
+`NEST_CI_EVERGREEN` changes that for the trusted events:
+
+| `NEST_CI_EVERGREEN` | Trusted events run on |
+| --- | --- |
+| unset or `true` | Evergreen |
+| `dispatch` | Evergreen for manual runs, GitHub-hosted runners for the rest |
+| `false` | GitHub-hosted runners |
+
+**To fall back** when Evergreen is down:
+
+1. Run `gh variable set NEST_CI_EVERGREEN --repo cerulean-works/nest --body false`.
+2. Cancel the runs that wait for Evergreen.
+3. Re-run **all** their jobs, so that every job gets a new runner.
+
+**Approving a fork's CI run.** A fork can edit the workflows and ask for Evergreen itself,
+so the maintainer's approval is what keeps its code off those machines. Read the whole
+diff first, check the latest commit again after every push, and never approve a fork's
+change to `.github/`. The full rule is in
+[Evergreen's docs](https://docs.cerulean.works/infra/main/guide/github-runners/#public).
 
 ## Develop the Console
 

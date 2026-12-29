@@ -55,6 +55,16 @@ LIVE_MEMBERSHIP = "(m.support_expires_at IS NULL OR m.support_expires_at > now()
 """SQL condition on a membership aliased `m`: not an expired support grant. An expired
 grant confers nothing from its expiry on, before the sweep removes the row."""
 
+LIVE_MEMBERSHIP_AT_READ = (
+    "(m.support_expires_at IS NULL OR m.support_expires_at > clock_timestamp())"
+)
+"""SQL condition on a membership aliased `m`: `LIVE_MEMBERSHIP` against the clock of
+the database when the statement runs, and not against the start of the transaction.
+`authz.FileSetService` reads a role with it after the locks its act has taken: a
+support grant that ends while the act waits for a lock confers nothing by then. It is
+written beside `LIVE_MEMBERSHIP` so that the two do not drift apart; every other
+reader keeps `LIVE_MEMBERSHIP`."""
+
 _PROJECT_COLUMNS = (
     "p.id, p.name, p.organization_id, p.created_by_user_id, p.created_at, p.updated_at, "
     "p.deleted_at, p.deleted_by_user_id, o.user_id AS owner_user_id"

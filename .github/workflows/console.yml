@@ -55,8 +55,8 @@ jobs:
         run: pnpm run check:messages
 
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has Chromium's system libraries.
+      # outside Azure sometimes get 403 from; see the script for what it removes. Evergreen's
+      # runner image doesn't have that source.
       - name: Drop the unused Microsoft apt source
         if: runner.environment != 'self-hosted'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"

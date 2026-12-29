@@ -156,7 +156,7 @@ host's redirect configuration, outside this repository, as part of step 3.
 | `Deploy images` (`.github/workflows/deploy-images.yml`) | Adds the tag to each deploy image's `release-<commit>` digest `main` already published, after verifying its provenance, and records the `NEST_*_IMAGE` lines the Release deployment pins; never rebuilds (see [Deploy prebuilt images](deploy-images)) |
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
 | `Release` (`.github/workflows/release.yml`) | Nothing: it runs only by hand. Its `publish` creates the tag itself, then starts `Docs`, `HPC runtime image` and `Deploy images` on it, since a tag created with `GITHUB_TOKEN` starts no workflow (see [The Release workflow](#the-release-workflow)) |
-| `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
+| `Tests` (`.github/workflows/tests.yml`), `Windows locks` (`.github/workflows/windows-locks.yml`) | Run the test suite, and its lock tests on Windows, again on the tagged commit |
 | `Controller container`, `Deployment smokes`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
 ## Release-prep checklist
@@ -437,7 +437,7 @@ verified **before** the tag, as release-specific gates.
    - `pyproject.toml` at the SHA names that version;
    - `v<version>` does not exist yet, or already names that SHA;
    - every workflow in `REQUIRED_WORKFLOWS` (`scripts/release/release_checks.py`:
-     `Tests`, `Code Quality`, `Console`, `Docs`, `Controller container`,
+     `Tests`, `Windows locks`, `Code Quality`, `Console`, `Docs`, `Controller container`,
      `Deployment smokes`, `HPC runtime image`, `Deploy images`) has a run for the push of that SHA to `main` that
      concluded `success`. A missing, unfinished, skipped, neutral or failed run
      blocks publishing; the run does not wait. `tests/test_release_workflow.py`

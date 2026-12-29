@@ -7,11 +7,13 @@ unless `NEST_TEST_DATABASE_REQUIRED=1` (set in CI), which turns the skip into a
 failure so the suite never passes without exercising PostgreSQL.
 """
 
+import atexit
+import functools
 import os
 import unittest
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
@@ -41,7 +43,17 @@ class PostgresTestCase(unittest.TestCase):
 
     def database(self) -> str:
         """Creates an empty database for this test and returns its URL."""
-        context = temporary_database()
+        return self._database()
+
+    def migrated_database(self) -> str:
+        """Creates a database with every packaged migration applied and returns its URL.
+
+        It is a copy of one this process migrated once, which is much faster than migrating
+        each test's own. Tests of the migrations themselves start from `database()`."""
+        return self._database(_migrated_template())
+
+    def _database(self, template: str = "template0") -> str:
+        context = temporary_database(template)
         url = context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
         return url
@@ -73,16 +85,34 @@ def database_url(name: str) -> str:
     return f"postgresql://{auth}{host}:{port}/{name}"
 
 
+@functools.cache
+def _migrated_template() -> str:
+    """The name of this process's database with every packaged migration, made on first use."""
+    from nest.db import upgrade
+
+    context = temporary_database()
+    url = context.__enter__()
+
+    def drop() -> None:
+        with suppress(Exception):  # The server may be gone by now.
+            context.__exit__(None, None, None)
+
+    atexit.register(drop)
+    with connect(url) as conn:
+        upgrade(conn)
+    return str(conninfo_to_dict(url)["dbname"])
+
+
 @contextmanager
-def temporary_database() -> Generator[str]:
+def temporary_database(template: str = "template0") -> Generator[str]:
     import psycopg
     from psycopg import sql
 
     name = f"nest_test_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
         admin.execute(
-            sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8'").format(
-                sql.Identifier(name)
+            sql.SQL("CREATE DATABASE {} TEMPLATE {} ENCODING 'UTF8'").format(
+                sql.Identifier(name), sql.Identifier(template)
             )
         )
     try:

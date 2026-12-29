@@ -1191,10 +1191,18 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertNotIn("lb-dokploy-network", self.inspected(fake))
 
     def test_fixture_reproduces_the_original_abort(self):
-        """The fake rejects the virtual endpoint exactly as the host did."""
+        """The fake rejects the virtual endpoint as Docker did. A batch inspect stops
+        with the safe failure (the exact one-line no-such text is still not printed)."""
         fake = FakeDocker(main_deployment(), [swarm_edge_network(*main_deployment())])
-        with self.assertRaisesRegex(doctor.DockerError, "No such container: lb-dokploy-network"):
+        with self.assertRaises(doctor.DockerError) as caught:
             doctor.Docker(run=fake).inspect(["lb-dokploy-network"])
+        self.assertTrue(caught.exception.object_missing)
+        self.assertIn("docker container inspect failed: exit code 1", str(caught.exception))
+        self.assertIn(
+            "run it by hand to see why: docker container inspect lb-dokploy-network >/dev/null",
+            str(caught.exception),
+        )
+        self.assertNotIn("No such container", str(caught.exception))
 
     def test_lb_endpoint_contract_is_exact(self):
         network = {"Name": EDGE, "Driver": "overlay", "Scope": "swarm"}
@@ -1304,7 +1312,12 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertEqual(code, 1)
         for name in ("edge_alias", "database_host"):
             self.assertEqual(checks[name][0], "FAIL", checks[name][1])
-            self.assertIn(f"container {ghost['Id'][:12]} is attached", checks[name][1])
+            self.assertIn(
+                f"container {ghost['Id'][:12]} is attached but cannot be inspected",
+                checks[name][1],
+            )
+            self.assertNotIn("docker container inspect failed", checks[name][1])
+            self.assertNotIn("No such container", checks[name][1])
         self.assert_lb_never_inspected(fake)
 
     def test_container_that_left_the_network_is_dropped_after_one_recheck(self):
@@ -1354,7 +1367,46 @@ class SwarmEndpointTests(unittest.TestCase):
             deployment, network, self.PUBLIC_OFF, fake=Gone(deployment, [network])
         )
         self.assertEqual(checks["database_host"][0], "FAIL")
-        self.assertIn("could not read network", checks["database_host"][1])
+        detail = checks["database_host"][1]
+        self.assertIn("could not read network", detail)
+        self.assertIn("docker network inspect failed: exit code 1", detail)
+        self.assertIn(
+            f"run it by hand to see why: docker network inspect {network['Id']} >/dev/null",
+            detail,
+        )
+        self.assertNotIn("No such network", detail)
+
+    def test_another_network_inspect_failure_reports_step_exit_and_safe_command(self):
+        canary = "network-inspect-canary-52a7"
+        deployment = main_deployment()
+        ghost = container("ghost-1", "other", "db")
+        network = swarm_edge_network(*deployment, ghost)
+
+        class Failing(FakeDocker):
+            """The recheck fails for a reason other than the network being absent."""
+
+            listed = 0
+
+            def __call__(self, argv):
+                argv = list(argv)
+                if argv[:3] == ["docker", "network", "inspect"]:
+                    self.listed += 1
+                    if self.listed > 1:
+                        self.calls.append(argv)
+                        return doctor.Result(7, canary, f"Error: {canary}")
+                return super().__call__(argv)
+
+        _, checks, _ = self.run_preflight(
+            deployment, network, self.PUBLIC_OFF, fake=Failing(deployment, [network])
+        )
+        detail = checks["database_host"][1]
+        self.assertEqual(checks["database_host"][0], "FAIL")
+        self.assertIn("docker network inspect failed: exit code 7", detail)
+        self.assertIn(
+            f"run it by hand to see why: docker network inspect {network['Id']} >/dev/null",
+            detail,
+        )
+        self.assertNotIn(canary, detail)
 
     def test_ep_records_are_still_skipped(self):
         """An endpoint without a local container (`ep-*`) keeps its old handling, on a
@@ -1418,6 +1470,8 @@ class SwarmEndpointTests(unittest.TestCase):
         result, _ = self.runtime(gateway, network=network)
         self.assertEqual(result.status, "FAIL")
         self.assertIn("cannot be inspected", result.detail)
+        self.assertNotIn("docker container inspect failed", result.detail)
+        self.assertNotIn("No such container", result.detail)
 
 
 def _load(name: str, path: Path):

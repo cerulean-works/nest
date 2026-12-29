@@ -70,6 +70,24 @@ class Action(StrEnum):
     CI_ACCESS_MANAGE = "project.ci_access.manage"
     """See, request, withdraw and revoke the Project's CI access (G02e). A request
     grants nothing: only a platform administrator's approval does."""
+    FILE_SET_CREATE = "file_set.create"
+    """Make a file set of a Project."""
+    FILE_SET_SEE = "file_set.see"
+    """See that a file set exists: its ID, kind, state, totals and time of creation."""
+    FILE_SET_READ = "file_set.read"
+    """Read the file list of a file set."""
+    FILE_SET_PAGE_PUT = "file_set.page.put"
+    """Send a page of the manifest of a file set. The creator only."""
+    FILE_SET_SEAL = "file_set.seal"
+    """Seal a file set. The creator only."""
+    FILE_SET_KEEP = "file_set.keep"
+    """Mark a file set that is ready kept, or not kept any more."""
+    FILE_SET_DELETE = "file_set.delete"
+    """Ask for the deletion of a file set."""
+    FILE_SET_NAMES_REMOVE = "file_set.names.remove"
+    """Remove the names of a file set, with its deletion or after it."""
+    PROJECT_FILE_SETTINGS_UPDATE = "project.file_settings.update"
+    """Set or clear the days of retention of the files of a Project."""
 
 
 READ_ACTIONS = frozenset(
@@ -81,12 +99,16 @@ READ_ACTIONS = frozenset(
         Action.PLATFORM_READ,
         Action.LIMITS_READ,
         Action.USAGE_READ,
+        Action.FILE_SET_SEE,
     }
 )
 """Actions every role, including `viewer`, may take."""
 
 PROVIDER_ACTIONS = frozenset({Action.RUN_SUBMIT, Action.RUN_CANCEL})
 """Actions that act on a Provider and so also need its permission."""
+
+FILE_SET_SCOPES = frozenset({"jobs:run"})
+"""The CLI scope of every act on a file set, and of reading its file list."""
 
 CLI_ACTION_SCOPES: dict[Action, frozenset[str]] = {
     Action.PROJECT_READ: frozenset({"projects:read", "jobs:run"}),
@@ -99,6 +121,14 @@ CLI_ACTION_SCOPES: dict[Action, frozenset[str]] = {
     Action.PLATFORM_READ: frozenset({"projects:read", "jobs:run"}),
     Action.LIMITS_READ: frozenset({"projects:read", "jobs:run"}),
     Action.USAGE_READ: frozenset({"projects:read", "jobs:run"}),
+    Action.FILE_SET_SEE: frozenset({"projects:read"}),
+    Action.FILE_SET_CREATE: FILE_SET_SCOPES,
+    Action.FILE_SET_READ: FILE_SET_SCOPES,
+    Action.FILE_SET_PAGE_PUT: FILE_SET_SCOPES,
+    Action.FILE_SET_SEAL: FILE_SET_SCOPES,
+    Action.FILE_SET_KEEP: FILE_SET_SCOPES,
+    Action.FILE_SET_DELETE: FILE_SET_SCOPES,
+    Action.FILE_SET_NAMES_REMOVE: FILE_SET_SCOPES,
 }
 """Which CLI scopes allow each action; a CLI session needs any one of them. An
 action missing here, such as every change to a Project or its members, needs a
@@ -145,12 +175,14 @@ class Target:
         new_role (`str`, *optional*): The role being granted.
         run_submitted_by (`UUID`, *optional*): The submitter of the Run acted on.
         provider (`str`, *optional*): The Provider a Run uses.
+        file_set_created_by (`UUID`, *optional*): The User who made the file set acted on.
     """
 
     member_user_id: UUID | None = None
     member_role: str | None = None
     new_role: str | None = None
     run_submitted_by: UUID | None = None
+    file_set_created_by: UUID | None = None
     provider: str | None = None
 
 
@@ -232,6 +264,12 @@ def decide(
     | Submit a Run (if the Provider permits) | yes | yes | yes | no |
     | Cancel one's own Run (if the Provider permits) | yes | yes | yes | no |
     | Read sensitive artifacts | yes | yes | own Runs | no |
+    | See a file set: ID, kind, state, totals, time of creation | yes | yes | yes | yes |
+    | Make a file set | yes | yes | yes | no |
+    | Send a page of a file set, seal it | creator | creator | creator | creator |
+    | Read the file list of a file set, ask for its deletion, remove its names | yes | yes | creator | creator |
+    | Mark a file set kept | yes | yes | creator | no |
+    | Change the days of retention of a Project's files (browser only) | yes | yes | no | no |
 
     Nobody can grant `owner` except by an ownership transfer, and nobody can
     change or remove the Owner's membership. Provider permission is checked by
@@ -267,6 +305,7 @@ def decide(
         Action.LIMITS_UPDATE,
         Action.USAGE_MEMBERS_READ,
         Action.CI_ACCESS_MANAGE,
+        Action.PROJECT_FILE_SETTINGS_UPDATE,
     ):
         return ALLOW if role in managers else _deny("role")
     if action in (Action.PROJECT_DELETE, Action.PROJECT_TRANSFER):
@@ -289,6 +328,28 @@ def decide(
         if target.member_role not in ASSIGNABLE_ROLES:
             return _deny("member_not_found")
         if target.member_user_id == principal.user_id or role in managers:
+            return ALLOW
+        return _deny("role")
+    if action == Action.FILE_SET_CREATE:
+        return ALLOW if role in (*managers, "member") else _deny("role")
+    if action in (Action.FILE_SET_PAGE_PUT, Action.FILE_SET_SEAL):
+        # Only the creator, whatever their role is now: one made `viewer` since may
+        # still finish and seal the upload they started.
+        return ALLOW if target.file_set_created_by == principal.user_id else _deny("role")
+    if action in (
+        Action.FILE_SET_READ,
+        Action.FILE_SET_DELETE,
+        Action.FILE_SET_NAMES_REMOVE,
+    ):
+        # The names of a set go with the same right as its deletion: one made
+        # `viewer` since may still ask for both, for the set they made.
+        if role in managers or target.file_set_created_by == principal.user_id:
+            return ALLOW
+        return _deny("role")
+    if action == Action.FILE_SET_KEEP:
+        if role in managers or (
+            target.file_set_created_by == principal.user_id and role != "viewer"
+        ):
             return ALLOW
         return _deny("role")
     if action == Action.RUN_SUBMIT:
