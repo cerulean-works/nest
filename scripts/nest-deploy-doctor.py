@@ -2710,8 +2710,9 @@ def compose_hand_run(argv: Sequence[str], *, range_config: bool = False) -> str:
     none to keep, and `compose_config` recreates the config a missing
     NEST_GRPC_ORIGIN_IP_RANGE asks for through stdin (`-f -`)."""
     words = [str(arg) for arg in argv]
-    if "config" in words:
-        words = words[: words.index("config")]
+    ending = ["config", "--format", "json"]
+    if words[-len(ending) :] == ending:
+        words = words[: -len(ending)]
     result: list[str] = []
     files = 0
     index = 0
@@ -2747,21 +2748,24 @@ def compose_failure(
     returncode: int | None,
     message: str,
     *,
+    env_file: str,
     hint: str,
     reason: str | None = None,
 ) -> str:
     """What a failed `docker compose config` says, without its text: Compose quotes the
     env file's content in a syntax error, and with it a secret (#494). A line number is
-    reported with the file and line and no command; any other failure names the command
-    built from the call that failed and warns that its output can quote the env file."""
-    line = re.search(r"failed to read (.+?): line (\d+):", message)
+    reported with the env file of the call and no command only when the message starts
+    with Compose's `failed to read <env_file>: line N:` text; any other failure names the
+    command built from the call that failed and warns that its output can quote the env
+    file."""
+    line = re.match(rf"failed to read {re.escape(env_file)}: line (\d+):", message)
     if line:
         return command_failure(
             ["docker", "compose", "config"],
             returncode,
             command="",
             reason=reason,
-            detail=f"cannot read {line.group(1)} at line {line.group(2)}",
+            detail=f"cannot read {env_file} at line {line.group(1)}",
         )
     detail = (
         f"its message is not shown; {COMPOSE_OUTPUT_WARNING}"
@@ -2861,6 +2865,7 @@ def compose_config_check(
                 compose_failure(
                     None,
                     "",
+                    env_file=env_file,
                     hint=hint,
                     reason=error.reason,
                 ),
@@ -2876,6 +2881,7 @@ def compose_config_check(
                 compose_failure(
                     result.returncode,
                     "",
+                    env_file=env_file,
                     hint=hint,
                     reason=reason,
                 ),
@@ -2886,6 +2892,7 @@ def compose_config_check(
             compose_failure(
                 result.returncode,
                 result.stderr or result.stdout,
+                env_file=env_file,
                 hint=hint,
             ),
         )
@@ -4016,6 +4023,14 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
     sleep(args.settle)
     dependency = dependency_health(docker, args.project)
     failed_reads = 0
+
+    def failed_read(target: MigrateState, detail: str) -> None:
+        print(
+            f"nest-deploy-doctor: could not re-read {target.name} before removing it: "
+            f"{detail}; run migrate-status, then recover-migrate again",
+            file=sys.stderr,
+        )
+
     for state in stuck:
         # Re-read just before acting: the container must still be the same,
         # never-started migrate container of this project, still stuck.
@@ -4023,12 +4038,25 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
             fresh, fresh_failure = docker.container(state.id)
         except DockerError as error:
             fresh, fresh_failure = None, str(error)
-        if fresh_failure:
-            print(
-                f"nest-deploy-doctor: could not re-read {state.name} before removing it: "
-                f"{fresh_failure}; run migrate-status, then recover-migrate again",
-                file=sys.stderr,
+        malformed = False
+        if fresh is not None:
+            fresh_state = fresh.get("State")
+            malformed = (
+                fresh.get("Id") != state.id
+                or not isinstance(fresh_state, dict)
+                or not all(key in fresh_state for key in ("Status", "Pid", "StartedAt"))
+                or not isinstance(fresh_state.get("Status"), str)
+                or not isinstance(fresh_state.get("Pid"), int)
+                or isinstance(fresh_state.get("Pid"), bool)
+                or not isinstance(fresh_state.get("StartedAt"), str)
             )
+        if malformed:
+            fresh_failure = command_failure(
+                ["docker", "container", "inspect", state.id],
+                reason=UNUSABLE_ANSWER,
+            )
+        if fresh_failure:
+            failed_read(state, fresh_failure)
             failed_reads += 1
             continue
         labels = ((fresh or {}).get("Config") or {}).get("Labels") or {}
@@ -4039,6 +4067,21 @@ def recover_migrate(args, docker: Docker, sleep=time.sleep) -> int:
             or classify(fresh, dependency=dependency, min_age=args.min_age).state != "stuck-created"
         ):
             print(f"skipped {state.name}: it changed since it was listed")
+            continue
+        fresh_state = fresh["State"]
+        if (
+            fresh_state["Status"] != "created"
+            or fresh_state["Pid"] != 0
+            or fresh_state["StartedAt"] != NEVER_STARTED
+        ):
+            failed_read(
+                state,
+                command_failure(
+                    ["docker", "container", "inspect", state.id],
+                    reason=UNUSABLE_ANSWER,
+                ),
+            )
+            failed_reads += 1
             continue
         command = f"docker rm {state.id[:12]}"
         if not args.apply:

@@ -850,6 +850,66 @@ class ComposeConfigCheckTests(unittest.TestCase):
         self.assertNotIn("run it by hand", line.detail)
         self.assertNotIn(canary, line.detail)
 
+    def test_a_line_diagnostic_uses_only_the_env_file_path_of_the_call(self):
+        canary = "compose-line-canary-" + "6" * 12
+        line = self.check(
+            self.stub(
+                returncode=1,
+                stderr=f"failed to read {self.env_file}: line 2: BAD={canary}\n",
+            )
+        )
+        self.assertIn(f"cannot read {self.env_file} at line 2", line.detail)
+        self.assertNotIn(canary, line.detail)
+
+        # Real Compose v5.8.1 starts the diagnostic with `failed to read ...`; a
+        # different or quoted file name, or any prefix, gets the general text.
+        for label, stderr in (
+            (
+                "another file name",
+                f"failed to read /srv/{canary}.env: line 7: BAD={canary}\n",
+            ),
+            (
+                "prefix before failed to read",
+                f"validating config: failed to read {self.env_file}: line 7: BAD={canary}\n",
+            ),
+        ):
+            with self.subTest(label):
+                hidden = self.check(self.stub(returncode=1, stderr=stderr))
+                self.assertEqual(hidden.status, "FAIL")
+                self.assertNotIn(canary, hidden.detail)
+                self.assertNotIn("cannot read", hidden.detail)
+                self.assertNotIn("at line", hidden.detail)
+                self.assertIn("its message is not shown", hidden.detail)
+                self.assertIn("can quote the env file and must not be shared", hidden.detail)
+                self.assertIn("run it by hand to see why: printf ", hidden.detail)
+
+    def test_hand_run_cuts_only_the_config_format_json_ending(self):
+        hint = self.doctor.compose_hand_run(
+            [
+                "env",
+                "-u",
+                "NEST_X",
+                "docker",
+                "compose",
+                "-p",
+                "config",
+                "-f",
+                "/srv/app/compose.dokploy.yaml",
+                "--env-file",
+                "config",
+                "--profile",
+                "*",
+                "config",
+                "--format",
+                "json",
+            ]
+        )
+        self.assertIn("-p config ", hint)
+        self.assertIn("--env-file config ", hint)
+        self.assertIn("--profile '*' config --quiet", hint)
+        self.assertNotIn("--format", hint)
+        self.assertNotIn("json", hint)
+
     def test_a_config_that_could_not_run_names_the_safe_command(self):
         canary = "compose-run-canary-" + "8" * 12
 

@@ -606,6 +606,81 @@ class RecoverMigrateTests(unittest.TestCase):
         self.assertIn(stuck["Id"], fake.containers)
         self.assertNotIn(other["Id"], fake.containers)
 
+    def test_a_reread_with_missing_wrong_or_changed_fields(self):
+        done, stuck = incident_containers()
+        base = json.loads(json.dumps(stuck))
+        reread = ["docker", "container", "inspect", stuck["Id"]]
+
+        def variant(mutate):
+            answer = json.loads(json.dumps(base))
+            mutate(answer)
+            return answer
+
+        def execute(answer):
+            fake = FakeDocker([done, stuck])
+            original = fake.__call__
+
+            def run_docker(argv):
+                if list(argv) == reread:
+                    fake.calls.append(list(argv))
+                    return doctor.Result(0, json.dumps([answer]))
+                return original(argv)
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = doctor.main(
+                    ["recover-migrate", "--apply", "--settle", "0"],
+                    docker=doctor.Docker(run=run_docker),
+                    environ={},
+                )
+            return code, out.getvalue(), err.getvalue(), fake
+
+        failed_cases = {
+            "missing Id": variant(lambda r: r.pop("Id")),
+            "wrong Id": variant(lambda r: r.update(Id="f" * 64)),
+            "missing State": variant(lambda r: r.pop("State")),
+            "missing Status": variant(lambda r: r["State"].pop("Status")),
+            "missing Pid": variant(lambda r: r["State"].pop("Pid")),
+            "missing StartedAt": variant(lambda r: r["State"].pop("StartedAt")),
+            "wrong Pid type": variant(lambda r: r["State"].update(Pid="0")),
+            "empty StartedAt": variant(lambda r: r["State"].update(StartedAt="")),
+        }
+        for case, answer in failed_cases.items():
+            with self.subTest(case=case):
+                code, output, error, fake = execute(answer)
+                self.assertEqual(code, 2, output + error)
+                self.assertIn(
+                    f"could not re-read {stuck['Name'].lstrip('/')} before removing it",
+                    error,
+                )
+                self.assertIn("unusable answer", error)
+                self.assertIn("run migrate-status, then recover-migrate again", error)
+                self.assertNotIn("changed since it was listed", output + error)
+                self.assertNotIn("Deploy again", output)
+                self.assertFalse([call for call in fake.calls if call[:2] == ["docker", "rm"]])
+                self.assertIn(stuck["Id"], fake.containers)
+
+        skipped_cases = {
+            "changed Status": variant(lambda r: r["State"].update(Status="running")),
+            "changed Pid": variant(lambda r: r["State"].update(Pid=7)),
+            "changed StartedAt": variant(
+                lambda r: r["State"].update(StartedAt="2026-11-26T09:00:00Z")
+            ),
+            "changed labels": variant(
+                lambda r: r["Config"]["Labels"].update(
+                    **{"com.docker.compose.service": "controller"}
+                )
+            ),
+        }
+        for case, answer in skipped_cases.items():
+            with self.subTest(case=case):
+                code, output, error, fake = execute(answer)
+                self.assertEqual(code, 0, output + error)
+                self.assertIn("changed since it was listed", output)
+                self.assertNotIn("could not re-read", error)
+                self.assertFalse([call for call in fake.calls if call[:2] == ["docker", "rm"]])
+                self.assertIn(stuck["Id"], fake.containers)
+
     def test_a_vanished_migrate_batch_fails_instead_of_nothing_to_recover(self):
         _, stuck = incident_containers()
         fake = FakeDocker([stuck])
