@@ -70,8 +70,21 @@ def open_root(directory) -> manifest.Root:
     """The folder `directory` names, resolved once as `_folder` resolves it, as
     the root a send keeps: its one handle is opened here and stays open while
     the folder is walked and its files are sent. The send closes it at its end.
-    Raises `ValueError` as `_folder` does, before anything is opened."""
-    return manifest.Root(_folder(directory), _shown(directory))
+    Raises `ValueError` as `_folder` does, before anything is opened. Raises
+    `InvalidManifestError`, naming the folder as it was given, when its handle
+    cannot be opened: the folder cannot be read, or it was changed into a link
+    between its resolving and its opening."""
+    shown = _shown(directory)
+    real = _folder(directory)
+    try:
+        return manifest.Root(real, shown)
+    except OSError as error:
+        if os.path.islink(real):
+            told = manifest.shown(shown)
+            raise InvalidManifestError(
+                f"The folder {told} is a symbolic link, which is not sent."
+            ) from None
+        raise InvalidManifestError(_unread("folder", shown, error)) from None
 
 
 def _under(

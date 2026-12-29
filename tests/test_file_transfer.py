@@ -366,6 +366,42 @@ def test_an_error_of_a_folder_sent_through_a_link_names_the_link_as_given(tmp_pa
     assert str(refused.value) == f"The folder {tmp_path / 'given'} holds no file to send."
 
 
+def test_a_folder_that_cannot_be_read_ends_a_send_with_its_error(tmp_path):
+    """The folder given cannot be read: the send ends with the error of the
+    folder, which names the folder as it was given, before anything is sent."""
+    root = tree(tmp_path / "folder", "a.txt")
+    root.chmod(0o000)
+    try:
+        with pytest.raises(errors.InvalidManifestError) as refused:
+            nest.send_files(root)
+    finally:
+        root.chmod(0o700)
+    assert str(refused.value) == f"The folder {root} could not be read: permission denied."
+
+
+def test_a_folder_changed_into_a_link_before_it_is_opened_ends_a_send(tmp_path, monkeypatch):
+    """After the folder was resolved and before its handle was opened, the
+    folder is changed into a link to a folder outside: the send ends with the
+    error of the folder, which names the folder as it was given."""
+    root = tree(tmp_path / "folder", "a.txt")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "other.txt").write_bytes(b"outside")
+    real = file_transfer._folder
+
+    def resolving(directory):
+        found = real(directory)
+        root.rename(tmp_path / "moved")
+        root.symlink_to(outside, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(file_transfer, "_folder", resolving)
+
+    with pytest.raises(errors.InvalidManifestError) as refused:
+        nest.send_files(root)
+    assert str(refused.value) == f"The folder {root} is a symbolic link, which is not sent."
+
+
 def test_a_pattern_that_names_a_link_saves_the_walk_from_that_link(tmp_path):
     root = tree(tmp_path / "folder", "a.txt", "skip/b.txt")
     os.symlink(root / "a.txt", root / "skip" / "link")
