@@ -75,6 +75,7 @@ from nest.errors import (
     RemoteCommandError,
     SlurmSubmissionRefusedError,
 )
+from nest.gpu_types import GpuTypeCapability
 from nest.proto import execution_pb2
 from nest.slurm_options import NodeSize, SlurmOptions, parse_profiles
 
@@ -975,6 +976,35 @@ def _completed(returncode=0, stdout=b"42\n", stderr=b""):
     return subprocess.CompletedProcess(["ssh"], returncode, stdout=stdout, stderr=stderr)
 
 
+def test_submit_refuses_gpus_on_a_platform_without_gpus():
+    slurm = _backend(shape=CPU_SHAPE)
+    typed = GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)
+    for kwargs in (
+        {},
+        {"gpu": 1},
+        {"gpu": 2},
+        {"gpu": 0, "gpu_enforcement": typed},
+        {"gpu": 1, "gpu_enforcement": typed},
+    ):
+        with (
+            mock.patch.object(slurm.transport, "_process") as run,
+            pytest.raises(ValueError, match="without GPUs"),
+        ):
+            slurm.submit("/nest", "scripts/worker.sbatch", **kwargs)
+        run.assert_not_called()
+
+
+def test_submit_with_gpus_on_a_gpu_platform_is_unchanged():
+    slurm = _backend(shape=JobShapePolicy())
+    typed = GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)
+    with mock.patch.object(slurm.transport, "_process", return_value=_completed()) as run:
+        slurm.submit("/nest", "job.sbatch", gpu=2)
+        slurm.submit("/nest", "job.sbatch", gpu=2, gpu_enforcement=typed)
+    untyped, constrained = (call.args[0] for call in run.call_args_list)
+    assert "--gpus-per-node=2" in untyped
+    assert "--gpus-per-node=h200:2" in constrained
+
+
 def test_submit_sends_a_gpu_free_copy_and_no_gpu_flag():
     slurm = _backend(shape=CPU_SHAPE)
     copy = "/nest/jobs/abc/attempts/1/worker.sbatch"
@@ -1068,6 +1098,44 @@ def test_a_failure_before_sbatch_is_not_reported_as_slurms_refusal():
 @pytest.fixture
 def hpc(tmp_path):
     return FakeHpc(tmp_path / "cluster")
+
+
+def _raw_backend(hpc, shape):
+    return SlurmBackend(
+        SlurmConfig(
+            ssh_host=hpc.host,
+            account="test-account",
+            partition="compute",
+            time="00:05:00",
+            work_root=str(hpc.base / "jobs"),
+            worker_workdir=str(hpc.base),
+            shape=shape,
+        )
+    )
+
+
+def test_a_backend_against_fake_hpc_refuses_gpus_before_any_remote_command(
+    hpc, monkeypatch, tmp_path
+):
+    for key, value in hpc.controller_settings().items():
+        if not key.startswith("NEST_"):
+            monkeypatch.setenv(key, value)
+    slurm = _raw_backend(hpc, CPU_SHAPE)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0"\n')
+    (project / "uv.lock").write_text("version = 1\n")
+    typed = GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)
+    for call in (
+        lambda: slurm.submit(str(hpc.base), "job.sbatch", gpu=1),
+        lambda: slurm.submit(str(hpc.base), "job.sbatch", gpu=0, gpu_enforcement=typed),
+        lambda: slurm.prepare_environment(str(project), gpu=1),
+        lambda: slurm.build_environment(f"{hpc.base}/environments/{'a' * 64}", gpu=1),
+    ):
+        with pytest.raises(ValueError, match="without GPUs"):
+            call()
+    assert hpc.calls("ssh") == []
+    assert hpc.calls("sbatch") == []
 
 
 @pytest.fixture
