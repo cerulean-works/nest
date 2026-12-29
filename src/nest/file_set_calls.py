@@ -46,6 +46,8 @@ from .errors import (
     RemoteAccessDeniedError,
     RpcTimeoutError,
     UnsupportedFeatureError,
+    _connection_phase,
+    never_sent,
     rpc_context,
 )
 from .manifest import PAGE_BYTES, SET_PAGES, has_control
@@ -616,10 +618,17 @@ class _Act:
                 except grpc.RpcError as exc:
                     wait = tries.again(exc) if unknown is None or is_rate_limited(exc) else None
                     if wait is None:
-                        if unknown is not None and _unclear(exc):
+                        # A write that was never sent reached the Controller not: it
+                        # says so as a lost connection, not as an outcome not known.
+                        lost = unknown is not None and _unclear(exc)
+                        if lost and never_sent(cast(grpc.Call, exc).details()):
+                            error = _failed(exc, self, deadline, unknown)
+                        elif lost:
                             status = cast(grpc.Call, exc).code().name
-                            raise FileSetUnknownError(unknown, status=status) from None
-                        raise _failed(exc, self, deadline) from None
+                            error = FileSetUnknownError(unknown, status=status)
+                        else:
+                            error = _failed(exc, self, deadline, unknown)
+                        raise error from None
                     self._pause(wait)
                     continue
             return answer
@@ -691,11 +700,56 @@ _UNNAMED = (
 of the call that ended is kept: neither its message nor its trailers."""
 
 
-def _unnamed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
+_NONE_SENT = "failed to connect to all addresses"
+"""The words of gRPC that say no connection was made. Given to `errors.connection_error`
+as the details, they make it write its sentence for a call that reached nothing."""
+
+_NO_DETAILS = "(UNAVAILABLE: no details)."
+"""How the first line of the text of `errors.connection_error` ends when no details
+were given to it."""
+
+
+def _connection_error(exc: grpc.RpcError, act: _Act, unknown: str | None) -> ConnectionError:
+    """The error for a call that ended `UNAVAILABLE` with no kind the Controller names:
+    the words Nest writes for this kind of address and for the phase of the connection
+    that gRPC's details name. The details themselves never reach the error. A call
+    that changes something (`unknown`) which was never sent is said to have reached
+    the Controller not."""
+    call = cast(grpc.Call, exc)
+    phase, sent_none = _connection_phase(call.details())
+
+    def said(details: str | None, submits: bool) -> tuple[str, ...]:
+        """The lines of the text Nest writes for this address, as `details` name the
+        phase and `submits` says whether a call that changes something is told apart."""
+        return tuple(
+            str(
+                client.connection_error(
+                    act.config.address,
+                    details,
+                    hosted_profile=act.config.profile == "hosted",
+                    tls=act.config.tls,
+                    submits=submits,
+                )
+            ).split("\n")
+        )
+
+    lines = said(None, False)
+    if phase is not None:
+        lines = (lines[0].replace(_NO_DETAILS, f": {phase} (UNAVAILABLE)."), *lines[1:])
+    if unknown is not None and sent_none:
+        lines = (*lines[:1], said(_NONE_SENT, True)[1], *lines[2:])
+    return ConnectionError("\n".join(lines))
+
+
+def _unnamed(
+    exc: grpc.RpcError, act: _Act, deadline: float, unknown: str | None = None
+) -> Exception:
     """The error for a call that ended in `exc` with no kind the Controller names, or
     another kind: a text the SDK writes, with the name of the status. The hints Nest
     writes itself for a sign-in, a timeout and a connection stay, as they hold nothing
-    from the wire; the call that ended is not kept with the error."""
+    from the wire; the call that ended is not kept with the error. A call that
+    changes something (`unknown`) that ended `UNAVAILABLE` and was never sent raises
+    [`_connection_error`]."""
     status = cast(grpc.Call, exc).code()
     if status in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.DEADLINE_EXCEEDED):
         return cast(
@@ -711,13 +765,7 @@ def _unnamed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
             ),
         )
     if status == grpc.StatusCode.UNAVAILABLE:
-        return client.connection_error(
-            act.config.address,
-            None,
-            hosted_profile=act.config.profile == "hosted",
-            tls=act.config.tls,
-            submits=False,
-        )
+        return _connection_error(exc, act, unknown)
     if status in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND):
         return RemoteAccessDeniedError(
             f"Nest Controller at {act.config.address} refused the call: {status.name}. "
@@ -726,7 +774,9 @@ def _unnamed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
     return ControllerRefusalError(status.name, _UNNAMED.format(status=status.name))
 
 
-def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
+def _failed(
+    exc: grpc.RpcError, act: _Act, deadline: float, unknown: str | None = None
+) -> Exception:
     """The error of the SDK for a call on a file set that ended in `exc`: the class of
     its row for its status and its kind, with the message of the Controller. A status and
     a kind that no row names give the error the SDK has today for a call that submits
@@ -746,7 +796,7 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
     if status == grpc.StatusCode.UNIMPLEMENTED:
         return UnsupportedFeatureError(_NO_FILE_SETS, ("file_sets",))
     if kind not in CONTROLLER_KINDS:
-        return _unnamed(exc, act, deadline)
+        return _unnamed(exc, act, deadline, unknown)
     message = call.details() or ""
     if (
         isinstance(kind, str)

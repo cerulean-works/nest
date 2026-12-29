@@ -2360,6 +2360,79 @@ def test_the_text_of_a_deletion_whose_outcome_is_not_known_says_it_for_the_names
     assert (NAMES_GONE_OR_NOT in str(raised.value)) is names
 
 
+A_BEARER = "a-bearer-of-the-test"
+A_LINK = "https://files.example.test/a?X-Amz-Signature=a-signature-of-the-test"
+WITH_SECRETS = f"failed to connect to all addresses; bearer {A_BEARER} {A_LINK}"
+THE_PHASES = [
+    ("failed to connect to all addresses; SSL handshake failed", "the TLS handshake failed"),
+    (
+        "failed to connect to all addresses; socket closed",
+        "the server accepted the connection, then closed it before the call was sent",
+    ),
+    ("failed to connect to all addresses; connection refused", "no connection could be opened"),
+    ("failed to connect to all addresses", "no connection could be established"),
+    ("SSL handshake failed", "a TLS error ended the connection"),
+    ("socket closed", "the connection was closed"),
+    ("connection timed out", "the connection timed out"),
+    ("dns resolution failed", "the connection was lost"),
+]
+
+
+@pytest.mark.parametrize(("details", "phase"), THE_PHASES, ids=[p for _, p in THE_PHASES])
+def test_a_lost_connection_is_told_with_the_words_of_its_phase(controller, details, phase):
+    """gRPC's details say in which phase the connection failed. The error carries the
+    words Nest writes for that phase and the name of the status; the details
+    themselves never reach it."""
+    with _Act() as act:
+        error = _failed(Ended(grpc.StatusCode.UNAVAILABLE, details), act, 900.0)
+
+    assert type(error) is ConnectionError
+    assert f": {phase} (UNAVAILABLE)." in str(error)
+    assert "no details" not in str(error)
+    assert "UNAVAILABLE" in str(error)
+
+
+@pytest.mark.parametrize(("write", "args", "kwargs", "name", "said"), THE_WRITES)
+def test_a_write_that_was_never_sent_raises_the_error_of_a_lost_connection(
+    refusing, monkeypatch, write, args, kwargs, name, said
+):
+    """gRPC says no connection was made, so nothing of the write reached the
+    Controller: the error is `ConnectionError`, not `FileSetUnknownError`."""
+    refusing.endings[name] = [(grpc.StatusCode.UNAVAILABLE, WITH_SECRETS, ())]
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act, pytest.raises(ConnectionError) as raised:
+        write(act, *args, **kwargs)
+
+    error = raised.value
+    assert type(error) is ConnectionError and not isinstance(error, FileSetUnknownError)
+    assert "so this call did not reach the Controller." in str(error)
+    assert ": no connection could be established (UNAVAILABLE)." in str(error)
+    assert (len(asked(refusing, name)), waits) == (1, [])
+
+
+@pytest.mark.parametrize("change", [False, True], ids=["a read", "a write"])
+def test_a_bearer_or_a_signed_link_in_the_details_of_a_lost_connection_reaches_no_error(
+    refusing, change
+):
+    """The details of gRPC hold a bearer and a signed link: they are in no `str`, no
+    `repr` and no traceback of the error, on a read and on a write."""
+    lost = (grpc.StatusCode.UNAVAILABLE, WITH_SECRETS, ())
+    refusing.endings["CreateFileSet" if change else "GetFileSet"] = [lost]
+    refusing.service.answers["get"] = view()
+
+    with _Act() as act, pytest.raises(ConnectionError) as raised:
+        if change:
+            file_set_calls.create(act)
+        else:
+            act.send("GetFileSet", ASKED)
+
+    error = raised.value
+    for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        assert A_BEARER not in text and A_LINK not in text
+    assert ("did not reach the Controller" in str(error)) is change
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""
