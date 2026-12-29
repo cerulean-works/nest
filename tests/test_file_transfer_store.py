@@ -8,6 +8,7 @@ import http.client
 import json
 import logging
 import os
+import pickle
 import signal
 import socket
 import subprocess
@@ -1013,6 +1014,34 @@ def test_an_error_of_the_first_read_of_a_file_set_taken_up_again_names_that_set(
     assert vars(refused.value)["file_set_id"] == IDENT
     assert str(refused.value).endswith(f"The ID of the file set is {IDENT}.")
     assert names_of(served)[-1] == call and "PutFileSetPage" not in names_of(served)
+
+
+def test_the_error_of_a_file_that_could_not_be_sent_keeps_its_fields_through_a_copy(
+    store, served, tmp_path
+):
+    """The error ends a send in a worker process too, where it comes back as
+    a copy: the copy keeps the text, `path`, `place`, `status` and
+    `file_set_id`."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    store.early = (503, 0, 0.0)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls.send_files(where)
+
+    error = refused.value
+    copy = pickle.loads(pickle.dumps(error))
+
+    assert type(copy) is FileTransferError
+    assert (
+        str(copy)
+        == str(error)
+        == (
+            f"The file a.bin (place 0) could not be sent: the file store answered HTTP 503. "
+            f"The ID of the file set is {IDENT}."
+        )
+    )
+    assert (copy.path, copy.place, copy.status, copy.file_set_id) == ("a.bin", 0, 503, IDENT)
+    assert vars(copy) == vars(error)
 
 
 def test_no_line_is_on_stderr_before_the_file_set_is_made(store, served, tmp_path, capsys):

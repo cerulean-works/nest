@@ -1040,6 +1040,9 @@ class FileTransferError(OSError):
         place (`int`): The place of the file in the file set.
         status (`int | None`): The HTTP status the store answered, or `None`
             when the store answered none.
+        file_set_id (`str`): On an error of `nest.send_files` after the
+            Controller made its file set, or after the ID of one was given:
+            the ID of that set.
     """
 
     def __init__(self, message: str, path: str, place: int, status: int | None = None):
@@ -1047,6 +1050,13 @@ class FileTransferError(OSError):
         self.path = path
         self.place = place
         self.status = status
+
+    def __reduce__(self):
+        """A copy of the error through `pickle` keeps its text and its
+        attributes, as one that comes back from a worker process does. The
+        arguments of the error name the file, the place and the status: an
+        `OSError` is made again from its arguments alone."""
+        return (type(self), (self.args[0], self.path, self.place, self.status), vars(self))
 
 
 CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
