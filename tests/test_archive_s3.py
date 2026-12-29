@@ -1641,10 +1641,12 @@ exec {shlex.quote(shutil.which("rm") or "rm")} "$@"
             cwd=self.attempt,
         )
         self.addCleanup(holder.wait)
-        deadline = __import__("time").monotonic() + 5
-        while not os.path.exists(os.path.join(self.attempt, ".nest-sweep.fence")):
+        deadline = __import__("time").monotonic() + 30
+        fence = os.path.join(self.attempt, ".nest-sweep.fence")
+        while not os.path.exists(fence) and holder.poll() is None:
             self.assertLess(__import__("time").monotonic(), deadline)
             __import__("time").sleep(0.01)
+        self.assertTrue(os.path.exists(fence), holder.poll())
         self.assertEqual(self.delete(generation=1), "fenced")
         self.assertTrue(os.path.exists(self.path))
 
