@@ -2509,6 +2509,48 @@ def test_the_error_of_a_field_over_its_bound_holds_no_error_of_parsing(call, giv
     assert "badly formed" not in "".join(traceback.format_exception(error))
 
 
+THE_CANARIES = (
+    "https://store.example.test/a?sig=abc123",
+    "a-bearer-of-the-test",
+    "a-job-of-the-test",
+)
+OUTSIDE_THE_LIST = [
+    (grpc.StatusCode.DEADLINE_EXCEEDED, "session_unavailable", RpcTimeoutError),
+    (grpc.StatusCode.UNAUTHENTICATED, "ssh_error", AuthenticationRequiredError),
+]
+
+
+@pytest.mark.parametrize(("status", "kind", "cls"), OUTSIDE_THE_LIST)
+@pytest.mark.parametrize("change", [False, True], ids=["a read", "a write"])
+def test_the_hint_of_a_sign_in_or_a_timeout_carries_nothing_of_the_wire(
+    refusing, change, status, kind, cls
+):
+    """A call ends `UNAUTHENTICATED` or `DEADLINE_EXCEEDED` with a kind outside
+    `CONTROLLER_KINDS`, a signed link and a bearer in its details, and a trailer
+    more. A read gets the hint Nest writes for that status, a write that came to
+    its deadline its error of an outcome not known, and a write that was refused
+    the same hint; none of them carries anything of the wire."""
+    said = f"{THE_CANARIES[0]} bearer {THE_CANARIES[1]}"
+    trailers = ((ERROR_KIND_METADATA, kind), (client.JOB_ID_METADATA, THE_CANARIES[2]))
+    if change and status is grpc.StatusCode.DEADLINE_EXCEEDED:
+        # A write that came to its deadline has an outcome that is not known.
+        cls = FileSetUnknownError
+    refusing.endings["CreateFileSet" if change else "GetFileSet"] = [(status, said, trailers)]
+    refusing.service.answers["get"] = view()
+
+    with _Act() as act, pytest.raises(cls) as raised:
+        if change:
+            file_set_calls.create(act)
+        else:
+            act.read("GetFileSet", ASKED)
+
+    error = raised.value
+    assert type(error) is cls
+    for text in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        for canary in THE_CANARIES:
+            assert canary not in text, canary
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""

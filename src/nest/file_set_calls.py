@@ -31,6 +31,7 @@ import grpc
 from . import client
 from ._logging import request_context
 from .errors import (
+    _FAILED_RPC_ATTRIBUTE,
     ERROR_KIND_METADATA,
     AuthenticationRequiredError,
     ControllerRefusalError,
@@ -47,6 +48,7 @@ from .errors import (
     RpcTimeoutError,
     UnsupportedFeatureError,
     _connection_phase,
+    failed_rpc,
     never_sent,
     rpc_context,
 )
@@ -718,6 +720,27 @@ _UNNAMED = (
 of the call that ended is kept: neither its message nor its trailers."""
 
 
+class _StatusOnly(grpc.RpcError):
+    """A call that ended, as far as the hint of a sign-in or of a timeout reads it:
+    its status, and the name and the deadline of its RPC. It has no trailer and no
+    details, so that hint is Nest's own text and nothing of the wire reaches it."""
+
+    def __init__(self, exc: grpc.RpcError) -> None:
+        self._status = cast(grpc.Call, exc).code()
+        failed = failed_rpc(exc)
+        if failed is not None:
+            setattr(self, _FAILED_RPC_ATTRIBUTE, failed)
+
+    def code(self) -> grpc.StatusCode:
+        return self._status
+
+    def trailing_metadata(self) -> tuple[tuple[str, str], ...]:
+        return ()
+
+    def details(self) -> str:
+        return ""
+
+
 _NONE_SENT = "failed to connect to all addresses"
 """The words of gRPC that say no connection was made. Given to `errors.connection_error`
 as the details, they make it write its sentence for a call that reached nothing."""
@@ -765,15 +788,17 @@ def _unnamed(
     """The error for a call that ended in `exc` with no kind the Controller names, or
     another kind: a text the SDK writes, with the name of the status. The hints Nest
     writes itself for a sign-in, a timeout and a connection stay, as they hold nothing
-    from the wire; the call that ended is not kept with the error. A call that
-    changes something (`unknown`) that ended `UNAVAILABLE` and was never sent raises
-    [`_connection_error`]."""
+    from the wire; the call that ended is not kept with the error. For a sign-in
+    and for a timeout the hint is made from the status alone ([`_StatusOnly`]), so a
+    kind outside [`CONTROLLER_KINDS`], the details and the other trailers reach it
+    not. A call that changes something (`unknown`) that ended `UNAVAILABLE` and was
+    never sent raises [`_connection_error`]."""
     status = cast(grpc.Call, exc).code()
     if status in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.DEADLINE_EXCEEDED):
         return cast(
             Exception,
             client._controller_error(
-                exc,
+                _StatusOnly(exc),
                 act.config.address,
                 deadline,
                 auth_url=act.config.auth_url,
