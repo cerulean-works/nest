@@ -1203,7 +1203,7 @@ class ImageRevisionCheckTests(unittest.TestCase):
         self.assertIn("could not read its labels", check.detail)
         self.assertIn("docker image inspect failed: unusable answer", check.detail)
         self.assertIn("docker buildx imagetools failed: unusable answer", check.detail)
-        self.assertIn("unexpected answer", check.detail)
+        self.assertNotIn("unexpected answer", check.detail)
         self.assertNotIn("exit code", check.detail)
         self.assertIn(
             "run it by hand to see why: docker image inspect --format '{{json .Config.Labels}}' "

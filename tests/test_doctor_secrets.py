@@ -323,10 +323,10 @@ class SecretsRuntimeTests(unittest.TestCase):
         code, out, err = deployment.check()
         self.assertEqual((code, err), (1, ""))
         self.assertIn(
-            "FAIL secret_current: not checked, docker compose config failed: "
-            "unusable answer (unexpected answer)",
+            "FAIL secret_current: not checked, docker compose config failed: unusable answer",
             out,
         )
+        self.assertNotIn("unexpected answer", out)
         self.assertIn("the output can quote the env file and must not be shared", out)
         self.assertIn("run it by hand to see why: ", out)
         self.assertIn("docker compose -p nest", out)
@@ -335,9 +335,9 @@ class SecretsRuntimeTests(unittest.TestCase):
         self.assert_no_leak(values.values(), out, err)
 
     def test_inspect_missing_failure_and_unusable_are_classified_without_leaking(self):
-        """#501 round 3: `docker container inspect` through the real capture path keeps
-        Docker's no-such-container text as absence only; a failed or unusable answer is
-        reported safely, with the step, exit code (or none) and safe command."""
+        """#501 round 4: a batch with two objects and one gone stops with the safe
+        failure (never an empty list), and a failed or unusable answer is reported
+        safely, with the step, exit code (or none) and safe command."""
         canary = "inspect-secret-canary-5a91"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -345,13 +345,14 @@ class SecretsRuntimeTests(unittest.TestCase):
             program.write_text(
                 f"""#!/bin/sh
 if [ "$1" = ps ]; then
-    echo id-x
+    echo "id-x id-y"
     exit 0
 fi
 if [ "$1" = container ] && [ "$2" = inspect ]; then
     case "$FAKE_MODE" in
     missing)
-        echo "Error response from daemon: No such container: id-x" >&2
+        echo '[{{"Id":"id-x","Config":{{"Env":[],"Labels":{{}}}}}}]'
+        echo "Error response from daemon: No such container: id-y" >&2
         exit 1
         ;;
     unreachable)
@@ -371,18 +372,21 @@ exit 1
             )
             program.chmod(0o755)
             path = f"{root}:/usr/bin:/bin"
-            hints = "run it by hand to see why: docker container inspect id-x >/dev/null"
+            hints = "run it by hand to see why: docker container inspect id-x id-y >/dev/null"
 
             with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "missing"}):
-                self.assertEqual(
-                    doctor.secret_containers("nest", "controller", doctor.capture_bytes), []
-                )
+                with self.assertRaises(doctor.SecretStepError) as caught:
+                    doctor.secret_containers("nest", "controller", doctor.capture_bytes)
+                message = str(caught.exception)
+                self.assertIn("docker container inspect failed: exit code 1", message)
+                self.assertIn(hints, message)
+                self.assertNotIn("No such container", message)
+                self.assertNotIn(canary, message)
 
             with mock.patch.dict(os.environ, {"PATH": path, "FAKE_MODE": "unreachable"}):
                 with self.assertRaises(doctor.SecretStepError) as caught:
                     doctor.secret_containers("nest", "controller", doctor.capture_bytes)
                 message = str(caught.exception)
-                self.assertIn("could not inspect containers", message)
                 self.assertIn("docker container inspect failed: exit code 1", message)
                 self.assertIn(hints, message)
                 self.assertNotIn(canary, message)
@@ -392,9 +396,8 @@ exit 1
                 with self.assertRaises(doctor.SecretStepError) as caught:
                     doctor.secret_containers("nest", "controller", doctor.capture_bytes)
                 message = str(caught.exception)
-                self.assertIn("could not inspect containers", message)
                 self.assertIn("docker container inspect failed: unusable answer", message)
-                self.assertIn("unexpected answer", message)
+                self.assertNotIn("unexpected answer", message)
                 self.assertIn(hints, message)
                 self.assertNotIn("exit code", message)
                 self.assertNotIn(canary, message)

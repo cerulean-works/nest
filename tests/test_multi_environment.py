@@ -1191,10 +1191,18 @@ class SwarmEndpointTests(unittest.TestCase):
         self.assertNotIn("lb-dokploy-network", self.inspected(fake))
 
     def test_fixture_reproduces_the_original_abort(self):
-        """The fake rejects the virtual endpoint as Docker did; with a real no-such
-        container text the inspect helper reports it as absent (None)."""
+        """The fake rejects the virtual endpoint as Docker did. A batch inspect stops
+        with the safe failure (the exact one-line no-such text is still not printed)."""
         fake = FakeDocker(main_deployment(), [swarm_edge_network(*main_deployment())])
-        self.assertIsNone(doctor.Docker(run=fake).inspect(["lb-dokploy-network"]))
+        with self.assertRaises(doctor.DockerError) as caught:
+            doctor.Docker(run=fake).inspect(["lb-dokploy-network"])
+        self.assertTrue(caught.exception.object_missing)
+        self.assertIn("docker container inspect failed: exit code 1", str(caught.exception))
+        self.assertIn(
+            "run it by hand to see why: docker container inspect lb-dokploy-network >/dev/null",
+            str(caught.exception),
+        )
+        self.assertNotIn("No such container", str(caught.exception))
 
     def test_lb_endpoint_contract_is_exact(self):
         network = {"Name": EDGE, "Driver": "overlay", "Scope": "swarm"}

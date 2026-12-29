@@ -326,11 +326,17 @@ T = TypeVar("T")
 class DockerError(RuntimeError):
     """A Docker command failed or could not run."""
 
-    def __init__(self, message: str = "", *, reason: str | None = None):
+    def __init__(
+        self, message: str = "", *, reason: str | None = None, object_missing: bool = False
+    ):
         super().__init__(message)
         # A safe phrase for a failure without an exit code: `<program> is not
         # installed` or `no answer in N s`. Never Docker's own text.
         self.reason = reason
+        # True when Docker's one-line error named one of the inspected objects as
+        # missing. The message is still the safe failure report; only the network
+        # attachment recheck may try again on this exact race.
+        self.object_missing = object_missing
 
 
 @dataclass
@@ -426,46 +432,56 @@ def command_failure(
     return message
 
 
-# The only Docker error texts that mean an inspect target simply does not exist,
-# each for its own inspect step. Image inspect and imagetools have no absent text.
-NO_SUCH_OBJECT = {
-    "docker container inspect": (re.compile(r"\bNo such container:(?:\s|$)"),),
-    "docker network inspect": (re.compile(r"\bnetwork \S+ not found\b"),),
-    "docker volume inspect": (re.compile(r"\bvolume \S+ not found\b"),),
+# Docker's exact one-line error for a missing inspect target. Image inspect and
+# imagetools have no absent text.
+NO_SUCH_OBJECT_LINE = {
+    "container": "Error response from daemon: No such container: {name}",
+    "network": "Error response from daemon: network {name} not found",
+    "volume": "Error response from daemon: volume {name} not found",
 }
-UNUSABLE_ANSWER = "unusable answer (unexpected answer)"
-INSPECT_STEPS = {
-    "docker container inspect",
-    "docker network inspect",
-    "docker volume inspect",
-    "docker image inspect",
-    "docker buildx imagetools",
-}
+UNUSABLE_ANSWER = "unusable answer"
 
 
-def is_inspect_argv(argv: Sequence[str]) -> bool:
-    return docker_step(argv) in INSPECT_STEPS
+def is_no_such_object(stderr: str, kind: str | None, names: Sequence[str]) -> bool:
+    """Whether stderr is exactly Docker's one line saying one of `names`, of this
+    `kind`, does not exist. Any other text, a second line, another object's name or
+    output on stdout is never absence."""
+    template = NO_SUCH_OBJECT_LINE.get(kind) if kind is not None else None
+    if template is None:
+        return False
+    lines = stderr.splitlines()
+    return len(lines) == 1 and lines[0] in {template.format(name=name) for name in names}
 
 
-def inspect_failure(argv: Sequence[str], result: Result) -> str | None:
-    """What a failed inspect means. Docker's error is read only to recognise the
-    no-such-container/network/volume texts; that text is never returned or printed.
-    None means the object is simply absent; otherwise the safe failure report names
-    the step, exit code and safe command."""
-    text = "\n".join(part for part in (result.stderr, result.stdout) if part)
-    if any(pattern.search(text) for pattern in NO_SUCH_OBJECT.get(docker_step(argv), ())):
+def inspect_failure(
+    argv: Sequence[str],
+    result: Result,
+    *,
+    kind: str | None = None,
+    names: Sequence[str] = (),
+) -> str | None:
+    """What a failed inspect means. Docker's stderr is read only to recognise its
+    exact one-line no-such-container/network/volume text for the object asked for;
+    that text is never returned or printed. None means the object is simply absent;
+    otherwise the safe failure report names the step, exit code and safe command."""
+    if result.returncode != 0 and is_no_such_object(result.stderr, kind, names):
         return None
     return command_failure(argv, result.returncode)
 
 
 def inspect_answer(
-    argv: Sequence[str], result: Result, parse: Callable[[str], T]
+    argv: Sequence[str],
+    result: Result,
+    parse: Callable[[str], T],
+    *,
+    kind: str | None = None,
+    names: Sequence[str] = (),
 ) -> tuple[T | None, str | None]:
     """(answer, None) for a usable exit-0 answer, (None, None) when Docker says the
     object does not exist, and (None, failure) otherwise. An exit-0 answer that
     cannot be parsed is reported as unusable without inventing an exit code."""
     if result.returncode != 0:
-        return None, inspect_failure(argv, result)
+        return None, inspect_failure(argv, result, kind=kind, names=names)
     try:
         return parse(result.stdout), None
     except (TypeError, ValueError, KeyError, AttributeError):
@@ -479,8 +495,8 @@ def parse_inspect_list(text: str) -> list[dict]:
     return found
 
 
-def parse_network_inspect(reference: str) -> Callable[[str], dict | None]:
-    def parse(text: str) -> dict | None:
+def parse_network_inspect(reference: str) -> Callable[[str], dict]:
+    def parse(text: str) -> dict:
         found = json.loads(text)
         if isinstance(found, dict):
             entries = [found]
@@ -490,14 +506,10 @@ def parse_network_inspect(reference: str) -> Callable[[str], dict | None]:
             raise TypeError
         if not all(isinstance(network, dict) for network in entries):
             raise ValueError
-        return next(
-            (
-                network
-                for network in entries
-                if reference in (network.get("Id"), network.get("Name"))
-            ),
-            None,
-        )
+        for network in entries:
+            if reference in (network.get("Id"), network.get("Name")):
+                return network
+        raise ValueError
 
     return parse
 
@@ -514,6 +526,26 @@ def parse_volume_inspect(text: str) -> list[dict]:
     if not isinstance(found, list) or not found or not all(isinstance(v, dict) for v in found):
         raise ValueError
     return found
+
+
+def inspect_batch(
+    docker: Docker,
+    argv: Sequence[str],
+    *,
+    kind: str | None = None,
+    names: Sequence[str] = (),
+) -> list[dict]:
+    """One inspect for a batch of objects. As on dev, any failed call stops with the
+    safe failure: a batch with one missing object never becomes an empty or partial
+    list. An exit-0 answer that cannot be parsed is an unusable answer."""
+    result = docker.run(argv)
+    if result.returncode != 0:
+        missing = is_no_such_object(result.stderr, kind, names)
+        raise DockerError(command_failure(argv, result.returncode), object_missing=missing)
+    try:
+        return parse_inspect_list(result.stdout)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        raise DockerError(command_failure(argv, reason=UNUSABLE_ANSWER)) from None
 
 
 def run_command(argv: Sequence[str], timeout: float = 30.0) -> Result:
@@ -569,17 +601,21 @@ class Docker:
         ids = self._ok(["docker", "network", "ls", "--quiet", "--no-trunc"]).split()
         if not ids:
             return []
-        argv = ["docker", "network", "inspect", *ids]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
-        if failure:
-            raise DockerError(failure)
-        return answer if answer is not None else []
+        return inspect_batch(
+            self, ["docker", "network", "inspect", *ids], kind="network", names=ids
+        )
 
     def network(self, reference: str) -> tuple[dict | None, str | None]:
         """One network by ID or name, and the safe failure when Docker cannot answer.
         `None` with no failure means Docker says there is no such network."""
         argv = ["docker", "network", "inspect", reference]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_network_inspect(reference))
+        answer, failure = inspect_answer(
+            argv,
+            self.run(argv),
+            parse_network_inspect(reference),
+            kind="network",
+            names=(reference,),
+        )
         return answer, failure
 
     def containers(self, project: str, service: str) -> list[dict]:
@@ -598,17 +634,21 @@ class Docker:
         ).split()
         if not ids:
             return []
-        argv = ["docker", "container", "inspect", *ids]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
-        if failure:
-            raise DockerError(failure)
-        return answer if answer is not None else []
+        return inspect_batch(
+            self, ["docker", "container", "inspect", *ids], kind="container", names=ids
+        )
 
     def container(self, name: str) -> tuple[dict | None, str | None]:
         """One container by ID or name, and the safe failure when Docker cannot answer.
         `None` with no failure means Docker says there is no such container."""
         argv = ["docker", "container", "inspect", name]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_container_inspect)
+        answer, failure = inspect_answer(
+            argv,
+            self.run(argv),
+            parse_container_inspect,
+            kind="container",
+            names=(name,),
+        )
         return answer, failure
 
     def logs(self, container_id: str, lines: int) -> str:
@@ -635,20 +675,16 @@ class Docker:
         ).split()
         if not ids:
             return []
-        argv = ["docker", "container", "inspect", *ids]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
-        if failure:
-            raise DockerError(failure)
-        return answer if answer is not None else []
+        return inspect_batch(
+            self, ["docker", "container", "inspect", *ids], kind="container", names=ids
+        )
 
-    def inspect(self, ids: Sequence[str]) -> list[dict] | None:
+    def inspect(self, ids: Sequence[str]) -> list[dict]:
         if not ids:
             return []
-        argv = ["docker", "container", "inspect", *ids]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
-        if failure:
-            raise DockerError(failure)
-        return answer
+        return inspect_batch(
+            self, ["docker", "container", "inspect", *ids], kind="container", names=ids
+        )
 
     def project_containers(self, project: str) -> list[dict]:
         ids = self._ok(
@@ -664,11 +700,9 @@ class Docker:
         ).split()
         if not ids:
             return []
-        argv = ["docker", "container", "inspect", *ids]
-        answer, failure = inspect_answer(argv, self.run(argv), parse_inspect_list)
-        if failure:
-            raise DockerError(failure)
-        return answer if answer is not None else []
+        return inspect_batch(
+            self, ["docker", "container", "inspect", *ids], kind="container", names=ids
+        )
 
     def full_logs(self, container_id: str, since: str | None) -> str:
         """Every log line of a container, both streams; raises when Docker cannot
@@ -1738,8 +1772,9 @@ def network_attachments(docker: Docker, network: dict | None) -> tuple[list[dict
     try:
         found = docker.inspect(ids)
     except DockerError as error:
-        return [], [*problems, f"could not inspect containers: {error}"]
-    if found is not None:
+        if not error.object_missing:
+            return [], [*problems, f"could not inspect containers: {error}"]
+    else:
         return found, problems
     reference = network.get("Id") or network.get("Name") or ""
     fresh, fresh_failure = docker.network(reference) if reference else (None, None)
@@ -2144,7 +2179,9 @@ def stale_internal_ca_check(
         result = docker.run(argv)
     except DockerError as error:
         return Check("internal_ca_stale", "FAIL", f"could not inspect volume {volume}; {error}")
-    answer, failure = inspect_answer(argv, result, parse_volume_inspect)
+    answer, failure = inspect_answer(
+        argv, result, parse_volume_inspect, kind="volume", names=(volume,)
+    )
     if failure:
         return Check("internal_ca_stale", "FAIL", f"could not inspect volume {volume}; {failure}")
     if answer is None:
@@ -5141,12 +5178,10 @@ SECRET_STEP_TIMEOUT = 60.0
 @dataclass
 class Captured:
     """What a command that may print a secret wrote to stdout, or None and why it failed.
-    `failure` is one of our own texts, never the command's or an exception's. `absent`
-    is true only when the inspect helper recognised Docker's no-such-object text."""
+    `failure` is one of our own texts, never the command's or an exception's."""
 
     output: bytes | None
     failure: str = ""
-    absent: bool = False
 
 
 class SecretStepError(Exception):
@@ -5156,14 +5191,13 @@ class SecretStepError(Exception):
 def capture_bytes(argv: Sequence[str]) -> Captured:
     """The exact output of a command that may print a secret. Of a failed command only
     its exit code is kept: its output, its error text, or an exception that carries
-    either, could hold the value. For an inspect step the helper reads the error text
-    only to recognise a no-such-object answer, never keeping or returning that text."""
+    either, could hold the value."""
     try:
         done = subprocess.run(
             list(argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if is_inspect_argv(argv) else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=SECRET_STEP_TIMEOUT,
             check=False,
         )
@@ -5174,12 +5208,7 @@ def capture_bytes(argv: Sequence[str]) -> Captured:
     if argv[0] == "env" and done.returncode in (126, 127):  # `env` found no program to run
         return Captured(None, "it could not be started")
     if done.returncode != 0:
-        absent = False
-        if is_inspect_argv(argv):
-            raw = done.stderr or b""
-            text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-            absent = inspect_failure(argv, Result(done.returncode, "", text)) is None
-        return Captured(None, f"exit code {done.returncode}", absent)
+        return Captured(None, f"exit code {done.returncode}")
     return Captured(done.stdout)
 
 
@@ -5284,31 +5313,13 @@ def secret_containers(project: str, service: str, capture: Capture) -> list[dict
     inspect_argv = ["docker", "container", "inspect", *ids]
     inspect_hint = safe_command(inspect_argv)
     with secret_step(step, inspect_hint):
-        captured = capture(inspect_argv)
-        if captured.output is None:
-            if captured.absent:
-                return []
-            failure = f"{step} failed"
-            if captured.failure:
-                failure += f": {captured.failure}"
-            parts = [f"could not inspect containers: {failure}"]
-            if inspect_hint:
-                parts.append(f"run it by hand to see why: {inspect_hint}")
-            raise SecretStepError("; ".join(parts))
-        try:
-            found = json.loads(captured.output)
-            return [
-                {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
-                for container in found
-                if _running(container)
-                and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff")
-                != "True"
-            ]
-        except (TypeError, ValueError, KeyError, AttributeError):
-            parts = [f"could not inspect containers: {step} failed: {UNUSABLE_ANSWER}"]
-            if inspect_hint:
-                parts.append(f"run it by hand to see why: {inspect_hint}")
-            raise SecretStepError("; ".join(parts)) from None
+        found = json.loads(step_output(capture, step, inspect_argv))
+        return [
+            {"Id": container["Id"], "Env": [str(e) for e in container["Config"]["Env"] or ()]}
+            for container in found
+            if _running(container)
+            and (container["Config"].get("Labels") or {}).get("com.docker.compose.oneoff") != "True"
+        ]
 
 
 def mounted_secret(container: str, target: str, unset: str, capture: Capture) -> bytes:
