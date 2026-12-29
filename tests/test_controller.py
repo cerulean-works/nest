@@ -132,6 +132,8 @@ directory = Path(sys.argv[1])
 port_file = directory / "port"
 started = directory / "started"
 go = directory / "go"
+release_call = directory / "release_call"
+waiting = directory / "waiting"
 stop_file = directory / "stop_grace"
 original_add_port = controller._add_port
 original_build_server = controller.build_server
@@ -146,13 +148,19 @@ def add_port(server, config):
 def build_server(config, guard=None):
     server = original_build_server(config, guard)
     stop = server.stop
+    wait_for_termination = server.wait_for_termination
 
     def record_stop(grace):
         event = stop(grace)
         stop_file.write_text(str(grace))
         return event
 
+    def record_wait_for_termination(timeout=None):
+        waiting.touch()
+        return wait_for_termination(timeout)
+
     server.stop = record_stop
+    server.wait_for_termination = record_wait_for_termination
     return server
 
 
@@ -369,6 +377,8 @@ class ControllerTests(unittest.TestCase):
             port_file = os.path.join(temporary, "port")
             call_started = os.path.join(temporary, "call_started")
             go = os.path.join(temporary, "go")
+            release_call = os.path.join(temporary, "release_call")
+            waiting = os.path.join(temporary, "waiting")
             stop_file = os.path.join(temporary, "stop_grace")
 
             def slow_call():
@@ -377,7 +387,7 @@ class ControllerTests(unittest.TestCase):
 
                 Path(call_started).touch()
                 deadline = time.monotonic() + 4
-                while not Path(go).exists():
+                while not Path(release_call).exists():
                     if time.monotonic() >= deadline:
                         raise TimeoutError("the call was not released within the grace period")
                     time.sleep(0.02)
@@ -427,10 +437,20 @@ class ControllerTests(unittest.TestCase):
                     self.assertTrue(os.path.exists(stop_file), output.text())
                     self.assertEqual(Path(stop_file).read_text().strip(), "10")
                     Path(go).touch()
+                    deadline = time.monotonic() + 5
+                    while (
+                        not os.path.exists(waiting)
+                        and process.poll() is None
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                    self.assertTrue(os.path.exists(waiting), output.text())
+                    Path(release_call).touch()
                     self.assertEqual(cloudpickle.loads(future.result().result), 42)
                     self.assertEqual(process.wait(timeout=10), 0)
             finally:
                 Path(go).touch()
+                Path(release_call).touch()
                 if process.poll() is None:
                     process.terminate()
                     try:
