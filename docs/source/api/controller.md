@@ -376,6 +376,7 @@ A refusal sets `nest-error-kind` and says in its message what was refused.
 | --- | --- | --- |
 | `NOT_FOUND` | `not_found` | There is no file set with that ID for the caller: there is none, or the caller is not a member of its Project. Both give the same answer. |
 | `PERMISSION_DENIED` | The reason: `role` or `scope` | The caller is a member without the right, or a CLI session lacks the scope |
+| `PERMISSION_DENIED` | `browser_only` | The caller is a member with the right, but the session is not a browser session: no CLI scope grants the action, and a session that is neither a browser nor a CLI session is refused the same way |
 | `INVALID_ARGUMENT` | None, `manifest` or `file_too_large` | A field over its bound (above) |
 | `FAILED_PRECONDITION` | `state` | The file set takes no page, no upload link, no question about its files or no seal in its state; a page was not accepted; another hash or mark of keeping was asked of a set that is `ready`; the file set is not `ready` where its file list or its download links are asked or it is marked kept; its deletion is asked again on a set that is `deleted`, without the names or with names that are gone already |
 | `FAILED_PRECONDITION` | `limit` or `sets` | A page or a new file set takes the Project over its bytes (`limit`), or a new file set takes it over its count of file sets in `uploading` (`sets`) |
