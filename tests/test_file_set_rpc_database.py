@@ -1240,6 +1240,54 @@ class SevenCallsTests(_Base):
         self.assertEqual((status.intact, status.first_broken), (True, None))
         self.assertEqual(status.unsealed, 0)
 
+    def test_a_page_of_the_file_list_is_recorded_and_its_row_is_sealed(self):
+        """The first review of #573: `GetFileSetFiles` writes the row of
+        `file_set.listed` and seals it, as every allowed act must: the row has
+        its place on the chain, no row of the audit log is left unsealed and
+        the chain verifies. When the act no longer seals its row, the row is
+        left without its place."""
+        ident = self.sealed((FILE,))
+        before = len(self.events())
+        request = execution_pb2.GetFileSetFilesRequest(file_set_id=ident, number=0)
+
+        answer = self.call("GetFileSetFiles", request)
+
+        self.assertEqual([found.path for found in answer.files], [FILE])
+        [row, *more] = self.events("file_set.listed")
+        self.assertEqual((more, len(self.events())), ([], before + 1))
+        self.assertEqual((row[9]["page"], row[9]["files"]), (0, 1))
+        status = AuditLog(self.db).verify()
+        self.assertEqual((status.intact, status.first_broken), (True, None))
+        self.assertEqual(status.unsealed, 0)
+        [listed] = self.conn.execute(
+            "SELECT chain_seq FROM security_audit_events WHERE event = 'file_set.listed'"
+        ).fetchall()
+        self.assertIsNotNone(listed[0])
+
+    def test_days_are_read_by_a_cli_session_that_has_the_scope_of_jobs_only(self):
+        """The first review of #573: the days are read under `project.read`, which
+        a CLI session with `jobs:run` alone may do. The same session may not see
+        the file sets of the Project: that right asks for `projects:read`."""
+        session = self.identities.create_session(
+            self.maker,
+            kind="cli",
+            token_hash=hash_token(secrets.token_urlsafe()),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            scope="jobs:run",
+        )
+        token = secrets.token_urlsafe(32)
+        self.sessions.issue_access_token(session.id, token_hash=hash_token(token), ttl_seconds=600)
+        before = len(self.events())
+
+        answer = self.call(
+            "GetProjectFileDays", execution_pb2.GetProjectFileDaysRequest(), token=token
+        )
+        self.assertEqual((answer.retention_days, answer.own), (self.limits.retention_days, False))
+        self.assertEqual(len(self.events()), before)
+        error = self.refused("ListFileSets", execution_pb2.ListFileSetsRequest(), token=token)
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(dict(error.trailing_metadata() or ()), {ERROR_KIND_METADATA: "scope"})
+
     def test_a_kept_mark_asked_for_again_changes_nothing_and_writes_no_row(self):
         """The ruling quoted by the first review of #573: a call that does not
         change the mark changes nothing. The second call with `kept: true`
