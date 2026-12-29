@@ -1977,23 +1977,28 @@ class SessionMigrationTests(PostgresTestCase):
                 "created_at, last_used_at) VALUES (%s, 'browser', sha256('early'), %s, %s, %s)",
                 (user, now + 30 * day, now - 9 * day, now - 8 * day),
             )
-            with upgrading.transaction():
-                upgrading.execute(with_trigger.encode())
-                thread = threading.Thread(target=sign_in_later, daemon=True)
-                thread.start()
-                # The trigger locks user_sessions until the upgrade commits, so the
-                # sign-in of the other connection waits for a lock.
-                pid = self.wait_for_pid(state, thread, failures)
-                waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
-                self.assertEqual(
-                    waiting,
-                    1,
-                    (pid, thread.is_alive(), signed_in.is_set(), failures),
-                )
-                self.assertFalse(signed_in.is_set())
-                upgrading.execute(after_the_trigger.encode())
+            thread = threading.Thread(target=sign_in_later, daemon=True)
+            started = False
+            try:
+                with upgrading.transaction():
+                    upgrading.execute(with_trigger.encode())
+                    thread.start()
+                    started = True
+                    # The trigger locks user_sessions until the upgrade commits, so the
+                    # sign-in of the other connection waits for a lock.
+                    pid = self.wait_for_pid(state, thread, failures)
+                    waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
+                    self.assertEqual(
+                        waiting,
+                        1,
+                        (pid, thread.is_alive(), signed_in.is_set(), failures),
+                    )
+                    self.assertFalse(signed_in.is_set())
+                    upgrading.execute(after_the_trigger.encode())
+            finally:
+                if started:
+                    thread.join(timeout=self.LOCK_WAIT_SECONDS)
             # The upgrade committed: the sign-in goes through and the trigger records it.
-            thread.join(timeout=self.LOCK_WAIT_SECONDS)
             self.assertFalse(thread.is_alive(), (signed_in.is_set(), failures))
             self.assertTrue(signed_in.is_set())
             self.assertEqual(failures, [])
@@ -2308,20 +2313,25 @@ class SessionMigrationTests(PostgresTestCase):
                     except DatabaseError as exc:
                         failures.append(exc)
 
-                with connect(url) as upgrading, upgrading.transaction():
-                    upgrading.execute(with_locks.encode())
-                    thread = threading.Thread(target=run, daemon=True)
-                    thread.start()
-                    # The transaction waits for its first lock: the lock of the
-                    # sign-in cap or a lock on one of the three tables.
-                    pid = self.wait_for_pid(state, thread, failures)
-                    waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
-                    self.assertEqual(waiting, 1, (pid, thread.is_alive(), failures))
-                    self.assertEqual(results, [])
-                    upgrading.execute(after_the_locks.encode())
+                thread = threading.Thread(target=run, daemon=True)
+                started = False
+                try:
+                    with connect(url) as upgrading, upgrading.transaction():
+                        upgrading.execute(with_locks.encode())
+                        thread.start()
+                        started = True
+                        # The transaction waits for its first lock: the lock of the
+                        # sign-in cap or a lock on one of the three tables.
+                        pid = self.wait_for_pid(state, thread, failures)
+                        waiting = self.wait_for_lock_wait(upgrading, pid, thread, failures)
+                        self.assertEqual(waiting, 1, (pid, thread.is_alive(), failures))
+                        self.assertEqual(results, [])
+                        upgrading.execute(after_the_locks.encode())
+                finally:
+                    if started:
+                        thread.join(timeout=30)
                 # The upgrade committed: the transaction goes through, and neither
                 # was aborted as the deadlocked transaction.
-                thread.join(timeout=30)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(failures, [])
                 with connect(url) as conn:
