@@ -1181,3 +1181,21 @@ def test_a_fifo_is_refused_before_the_sdk_waits_for_a_new_file(tmp_path, monkeyp
 
     assert str(refused.value) == "The path pipe is not a regular file."
     assert waits == []
+
+
+def test_a_file_written_again_during_the_wait_is_hashed_as_it_is_after_it(tmp_path, monkeypatch):
+    """The file is written again, with another size, while `hash_file` waits
+    for it: the size and the SHA-256 of the entry are those of the file as it
+    is after the wait, and the file is not refused as one that changed while
+    it was read."""
+    where = tmp_path / "a.bin"
+    where.write_bytes(b"faces")
+
+    def settle(handle, told):
+        where.write_bytes(b"other faces")
+
+    monkeypatch.setattr(manifest, "_settle", settle)
+
+    assert manifest.hash_file(tmp_path, "a.bin") == manifest.Entry(
+        "a.bin", 11, hashlib.sha256(b"other faces").hexdigest()
+    )

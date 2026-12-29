@@ -521,8 +521,9 @@ def hash_file(root: Path | Root, relative: str) -> Entry:
     refused at once. A file changed less than two seconds ago is waited for
     before it is read. One that is still too new after that wait is refused.
 
-    The entry describes the file as it was opened. A file put under the same
-    path during the read is not seen here. The caller sends the bytes of the same
+    The entry describes the file as it was after the wait: a file written again
+    during the wait is hashed as it is after it. A file put under the same path
+    during the read is not seen here. The caller sends the bytes of the same
     open file, or looks at the path again before it sends.
 
     The file is opened through `open_under`, by a handle of `root`: a folder of
@@ -551,6 +552,9 @@ def hash_file(root: Path | Root, relative: str) -> Entry:
         if not stat.S_ISREG(before.st_mode):
             raise ManifestRefused(f"The path {told} is not a regular file.")
         _settle(handle, told)
+        # The file may have been written again during the wait: what it is
+        # now is read again after the wait, and its bytes are read to that size.
+        before = os.fstat(handle)
         source = os.fdopen(handle, "rb")
     except BaseException:
         os.close(handle)
