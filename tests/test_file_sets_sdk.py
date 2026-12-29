@@ -1780,22 +1780,6 @@ def test_a_write_whose_outcome_is_not_known_is_sent_once_and_raises_that(
     assert (error.__cause__, error.__suppress_context__) == (None, True)
 
 
-_REFUSED = {
-    "AdmissionRefusedError": 0,
-    "AuthorityRefusedError": 0,
-    "ServiceDeniedError": 1,
-    "InvalidShapeError": 0,
-    "PackageError": 0,
-    "FileSetLimitError": 0,
-    "FileSetFilesError": 0,
-    "PlatformResolutionError": 0,
-}
-"""An error class whose reason goes into the trailer, and where its reason stands
-in a call of it. `_refused` takes the kind of a refusal on file sets fourth."""
-
-_STATES = {"FAILED", "CANCELLED", "UNKNOWN", "SUCCEEDED"}
-"""The states of an execution whose answer without a result names a kind."""
-
 _NAMED = "RATE_LIMITED_KIND|ORIGIN_KIND|HPC_AUTHORITY_REASON|FILE_SETS_UNAVAILABLE"
 """Four names modules give a kind they send, each set in one line of its module."""
 
@@ -1806,13 +1790,6 @@ def _text(node):
 
 def _name(node):
     return node.id if isinstance(node, ast.Name) else getattr(node, "attr", "")
-
-
-def _both(node):
-    """A constant, or both ends of a choice between two constants."""
-    if isinstance(node, ast.IfExp):
-        return {_text(node.body), _text(node.orelse)} - {None}
-    return {_text(node)} - {None}
 
 
 def _constants(tree):
@@ -1831,130 +1808,125 @@ def _constants(tree):
     return out
 
 
+def _beside_key(tree, key):
+    """The strings written as the value beside `key` in a pair of a tuple."""
+    found = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Tuple, ast.List))
+            and len(node.elts) == 2
+            and _name(node.elts[0]) == key
+            and _text(node.elts[1])
+        ):
+            found.add(_text(node.elts[1]))
+    return found
+
+
 def _kinds_the_controller_names(source):
-    """Every kind the Controller sends in `nest-error-kind`, read from the text of
-    its modules under `source`: none of them is loaded for that. A kind stands
-    beside `ERROR_KIND_METADATA`, is the kind of an error of the Controller's own
-    state, is the reason a class of `_REFUSED` is given, or is one a module names."""
+    """Every kind the Controller sends in `nest-error-kind` on a call on file sets,
+    or on the listing of Projects before it, read from the text of its modules under
+    `source`: none of them is loaded for that. They are the kinds of its refusals on
+    file sets (`file_set_rpc.py`), the file faults (`file_objects.py`) and the limits
+    of a Project (`db/file_sets.py`), the reasons of a right (`authz`), and the four
+    a module names in `_NAMED`."""
     found = set()
     for path in sorted(source.rglob("*.py")):
-        if path.name == "file_set_calls.py":
-            continue
         source_text = path.read_text()
         tree = ast.parse(source_text)
-        names = _constants(tree)
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, (ast.Tuple, ast.List))
-                and len(node.elts) == 2
-                and _name(node.elts[0]) == "ERROR_KIND_METADATA"
-            ):
-                found |= _both(node.elts[1])
-            if isinstance(node, ast.ClassDef) and any(
-                base.endswith("Error") for base in map(_name, node.bases)
-            ):
-                for line in node.body:
-                    if isinstance(line, ast.Assign):
-                        found |= {
-                            kind
-                            for target in line.targets
-                            if _name(target) == "kind"
-                            for kind in _both(line.value)
-                        }
-                    elif isinstance(line, ast.AnnAssign) and _name(line.target) == "kind":
-                        found |= _both(line.value)
-            if (
-                isinstance(node, ast.Dict)
-                and node.keys
-                and all(_text(key) in _STATES for key in node.keys)
-            ):
-                found |= {_text(value) for value in node.values} - {None}
-            if isinstance(node, ast.FunctionDef) and node.name == "operable":
-                found |= {
-                    _text(line.value) for line in ast.walk(node) if isinstance(line, ast.Return)
-                } - {None}
-            if isinstance(node, ast.Call):
-                called = _name(node.func)
-                if called in _REFUSED or called == "_refused":
-                    index = _REFUSED.get(called, 3)
-                    if len(node.args) > index:
-                        given = node.args[index]
-                        if isinstance(given, (ast.Constant, ast.IfExp)):
-                            found |= _both(given)
-                        elif isinstance(given, ast.Name) and given.id in names:
-                            found.add(names[given.id])
         found |= set(re.findall(rf'^(?:{_NAMED}) = "([a-z_]+)"$', source_text, re.MULTILINE))
         if "authz" in path.parts:
             found |= set(re.findall(r'_deny\("([a-z_]+)"\)', source_text))
             found |= set(re.findall(r'Decision\(False, "([a-z_]+)"\)', source_text))
-        for node in tree.body:
-            if not isinstance(node, ast.Assign):
-                continue
-            given = _name(node.targets[0])
-            if path.name == "admission.py" and given in ("PLACEMENT_REFUSALS", "GPU_TYPE_REFUSALS"):
-                found |= {_text(part) for part in ast.walk(node.value)} - {None}
-            if path.name == "controller.py" and given == "reason":
-                found |= _both(node.value)
-            if path.name == "package_errors.py" and given in ("_STATUS", "_MESSAGES"):
-                for key, value in zip(node.value.keys, node.value.values):
-                    found |= {names.get(_name(key))} - {None}
-                    first = value.elts[0] if isinstance(value, ast.Tuple) and value.elts else None
-                    found |= {names.get(_name(first))} - {None} if first is not None else set()
-        if path.name == "executions.py" and path.parent.name == "db":
-            found |= {
-                f"limit_{_text(call.args[0])}"
-                for call in ast.walk(tree)
-                if isinstance(call, ast.Call)
-                and _name(call.func) == "AdmissionLimitError"
-                and call.args
-            } - {"limit_None"}
+        if path.name == "file_set_rpc.py":
+            found |= _beside_key(tree, "ERROR_KIND_METADATA")
+            names = _constants(tree)
+            for node in ast.walk(tree):
+                called = isinstance(node, ast.Call) and _name(node.func) == "_refused"
+                if called and len(node.args) > 3:
+                    given = node.args[3]
+                    found |= {_text(given), names.get(_name(given))} - {None}
+        if path.name == "file_objects.py" or (
+            path.name == "file_sets.py" and path.parent.name == "db"
+        ):
+            for node in ast.walk(tree):
+                names_of = ("FileSetFilesError", "FileSetLimitError")
+                if isinstance(node, ast.Call) and _name(node.func) in names_of:
+                    found |= {_text(node.args[0])} - {None}
     return found
 
 
-def test_the_kinds_the_sdk_lists_are_what_the_controller_names():
-    """The SDK lists every kind the Controller sends in `nest-error-kind`, on any
-    call of the protocol, and loads none of its modules for that: this reads the
-    text of its source, from what it puts into that trailer."""
+def test_the_kinds_the_sdk_lists_are_what_a_call_on_file_sets_can_send():
+    """The SDK lists the kinds the Controller can send on a call on file sets, or on
+    the listing of Projects before it, and loads none of its modules for that: this
+    reads the text of those sources alone. A kind added to another call later
+    changes nothing here: the Controller already sends kinds that are not in the
+    list."""
     source = Path(file_set_calls.__file__).parent
+    controller = (source / "controller.py").read_text()
 
     assert file_set_calls.CONTROLLER_KINDS == _kinds_the_controller_names(source)
+    others = _beside_key(ast.parse(controller), "ERROR_KIND_METADATA")
+    assert len(others) > 10 and others - file_set_calls.CONTROLLER_KINDS
 
 
 @pytest.mark.parametrize(
-    ("status", "kind", "cls", "marked"),
+    ("kind", "status"),
     [
-        (grpc.StatusCode.FAILED_PRECONDITION, "platform_unavailable", ControllerRefusalError, 0),
+        ("platform_unavailable", grpc.StatusCode.FAILED_PRECONDITION),
+        ("session_unavailable", grpc.StatusCode.INTERNAL),
+        ("a_kind_of_no_controller", grpc.StatusCode.FAILED_PRECONDITION),
+    ],
+)
+def test_a_call_on_file_sets_ending_with_a_kind_outside_the_list_gets_the_fixed_text(
+    refusing, kind, status
+):
+    """The kind is one another call of the protocol sends, one of the state of the
+    Controller that no call on file sets meets, or one no Controller sends. In each
+    case the message is not passed on: the error has the text Nest writes, with
+    the name of the status, and no reason."""
+    refusing.endings["GetFileSet"] = [
+        (status, "see https://store.example.test/a?sig=abc123", ((ERROR_KIND_METADATA, kind),))
+    ]
+
+    with _Act() as act, pytest.raises(ControllerRefusalError) as raised:
+        act.read("GetFileSet", ASKED)
+
+    error = raised.value
+    assert (error.status, error.reason) == (status.name, None)
+    assert str(error) == file_set_calls._UNNAMED.format(status=status.name)
+    assert "store.example.test" not in "".join(traceback.format_exception(error))
+    assert len(asked(refusing, "GetFileSet")) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "cls"),
+    [
+        (
+            grpc.StatusCode.PERMISSION_DENIED,
+            "origin_not_allowed",
+            RemoteAccessDeniedError,
+        ),
         (
             grpc.StatusCode.PERMISSION_DENIED,
             "noninteractive_auth_unavailable",
             RemoteAccessDeniedError,
-            0,
         ),
-        (grpc.StatusCode.RESOURCE_EXHAUSTED, "limit_waiting_runs", ControllerRefusalError, 1),
-        (grpc.StatusCode.INTERNAL, "package_store_full", ControllerRefusalError, 1),
+        (grpc.StatusCode.UNAVAILABLE, "database_unavailable", DatabaseUnavailableError),
     ],
 )
-def test_a_message_with_a_kind_the_controller_names_on_another_call_comes_through(
-    refusing, status, kind, cls, marked
+def test_the_kinds_a_call_meets_before_the_service_of_file_sets_come_through(
+    refusing, status, kind, cls
 ):
-    """The kind is one the Controller sends on a call that is not on file sets. As
-    any kind it names, the message of the Controller comes through, once, and the
-    call is sent once. With no error of the SDK for its status and kind, it is a
-    refusal whose reason is the kind, named once whether the message ended with it
-    (`marked`) or not."""
-    said = "This call was refused before anything ran"
-    sent = f"{said} [{kind}]" if marked else said
-    refusing.endings["GetFileSet"] = [(status, sent, ((ERROR_KIND_METADATA, kind),))]
+    """The guard, the sign-in and the database end a call on file sets before the
+    service of the file sets runs. Each kind they send is in the list, so the
+    message of the Controller comes through, once."""
+    said = "This call was refused before the service of file sets ran."
+    refusing.endings["GetFileSet"] = [(status, said, ((ERROR_KIND_METADATA, kind),))]
 
     with _Act() as act, pytest.raises(cls) as raised:
         act.read("GetFileSet", ASKED)
 
-    error = raised.value
-    assert type(error) is cls and str(error).count(said) == 1
-    if cls is ControllerRefusalError:
-        assert (error.status, error.reason) == (status.name, kind)
-        assert str(error) == f"{said} [{kind}]"
-    assert len(asked(refusing, "GetFileSet")) == 1
+    assert type(raised.value) is cls and str(raised.value).count(said) == 1
 
 
 HELD_ON_THE_WIRE = [

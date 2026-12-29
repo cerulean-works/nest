@@ -94,13 +94,14 @@ one of its classes below. The text is the message of the Controller as it was
 sent: the SDK adds no address, no status and no kind to it. Each error holds
 the kind the Controller answered in `reason` and the name of its status in
 `status`, or `None` when it answered none. This holds when the answer names a
-kind the Controller sends in `nest-error-kind` on any call of the protocol,
-whatever its status: `DatabaseUnavailableError`,
+kind the Controller sends in `nest-error-kind` on a call on file sets, whatever
+its status: `DatabaseUnavailableError`,
 for example, carries the message of the Controller with the kind
 `database_unavailable`.
 
-With no kind, or a kind the Controller does not send, the message is not
-passed on. The error has a text Nest writes itself, with the name of the
+With no kind, or any other kind (one the Controller sends on another call of
+the protocol included), the message is not passed on. The error has a text Nest
+writes itself, with the name of the
 status: `ControllerRefusalError` for a refusal or for `INTERNAL`,
 `RemoteAccessDeniedError` for `PERMISSION_DENIED` and `NOT_FOUND`, and the
 class Nest uses for a sign-in, a timeout or a connection, with the hint Nest

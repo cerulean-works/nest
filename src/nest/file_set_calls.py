@@ -79,41 +79,6 @@ _ROWS: dict[tuple[str, str | None], type[FileSetError]] = {
 _ACCESS_KINDS = frozenset({"role", "scope", "browser_only"})
 """The kinds of a refusal by a right on a file set."""
 
-_CONTROLLER_KINDS_ON_CALLS = frozenset(
-    {
-        "archive_unavailable",
-        "cpu_only_on_gpu_partition",
-        "detached_unavailable",
-        "distributed_rpc_required",
-        "distributed_unavailable",
-        "execution_cancelled",
-        "execution_no_log",
-        "fenced",
-        "gpu_type_unsupported",
-        "idempotency_conflict",
-        "invalid_function_name",
-        "invalid_gpu_type",
-        "invalid_job_name",
-        "invalid_memory",
-        "invalid_partition",
-        "invalid_python_version",
-        "invalid_slurm_option",
-        "invalid_source",
-        "invalid_time",
-        "limit_detached_preparations",
-        "output_not_separated",
-        "origin_not_allowed",
-        "partition_auto_unavailable",
-        "partition_unavailable",
-        "platform_admin_required",
-        "rate_limited",
-        "slurm_options_unavailable",
-    }
-)
-"""The kinds the Controller names on its other calls of the protocol, with the two
-of its guard. A test reads that the lists here name what the Controller names;
-the SDK does not import its modules for that."""
-
 _CONTROLLER_KINDS_ON_FILE_SETS = frozenset(
     {
         "busy",
@@ -159,137 +124,29 @@ _KINDS_OF_RIGHTS = frozenset(
 _FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown", "manifest"})
 """The kinds of a file fault, which answers `FileSetFilesError` with its trailers."""
 
-_INFRASTRUCTURE_KINDS = frozenset(
+_KINDS_BEFORE_THE_SERVICE = frozenset(
     {
         "database_unavailable",
-        "execution_timeout",
-        "gpu_type_incompatible_runtime",
-        "infrastructure_error",
-        "job_blocked",
-        "queue_timeout",
-        "remote_command_error",
-        "result_too_large",
-        "retry_needs_isolated_worker",
-        "rpc_timeout",
-        "session_unavailable",
-        "slurm_job_failed",
-        "slurm_submission_refused",
-        "ssh_error",
-        "ssh_timeout",
-        "submission_unknown",
-        "timeout",
-        "worker_bundle_unavailable",
-        "worker_protocol_unsupported",
-    }
-)
-"""The kinds of the errors of the Controller's own state, as `nest.errors` names them."""
-
-_KINDS_ON_OTHER_ANSWERS = frozenset(
-    {
-        "account_not_permitted",
-        "ambiguous",
-        "attempt_in_flight",
-        "authority_not_permitted",
-        "authority_policy_changed",
-        "batch_not_permitted",
-        "batch_script_unreadable",
-        "client_gone",
-        "default_unavailable",
-        "disabled",
-        "endpoint_not_served",
-        "execution_closed",
-        "execution_failed",
-        "execution_no_result",
-        "execution_unknown",
-        "gpu_type_limit_unbounded",
-        "gpu_type_limit_unenforced",
-        "gpu_type_not_permitted",
-        "gpu_type_required",
-        "hpc_binding_missing",
-        "hpc_binding_not_allowed",
-        "hpc_binding_revoked",
-        "hpc_binding_unavailable",
-        "hpc_binding_unverified",
-        "hpc_identity_unconfigured",
-        "identity_not_allowed",
-        "invalid",
-        "invalid_account",
-        "invalid_authority",
-        "limit_batch_scripts_unbounded",
-        "limit_cpu_per_request",
-        "limit_environment_builds",
-        "limit_gpu_per_request",
-        "limit_gpu_type_unbounded",
-        "limit_memory_per_node",
-        "limit_nodes_per_request",
-        "limit_package_downloads",
-        "limit_submissions_per_minute",
-        "limit_waiting_runs",
-        "limit_walltime",
-        "limit_walltime_unbounded",
-        "mode_b_transport_unavailable",
-        "native_default_unsupported",
-        "no_authority_permitted",
-        "no_candidates",
-        "no_login_node",
-        "none_authorized",
         "noninteractive_auth_unavailable",
-        "other_platform",
-        "outcome_unknown",
-        "package_download_failed",
-        "package_download_timeout",
-        "package_store_busy",
-        "package_store_full",
-        "package_store_unusable",
-        "partition_auto_discovery_unavailable",
-        "partition_auto_invalid",
-        "partition_auto_no_candidates",
-        "partition_auto_not_permitted",
-        "partition_auto_stale",
-        "partition_build_incompatible",
-        "partition_not_permitted",
-        "partition_unknown",
-        "partition_walltime",
-        "platform_has_no_gpu",
-        "platform_not_found",
-        "platform_not_served",
-        "platform_unavailable",
-        "service_mode_unsupported",
-        "shape_cpus_per_node",
-        "shape_gpus",
-        "shape_memory_per_cpu",
-        "shape_nodes",
-        "slurm_defaults_invalid",
-        "slurm_exclusive_gpu_type_unproven",
-        "slurm_exclusive_unaccounted",
-        "slurm_option_not_permitted",
-        "slurm_profile_unknown",
-        "stale",
-        "submitter_not_authorized",
-        "unsupported_batch_characters",
-        "unsupported_batch_directive",
-        "unsupported_batch_option",
-        "unsupported_packages",
-        "user_owned_transport_unavailable",
-        "user_session_required",
+        "origin_not_allowed",
+        "rate_limited",
     }
 )
-"""The kinds the Controller sends in its trailer on no list of its own: those its
-admission, its authority over HPC accounts, its service principals, its check of a
-shape and its packages give to an error before anything ran, the limits of an
-execution, and those of the answers about a result. A test reads them, with the
-five lists before, from what the source of the Controller sends in its trailer."""
+"""The kinds a call on file sets, or the listing of Projects before it, meets before
+the service of the file sets runs: the rate of the guard (`rate_limited`) and its
+check of the origin (`origin_not_allowed`), the database the sign-in and the listing
+read (`database_unavailable`), and a service principal, which is refused with
+`noninteractive_auth_unavailable`. The other kinds of the state of the Controller
+come from a submission, which no call on file sets makes."""
 
 CONTROLLER_KINDS = (
-    _CONTROLLER_KINDS_ON_CALLS
-    | _CONTROLLER_KINDS_ON_FILE_SETS
-    | _FILE_FAULTS
-    | _INFRASTRUCTURE_KINDS
-    | _KINDS_OF_RIGHTS
-    | _KINDS_ON_OTHER_ANSWERS
+    _CONTROLLER_KINDS_ON_FILE_SETS | _FILE_FAULTS | _KINDS_OF_RIGHTS | _KINDS_BEFORE_THE_SERVICE
 )
-"""Every kind the Controller names in its trailer. A message comes through only with
-one of them: with no kind, or another kind, the error has a text the SDK writes."""
+"""Every kind the Controller names in its trailer on a call on file sets, or on the
+listing of Projects before it. A message comes through only with one of them: with
+no kind, or another kind, the error has a text the SDK writes. A kind another call
+of the protocol sends is not in it, so a test need not change for one."""
+
 
 LABEL_CHARACTERS = 200
 """The most characters the name of a file set holds."""
