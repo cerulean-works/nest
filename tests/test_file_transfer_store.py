@@ -767,9 +767,21 @@ def test_the_file_being_sent_when_the_round_failed_ends_first_and_a_send_taken_u
     assert held_bodies(store) == [b"f"] * 4
 
 
-def test_a_page_whose_call_was_lost_is_sent_again_when_it_was_not_accepted(served, tmp_path):
+NEVER_SENT = (grpc.StatusCode.UNAVAILABLE, "failed to connect to all addresses")
+"""The ending of a call for which gRPC made no connection: nothing reached the
+Controller."""
+
+
+@pytest.mark.parametrize("ending", [LOST, NEVER_SENT], ids=["a lost answer", "a call never sent"])
+def test_a_page_whose_call_was_lost_or_never_sent_is_sent_again_when_it_was_not_accepted(
+    served, tmp_path, ending
+):
+    """The page is sent again after the pages accepted were read, when its call
+    ended without saying whether the Controller took it: with a lost answer,
+    which raises `FileSetUnknownError`, and with a call for which no connection
+    was made, which raises `ConnectionError`."""
     where = folder(tmp_path, ("a.bin", b"faces"))
-    served.endings["PutFileSetPage"] = [LOST]
+    served.endings["PutFileSetPage"] = [ending]
 
     sent = file_set_calls.send_files(where)
 
