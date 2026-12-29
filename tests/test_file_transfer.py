@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import nest
 from nest import errors, file_objects, file_transfer, manifest
 
 
@@ -341,6 +342,30 @@ def test_a_folder_that_holds_no_file_says_so_before_any_pattern_is_named(tmp_pat
     assert str(refused.value) == f"The folder {shown} holds no file to send."
 
 
+def test_an_error_of_a_folder_sent_as_a_relative_path_names_it_as_given(tmp_path, monkeypatch):
+    """`nest.send_files` walks the resolved folder. The error of a folder that
+    holds no file names the folder as it was given, not its resolved path."""
+    tree(tmp_path / "real", "empty/")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError) as refused:
+        nest.send_files("real")
+
+    assert str(refused.value) == "The folder real holds no file to send."
+
+
+def test_an_error_of_a_folder_sent_through_a_link_names_the_link_as_given(tmp_path):
+    """The folder given is a link to the folder that is walked: the error names
+    the link, not the folder it points to."""
+    real = tree(tmp_path / "real", "empty/")
+    (tmp_path / "given").symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(ValueError) as refused:
+        nest.send_files(tmp_path / "given")
+
+    assert str(refused.value) == f"The folder {tmp_path / 'given'} holds no file to send."
+
+
 def test_a_pattern_that_names_a_link_saves_the_walk_from_that_link(tmp_path):
     root = tree(tmp_path / "folder", "a.txt", "skip/b.txt")
     os.symlink(root / "a.txt", root / "skip" / "link")
@@ -438,7 +463,7 @@ def test_the_count_and_the_bytes_of_the_line_are_those_of_the_files_sent(capfd):
     entries = (manifest.Entry("file-0", total - each * 2400, "0" * 64),) + tuple(
         manifest.Entry(f"file-{n}", each, "0" * 64) for n in range(1, 2401)
     )
-    root = manifest.Root(Path("."))
+    root = manifest.Root(Path("."), ".")
     root.close()
     walked = file_transfer.Walked(entries, (b"",), 9, root)
 

@@ -369,12 +369,15 @@ class Root:
 
     Attributes:
         path (`Path`): The folder, as it was resolved once before the walk.
+        given (`str`): The text of the folder as the caller gave it. An error
+            names this, not the resolved path.
         handle (`int | None`): The handle; `None` where none can be used, and
             after `close`.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, given: str) -> None:
         self.path = path
+        self.given = given
         self.handle = os.open(path, _DIR_FLAGS) if BY_HANDLE else None
 
     def __fspath__(self) -> str:

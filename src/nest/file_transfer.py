@@ -71,7 +71,7 @@ def open_root(directory) -> manifest.Root:
     the root a send keeps: its one handle is opened here and stays open while
     the folder is walked and its files are sent. The send closes it at its end.
     Raises `ValueError` as `_folder` does, before anything is opened."""
-    return manifest.Root(_folder(directory))
+    return manifest.Root(_folder(directory), _shown(directory))
 
 
 def _under(
@@ -267,7 +267,8 @@ def walk(directory, *, exclude: Iterable[str] = ()) -> Walked:
     given = isinstance(directory, manifest.Root)
     root = directory if given else open_root(directory)
     try:
-        shown = _shown(directory)
+        # A root a send keeps says what the caller gave: an error names that.
+        shown = directory.given if given else _shown(directory)
         patterns = _patterns(exclude)
         leaving = _Leaving(patterns) if patterns else None
         entries: list[manifest.Entry] = []
