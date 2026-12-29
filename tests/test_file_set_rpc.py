@@ -584,6 +584,13 @@ ANSWERS = {
     "upload_links": lambda: links(2),
     "missing": lambda: [MissingFile(0, MARKER, 1, "0" * 64)],
     "seal": lambda: view(label=MARKER),
+    "list": lambda: [view(label=MARKER)],
+    "pages": lambda: [page(MARKER)],
+    "manifest_page": lambda: [FileRecord(0, MARKER, 1, "0" * 64)],
+    "download_links": lambda: links(2),
+    "set_kept": lambda: view(label=MARKER),
+    "days": lambda: 7,
+    "request_deletion": lambda: view(label=MARKER),
 }
 """What the service answers to each act, with the marker in it."""
 
@@ -610,6 +617,8 @@ def test_an_unexpected_error_of_the_service_ends_the_call_with_one_fixed_sentenc
     error, in a message or in a traceback; here the text holds a link with the marker."""
     service = FileSetServiceStandIn()
     service.raises[act] = RuntimeError(f"https://store.invalid/{MARKER}?sig={MARKER}")
+    # The records of a page are read after the pages of the manifest.
+    service.answers.setdefault("pages", [page()])
 
     answer, context, written = _held(caplog, name, make, service)
 
@@ -631,11 +640,25 @@ def test_an_error_made_while_the_answer_is_built_ends_the_call_the_same_way(
     """The same when the service answers and the answer cannot be built."""
     service = FileSetServiceStandIn()
     service.answers[act] = ANSWERS[act]()
+    # The list asks for the bytes the file sets hold with its first page, and the
+    # records of a page are read after the pages of the manifest.
+    service.answers["held_bytes"] = 0
+    service.answers.setdefault("pages", [page()])
 
     def breaking(*arguments):
         raise RuntimeError(f"a key of the object store: {MARKER}")
 
-    for name_of_the_builder in ("_answer", "_cut", "_files"):
+    for name_of_the_builder in (
+        "_answer",
+        "_cut",
+        "_files",
+        "_fill",
+        "_record",
+        "_listed",
+        "_hashes",
+        "_records",
+        "_days",
+    ):
         monkeypatch.setattr(file_set_rpc, name_of_the_builder, breaking)
     answer, context, written = _held(caplog, name, make, service)
 

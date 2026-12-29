@@ -12,7 +12,7 @@ lines here name a call and its status only.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, NoReturn, TypeVar
 from uuid import UUID
 
@@ -31,7 +31,7 @@ from .db import (
     FileSetNotFoundError,
     FileSetStateError,
 )
-from .db.file_sets import LIST_ROWS
+from .db.file_sets import LIST_ROWS, Page
 from .errors import ERROR_KIND_METADATA
 from .file_objects import (
     FileSetBusyError,
@@ -283,6 +283,65 @@ def _record(made: execution_pb2.FileRecord, record: FileRecord | MissingFile) ->
     )
 
 
+def _listed(found: Sequence[FileSetView], held: int | None) -> execution_pb2.FileSetList:
+    """The file sets of one page, as each caller may see them. A page that is full
+    names its last file set in `next_after`. The bytes the file sets of the Project
+    hold together (`held`) come with the first page only."""
+    answer = execution_pb2.FileSetList()
+    for view in found[:LIST_ROWS]:
+        _fill(answer.file_sets.add(), view)
+    if len(found) >= LIST_ROWS:
+        answer.next_after = answer.file_sets[-1].file_set_id
+    if held is not None:
+        answer.held_bytes = held
+    return answer
+
+
+def _hashes(found: Sequence[Page]) -> execution_pb2.FileSetPages:
+    """The hash of each page of a manifest, by number of page. The answer holds no path."""
+    answer = execution_pb2.FileSetPages()
+    for page in found[:SET_PAGES]:
+        answer.page_sha256.append(page.sha256)
+    return answer
+
+
+def _records(
+    pages: Sequence[Page], found: Sequence[FileRecord], number: int
+) -> execution_pb2.FileSetFilesPage:
+    """The records of page `number` of a file list, each with the place of its file
+    in the set, and the number of the page after, which is absent when this page is
+    the last."""
+    answer = execution_pb2.FileSetFilesPage()
+    for record in found[:PAGE_FILES]:
+        _record(answer.files.add(), record)
+    if number + 1 < len(pages):
+        answer.next_number = number + 1
+    return answer
+
+
+def _days(own: int | None, limits: FileLimits) -> execution_pb2.ProjectFileDays:
+    """The days that apply to a file set of a Project that is not kept: those the
+    Project set (`own`), or else those of the deployment."""
+    return execution_pb2.ProjectFileDays(
+        retention_days=limits.retention_days if own is None else own, own=own is not None
+    )
+
+
+def _deleted(
+    service: FileSetService, principal: Principal, ident: UUID, remove_names: bool
+) -> FileSetView:
+    """Asks the service for the deletion of a file set, with the names or without
+    them. When the store refuses to remove the names alone, because the file set is
+    neither `deleting` nor `deleted`, the deletion is asked with the names. No other
+    error is caught."""
+    if not remove_names:
+        return service.request_deletion(principal, ident)
+    try:
+        return service.remove_names(principal, ident)
+    except FileSetStateError:
+        return service.request_deletion(principal, ident, remove_names=True)
+
+
 class FileSetRpc:
     """The calls of the file sets of the protocol, each on one act of the service.
 
@@ -519,18 +578,14 @@ class FileSetRpc:
         the first page only."""
         after = _after_id(context, request.after)
         project_id = self._project_of(context)
-        try:
-            found = self.service.list(principal, project_id, after=after)
-            held = None if after is not None else self.service.held_bytes(principal, project_id)
-        except _ENDED as exc:
-            self._failed(context, exc)
-        answer = execution_pb2.FileSetList()
-        for view in found[:LIST_ROWS]:
-            _fill(answer.file_sets.add(), view)
-        if len(found) >= LIST_ROWS:
-            answer.next_after = answer.file_sets[-1].file_set_id
-        if held is not None:
-            answer.held_bytes = held
+        answer = self._answered(
+            context,
+            "ListFileSets",
+            lambda: _listed(
+                self.service.list(principal, project_id, after=after),
+                None if after is not None else self.service.held_bytes(principal, project_id),
+            ),
+        )
         logger.info(
             "File sets listed project_id=%s file_sets=%d", project_id, len(answer.file_sets)
         )
@@ -542,14 +597,10 @@ class FileSetRpc:
         """`GetFileSetPages`: the hash of each page of the manifest the Controller
         accepted, by number of page. The answer holds no path."""
         ident = _set_id(context, request.file_set_id)
-        try:
-            found = self.service.pages(principal, ident)
-        except _ENDED as exc:
-            self._failed(context, exc)
-        answer = execution_pb2.FileSetPages()
-        for page in found[:SET_PAGES]:
-            answer.page_sha256.append(page.sha256)
-        logger.info("File set pages read file_set_id=%s pages=%d", ident, len(found))
+        answer = self._answered(
+            context, "GetFileSetPages", lambda: _hashes(self.service.pages(principal, ident))
+        )
+        logger.info("File set pages read file_set_id=%s pages=%d", ident, len(answer.page_sha256))
         return answer
 
     def files(
@@ -567,18 +618,19 @@ class FileSetRpc:
         """
         ident = _set_id(context, request.file_set_id)
         self._page_number(context, request.number)
-        try:
-            pages = self.service.pages(principal, ident)
-            found = self.service.manifest_page(principal, ident, request.number)
-        except _ENDED as exc:
-            self._failed(context, exc)
-        answer = execution_pb2.FileSetFilesPage()
-        for record in found[:PAGE_FILES]:
-            _record(answer.files.add(), record)
-        if request.number + 1 < len(pages):
-            answer.next_number = request.number + 1
+        # The pages are read first, as the two reads are made in the order of the
+        # arguments.
+        answer = self._answered(
+            context,
+            "GetFileSetFiles",
+            lambda: _records(
+                self.service.pages(principal, ident),
+                self.service.manifest_page(principal, ident, request.number),
+                request.number,
+            ),
+        )
         logger.info(
-            "Files listed file_set_id=%s page=%d files=%d", ident, request.number, len(found)
+            "Files listed file_set_id=%s page=%d files=%d", ident, request.number, len(answer.files)
         )
         return answer
 
@@ -593,11 +645,13 @@ class FileSetRpc:
         self._page_number(context, request.number)
         if request.after < 0:
             _refused(context, grpc.StatusCode.INVALID_ARGUMENT, AFTER_MESSAGE)
-        try:
-            links = self.service.download_links(principal, ident, request.number)
-        except _ENDED as exc:
-            self._failed(context, exc)
-        answer = _cut(links, request.after)
+        answer = self._answered(
+            context,
+            "GetFileSetDownloadLinks",
+            lambda: _cut(
+                self.service.download_links(principal, ident, request.number), request.after
+            ),
+        )
         logger.info(
             "Links to download given file_set_id=%s page=%d links=%d",
             ident,
@@ -612,12 +666,15 @@ class FileSetRpc:
         """`SetFileSetKept`: marks a file set that is ready kept, so that it does not
         expire, or not kept. Answers the file set as it stands after."""
         ident = _set_id(context, request.file_set_id)
-        try:
-            found = self.service.set_kept(principal, ident, request.kept, limits=self.limits)
-        except _ENDED as exc:
-            self._failed(context, exc)
+        answer = self._answered(
+            context,
+            "SetFileSetKept",
+            lambda: _answer(
+                self.service.set_kept(principal, ident, request.kept, limits=self.limits)
+            ),
+        )
         logger.info("File set kept changed file_set_id=%s kept=%s", ident, request.kept)
-        return _answer(found)
+        return answer
 
     def days(
         self, principal: Principal, request: execution_pb2.GetProjectFileDaysRequest, context
@@ -625,13 +682,10 @@ class FileSetRpc:
         """`GetProjectFileDays`: the days that apply to a file set of the Project
         that is not kept: those the Project set, or else those of the deployment."""
         project_id = self._project_of(context)
-        try:
-            own = self.service.days(principal, project_id)
-        except _ENDED as exc:
-            self._failed(context, exc)
-        answer = execution_pb2.ProjectFileDays(
-            retention_days=self.limits.retention_days if own is None else own,
-            own=own is not None,
+        answer = self._answered(
+            context,
+            "GetProjectFileDays",
+            lambda: _days(self.service.days(principal, project_id), self.limits),
         )
         logger.info("File days read project_id=%s", project_id)
         return answer
@@ -642,20 +696,14 @@ class FileSetRpc:
         """`DeleteFileSet`: asks for the deletion of a file set and answers it as it
         stands after. With `remove_names`, the names go with the deletion: the names
         are removed first. When the store refuses because the file set is neither
-        `deleting` nor `deleted`, the deletion is asked with the names. No other
-        error is caught."""
+        `deleting` nor `deleted`, the deletion is asked with the names."""
         ident = _set_id(context, request.file_set_id)
-        try:
-            if not request.remove_names:
-                found = self.service.request_deletion(principal, ident)
-            else:
-                try:
-                    found = self.service.remove_names(principal, ident)
-                except FileSetStateError:
-                    found = self.service.request_deletion(principal, ident, remove_names=True)
-        except _ENDED as exc:
-            self._failed(context, exc)
+        answer = self._answered(
+            context,
+            "DeleteFileSet",
+            lambda: _answer(_deleted(self.service, principal, ident, request.remove_names)),
+        )
         logger.info(
             "File set deletion asked file_set_id=%s remove_names=%s", ident, request.remove_names
         )
-        return _answer(found)
+        return answer
