@@ -18,17 +18,18 @@ import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
-from typing import ClassVar, NoReturn, cast
+from typing import ClassVar, cast
 from unittest import mock
 
 import cloudpickle
 import grpc
+from browser_fixture import BrowserTestCase
 from fake_github_oidc import AUDIENCE, OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_call_identity import FAKE_IMAGE_DIGEST
 from test_ci_access import FakeLookup
 from test_ci_access import body as ci_body
-from test_console import BROWSER_REQUIRED, _evidence
+from test_console import _evidence
 from test_execution_logs import _LogBase, say
 from test_google_auth import free_port
 from test_registry_admission import OPS, browser
@@ -54,12 +55,6 @@ from nest.db.accounting import AccountingQueue
 from nest.db.identity import hash_token
 from nest.proto import execution_pb2
 from nest.rpc_guard import TokenBuckets
-
-try:
-    from playwright.sync_api import Error as PlaywrightError
-    from playwright.sync_api import sync_playwright
-except ImportError:  # pragma: no cover - depends on the environment
-    sync_playwright = None
 
 
 def chatty(lines: int, width: int = 99):
@@ -1524,32 +1519,17 @@ class CancelTests(_ConsoleExecutionsBase):
         )
 
 
-class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
+class _ExecutionsBrowserBase(BrowserTestCase, _ConsoleExecutionsBase):
     """The Executions pages in Chromium, signed in by session cookie. Skipped without
     Playwright unless `NEST_TEST_BROWSER_REQUIRED=1`, like `test_console`."""
 
     def setUp(self):
-        if sync_playwright is None:
-            self.unavailable("playwright is not installed")
+        self.require_playwright()
         super().setUp()
-        manager = sync_playwright().start()
-        self.addCleanup(manager.stop)
-        try:
-            chromium = manager.chromium.launch(
-                executable_path=os.environ.get("NEST_TEST_CHROMIUM") or None
-            )
-        except PlaywrightError as exc:
-            self.unavailable(f"Chromium cannot be launched: {exc}")
-        self.addCleanup(chromium.close)
-        self.chromium = chromium
+        self.chromium = self.shared_chromium()
         self.problems: list[str] = []
         self.requests: list[str] = []
         self.page = self.open_as(self.member)
-
-    def unavailable(self, message: str) -> NoReturn:
-        if BROWSER_REQUIRED:
-            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
-        self.skipTest(message)
 
     def open_as(self, user_id, **options):
         context = self.chromium.new_context(**options)

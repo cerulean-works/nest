@@ -92,9 +92,7 @@ def browser(user_id: uuid.UUID) -> Principal:
 class _Base(PostgresTestCase):
     def setUp(self):
         super().setUp()
-        self.url = self.database()
-        with connect(self.url) as conn:
-            upgrade(conn)
+        self.url = self.migrated_database()
         self.db = self.open_database()
         self.identities = IdentityStore(self.db)
         self.audit = AuditLog(self.db)

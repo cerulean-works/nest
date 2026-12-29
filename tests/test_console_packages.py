@@ -256,7 +256,9 @@ class NoticeTests(_PackagesBase, _NoticeBase):
                 self.run_page(execution_id, page)
                 page.get_by_label("Execution summary").wait_for()
                 self.assertEqual(page.get_by_test_id("rebuild-notice").count(), 0)
-                self.assertEqual(page.get_by_text("ownload").count(), 0)
+                # The log's own link, which comes with the log, and nothing about packages.
+                page.get_by_role("link", name="Download output").wait_for()
+                self.assertEqual(page.get_by_text("ownload").count(), 1)
                 self.assertNotIn("rebuilt", page.locator("#main").inner_text())
         self.assertEqual(self.problems, [])
 

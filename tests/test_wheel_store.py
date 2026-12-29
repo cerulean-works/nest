@@ -490,10 +490,17 @@ def test_a_script_cut_off_anywhere_does_nothing(node, monkeypatch):
     for line in lines[:-1]:
         total += len(line)
         ends += [total, total - len(line) // 2]
-    # Every line's end and middle, a few at a time in one shell each.
+    # The shell that reads the script, with its environment. The login shell and `env` that
+    # start it never see the script, and starting them each time takes longer than this test.
+    path = f"{node.tools}:{SYSTEM}"
+    start, shell = shlex.split(command)[:5], shlex.split(command)[5:]
+    assert start == ["exec", "/usr/bin/env", "-i", f"PATH={path}", "LC_ALL=C"]
+    environment = {"PATH": path, "LC_ALL": "C"}
+    assert shell[0] == "bash"
+    # Every line's end and middle.
     for cut in [*ends, total + 1, total + 2, total + 3]:
         done = subprocess.run(
-            ["/bin/bash", "-c", command], input=script[:cut], capture_output=True, check=False
+            shell, input=script[:cut], env=environment, capture_output=True, check=False
         )
         assert b"nest-wheel-store" not in done.stdout, cut
         assert not node.path.exists(), cut
