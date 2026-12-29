@@ -1,6 +1,7 @@
 """The errors of the SDK on file sets and the frame of its calls, as the SDK meets
 them on a stand-in Controller."""
 
+import contextlib
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import sys
 import threading
 from collections import deque
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 from uuid import UUID
@@ -28,6 +30,7 @@ from nest.authz.service import AccessDeniedError
 from nest.db import DatabaseError
 from nest.errors import (
     ERROR_KIND_METADATA,
+    PROJECT_METADATA,
     AuthenticationRequiredError,
     ControllerRefusalError,
     DatabaseUnavailableError,
@@ -1019,6 +1022,95 @@ def test_a_call_that_ends_another_way_is_not_asked_again(refusing, monkeypatch, 
         act.send("GetFileSet", ASKED)
 
     assert (len(asked(refusing)), waits) == (1, [])
+
+
+class Listing(Refusing):
+    """A stand-in Controller that also answers the listing of the Projects, as
+    `endings` says: one Project a User may run in, or the refusal of a test."""
+
+    def ListEligibleProjects(self, request, context):
+        endings = self.endings.get("ListEligibleProjects", [])
+        self.requests.append(("ListEligibleProjects", request))
+        done = sum(name == "ListEligibleProjects" for name, _ in self.requests)
+        if done <= len(endings):
+            status, message, trailers = endings[done - 1]
+            if trailers:
+                context.set_trailing_metadata(trailers)
+            context.abort(status, message)
+        return execution_pb2.ListEligibleProjectsResponse(
+            projects_required=True,
+            projects=[execution_pb2.EligibleProject(id=str(PROJECT_ID), name="one", role="member")],
+        )
+
+
+@pytest.fixture
+def listing(monkeypatch):
+    """A stand-in Controller that lists one Project, and a session that is signed in,
+    with no `NEST_PROJECT_ID`: the SDK asks for the Projects before each public call."""
+    session = SimpleNamespace(access_token="a-token-of-the-test", user_id=PRINCIPAL)
+    serve = contextlib.contextmanager(_serve)
+    with serve(Listing()) as stand_in:
+        monkeypatch.setattr(client, "_session", lambda config, interactive: session)
+        monkeypatch.delenv("NEST_PROJECT_ID")
+        monkeypatch.setenv("NEST_AUTH_URL", "https://nest.example.test")
+        yield stand_in
+
+
+def test_the_listing_refused_by_the_rate_is_asked_again_and_the_call_is_answered(
+    listing, monkeypatch
+):
+    """A Controller that refuses `ListEligibleProjects` once for its rate, then
+    answers: the SDK waits and sends the listing again, and `nest.file_set` answers."""
+    listing.endings["ListEligibleProjects"] = [RATE_LIMITED]
+    listing.service.answers["get"] = view()
+    waits = waits_of(monkeypatch)
+    named = []
+    read = FileSetServicer.GetFileSet
+
+    def get(self, request, context):
+        named.append(dict(context.invocation_metadata()).get(PROJECT_METADATA))
+        return read(self, request, context)
+
+    monkeypatch.setattr(FileSetServicer, "GetFileSet", get)
+    found = nest.file_set(str(SET))
+
+    assert found == a_set()
+    # The call names the Project that the listing answered.
+    assert named == [str(PROJECT_ID)]
+    assert len(asked(listing, "ListEligibleProjects")) == 2
+    assert len(waits) == 1 and 1 <= waits[0] < 2
+    # The stand-in names the Project of the set, not the one of the call's metadata.
+    assert listing.service.calls == [("get", (PRINCIPAL, str(SET)), {})]
+
+
+def test_the_listings_of_a_loop_of_public_calls_are_in_the_count_of_the_rate(listing, monkeypatch):
+    """Without `NEST_PROJECT_ID`, each public call lists the Projects first: both
+    calls take a place in the rate, so fifty calls in a plain loop make a hundred
+    places, twenty at once and twenty more every five seconds."""
+    listing.service.answers["get"] = view()
+    listing.service.answers["list"] = sets(1)
+    listing.service.answers["held_bytes"] = 0
+    listing.service.answers["days"] = 7
+    places = Places()
+    monkeypatch.setattr(file_set_calls._rate, "_sent", places)
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    calls = (lambda: nest.file_set(str(SET)), lambda: nest.file_sets(), nest.project_file_days)
+
+    for number in range(50):
+        calls[number % 3]()
+
+    moments = sorted(places.taken)
+    # Fifty acts of the stand-in; the bytes held are read in the act of each first page.
+    made = sum(name != "held_bytes" for name, *_ in listing.service.calls)
+    assert (len(places.taken), made) == (100, 50)
+    assert clock.waits == [PACE_BURST / PACE_CALLS_A_SECOND] * 4
+    assert [moments[number] for number in (0, 20, 40, 60, 80)] == [0.0, 5.0, 10.0, 15.0, 20.0]
+    assert all(
+        later - earlier >= PACE_BURST / PACE_CALLS_A_SECOND
+        for earlier, later in zip(moments, moments[PACE_BURST:])
+    )
 
 
 MADE = datetime(2026, 12, 1, tzinfo=UTC)

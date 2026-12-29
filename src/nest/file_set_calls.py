@@ -45,7 +45,7 @@ from .errors import (
 )
 from .manifest import PAGE_BYTES, SET_PAGES
 from .polling import Pacer, is_rate_limited
-from .project_selection import is_interactive
+from .project_selection import is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 
 if TYPE_CHECKING:
@@ -392,14 +392,64 @@ class _Act:
         self.config = config if config is not None else load_client_config()
 
     def __enter__(self) -> Self:
-        self.metadata = client.session_metadata(self.config, interactive=is_interactive())
-        self.session = client._session(self.config, interactive=False)
+        self.session = client._session(self.config, interactive=is_interactive())
         self.channel = client._channel(self.config)
-        self.stub = execution_pb2_grpc.ExecutionServiceStub(self.channel)
+        try:
+            self.stub = execution_pb2_grpc.ExecutionServiceStub(self.channel)
+            token = self.session.access_token if self.session is not None else None
+            self.metadata = client.call_metadata(self.config, token, self._project(token))
+        except BaseException:
+            self.channel.close()
+            raise
         return self
 
     def __exit__(self, *_: object) -> None:
         self.channel.close()
+
+    def _project(self, token: str | None) -> str | None:
+        """The Project the calls of the act name, or `None` when no Project is chosen
+        here: `NEST_PROJECT_ID` is set, or there is no session. Else the Controller is
+        asked for its Projects, as `client.session_metadata` asks. That call is a call
+        like those of `send`: it takes a place in the rate of the process, and it is
+        sent again after a refusal for the rate, with the same bounds."""
+        if self.config.project_id is not None or self.session is None:
+            return None
+        while True:
+            wait = _rate.pace()
+            if wait > 0:
+                _sleep(wait)
+            tries = _Tries()
+            try:
+                choice = select_project(
+                    self.config,
+                    self.channel,
+                    token,
+                    self.session.user_id,
+                    interactive=is_interactive(),
+                )
+            except grpc.RpcError as exc:
+                wait = tries.again(exc)
+                if wait is None:
+                    error = self._refused(exc)
+                    if error is None:
+                        raise
+                    raise error from exc
+                _sleep(wait)
+                continue
+            return choice.project_id if choice is not None else None
+
+    def _refused(self, exc: grpc.RpcError) -> Exception | None:
+        """The error the SDK has for a listing of Projects the Controller ended in
+        `exc`. `None` when it has none: `exc` is raised then, as it came."""
+        return client._controller_error(
+            exc,
+            self.config.address,
+            self.config.rpc_timeout,
+            auth_url=self.config.auth_url,
+            hosted=self.config.profile == "hosted",
+            tls=self.config.tls,
+            submits=False,  # listing Projects submits nothing
+        )
 
     def send(self, name: str, request: Any, *, timeout: float | None = None) -> Any:
         """One call of the protocol `name`, with the session as it stands when it is
