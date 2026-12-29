@@ -1537,6 +1537,36 @@ def test_a_folder_with_more_pages_than_a_ready_set_accepted_ends_with_file_chang
     assert names_of(served)[before:] == ["GetFileSet"]
 
 
+def test_ctrl_c_on_a_set_that_is_ready_prints_no_line_to_take_it_up_again(
+    store, served, tmp_path, monkeypatch, capfd
+):
+    """The set is ready and is sent again with its ID. Ctrl+C comes after the
+    SDK read that the set is ready: the send ends, and the line that says how
+    to take a send up again is not printed, as there is nothing to take up.
+    That line is printed when Ctrl+C comes before the set was read: the SDK
+    knows nothing of the set then."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    assert file_set_calls.send_files(where).state == "ready"
+    real = file_transfer.compare_pages
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_transfer, "compare_pages", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        file_set_calls.send_files(where, file_set_id=IDENT)
+    assert "Take it up again" not in capfd.readouterr().err
+
+    monkeypatch.setattr(file_transfer, "compare_pages", real)
+    monkeypatch.setattr(file_set_calls, "get", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        file_set_calls.send_files(where, file_set_id=IDENT)
+    assert capfd.readouterr().err.endswith(
+        f"nest: the send of the file set {IDENT} stopped before the seal. "
+        f'Take it up again with file_set_id="{IDENT}".\n'
+    )
+
+
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
     where = folder(tmp_path, ("a.bin", b"faces"))
 

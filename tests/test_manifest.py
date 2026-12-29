@@ -1114,11 +1114,13 @@ def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeyp
     """During the first wait the clock of the machine steps back one hour, and
     the file is written again. The wait that follows would stand for an hour
     on that clock: it is cut by the bound, which is counted on a clock that
-    does not step."""
+    does not step. On the clock of the machine the wait that follows is but
+    two seconds long, too short for a bound counted on it to cut: a bound
+    counted there would let the wait stand for the hour."""
     path = tmp_path / "still.bin"
     path.write_bytes(b"still")
     refused = "changed less than 2 seconds ago. Send it again later"
-    clock = Clock(monkeypatch, 5 * NANOS + 400_000_000)
+    clock = Clock(monkeypatch, 5 * NANOS + 1_600_000_000)
     times = WholeSeconds(monkeypatch, changed=5 * NANOS)
 
     def during_wait():
@@ -1130,7 +1132,7 @@ def test_the_bound_of_the_wait_holds_when_the_clock_steps_back(tmp_path, monkeyp
     with pytest.raises(manifest.ManifestRefused, match=refused):
         manifest.hash_file(path.parent, "still.bin")
 
-    assert clock.waits == [1.6]
+    assert clock.waits == [0.4]
 
 
 def test_a_name_that_is_no_utf_8_text_or_holds_a_line_break_is_named_in_an_escaped_form():
