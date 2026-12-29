@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import threading
+import traceback
 from collections import deque
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -428,7 +429,8 @@ def test_a_call_the_controller_ends_raises_the_error_of_its_row(
     if cls is not DatabaseUnavailableError:
         assert (error.reason, error.status) == (kind, status)
     assert str(error) == message
-    assert error.__cause__ is not None
+    # The call that ended is not chained to the error the SDK raises.
+    assert (error.__cause__, error.__suppress_context__) == (None, True)
     for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
         assert word not in str(error).lower(), word
     for name in WIRE_NAMES:
@@ -608,7 +610,7 @@ def test_a_field_over_its_bound_is_a_refusal_of_the_client_with_no_kind(controll
 
     assert type(error) is ControllerRefusalError
     assert (error.status, error.reason) == ("INVALID_ARGUMENT", None)
-    assert error.message == "file_set_id is not a valid UUID"
+    assert error.message == file_set_calls._UNNAMED.format(status="INVALID_ARGUMENT")
 
 
 def test_one_who_must_sign_in_gets_the_error_the_sdk_has_today(controller):
@@ -629,11 +631,18 @@ def test_a_call_that_lost_its_connection_is_told_as_the_sdk_tells_it_today(contr
     assert not isinstance(error, FileSetError)
 
 
-def test_a_call_that_no_row_and_no_rule_of_the_client_names_is_raised_as_it_came(controller):
-    inside = Ended(grpc.StatusCode.INTERNAL, "inside")
+def test_a_call_with_no_kind_the_sdk_has_no_rule_for_gets_a_text_of_its_own(controller):
+    """The Controller ends the call with `INTERNAL` and names no kind: the message of
+    the wire does not reach the error, and the call that ended is not chained."""
+    inside = Ended(grpc.StatusCode.INTERNAL, "a signed link and a bearer")
 
     with _Act() as act:
-        assert _failed(inside, act, 900.0) is None
+        error = _failed(inside, act, 900.0)
+
+    assert type(error) is ControllerRefusalError
+    assert (error.status, error.reason) == ("INTERNAL", None)
+    assert str(error) == file_set_calls._UNNAMED.format(status="INTERNAL")
+    assert "signed link" not in repr(error)
 
 
 @pytest.fixture(autouse=True)
@@ -790,7 +799,9 @@ def test_four_refusals_with_no_kind_in_a_row_raise_the_refusal(refusing, monkeyp
         error = refused(act, "GetFileSet", ASKED)
 
     assert type(error) is ControllerRefusalError
-    assert (error.status, error.message) == ("RESOURCE_EXHAUSTED", "too many requests")
+    # A refusal with no kind: the message of the wire is not passed on.
+    assert (error.status, error.reason) == ("RESOURCE_EXHAUSTED", None)
+    assert error.message == file_set_calls._UNNAMED.format(status="RESOURCE_EXHAUSTED")
     assert (len(asked(refusing)), waits) == (4, [2, 4, 8])
 
 
@@ -1759,6 +1770,137 @@ def test_a_write_whose_outcome_is_not_known_is_sent_once_and_raises_that(
     assert said.startswith("Nest cannot say whether")
     assert (len(asked(refusing, name)), waits) == (1, [])
     assert (error.__cause__, error.__suppress_context__) == (None, True)
+
+
+def test_the_kinds_the_sdk_lists_are_what_the_controller_names():
+    """The SDK lists the kinds the Controller names and imports none of its modules
+    for that. The Controller has no one list, so this reads the six it has: the
+    kinds of its own errors (`nest.errors`), those of its two fenced paths
+    (`nest.client`), the two of its guard, the kinds written beside the key of the
+    kind in its modules, the table of the protocol page and the reasons of its
+    authorizer."""
+    import re
+    from pathlib import Path
+
+    import nest.client
+    import nest.errors
+    import nest.rpc_guard
+
+    named = set(nest.errors.INFRASTRUCTURE_ERRORS) | set(nest.client._OWN_PATH_KINDS)
+    named |= {nest.rpc_guard.RATE_LIMITED_KIND, nest.rpc_guard.ORIGIN_KIND}
+    for path in sorted(Path(nest.errors.__file__).parent.rglob("*.py")):
+        if path.name != "file_set_calls.py":
+            text = path.read_text()
+            named |= set(re.findall(r'ERROR_KIND_METADATA,\s*"([a-z_]+)"', text))
+            if "authz" in path.parts:
+                named |= set(re.findall(r'_deny\("([a-z_]+)"\)', text))
+                named |= set(re.findall(r'Decision\(False, "([a-z_]+)"\)', text))
+    page = (Path(__file__).parents[1] / "docs/source/api/controller.md").read_text()
+    table = page.split("### How a refusal reaches the client")[1].split("\n### ")[0]
+    for line in table.splitlines():
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) > 3 and cells[1].startswith("`"):
+            named |= set(re.findall(r"`([a-z_]+)`", cells[2]))
+
+    assert file_set_calls.CONTROLLER_KINDS == frozenset(named)
+
+
+HELD_ON_THE_WIRE = [
+    ("a signed link", "see https://store.example.test/a?X-Amz-Signature=abc123", ()),
+    ("a bearer", "Authorization: Bearer abc.def.ghi", ()),
+    (
+        "a trailer",
+        "refused",
+        (("nest-file-set-places", "https://store.example.test/a?sig=abc123"),),
+    ),
+]
+"""Three things a call that ends may carry and the SDK must not pass on."""
+
+
+@pytest.mark.parametrize(
+    ("status", "cls"),
+    [
+        (grpc.StatusCode.UNAVAILABLE, ConnectionError),
+        (grpc.StatusCode.INVALID_ARGUMENT, ControllerRefusalError),
+        (grpc.StatusCode.INTERNAL, ControllerRefusalError),
+        (grpc.StatusCode.PERMISSION_DENIED, RemoteAccessDeniedError),
+        (grpc.StatusCode.NOT_FOUND, RemoteAccessDeniedError),
+    ],
+)
+@pytest.mark.parametrize(("what", "details", "trailers"), HELD_ON_THE_WIRE)
+def test_nothing_of_a_call_with_no_kind_reaches_the_error(
+    refusing, status, cls, what, details, trailers
+):
+    """A call ends with no kind and with a signed link or a bearer in its message,
+    or a signed link in a trailer. None of it is in the text, the representation or
+    the traceback of the error, and the call that ended is not chained to it."""
+    refusing.endings["GetFileSet"] = [(status, details, trailers)]
+
+    with pytest.raises(cls) as raised, _Act() as act:
+        act.read("GetFileSet", ASKED)
+
+    error = raised.value
+    for written in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        assert "store.example.test" not in written
+        assert "abc.def.ghi" not in written
+        assert "abc123" not in written
+    assert (error.__cause__, error.__suppress_context__) == (None, True)
+    assert status.name in str(error)
+
+
+DATABASE_OFF = ((ERROR_KIND_METADATA, "database_unavailable"),)
+FILE_SETS_OFF = ((ERROR_KIND_METADATA, "file_sets_unavailable"),)
+
+
+@pytest.mark.parametrize(
+    ("ending", "cls", "said"),
+    [
+        (
+            (grpc.StatusCode.UNAVAILABLE, file_set_rpc.DATABASE_MESSAGE, DATABASE_OFF),
+            DatabaseUnavailableError,
+            file_set_rpc.DATABASE_MESSAGE,
+        ),
+        (
+            (grpc.StatusCode.FAILED_PRECONDITION, "a set is asked for", FILE_SETS_OFF),
+            ControllerRefusalError,
+            "a set is asked for [file_sets_unavailable]",
+        ),
+    ],
+)
+def test_a_message_with_a_kind_the_sdk_has_no_row_for_comes_through(
+    refusing, monkeypatch, ending, cls, said
+):
+    """The Controller names its kind in the trailer and the SDK has no row for that
+    status and kind. The message of the Controller comes through with its own class,
+    or with the class of a refusal, whose reason is the kind."""
+    refusing.endings["PutFileSetPage"] = [ending]
+    waits = waits_of(monkeypatch)
+
+    with _Act() as act, pytest.raises(cls) as raised:
+        file_set_calls.put_page(act, str(SET), b"{}")
+
+    assert type(raised.value) is cls and str(raised.value) == said
+    assert getattr(raised.value, "reason", None) in (None, "file_sets_unavailable")
+    assert (len(asked(refusing, "PutFileSetPage")), waits) == (1, [])
+
+
+def test_a_message_with_a_kind_no_controller_names_is_not_passed_on(refusing):
+    """The trailer names a kind the Controller never sends. The message is not
+    passed on, and the kind is not the reason of the error."""
+    not_named = (
+        grpc.StatusCode.FAILED_PRECONDITION,
+        "see https://store.example.test/a?sig=abc123",
+        ((ERROR_KIND_METADATA, "a_kind_of_no_controller"),),
+    )
+    refusing.endings["GetFileSet"] = [not_named]
+
+    with pytest.raises(ControllerRefusalError) as raised, _Act() as act:
+        act.read("GetFileSet", ASKED)
+
+    error = raised.value
+    assert (error.status, error.reason) == ("FAILED_PRECONDITION", None)
+    assert str(error) == file_set_calls._UNNAMED.format(status="FAILED_PRECONDITION")
+    assert "store.example.test" not in "".join(traceback.format_exception(error))
 
 
 def deadlines(act, name, given):

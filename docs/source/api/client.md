@@ -112,7 +112,8 @@ and the headers out: a link is a key to your files, so it is written nowhere.
 
 A call on a file set that the Controller refuses raises one of the classes
 under `FileSetError`; [File sets](errors#file-sets) says what each means. The
-text is the message of the Controller as it was sent. A field over its bound,
+text is the message of the Controller as it was sent, which comes through only
+when its answer names a kind the Controller sends. A field over its bound,
 such as an ID that is no UUID or a page number under 0, raises `ValueError`
 and sends nothing.
 

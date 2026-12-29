@@ -731,6 +731,9 @@
   call alone. A call that changes a file set is sent again only after a
   refusal with the kind `rate_limited`; when such a call ends and its answer
   does not say whether it ran, `nest.errors.FileSetUnknownError` is raised.
+  The message of the Controller comes through only with a kind it names;
+  with none, the error has a text Nest writes itself, and nothing of the
+  call that ended is chained to an error.
   A seal has a deadline of 300 seconds and is asked again for at most 20
   minutes, and no call of it is sent or ends after them. Still no file goes
   through a link, so a folder cannot be sent from end to end before the next

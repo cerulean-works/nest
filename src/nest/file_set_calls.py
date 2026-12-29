@@ -79,8 +79,120 @@ _ROWS: dict[tuple[str, str | None], type[FileSetError]] = {
 _ACCESS_KINDS = frozenset({"role", "scope", "browser_only"})
 """The kinds of a refusal by a right on a file set."""
 
+_CONTROLLER_KINDS_ON_CALLS = frozenset(
+    {
+        "archive_unavailable",
+        "cpu_only_on_gpu_partition",
+        "detached_unavailable",
+        "distributed_rpc_required",
+        "distributed_unavailable",
+        "execution_cancelled",
+        "execution_no_log",
+        "fenced",
+        "gpu_type_unsupported",
+        "idempotency_conflict",
+        "invalid_function_name",
+        "invalid_gpu_type",
+        "invalid_job_name",
+        "invalid_memory",
+        "invalid_partition",
+        "invalid_python_version",
+        "invalid_slurm_option",
+        "invalid_source",
+        "invalid_time",
+        "limit_detached_preparations",
+        "output_not_separated",
+        "origin_not_allowed",
+        "partition_auto_unavailable",
+        "partition_unavailable",
+        "platform_admin_required",
+        "rate_limited",
+        "slurm_options_unavailable",
+    }
+)
+"""The kinds the Controller names on its other calls of the protocol, with the two
+of its guard. A test reads that the lists here name what the Controller names;
+the SDK does not import its modules for that."""
+
+_CONTROLLER_KINDS_ON_FILE_SETS = frozenset(
+    {
+        "busy",
+        "file_sets_unavailable",
+        "file_store",
+        "file_store_off",
+        "file_too_large",
+        "limit",
+        "manifest",
+        "manifest_hash",
+        "not_found",
+        "sets",
+        "state",
+    }
+)
+"""The kinds the Controller names on its calls on file sets, beyond the file faults
+in [`_FILE_FAULTS`] and the reasons of a right, which the table of the protocol page
+names too."""
+
+_KINDS_OF_RIGHTS = frozenset(
+    {
+        "browser_only",
+        "invalid_role",
+        "member_not_found",
+        "not_a_member",
+        "not_found",
+        "not_own_run",
+        "not_project_admin",
+        "owner_by_transfer_only",
+        "owner_only",
+        "owner_protected",
+        "platform_admin_required",
+        "platform_not_authorized",
+        "provider_denied",
+        "role",
+        "scope",
+        "unknown_action",
+    }
+)
+"""The reasons the authorizer of the Controller names when it refuses a right, as
+`nest.authz.policy` writes them."""
+
 _FILE_FAULTS = frozenset({"missing", "size", "page", "place", "unknown", "manifest"})
 """The kinds of a file fault, which answers `FileSetFilesError` with its trailers."""
+
+_INFRASTRUCTURE_KINDS = frozenset(
+    {
+        "database_unavailable",
+        "execution_timeout",
+        "gpu_type_incompatible_runtime",
+        "infrastructure_error",
+        "job_blocked",
+        "queue_timeout",
+        "remote_command_error",
+        "result_too_large",
+        "retry_needs_isolated_worker",
+        "rpc_timeout",
+        "session_unavailable",
+        "slurm_job_failed",
+        "slurm_submission_refused",
+        "ssh_error",
+        "ssh_timeout",
+        "submission_unknown",
+        "timeout",
+        "worker_bundle_unavailable",
+        "worker_protocol_unsupported",
+    }
+)
+"""The kinds of the errors of the Controller's own state, as `nest.errors` names them."""
+
+CONTROLLER_KINDS = (
+    _CONTROLLER_KINDS_ON_CALLS
+    | _CONTROLLER_KINDS_ON_FILE_SETS
+    | _FILE_FAULTS
+    | _INFRASTRUCTURE_KINDS
+    | _KINDS_OF_RIGHTS
+)
+"""Every kind the Controller names in its trailer. A message comes through only with
+one of them: with no kind, or another kind, the error has a text the SDK writes."""
 
 LABEL_CHARACTERS = 200
 """The most characters the name of a file set holds."""
@@ -534,10 +646,7 @@ class _Act:
                         if unknown is not None and _unclear(exc):
                             status = cast(grpc.Call, exc).code().name
                             raise FileSetUnknownError(unknown, status=status) from None
-                        error = _failed(exc, self, deadline)
-                        if error is None:
-                            raise
-                        raise error from exc
+                        raise _failed(exc, self, deadline) from None
                     _sleep(wait if left is None else min(wait, left))
                     continue
             return answer
@@ -557,9 +666,10 @@ _REFUSED_BEFORE = frozenset(
 )
 """The statuses with which the Controller refuses a call before anything ran."""
 
-_SURE_KINDS = frozenset({"busy", "file_store", "file_store_off"})
+_SURE_KINDS = frozenset({"busy", "file_store", "file_store_off", "database_unavailable"})
 """The kinds of an `UNAVAILABLE` answer of the Controller on a call that changes
-something. Each says that nothing was changed."""
+something. Each says that nothing was changed: the Controller names its kind, and
+its text says that the call was not run."""
 
 
 def _unclear(exc: grpc.RpcError) -> bool:
@@ -600,20 +710,70 @@ def _file_fault(message: str, kind: str, name: str, trailers: dict[str, str]) ->
     )
 
 
-def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
+_UNNAMED = (
+    "Nest Controller ended this call with {status} and no kind that Nest knows, so "
+    "its message is not passed on."
+)
+"""What the SDK says of a call that ended with no kind the Controller names. Nothing
+of the call that ended is kept: neither its message nor its trailers."""
+
+
+def _unnamed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
+    """The error for a call that ended in `exc` with no kind the Controller names, or
+    another kind: a text the SDK writes, with the name of the status. The hints Nest
+    writes itself for a sign-in, a timeout and a connection stay, as they hold nothing
+    from the wire; the call that ended is not kept with the error."""
+    status = cast(grpc.Call, exc).code()
+    if status in (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.DEADLINE_EXCEEDED):
+        return cast(
+            Exception,
+            client._controller_error(
+                exc,
+                act.config.address,
+                deadline,
+                auth_url=act.config.auth_url,
+                hosted=act.config.profile == "hosted",
+                tls=act.config.tls,
+                submits=False,
+            ),
+        )
+    if status == grpc.StatusCode.UNAVAILABLE:
+        return client.connection_error(
+            act.config.address,
+            None,
+            hosted_profile=act.config.profile == "hosted",
+            tls=act.config.tls,
+            submits=False,
+        )
+    if status in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND):
+        return RemoteAccessDeniedError(
+            f"Nest Controller at {act.config.address} refused the call: {status.name}. "
+            "Check NEST_PROJECT_ID and your role in that Project."
+        )
+    return ControllerRefusalError(status.name, _UNNAMED.format(status=status.name))
+
+
+def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception:
     """The error of the SDK for a call on a file set that ended in `exc`: the class of
     its row for its status and its kind, with the message of the Controller. A status and
     a kind that no row names give the error the SDK has today for a call that submits
     nothing, and a refusal with a status of the client gives `ControllerRefusalError`,
     whose reason is the kind of the trailer when the message ends with no reason.
 
+    The message of the Controller comes through only with a kind it names,
+    [`CONTROLLER_KINDS`]. With no kind, or another kind, the error is [`_unnamed`].
+
     Returns:
-        `Exception | None`: The error to raise, or `None` to raise `exc` again.
+        `Exception`: The error to raise. It holds nothing of the call that ended.
     """
     call = cast(grpc.Call, exc)
     trailers = dict(call.trailing_metadata() or ())
     status = call.code()
     name, kind = status.name, trailers.get(ERROR_KIND_METADATA)
+    if status == grpc.StatusCode.UNIMPLEMENTED:
+        return UnsupportedFeatureError(_NO_FILE_SETS, ("file_sets",))
+    if kind not in CONTROLLER_KINDS:
+        return _unnamed(exc, act, deadline)
     message = call.details() or ""
     if (
         isinstance(kind, str)
@@ -626,16 +786,15 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
         return error(message, kind, name)
     if status == grpc.StatusCode.PERMISSION_DENIED and kind in _ACCESS_KINDS:
         return RemoteAccessDeniedError(f"{message} [{kind}]")
-    if status == grpc.StatusCode.UNIMPLEMENTED:
-        return UnsupportedFeatureError(_NO_FILE_SETS, ("file_sets",))
     if status in client._REFUSAL_STATUSES:
         error = client._refusal(call, status)
-        if error.reason is None and isinstance(kind, str):
+        if error.reason is None:
             # The kind of the trailer stands in for the reason at the end of the
             # message, which the Controller did not send.
-            return ControllerRefusalError(status.name, error.message, kind, exc)
-        return error
-    return client._controller_error(
+            return ControllerRefusalError(status.name, error.message, kind)
+        # The call that ended is not kept with the error.
+        return ControllerRefusalError(status.name, error.message, error.reason)
+    error = client._controller_error(
         exc,
         act.config.address,
         deadline,
@@ -644,6 +803,10 @@ def _failed(exc: grpc.RpcError, act: _Act, deadline: float) -> Exception | None:
         tls=act.config.tls,
         submits=False,
     )
+    if error is not None:
+        return error
+    # A kind the Controller names, with a status the SDK has no error for.
+    return ControllerRefusalError(status.name, message, kind)
 
 
 _LIST_AFTER = "after is the file_set_id of the last file set of the page before."

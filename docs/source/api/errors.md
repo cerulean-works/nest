@@ -93,12 +93,23 @@ A call on a file set ([File sets](client#file-sets)) raises `FileSetError` or
 one of its classes below. The text is the message of the Controller as it was
 sent: the SDK adds no address, no status and no kind to it. Each error holds
 the kind the Controller answered in `reason` and the name of its status in
-`status`, or `None` when it answered none.
+`status`, or `None` when it answered none. This holds when the answer names a
+kind the Controller sends, whatever its status: `DatabaseUnavailableError`,
+for example, carries the message of the Controller with the kind
+`database_unavailable`.
 
-`FileSetUnknownError` is the one class whose text the SDK writes itself. A
-call that changes a file set raised it when it ended without an answer that
-says whether the Controller ran it; the other classes carry what the
-Controller sent.
+With no kind, or a kind the Controller does not send, the message is not
+passed on. The error has a text Nest writes itself, with the name of the
+status: `ControllerRefusalError` for a refusal or for `INTERNAL`,
+`RemoteAccessDeniedError` for `PERMISSION_DENIED` and `NOT_FOUND`, and the
+class Nest uses for a sign-in, a timeout or a connection, with the hint Nest
+writes for it. The call that ended is not chained to any error of a call on
+file sets, so no message and no trailer of the wire reaches a traceback.
+
+`FileSetUnknownError` is the one class under `FileSetError` whose text the SDK
+writes itself. A call that changes a file set raises it when it ended without
+an answer that says whether the Controller ran it; the other classes carry
+what the Controller sent.
 
 A refusal for which the Controller has no class here raises
 `ControllerRefusalError`. Its `reason` is the reason at the end of its message,
