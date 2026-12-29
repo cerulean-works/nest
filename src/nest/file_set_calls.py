@@ -1213,7 +1213,16 @@ LARGEST_JOBS = 16
 
 LINK_TRIES = 3
 """How many links of one file a send tries: the store may refuse a link that ran
-out, and the file then gets a new one, at most so many in all."""
+out, and the file then gets a new one, at most so many in all. Only a refusal
+that comes soon after the link was given counts, as [`LINK_COUNTED_SECONDS`]
+says."""
+
+LINK_COUNTED_SECONDS = 30.0
+"""How many seconds may lie between the giving of a link and the beginning of
+the request that uses it for the refusal of that link to count as one of the
+[`LINK_TRIES`] tries. A link whose request began later may have run out while
+its file waited: its refusal is not counted, and the file gets a new link in a
+new round."""
 
 
 def _whole(name: str, value: object) -> int:
@@ -1294,29 +1303,43 @@ def _sent(
     jobs: int,
     tries: dict[int, int],
     entries: Sequence[manifest.Entry],
+    issued: dict[int, float],
 ) -> tuple[FileLink, ...]:
     """Sends the files of `links` from `root`, at most `jobs` at a time, and
     answers the links the store refused whose file has a link left to try. The
-    third refusal of a file, any other error, and Ctrl+C in the thread of the
-    caller end the round: the files of the round that have not started are then
-    dropped, the files being sent stop at their next read and nothing of them
-    is kept by the store, and the error is raised then. Nothing of a dropped
-    file reaches the store. A link that is not the link of the file at its
-    place in `entries`, the files of the folder as they were walked, ends the
-    send before any file is opened."""
+    third refusal of a file that counts, any other error, and Ctrl+C in the
+    thread of the caller end the round: the files of the round that have not
+    started are then dropped, the files being sent stop at their next read and
+    nothing of them is kept by the store, and the error is raised then. Nothing
+    of a dropped file reaches the store. A link that is not the link of the
+    file at its place in `entries`, the files of the folder as they were
+    walked, ends the send before any file is opened.
+
+    `issued` says when the link of each place was given, on the clock of
+    [`_now`]. A refusal counts towards [`LINK_TRIES`] only when the request
+    began less than [`LINK_COUNTED_SECONDS`] after that: a link whose file
+    waited longer may have run out, and its refusal sends the file to a new
+    round with a new link."""
     from . import file_transfer
 
     for link in links:
         file_transfer.checked(link, entries)
     refused = []
+    began: dict[int, float] = {}
     failure: Exception | None = None
     stopped = Event()
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
+
+    def counts(place: int) -> bool:
+        """Whether a refusal of the link of `place` counts: its request began
+        soon after the link was given."""
+        return began[place] - issued.get(place, began[place]) < LINK_COUNTED_SECONDS
 
     def send(link: FileLink) -> None:
         """Sends one file, unless the round stopped before it started."""
         if stopped.is_set():
             return
+        began[link.place] = _now()
         try:
             file_transfer.send_file(link, root / link.path, stop=stopped.is_set)
         except file_transfer._Stopped:
@@ -1325,7 +1348,8 @@ def _sent(
             return
         except FileSetBusyError:
             # A link refused once more ends the send: no other file is to start.
-            if link.place in last:
+            # A refusal that does not count does not end it.
+            if link.place in last and counts(link.place):
                 stopped.set()
             raise
         except BaseException:
@@ -1343,6 +1367,11 @@ def _sent(
             try:
                 future.result()
             except FileSetBusyError:
+                if not counts(link.place):
+                    # The link may have run out while its file waited: the refusal
+                    # is not one of the tries of the file.
+                    refused.append(link)
+                    continue
                 tries[link.place] = tries.get(link.place, 0) + 1
                 if tries[link.place] == LINK_TRIES:
                     failure = failure or file_transfer._refused(link, LINK_TRIES)
@@ -1388,12 +1417,17 @@ def _files_sent(
     were walked, before a file is opened."""
     places = {record.place for record in absent}
     tries: dict[int, int] = {}
+    issued: dict[int, float] = {}
     again = []
     links, after = upload_links(act, ident, number)
     while True:
+        for link in links:
+            issued[link.place] = _now()
         # The Controller gives a link for each record of the page: a file the
         # store has got already is not sent again.
-        again += _sent([link for link in links if link.place in places], root, jobs, tries, entries)
+        again += _sent(
+            [link for link in links if link.place in places], root, jobs, tries, entries, issued
+        )
         if after is None:
             break
         links, after = upload_links(act, ident, number, after=after)
@@ -1402,8 +1436,9 @@ def _files_sent(
         for link in again:
             new, _ = upload_links(act, ident, number, after=link.place)
             if new and new[0].place == link.place:
+                issued[link.place] = _now()
                 fresh.append(new[0])
-        again = _sent(fresh, root, jobs, tries, entries)
+        again = _sent(fresh, root, jobs, tries, entries, issued)
 
 
 def _finished(

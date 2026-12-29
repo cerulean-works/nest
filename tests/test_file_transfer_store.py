@@ -1559,3 +1559,60 @@ def test_a_page_of_another_sender_accepted_after_a_lost_answer_ends_the_send(
     assert names_of(served) == ["CreateFileSet", "PutFileSetPage", "GetFileSetPages"]
     assert served.service.state == "uploading"
     assert held_bodies(store) == []
+
+
+STEPS = [
+    file_set_calls.LINK_COUNTED_SECONDS - 1.0,
+    file_set_calls.LINK_COUNTED_SECONDS,
+]
+"""How many seconds one request of a file takes in the test below, by the
+clock of the SDK."""
+
+
+@pytest.mark.parametrize("step", STEPS, ids=["29 seconds", "30 seconds"])
+def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
+    store, served, tmp_path, monkeypatch, step
+):
+    """Two files are sent one at a time, `x.bin` before `z.bin`. Each request
+    of `x.bin` takes `step` seconds, by the clock of the SDK, and the store
+    refuses five requests: both files twice, then `z.bin` once more. A refusal
+    counts towards the three tries only when its request began less than
+    thirty seconds after the link was given. `x.bin` begins each request at
+    once, so its two count. `z.bin` waits for `x.bin`: at twenty-nine seconds
+    its third refusal counts and ends the send; at thirty it does not count,
+    and a fourth link sends the file."""
+    where = folder(tmp_path, ("x.bin", b"faces"), ("z.bin", b"other"))
+    moved, asked = [0.0], []
+    monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    real = file_transfer.send_file
+    slow, refused = "x.bin", ["x.bin", "z.bin", "x.bin", "z.bin", "", "z.bin", ""]
+    """The file whose requests are long, and which request the store refuses, in
+    order; an empty name is one it takes."""
+
+    def took(link, path, **kwargs):
+        store.refuse_links += path.name == refused[len(asked)]
+        asked.append(path.name)
+        try:
+            return real(link, path, **kwargs)
+        finally:
+            if path.name == slow:
+                moved[0] += step
+
+    monkeypatch.setattr(file_transfer, "send_file", took)
+    if step < file_set_calls.LINK_COUNTED_SECONDS:
+        with pytest.raises(FileSetBusyError, match="z.bin .* refused 3 times"):
+            file_set_calls.send_files(where, jobs=1)
+
+        assert asked == ["x.bin", "z.bin"] * 3
+        assert held_bodies(store) == [b"faces"]
+        # One ask for the page, then one for each file of the two rounds after.
+        assert names_of(served).count("GetFileSetUploadLinks") == 5
+    else:
+        sent = file_set_calls.send_files(where, jobs=1)
+
+        assert (sent.state, sent.files) == ("ready", 2)
+        assert asked == ["x.bin", "z.bin", "x.bin", "z.bin", "x.bin", "z.bin", "z.bin"]
+        assert held_bodies(store) == [b"faces", b"other"]
+        # One ask for the page, then one for each file of the three rounds after.
+        assert names_of(served).count("GetFileSetUploadLinks") == 6
