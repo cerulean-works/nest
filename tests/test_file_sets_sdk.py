@@ -790,19 +790,53 @@ def test_four_refusals_with_no_kind_in_a_row_raise_the_refusal(refusing, monkeyp
     assert (len(asked(refusing)), waits) == (4, [2, 4, 8])
 
 
-def test_an_answer_makes_the_count_of_the_refusals_in_a_row_start_again(refusing, monkeypatch):
-    refusing.endings["GetFileSet"] = [RATE_LIMITED, UNMARKED, UNMARKED, UNMARKED]
-    refusing.service.answers["get"] = view()
+CEILINGS = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+TRIES = [
+    (RATE_LIMITED, 9, "at most as many as a poller waits"),
+    (UNMARKED, 4, "at most three times, 2, 4 and 8 seconds apart"),
+]
+"""A refusal by the rate, which a poller bears nine times in a row before it gives
+up, and a refusal with no kind, which the SDK bears four times."""
+
+
+@pytest.mark.parametrize(("refusal", "given", "said"), TRIES)
+def test_a_call_after_a_refusal_was_answered_or_raised_gets_all_its_tries_again(
+    refusing, monkeypatch, refusal, given, said
+):
+    """The refusals are counted for one call and by that call alone, for each kind.
+    One call refused as often as the SDK bears ({said}) raises; the call made after
+    it, in the same act, refused one time less, is answered and has waited as long
+    again; a third, refused as often as the first, raises again at the same refusal.
+    The three are calls of one act, so a count kept by an act is seen as well."""
     waits = waits_of(monkeypatch)
+    name = "GetProjectFileDays"
+    request = execution_pb2.GetProjectFileDaysRequest()
 
+    def make(act, refused):
+        # The stand-in ends the call by the count of all its calls, so the refusals
+        # of a call follow those of the calls before it. The places of the rate
+        # start again, so that no wait is one of the pacing.
+        file_set_calls._rate._sent.clear()
+        refusing.endings[name] = [refusal] * (len(asked(refusing, name)) + refused)
+        return act.send(name, request)
+
+    refusing.service.answers["days"] = 7
     with _Act() as act:
-        first = act.send("GetFileSet", ASKED)
-        second = act.send("GetFileSet", ASKED)
+        with pytest.raises(ControllerRefusalError):
+            make(act, given)
+        answered = file_set_calls.ProjectFileDays._read(make(act, given - 1))
+        with pytest.raises(ControllerRefusalError):
+            make(act, given)
+    assert answered == file_set_calls.ProjectFileDays(7, True)
 
-    assert (first.file_set_id, second.file_set_id) == (str(SET), str(SET))
-    # One refusal by the rate, then a call answered, then three with no kind.
-    assert len(waits) == 4 and 1 <= waits[0] < 2
-    assert waits[1:] == [2, 4, 8]
+    # Each call has all its tries again: as many calls again, each after its wait.
+    again = given - 1
+    assert len(asked(refusing, name)) == 3 * given
+    assert len(waits) == 3 * again
+    for start in range(0, len(waits), again):
+        assert all(1 <= wait <= ceiling for wait, ceiling in zip(waits[start:], CEILINGS))
+    if refusal is UNMARKED:
+        assert waits == [2, 4, 8] * 3
 
 
 def test_public_calls_made_one_by_one_are_paced_after_the_first_twenty(controller, monkeypatch):
@@ -891,24 +925,6 @@ def test_a_public_call_refused_with_no_kind_is_asked_again_two_four_eight_second
 
     assert found == file_set_calls.ProjectFileDays(7, True)
     assert (len(asked(refusing, "GetProjectFileDays")), waits) == (4, [2, 4, 8])
-
-
-def test_a_call_made_after_a_refusal_was_raised_gets_all_its_tries_again(refusing, monkeypatch):
-    """The refusals are counted for one call and by that call alone. A call the
-    Controller refused four times with no kind raises; the call a user makes after it,
-    refused the same way three times, is sent a fourth time and answered."""
-    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 4
-    refusing.service.answers["days"] = 7
-    waits = waits_of(monkeypatch)
-
-    with pytest.raises(ControllerRefusalError):
-        nest.project_file_days()
-    refusing.endings["GetProjectFileDays"] = [UNMARKED] * 7
-    found = nest.project_file_days()
-
-    assert found == file_set_calls.ProjectFileDays(7, True)
-    assert len(asked(refusing, "GetProjectFileDays")) == 8
-    assert waits == [2, 4, 8, 2, 4, 8]
 
 
 def ids_of_the_request(monkeypatch, seen):
