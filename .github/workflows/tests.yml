@@ -200,7 +200,8 @@ jobs:
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
       # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, 8 on
       # Evergreen): more workers than cores finish a little sooner but leave
-      # timing-sensitive tests short of CPU (#184), so CI buys its speed with more shards instead (see docs/source/developing.md).
+      # timing-sensitive tests short of CPU (#184), so CI buys its speed with more shards
+      # instead (see docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
       # wait on one worker's backlog of slow tests. Each shard leaves its combined
       # coverage data and its tests' durations in files of its own for the coverage job.
