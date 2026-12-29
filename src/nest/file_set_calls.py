@@ -45,7 +45,7 @@ from .errors import (
     UnsupportedFeatureError,
     rpc_context,
 )
-from .manifest import PAGE_BYTES, SET_PAGES
+from .manifest import PAGE_BYTES, SET_PAGES, has_control
 from .polling import Pacer, is_rate_limited
 from .project_selection import is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -316,9 +316,12 @@ def _after(after: int) -> int:
 
 
 def _label(text: str) -> str:
-    """`text` as the name of a file set: at most 200 characters, or `ValueError`."""
+    """`text` as the name of a file set: at most 200 characters and no control
+    character, as the Controller refuses both, or `ValueError`."""
     if not isinstance(text, str) or len(text) > LABEL_CHARACTERS:
         raise ValueError(f"A label has at most {LABEL_CHARACTERS} characters.")
+    if has_control(text):
+        raise ValueError("A label has no control character.")
     return text
 
 

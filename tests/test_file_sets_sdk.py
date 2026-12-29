@@ -1641,6 +1641,8 @@ def test_the_deadline_of_a_read_is_30_seconds_or_the_one_of_the_config(
 
 
 CHANGES_NOT_SENT = [
+    (file_set_calls.create, (), {"label": "a\nb"}, "A label has no control character."),
+    (file_set_calls.create, (), {"label": "a\x7fb"}, "A label has no control character."),
     (
         file_set_calls.create,
         (),
