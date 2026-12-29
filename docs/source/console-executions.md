@@ -273,7 +273,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   the same way.
 - Both logs are shown as text, never as markup. Every secret the Controller
   has registered for masking is replaced with `***`: its SSH key line by line, its TLS key, its database and OAuth
-  secrets, and its SMTP password. This is the masking Nest's own log output
+  secrets, its S3 secret access keys, and its SMTP password. This is the masking Nest's own log output
   already uses. The worker doesn't redact anything itself. Anything else your
   code printed, such as a token from your own environment, is shown as printed,
   so don't print secrets. While a run is live, a last line without its newline
