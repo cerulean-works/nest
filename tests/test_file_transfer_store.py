@@ -9,6 +9,7 @@ import os
 import socket
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -870,6 +871,9 @@ def test_a_hundred_pages_are_sent_in_202_calls_paced_after_the_first_twenty(
     clock = Clock()
     monkeypatch.setattr(file_set_calls, "_now", clock.read)
     monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    # The rate is one for the process, and its last places are moments of the real
+    # clock of the tests before this one: this test starts with no place taken.
+    monkeypatch.setattr(file_set_calls._rate, "_sent", deque(maxlen=file_set_calls.PACE_BURST))
 
     assert file_set_calls.send_files(where).state == "ready"
 

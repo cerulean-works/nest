@@ -1235,7 +1235,9 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
     while number < len(made):
         try:
             put_page(act, ident, made[number])
-        except ConnectionError, RpcTimeoutError:
+        except ConnectionError, FileSetUnknownError:
+            # A page whose answer was lost is not known to be in the file set: the
+            # pages the Controller accepted are read before any page is sent again.
             number = max(number, len(pages(act, ident)))
             continue
         number += 1
