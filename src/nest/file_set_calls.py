@@ -572,26 +572,10 @@ class _Act:
             except grpc.RpcError as exc:
                 wait = tries.again(exc)
                 if wait is None:
-                    error = self._refused(exc)
-                    if error is None:
-                        raise
-                    raise error from exc
+                    raise _failed(exc, self, self.config.rpc_timeout) from None
                 _sleep(wait)
                 continue
             return choice.project_id if choice is not None else None
-
-    def _refused(self, exc: grpc.RpcError) -> Exception | None:
-        """The error the SDK has for a listing of Projects the Controller ended in
-        `exc`. `None` when it has none: `exc` is raised then, as it came."""
-        return client._controller_error(
-            exc,
-            self.config.address,
-            self.config.rpc_timeout,
-            auth_url=self.config.auth_url,
-            hosted=self.config.profile == "hosted",
-            tls=self.config.tls,
-            submits=False,  # listing Projects submits nothing
-        )
 
     def read(self, name: str, request: Any) -> Any:
         """One call that only reads, sent as `send` sends it, with the deadline of a

@@ -1903,6 +1903,32 @@ def test_a_message_with_a_kind_no_controller_names_is_not_passed_on(refusing):
     assert "store.example.test" not in "".join(traceback.format_exception(error))
 
 
+@pytest.mark.parametrize(
+    ("status", "cls"),
+    [
+        (grpc.StatusCode.UNAVAILABLE, ConnectionError),
+        (grpc.StatusCode.INVALID_ARGUMENT, ControllerRefusalError),
+    ],
+)
+def test_nothing_of_a_listing_that_ended_badly_reaches_its_error(listing, status, cls):
+    """The listing of Projects an act makes first is a call on file sets. When it
+    ends with no kind, and a bearer or a signed link in its message, none of it is
+    in the error, and the call that ended is not chained to it."""
+    listing.endings["ListEligibleProjects"] = [
+        (status, "Authorization: Bearer abc.def.ghi https://store.example.test/a?sig=abc123", ())
+    ]
+
+    with pytest.raises(cls) as raised, _Act():
+        pass
+
+    error = raised.value
+    for written in (str(error), repr(error), "".join(traceback.format_exception(error))):
+        assert "store.example.test" not in written
+        assert "abc.def.ghi" not in written
+        assert "abc123" not in written
+    assert (error.__cause__, error.__suppress_context__) == (None, True)
+
+
 def deadlines(act, name, given):
     """Stands in for the call `name` on the act and keeps the deadline each of its
     calls was given."""
