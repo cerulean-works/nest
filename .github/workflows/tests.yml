@@ -6,7 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main, dev]
-  # Manual runs, on GitHub-hosted runners or the self-hosted pool (ci-route.yml).
+  # Manual runs, on Evergreen CI or GitHub-hosted runners (ci-route.yml).
   workflow_dispatch:
 
 permissions: {}
@@ -18,11 +18,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # GitHub-hosted, or the self-hosted pool for trusted events (#463).
+  # GitHub-hosted for forks, Evergreen CI for trusted events.
   route:
     uses: ./.github/workflows/ci-route.yml
     with:
       hosted: ubuntu-latest
+      evergreen: evergreen-ci-8vcpu-16gbram
 
   test:
     needs: route
@@ -53,6 +54,7 @@ jobs:
         ports:
           - 127.0.0.1::5432
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=2g
           --health-cmd "pg_isready --username=postgres"
           --health-interval 2s
           --health-timeout 5s
@@ -68,6 +70,19 @@ jobs:
       NEST_TEST_DOCKER_REQUIRED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Evergreen sets TMPDIR=/home/runner/_work/.tmp on an emptyDir with fsGroup
+      # (setgid 02000). A dot-prefixed temp root fails wheel_store path checks and
+      # inherited setgid turns 0700/0750 directories into 2700/2750. A plain directory
+      # on _work with g-s keeps DinD bind mounts and ext4 hardlinks working cleanly.
+      - name: Use a clean temporary directory on Evergreen
+        if: needs.route.outputs.self-hosted == 'true'
+        run: |
+          dir="/home/runner/_work/tmp"
+          mkdir -p "$dir"
+          chmod 0755 "$dir"
+          chmod g-s "$dir"
+          stat -c '%a %n' "$dir"
+          echo "TMPDIR=$dir" >> "$GITHUB_ENV"
       - name: Install the latest version of uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
@@ -75,9 +90,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       # Hosted runners come with packages.microsoft.com as an apt source, which runners
-      # outside Azure sometimes get 403 from; see the script for what it removes. The
-      # self-hosted pool has no sudo; its runner image has these packages instead
-      # (scripts/ci-runner/image/Dockerfile).
+      # outside Azure sometimes get 403 from; see the script for what it removes.
+      # Evergreen's runner image lacks that source and has these packages already.
       - name: Drop the unused Microsoft apt source
         if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
@@ -118,22 +132,27 @@ jobs:
           done
           echo "::error::the PostgreSQL service did not take fsync, synchronous_commit and full_page_writes off"
           exit 1
-      # The runner kit's test_shellcheck reports what this version does, here and on
-      # the pool, whose image installs it with the same script.
+      # The runner kit's test_shellcheck reports what this version does. Evergreen's
+      # runner image does not preinstall shellcheck, so install it on both hosted and
+      # Evergreen runners.
       - name: Install the pinned shellcheck
-        if: needs.route.outputs.self-hosted != 'true'
         run: sudo bash "$GITHUB_WORKSPACE/scripts/ci-runner/image/install-shellcheck.sh" /usr/local/bin
       # The Slurm submission command is tested under dash, bash and zsh login shells.
-      # The self-hosted runner image has zsh already.
-      - name: Install zsh for the submission shell tests
-        if: needs.route.outputs.self-hosted != 'true'
-        run: sudo apt-get install -y zsh
+      # The Tailnet SSH template's tests need nc, and are skipped without it.
+      # Evergreen's runner image clears apt lists and preinstalls neither.
+      - name: Install zsh and nc for the submission shell and Tailnet SSH tests
+        run: |
+          if ! command -v zsh || ! command -v nc; then
+            sudo apt-get update
+            sudo apt-get install -y zsh netcat-openbsd
+          fi
       # Throwaway too: no durable commits, as for the service above.
       - name: Start a TLS-enabled PostgreSQL for the TLS verification tests
         run: |
           certs="$RUNNER_TEMP/postgres-tls"
           bash tests/make_postgres_tls_certs.sh "$certs"
           docker run -d --name "$NEST_CI_JOB_ID-postgres-tls" -p 127.0.0.1::5432 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=512m \
             -e POSTGRES_PASSWORD=postgres -v "$certs:/certs:ro" postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a \
             bash -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key -c fsync=off -c synchronous_commit=off -c full_page_writes=off'
           for _ in $(seq 60); do
@@ -173,16 +192,16 @@ jobs:
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
-      # The tests launch headless Chromium, which runs the headless shell only. The
-      # self-hosted runner image has Chromium's system libraries already and no sudo.
+      # The tests launch headless Chromium, which runs the headless shell only. Evergreen's
+      # runner image has Chromium's system libraries already.
       - name: Install Chromium for the real-browser tests
         env:
           WITH_DEPS: ${{ needs.route.outputs.self-hosted != 'true' && '--with-deps' || '' }}
         run: uv run --frozen playwright install $WITH_DEPS --only-shell chromium
-      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, as
-      # many as the self-hosted runner's CPU set allows): more workers than cores
-      # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
-      # CI buys its speed with more shards instead (see docs/source/developing.md).
+      # One pytest-xdist worker per vCPU of the runner (4 on GitHub-hosted runners, 8 on
+      # Evergreen): more workers than cores finish a little sooner but leave
+      # timing-sensitive tests short of CPU (#184), so CI buys its speed with more shards
+      # instead (see docs/source/developing.md).
       # Idle workers take queued tests from busy ones (worksteal), so a shard does not
       # wait on one worker's backlog of slow tests. Each shard leaves its combined
       # coverage data and its tests' durations in files of its own for the coverage job.
@@ -191,11 +210,15 @@ jobs:
           NEST_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(nproc)" --dist worksteal --durations 20
+        run: |
+          # Evergreen's 8-vCPU machine shows 9 CPUs: one is for the machine itself.
+          cpus=$(nproc)
+          uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses "$(( cpus < 8 ? cpus : 8 ))" --dist worksteal --durations 20
       # The pool runs as root, which kills a container that survives a failed docker
       # kill or rm through its cgroup and keeps the runner; the step above runs as the
       # runner's user, who can't, so its real-Docker test takes the ALERT path. This
-      # runs that test as root too. Hosted runners only: the self-hosted pool has no sudo.
+      # runs that test as root too. Hosted runners only: on Evergreen,
+      # Docker runs in a container of its own.
       - name: Test the runner pool's kill outside Docker as root
         if: needs.route.outputs.self-hosted != 'true' && matrix.shard == 1
         run: >-
@@ -221,7 +244,7 @@ jobs:
 
   # Windows has file locks of its own and refuses to replace a file that is open, so the
   # tests of the stored login's lock run there too (#509). Only those tests, on a hosted
-  # runner, never the self-hosted pool.
+  # runner, never on Evergreen.
   windows-locks:
     runs-on: windows-2025
     timeout-minutes: 10
@@ -256,9 +279,11 @@ jobs:
           EOF
 
   coverage:
-    needs: test
-    runs-on: ubuntu-latest
+    needs: [route, test]
+    runs-on: ${{ needs.route.outputs.self-hosted == 'true' && 'evergreen-ci-2vcpu-4gbram' || 'ubuntu-latest' }}
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version
