@@ -1641,16 +1641,23 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
     store, served, tmp_path, monkeypatch
 ):
     """Three files, one at a time. The store refuses the link of the first file,
-    and that refusal does not count. The thread of the caller is held back
-    then: the worker that saw the refusal closes the gate to start files
-    itself, so the other two files of that round start not."""
+    and that refusal does not count. The thread of the caller gets the answer
+    of that file only after the two tasks that wait ended: the worker that saw
+    the refusal closes the gate to start files itself, so the other two files
+    of that round start not."""
+    WAIT_SECONDS = 30.0
+    """How long the caller waits for the two tasks that wait; then the test fails."""
     names = ("a.bin", "b.bin", "c.bin")
     where = folder(tmp_path, *((name, name.encode()) for name in names))
-    moved, began, let_go = [0.0], [], Event()
+    moved, began, let_go, given = [0.0], [], Event(), [0]
     monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
     monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
-    real_round, real_send = file_set_calls._sent, file_transfer.send_file
+    real_done, real_round, real_send = (
+        file_set_calls.as_completed,
+        file_set_calls._sent,
+        file_transfer.send_file,
+    )
 
     def round_of(links, root, jobs, tries, entries, issued):
         if not moved[0]:
@@ -1663,17 +1670,30 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
         began.append((link.path, not let_go.is_set()))
         return real_send(link, path, **kwargs)
 
-    class Held(ThreadPoolExecutor):
-        """A pool that lets the thread of the caller go when the tasks of the
-        first round after the first file both ended. Until then the caller
-        waits for the answer of the first file and cannot drop a file."""
+    def held(futures):
+        """`as_completed` of the first round: the first future goes to the caller
+        only after the two tasks that wait ended. Until then the caller cannot
+        drop a file or close the gate itself."""
+        done = real_done(futures)
+        given[0] += 1
+        first = next(done)
+        if given[0] == 1 and not let_go.wait(WAIT_SECONDS):
+            raise AssertionError(
+                f"The two tasks that wait did not end in {WAIT_SECONDS:g} seconds."
+            )
+        yield first
+        yield from done
+
+    class Ended(ThreadPoolExecutor):
+        """A pool of the first round that counts the tasks after the first file:
+        the caller is let go when both ended."""
 
         rounds, ended = 0, 0
 
         def __init__(self, max_workers):
             super().__init__(max_workers)
-            Held.rounds += 1
-            self.first = Held.rounds == 1
+            Ended.rounds += 1
+            self.first = Ended.rounds == 1
 
         def submit(self, fn, /, *args, **kwargs):
             if not self.first or args[0].place == 0:
@@ -1683,15 +1703,16 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
                 try:
                     return fn(*args, **kwargs)
                 finally:
-                    Held.ended += 1
-                    if Held.ended == 2:
+                    Ended.ended += 1
+                    if Ended.ended == 2:
                         let_go.set()
 
             return super().submit(ended)
 
     monkeypatch.setattr(file_set_calls, "_sent", round_of)
     monkeypatch.setattr(file_transfer, "send_file", noted)
-    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Held)
+    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Ended)
+    monkeypatch.setattr(file_set_calls, "as_completed", held)
 
     sent = file_set_calls.send_files(where, jobs=1)
 
@@ -1699,6 +1720,7 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
     # Only the first file began while the caller was held back, after its
     # refusal; the three files began again in the next round.
     assert began == [(names[0], True), *((name, False) for name in names)]
+    assert given == [2]
     assert held_bodies(store) == sorted(name.encode() for name in names)
 
 
