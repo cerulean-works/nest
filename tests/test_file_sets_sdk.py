@@ -27,6 +27,7 @@ from test_project_limits_rpc import _serve
 
 import nest
 from nest import client, db, file_objects, file_set_calls, file_set_rpc
+from nest import config as nest_config
 from nest.authz.file_sets import MissingFile
 from nest.authz.policy import Decision
 from nest.authz.service import AccessDeniedError
@@ -2310,6 +2311,34 @@ def test_the_time_a_new_token_takes_is_taken_off_what_a_call_may_take(controller
     assert len(controller.service.calls) == 1
 
 
+def test_no_call_is_sent_when_a_new_token_takes_all_the_time_left_to_the_end(
+    controller, monkeypatch
+):
+    """The session is read again right before a call is sent, and making its token
+    new takes all the 10 seconds left to the end. What is left is read after that,
+    so the act ends there and the call is not sent."""
+    controller.service.answers["get"] = view()
+    clock = Clock()
+    monkeypatch.setattr(file_set_calls, "_now", clock.read)
+    monkeypatch.setattr(file_set_calls, "_sleep", clock.wait)
+    real = client.poll_metadata
+
+    def refreshed(config, metadata, session):
+        clock.now += 10.0
+        return real(config, metadata, session)
+
+    monkeypatch.setattr(client, "poll_metadata", refreshed)
+
+    with _Act() as act:
+        act.end = 10.0
+        timed_call(act, clock, "GetFileSet")
+        with pytest.raises(file_set_calls._Ended):
+            act.send("GetFileSet", ASKED)
+
+    assert clock.calls == []
+    assert len(controller.service.calls) == 0
+
+
 NO_PROOF = "The answer of that read is no proof of what this call did."
 NAMES_GONE_OR_NOT = " The state of a file set does not say whether its names are gone."
 THE_TEXTS = [
@@ -2409,6 +2438,46 @@ def test_a_lost_connection_is_told_with_the_words_of_its_phase(controller, detai
     assert f"): {phase} (UNAVAILABLE)." in str(error)
     assert "no details" not in str(error)
     assert "UNAVAILABLE" in str(error)
+
+
+A_GATEWAY = "gateway.example.test:443"
+THE_TLS_LINE = "a TLS error ended the connection (UNAVAILABLE)."
+
+
+def test_the_text_of_a_lost_connection_is_the_one_of_the_hosted_profile(controller):
+    """With the hosted connection profile, the first line names Cerulean-hosted Nest
+    over verified TLS and the checks are those of the hosted path: the profile
+    decides, whatever the address."""
+    with _Act(nest_config.ClientConfig(tls=True, profile="hosted")) as act:
+        error = _failed(Ended(grpc.StatusCode.UNAVAILABLE, "SSL handshake failed"), act, 900.0)
+        first = str(error).split("\n")[0]
+
+    assert first.startswith("Cannot connect to Cerulean-hosted Nest at ")
+    assert first.endswith(f" over verified TLS: {THE_TLS_LINE}")
+    assert "  - `nest auth status --check`" in str(error)
+    # The ending of the hosted text, not the one of a private Controller.
+    assert "To use another Controller, set NEST_CONTROLLER_ADDRESS" in str(error)
+    assert "This address comes from NEST_CONTROLLER_ADDRESS." not in str(error)
+
+
+def test_the_text_of_a_lost_connection_is_the_one_of_a_gateway_over_tls(controller, monkeypatch):
+    """A name that is not the hosted profile but is a public gateway of a hosted
+    deployment, with TLS on: the text is the hosted one, as a gateway serves
+    verified TLS alone. Without TLS it would be the one of a private Controller."""
+    deployment = nest_config.HostedDeployment(
+        name="of the test", origins=(), tls_addresses=(A_GATEWAY,)
+    )
+    monkeypatch.setattr(nest_config, "HOSTED_DEPLOYMENTS", (deployment,))
+
+    with _Act(nest_config.ClientConfig(address=A_GATEWAY, tls=True)) as act:
+        error = _failed(Ended(grpc.StatusCode.UNAVAILABLE, "SSL handshake failed"), act, 900.0)
+
+    first = str(error).split("\n")[0]
+    assert first == (
+        f"Cannot connect to Cerulean-hosted Nest (of the test) at {A_GATEWAY} over "
+        f"verified TLS: {THE_TLS_LINE}"
+    )
+    assert "This address comes from NEST_CONTROLLER_ADDRESS." in str(error)
 
 
 @pytest.mark.parametrize(("write", "args", "kwargs", "name", "said"), THE_WRITES)
