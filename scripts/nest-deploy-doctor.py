@@ -432,7 +432,7 @@ def command_failure(
     return message
 
 
-# Docker's exact one-line error for a missing inspect target. Image inspect and
+# Docker's exact error line for a missing inspect target. Image inspect and
 # imagetools have no absent text.
 NO_SUCH_OBJECT_LINE = {
     "container": "Error response from daemon: No such container: {name}",
@@ -442,15 +442,26 @@ NO_SUCH_OBJECT_LINE = {
 UNUSABLE_ANSWER = "unusable answer"
 
 
-def is_no_such_object(stderr: str, kind: str | None, names: Sequence[str]) -> bool:
-    """Whether stderr is exactly Docker's one line saying one of `names`, of this
-    `kind`, does not exist. Any other text, a second line, another object's name or
-    output on stdout is never absence."""
+def is_no_such_object(
+    stderr: str,
+    kind: str | None,
+    names: Sequence[str],
+    *,
+    allow_multiple: bool = False,
+) -> bool:
+    """Whether stderr is exactly Docker's no-such-object line for the requested
+    objects, all of this `kind`. A single-object inspect accepts only one line; a
+    batch accepts one exact line per missing object when `allow_multiple` is true.
+    Any other line, blank line, another object's name or output on stdout is never
+    absence."""
     template = NO_SUCH_OBJECT_LINE.get(kind) if kind is not None else None
     if template is None:
         return False
     lines = stderr.splitlines()
-    return len(lines) == 1 and lines[0] in {template.format(name=name) for name in names}
+    if not lines or (len(lines) != 1 and not allow_multiple):
+        return False
+    expected = {template.format(name=name) for name in names}
+    return all(line in expected for line in lines)
 
 
 def inspect_failure(
@@ -537,10 +548,13 @@ def inspect_batch(
 ) -> list[dict]:
     """One inspect for a batch of objects. As on dev, any failed call stops with the
     safe failure: a batch with one missing object never becomes an empty or partial
-    list. An exit-0 answer that cannot be parsed is an unusable answer."""
+    list. `object_missing` is true only when every stderr line is Docker's exact
+    no-such line for a requested object (one line per missing ID); only the network
+    attachment recheck uses it. An exit-0 answer that cannot be parsed is an unusable
+    answer."""
     result = docker.run(argv)
     if result.returncode != 0:
-        missing = is_no_such_object(result.stderr, kind, names)
+        missing = is_no_such_object(result.stderr, kind, names, allow_multiple=True)
         raise DockerError(command_failure(argv, result.returncode), object_missing=missing)
     try:
         return parse_inspect_list(result.stdout)

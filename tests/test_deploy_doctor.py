@@ -2977,11 +2977,13 @@ class DockerFailureTextTests(unittest.TestCase):
 
 
 class InspectFailureTests(unittest.TestCase):
-    """#501 round 4: one helper decides what a failed inspect means. Only Docker's
-    exact one-line no-such text on stderr for the object asked for means absent;
-    stdout is ignored, and everything else is a safe failure. A batch with one
-    missing object stops with a safe failure, never an empty or partial list, and an
-    exit-0 unusable answer never invents an exit code."""
+    """#501 round 4: one helper decides what a failed inspect means. A single-object
+    inspect accepts only Docker's exact one-line no-such text on stderr for the object
+    asked for; a batch may mark `object_missing` for one such line per requested
+    object, used only by the network attachment recheck. Stdout is ignored, and
+    everything else is a safe failure. A batch with a missing object stops with a safe
+    failure, never an empty or partial list, and an exit-0 unusable answer never
+    invents an exit code."""
 
     CANARY = "inspect-canary-7c2e"
     UNREACHABLE = (
@@ -3296,6 +3298,89 @@ class InspectFailureTests(unittest.TestCase):
                 self.assertNotIn("exit code", message)
                 self.assertIn(hint, message)
                 self.assertNotIn(self.CANARY, message)
+
+    def test_batch_inspect_marks_object_missing_only_for_exact_requested_lines(self):
+        ids = ["cid-1", "cid-2"]
+        missing = "\n".join(
+            f"Error response from daemon: No such container: {name}" for name in ids
+        )
+        hint = "run it by hand to see why: docker container inspect cid-1 cid-2 >/dev/null"
+        docker = doctor.Docker(
+            run=lambda argv: doctor.Result(
+                1, json.dumps([{"Id": "cid-1", "Canary": self.CANARY}]), f"{missing}\n"
+            )
+        )
+        with self.assertRaises(doctor.DockerError) as caught:
+            docker.inspect(ids)
+        message = str(caught.exception)
+        self.assertTrue(caught.exception.object_missing)
+        self.assertIn("docker container inspect failed: exit code 1", message)
+        self.assertIn(hint, message)
+        self.assertNotIn("Error response", message)
+        self.assertNotIn("No such", message)
+        self.assertNotIn(self.CANARY, message)
+
+        rejected = {
+            "missing plus daemon": f"{missing}\n{self.UNREACHABLE}",
+            "blank second line": f"{missing}\n\n",
+            "wrong object": f"{missing}\nError response from daemon: No such container: other",
+        }
+        for case, stderr in rejected.items():
+            with self.subTest(case):
+                docker = doctor.Docker(
+                    run=lambda argv, stderr=stderr: doctor.Result(1, self.CANARY, stderr)
+                )
+                with self.assertRaises(doctor.DockerError) as caught:
+                    docker.inspect(ids)
+                message = str(caught.exception)
+                self.assertFalse(caught.exception.object_missing)
+                self.assertIn("docker container inspect failed: exit code 1", message)
+                self.assertIn(hint, message)
+                self.assertNotIn("Cannot connect", message)
+                self.assertNotIn("No such", message)
+                self.assertNotIn(self.CANARY, message)
+
+        docker = doctor.Docker(run=lambda argv: doctor.Result(1, missing, self.UNREACHABLE))
+        with self.assertRaises(doctor.DockerError) as caught:
+            docker.inspect(ids)
+        self.assertFalse(caught.exception.object_missing)
+        self.assertNotIn("No such", str(caught.exception))
+
+    def test_network_attachments_retries_when_all_batch_objects_are_missing(self):
+        first_id, second_id = "a" * 64, "b" * 64
+        network = {
+            "Id": "net-id",
+            "Name": "nest_grpc-edge",
+            "Containers": {
+                first_id: {"Name": "controller", "IPv4Address": "10.0.0.2/28"},
+                second_id: {"Name": "gateway", "IPv4Address": "10.0.0.3/28"},
+            },
+        }
+        fresh = {"Id": "net-id", "Name": "nest_grpc-edge", "Containers": {}}
+        missing = (
+            f"Error response from daemon: No such container: {first_id}\n"
+            f"Error response from daemon: No such container: {second_id}"
+        )
+        calls = []
+
+        def run(argv):
+            calls.append(list(argv))
+            if list(argv) == ["docker", "container", "inspect", first_id, second_id]:
+                return doctor.Result(1, "", missing)
+            if list(argv) == ["docker", "network", "inspect", "net-id"]:
+                return doctor.Result(0, json.dumps([fresh]))
+            raise AssertionError(argv)
+
+        attached, problems = doctor.network_attachments(doctor.Docker(run=run), network)
+        self.assertEqual(attached, [])
+        self.assertEqual(problems, [])
+        self.assertEqual(
+            calls,
+            [
+                ["docker", "container", "inspect", first_id, second_id],
+                ["docker", "network", "inspect", "net-id"],
+            ],
+        )
 
     def test_network_attachments_batch_failure_is_not_swallowed_as_a_race(self):
         ghost_id = "a" * 64
