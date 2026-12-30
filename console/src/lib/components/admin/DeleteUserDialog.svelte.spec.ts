@@ -86,6 +86,38 @@ describe('DeleteUserDialog: the impact of a deletion', () => {
 		expect(text()).not.toContain('11 sessions');
 	});
 
+	it('is read again at the next opening after it could not be read', async () => {
+		const { set, text } = await opened();
+		await asked[0].answer(FAILURE, 503);
+		expect(text()).toContain('The older failure');
+		await set({ open: false });
+		await set({ open: true });
+		expect(text()).toMatch(CHECKING);
+		expect(text()).not.toContain('The older failure');
+		await asked[1].answer(impact(22));
+		expect(text()).toContain('22 sessions');
+	});
+
+	it('is confirmed anew at each opening', async () => {
+		const { set } = await opened();
+		const field = () => document.querySelector<HTMLInputElement>('#delete-confirm')!;
+		const submit = () =>
+			[...document.querySelectorAll<HTMLButtonElement>('[role=dialog] button')].find(
+				(b) => b.textContent!.trim() === 'Delete user'
+			)!;
+		await asked[0].answer(impact(11));
+		expect(submit().disabled).toBe(true);
+		field().value = 'a@example.org';
+		field().dispatchEvent(new Event('input', { bubbles: true }));
+		await settled();
+		expect(submit().disabled).toBe(false);
+		await set({ open: false });
+		await set({ open: true });
+		await asked[1].answer(impact(22));
+		expect(field().value).toBe('');
+		expect(submit().disabled).toBe(true);
+	});
+
 	it('is read again for another user shown while it is open', async () => {
 		const { set, text } = await opened();
 		await set({ user: user('b') });
