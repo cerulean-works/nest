@@ -490,6 +490,28 @@ def test_a_link_the_store_refused_is_asked_for_again_and_the_third_ends_the_down
     assert rounds == 2 if refused == 1 else 3
 
 
+def test_a_busy_error_without_an_id_of_a_file_set_has_none_and_one_of_a_download_has_it(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+):
+    """A busy error made as the answer of the Controller makes it, with its
+    message, its kind and its status and without an ID of a file set, has
+    `file_set_id` `None`; before, it had no such attribute. One that ends a
+    download keeps the ID of the file set."""
+    answered = FileSetBusyError("Another seal is being checked.", "busy", "UNAVAILABLE")
+    assert answered.file_set_id is None
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    store.refuse_links = 3 * len(FILES)
+
+    with pytest.raises(FileSetBusyError) as busy:
+        nest.download_files(made.file_set_id, out, jobs=1)
+
+    assert busy.value.file_set_id == made.file_set_id
+    assert nothing(out) == []
+
+
 def test_each_page_is_asked_for_its_links_in_the_order_of_the_pages(
     served,  # noqa: F811
     store,  # noqa: F811

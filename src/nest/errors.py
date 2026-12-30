@@ -971,7 +971,7 @@ class FileSetBusyError(FileSetError):
             send or of a download; `None` on an error the Controller answered.
     """
 
-    file_set_id: str | None
+    file_set_id: str | None = None
 
 
 class FileSetUnavailableError(FileSetError):
