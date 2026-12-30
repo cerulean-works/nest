@@ -6,13 +6,16 @@ call with an error is made to fail, and the log must have the full message with 
 caller got.
 """
 
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
+import threading
 import uuid
 from ipaddress import ip_network
 from types import SimpleNamespace
@@ -496,10 +499,25 @@ PEER = "10.0.0.7 port 22"
             "kex_exchange_identification: No SSH version received in first 1024 lines from "
             f"server\r\nbanner exchange: Connection to {PEER}: invalid format"
         ),
+        # Through a SOCKS proxy, with `nc` as the ProxyCommand.
+        *(
+            f"{line}\nConnection closed by UNKNOWN port 65535"
+            for line in (
+                "nc: connection failed, SOCKSv5 error: General SOCKS server failure",
+                "nc: connection failed, SOCKSv5 error: Host unreachable",
+                "nc: authentication method negotiation failed",
+                "nc: read failed (0/3): Broken pipe",
+                "nc: read failed (0/4): Broken pipe",
+                "nc: read failed (2/6): Connection reset by peer",
+                "nc: read failed (0/18): Broken pipe",
+                f'nc: getaddrinfo for host "{SHORT}" port 1055: Name or service not known',
+            )
+        ),
     ],
 )
 def test_ssh_that_never_had_a_session_is_a_failed_connection(lines):
-    for before in ("", "" if lines.endswith("65535") else "Welcome\r\n"):
+    alone = lines == "Connection closed by UNKNOWN port 65535"
+    for before in ("", "" if alone else "Welcome\r\n"):
         stderr = f"{before}{lines}\r\n".encode()
         assert _ended(_completed(255, stdout=b"", stderr=stderr)).kind == "ssh_error"
         reached = _completed(255, stdout=b"nest-sbatch-started\n", stderr=stderr)
@@ -520,6 +538,62 @@ def test_the_real_ssh_without_its_control_socket_is_a_failed_connection(tmp_path
             slurm.submit("/w", "job.sbatch")
     finally:
         os.rmdir(transport.control_dir)
+
+
+def _socks_server(server, reply):
+    """Answers one SOCKS5 client: with a method, then `reply`; at once if `reply` is `None`."""
+    client, _ = server.accept()
+    with client:
+        client.settimeout(20)
+        if reply is not None:
+            assert client.recv(3) == b"\x05\x01\x00"
+            client.sendall(b"\x05\x00" if reply != b"no method" else b"\x05\xff")
+            if reply != b"no method":
+                assert client.recv(300)[:3] == b"\x05\x01\x00"
+                client.sendall(reply)
+        with contextlib.suppress(ConnectionError):
+            client.shutdown(socket.SHUT_WR)
+            while client.recv(300):
+                pass
+
+
+@pytest.mark.parametrize(
+    ("reply", "printed"),
+    [
+        (b"\x05\x01\x00\x01" + bytes(6), "SOCKSv5 error: General SOCKS server failure"),
+        (b"\x05\x05\x00\x01" + bytes(6), "SOCKSv5 error: Connection refused"),
+        (b"no method", "nc: authentication method negotiation failed"),
+        (None, "nc: read failed (0/3)"),
+        (b"", "nc: read failed (0/4)"),
+        (b"\x05\x00\x00\x01", "nc: read failed (0/6)"),
+        (b"\x05\x00\x00\x04", "nc: read failed (0/18)"),
+        ("no proxy", ""),
+    ],
+    ids=["failure", "refused", "method", "greeting", "answer", "ipv4", "ipv6", "no proxy"],
+)
+def test_the_real_ssh_through_a_proxy_that_gives_no_connection(tmp_path, reply, printed):
+    nc = shutil.which("nc")
+    if shutil.which("ssh") is None or nc is None or not os.path.realpath(nc).endswith("openbsd"):
+        pytest.skip("needs ssh and netcat-openbsd")
+    slurm = _backend()
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        if reply == "no proxy":
+            server.close()
+        else:
+            threading.Thread(target=_socks_server, args=(server, reply), daemon=True).start()
+        config = tmp_path / "config"
+        config.write_text(
+            f"Host hpc\n  HostName 127.0.0.1\n  UserKnownHostsFile {tmp_path}/known_hosts\n"
+            f"  ProxyCommand {nc} -X 5 -x 127.0.0.1:{port} %h %p\n"
+        )
+        argv = ["ssh", "-F", str(config), "-o", "BatchMode=yes", "hpc"]
+        with (
+            mock.patch.object(slurm.transport, "ssh_argv", return_value=argv),
+            pytest.raises(errors.SSHError) as caught,
+        ):
+            slurm.submit("/w", "job.sbatch")
+    assert printed in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -544,6 +618,21 @@ def test_the_real_ssh_without_its_control_socket_is_a_failed_connection(tmp_path
         f"ssh: connect to host {SHORT} port 22: No route to host\nTimeout, server {HOST} not responding.",
         f"tool: ssh: connect to host {SHORT} port 22: No route to host",
         "Welcome\nConnection closed by UNKNOWN port 65535",
+        # `nc` can print these while it passes data on.
+        "nc: polling error: Bad address\nConnection closed by UNKNOWN port 65535",
+        "nc: write failed (0/2): Broken pipe\nConnection closed by UNKNOWN port 65535",
+        "nc: Write Error!: Broken pipe\nConnection closed by UNKNOWN port 65535",
+        # Another program, another place, or another end.
+        "tool: connection failed, SOCKSv5 error: x\nConnection closed by UNKNOWN port 65535",
+        "tool: nc: read failed (0/3): x\nConnection closed by UNKNOWN port 65535",
+        "nc: read failed (0/3): x\nWelcome\nConnection closed by UNKNOWN port 65535",
+        "nc: read failed (0/3): x\nConnection closed by UNKNOWN port 65535\nWelcome",
+        "nc: read failed (0/3): x",
+        f"nc: read failed (0/3): x\nConnection closed by {PEER}",
+        (
+            "mux_client_request_session: read from master failed: Broken pipe\r\n"
+            "nc: read failed (0/3): x\nConnection closed by UNKNOWN port 65535"
+        ),
         f"ssh: connect to host {HOST} port 22: Connection refused\r\nConnection closed by {PEER}",
         f"ssh: connect to host {HOST} port 22: Connection refused\r\nWelcome",
         # The master ended while it opened the session, and a connection of its own failed.

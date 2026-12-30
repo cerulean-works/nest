@@ -185,7 +185,21 @@ the same."""
 
 _NO_CONTROL_SOCKET = "Connection closed by UNKNOWN port 65535"
 """All that `ssh` prints when the control socket of
-[`backends.transport.LocalOpenSSHTransport`] is gone: its `ProxyCommand` ended."""
+[`backends.transport.LocalOpenSSHTransport`] is gone, or a `ProxyCommand` ended without a
+word."""
+
+_PROXY_REFUSED = re.compile(
+    r"(?:^|\n)nc: (?:"
+    r"connection failed, SOCKSv5 error: [^\n]+"
+    r"|authentication method negotiation failed"
+    r"|read failed \([0-9]+/(?:3|4|6|18)\): [^\n]+"
+    r"|getaddrinfo for host \"[^\n]+\" port [^\n]+: [^\n]+"
+    r")\nConnection closed by UNKNOWN port 65535\n*\Z"
+)
+"""How the errors of `ssh` end when its `ProxyCommand` is `nc -X 5` and `nc` got no connection
+from the proxy. `nc` prints these lines only before it passes data on (netcat-openbsd 1.219
+to 1.229: `socks.c`, and `remote_connect` in `netcat.c`). It says nothing about a proxy that
+refuses the connection itself, which leaves only the last line."""
 
 _MASTER_LOST = "read from master failed: "
 """`ssh` asked the master of a control socket for a session and got no answer (`mux.c`). It
@@ -197,7 +211,9 @@ def _never_connected(stderr: str) -> bool:
     text = stderr.replace("\r", "")
     if text.strip() == _NO_CONTROL_SOCKET:
         return True
-    return _MASTER_LOST not in text and _NO_SESSION.search(text) is not None
+    if _MASTER_LOST in text:
+        return False
+    return _NO_SESSION.search(text) is not None or _PROXY_REFUSED.search(text) is not None
 
 
 _SQUEUE_FORMAT = "%T|%r|%P|%q|%a|%N"

@@ -209,8 +209,8 @@
 - **A submission whose SSH command is ended by a signal or loses its connection** raises
   `SubmissionUnknownError`, and its run is `unknown`: Slurm may have the job. The same applies
   to a login that is cut off, which mostly concerns `SubmitJob`, because `sbatch` can be its
-  first command. Only when SSH itself says that it could not connect or log in is the error
-  `SSHError`. An `unknown` run keeps its reservation; if the Controller finds no job for it, an
+  first command. Only when SSH itself, or `nc` as its SOCKS proxy command, says that there
+  was no connection or login is the error `SSHError`. An `unknown` run keeps its reservation; if the Controller finds no job for it, an
   operator has to settle it. See
   [Ambiguous submissions](../source/remote-errors.md#ambiguous-submissions).
 - **`SubmitJob` refuses with `INVALID_ARGUMENT`** a directory, script or option with a NUL
