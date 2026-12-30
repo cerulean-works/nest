@@ -416,6 +416,7 @@ class LifecycleTests(_LimitsBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(lambda: self.batch(stub=stub))
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
         self.assertEqual(len(self.sbatch_calls()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()

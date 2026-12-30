@@ -103,6 +103,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import weakref
 from collections.abc import Generator
@@ -1376,41 +1377,40 @@ def timeout_from_ssh_ready(state: Path) -> Generator[None]:
 
     The marker is named for the fake SSH process's PID and written at command start
     for normal and dropped commands, at remote command start for `hang_ssh(after=True)`,
-    and when parked for `hang_ssh(after=False)`. Any other process goes straight to
-    `communicate`, as does a fake SSH process that exits before writing its marker.
-    The timeout thread of a bounded command (`run_bounded`) is shifted by the wait, so
-    it starts after the marker too.
+    and when parked for `hang_ssh(after=False)`. Creating a fake SSH process waits for
+    its marker. Any other process is not delayed, nor is a fake SSH process that exits
+    before writing its marker.
+
+    Each thread's transport clock is shifted by that thread's waits, because a bounded
+    command (`run_bounded`) sets its deadline before it starts the process.
     """
     from nest.backends import transport as transport_module
 
-    communicate = subprocess.Popen.communicate
     popen = subprocess.Popen
-    offset = 0.0
+
+    class ThreadOffsets(threading.local):
+        seconds: float = 0.0
+
+    offsets = ThreadOffsets()
 
     class ReadyPopen(popen):
         def __init__(self, *args, **kwargs):
-            nonlocal offset
             super().__init__(*args, **kwargs)
-            offset += _wait_for_ssh_ready(self, state)
+            offsets.seconds += _wait_for_ssh_ready(self, state)
 
     class TransportTime:
         def __init__(self):
             self._module = transport_module.time
 
         def monotonic(self):
-            return self._module.monotonic() - offset
+            return self._module.monotonic() - offsets.seconds
 
         def __getattr__(self, name):
             return getattr(self._module, name)
 
-    def after_ready(process, input=None, timeout=None):
-        _wait_for_ssh_ready(process, state)
-        return communicate(process, input, timeout)
-
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(subprocess, "Popen", ReadyPopen))
         stack.enter_context(mock.patch.object(transport_module, "time", TransportTime()))
-        stack.enter_context(mock.patch.object(popen, "communicate", after_ready))
         yield
 
 
@@ -1780,8 +1780,8 @@ class FakeHpc:
         SSH is parked before the command for `hang_ssh(match, after=False)`. Without
         this a short timeout could kill the fake SSH, a Python script, before it has
         started the command, which then never runs. Only a process running this fake
-        cluster's `ssh` is waited for: any other process goes straight to the real
-        `communicate`, as does one that exits before its marker appears.
+        cluster's `ssh` is waited for: any other process is not delayed, nor is a fake
+        SSH process that exits before its marker appears.
         """
         with timeout_from_ssh_ready(self.state):
             yield

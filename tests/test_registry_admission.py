@@ -1263,6 +1263,7 @@ class UnknownOutcomeTests(_Base):
             (attempt["status"], attempt["slurm_job_id"], attempt["error_kind"]),
             ("unknown", None, "submission_unknown"),
         )
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
         [job] = self.sbatch_calls()  # sbatch ran remotely; its job ID never arrived
         (self.hpc.state / "ssh-fault.json").unlink()
         # A retry with the same key is refused until the outcome is reconciled.
@@ -1306,7 +1307,13 @@ class UnknownOutcomeTests(_Base):
         self.assertEqual(code, 0, err)
         code, out, _ = self.nest_db("execution", "list")
         self.assertEqual((code, out), (0, ""))
-        response = self.submit(x_nest_idempotency_key="run-2")
+        normal = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
+        normal_admission = RegistryAdmission(
+            self.db, normal, self.profile, self.platform_id, audit=self.audit
+        )
+        response = self.submit(
+            stub=self.serve(normal_admission, normal), x_nest_idempotency_key="run-2"
+        )
         first, second = self.attempts()
         self.assertEqual(
             (first["status"], first["error_kind"]), ("failed", "reconciled_not_submitted")
@@ -1322,6 +1329,7 @@ class UnknownOutcomeTests(_Base):
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
         [attempt] = self.attempts()
         self.assertEqual((attempt["status"], attempt["slurm_job_id"]), ("unknown", None))
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
         self.assertEqual(len(self.sbatch_calls()), 1)
 
     def nest_db(self, *args):

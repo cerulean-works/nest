@@ -1432,6 +1432,7 @@ def test_ambiguous_submit_job_rpc_reports_unknown_kind(start_slurm_controller, h
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert _metadata(error)[ERROR_KIND_METADATA] == "submission_unknown"
+    assert hpc.wait_for_hung_command() == 0
     assert len(hpc.calls("sbatch")) == 1
 
 

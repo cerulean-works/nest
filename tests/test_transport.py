@@ -178,6 +178,7 @@ class _FakeHpcContract(_ContractBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         with self.assertRaises(SubmissionUnknownError):
             self.submit(backend)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
         self.assertEqual(len(self.hpc.calls("sbatch")), 1)
 
     def test_prepare_reads_the_runtime(self):
