@@ -896,6 +896,18 @@
     be replaced after its check.
 - **The S3 settings are handled like the other credentials.** No setting changes.
 
+- **Environment GC looks twice (#435).** This changes `NEST_ENV_GC_DAYS` on
+  every Platform; it stays off by default and behind
+  `NEST_MAINTENANCE_ALLOW_UNSAFE`. After an environment or a runtime is moved
+  away, its use mark is read again, and it is put back if a run renewed the mark
+  since the first look. The database is read again before each login-node command
+  (at most 400 environments) instead of once for the whole pass. If a directory
+  can't be put back, the command fails, deletes nothing and records it as stranded
+  (a count in `environment.collected`, and `nest_env_gc_total{outcome="stranded"}`).
+  GC only renames, never copies: it moves nothing when `.gc-trash` is on another file
+  system, keeps an environment whose `runtimes` is, stops when a move turns out to
+  be a copy, and never deletes what is on another file system.
+
 ## Platforms
 
 - **SingularityCE (#485).** A new per-Platform setting,

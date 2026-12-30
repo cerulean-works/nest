@@ -675,7 +675,12 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
      mark under a shared `flock` on `environments/.gc.lock`, which GC holds
      exclusively while it checks and moves, so a submission that has just found
      the environment ready always wins. An environment with no mark (never used
-     by a Controller of this release) is kept.
+     by a Controller of this release) is kept. The mark is read again after the
+     move described below: if it was renewed in between, which takes a `flock`
+     that doesn't exclude, the environment is put back at once.
+
+  1 to 3 are read from the database for the whole pass and again right before
+  each login-node command.
 
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)
@@ -686,8 +691,24 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   since. Without a readable image, or when the image changed between hashing
   it and taking the lock, no runtime is removed. What GC removes is
   first moved into `environments/.gc-trash/` under the lock and deleted after
-  it, in the background. A removed environment costs a rebuild the next time a
-  run asks for it. Removals are audited as `environment.collected` (counts
+  it, in the background. A runtime is put back like an environment when the mark
+  was renewed before the move. Putting back never replaces what a run has made
+  anew under the same name; the old directory is deleted then. If a directory
+  can't be put back, the command fails and deletes nothing: what it has moved
+  stays in `.gc-trash/` and a pass at least 24 hours later deletes it. This also
+  goes for a name that a run makes at the very moment of the move back. Such an
+  environment or runtime is recorded as stranded: in `environment.collected`, with
+  outcome `failed` and as a count, and as `env_gc outcome=stranded`. A copy could
+  stop half-way, so GC only ever renames. If `.gc-trash/` is on another file system
+  than `environments/`, the pass moves nothing and fails. An environment that is a
+  mount point, or whose `runtimes` is on another file system, is kept, and the others
+  go on. If a directory's inode number has changed after a move, `mv` has made a
+  copy, and the command ends as after a failed put-back. What is mounted deeper
+  inside an environment, such as a single runtime, moves along, but GC doesn't delete
+  anything on another file system: the empty mount point and its parents stay in
+  `.gc-trash/` until an operator unmounts it. A bind mount of the same file system
+  can't be told apart, and its content is deleted. A removed
+  environment costs a rebuild the next time a run asks for it. Removals are audited as `environment.collected` (counts
   only), once for each login-node command as soon as its answer arrives. One
   command removes at most 16 stale runtimes of an environment and leaves the
   rest for a later pass, so its answer holds a line for each removal and cannot
@@ -711,6 +732,11 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   environment's directory (`.gc.lock`, `.last-used`); with GC off, a cache hit
   only reads, as before. A Controller with `NEST_ENV_GC_DAYS` off does not
   renew the use mark `.last-used` on its cache hits.
+  Where a rename within `environments/` changes the
+  inode number or isn't possible (some FUSE mounts, different GPFS filesets, some
+  overlay file systems), GC stops after the first move of each pass and
+  reports it, so it hardly makes progress there; what it moved is still deleted 24
+  hours later.
   GC needs `flock` with locks that exclude across login nodes, as the
   sweep does. **Do not enable it on a work directory that another deployment
   also serves** (a Controller older than this release, or one with GC off,
@@ -729,7 +755,7 @@ sweep is a bounded `nest.signal` line, counted by `scripts/nest-monitor.py
 controller` (see [Monitoring](monitoring#storage-signals)): archive
 `archived`, `retry`, `failed` or `refused`; sweep `swept`, `refused` or
 `retry`; input.pkl `deleted`, `missing`, `refused` or `retry`; environment GC
-`removed`, `runtime_removed` or `failed`; disk `ok`, `high`, `critical` or
+`removed`, `runtime_removed`, `stranded` or `failed`; disk `ok`, `high`, `critical` or
 `unknown`. Platform administrators read the same picture as counts from
 `GET /api/admin/platforms/<platform>/storage` (see
 [Privileged API](privileged-api)), and the Console's
