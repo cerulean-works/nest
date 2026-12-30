@@ -36,12 +36,6 @@ probe = load("probe")
 TOKEN = "synthetic-h06-token-0123456789abcdef"
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 class PublicGrpcPocTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -68,9 +62,15 @@ class PublicGrpcPocTests(unittest.TestCase):
         return probe.parser().parse_args(["unused", "--stream-seconds", "2", *extra])
 
     def test_matrix_passes_against_a_tls_origin(self):
-        closed = f"127.0.0.1:{free_port()}"
-        with patch("nest.controller.execute") as execute:
-            results = probe.matrix(self.target(), self.args("--silent", "1", "--origin", closed))
+        # A socket that is bound but never listens holds the port for the whole
+        # test, so a connect to it is refused and no other process can take it.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            closed = f"127.0.0.1:{reserved.getsockname()[1]}"
+            with patch("nest.controller.execute") as execute:
+                results = probe.matrix(
+                    self.target(), self.args("--silent", "1", "--origin", closed)
+                )
         failed = {r.check: r.detail for r in results if not r.passed}
         self.assertEqual(failed, {})
         names = {r.check for r in results}
