@@ -286,6 +286,9 @@ def test_a_file_that_is_there_is_kept_or_refused(
         with pytest.raises(FileExistsError) as there_already:
             nest.download_files(made.file_set_id, out)
         assert there_already.value.filename == str(there)
+        assert str(there_already.value) == (
+            "[Errno 17] It is not the same file as the one of the file set: " + repr(str(there))
+        )
         assert vars(there_already.value)["file_set_id"] == made.file_set_id
         assert "The ID of the file set" not in str(there_already.value)
         assert asking_for == {"GET": 0}

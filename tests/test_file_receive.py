@@ -827,10 +827,39 @@ def test_a_link_put_where_a_folder_is_wanted_between_a_look_and_the_making_is_no
 
     told = os.path.join(root.given, "x")
     assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
-    assert manifest.shown(told) in str(failed.value)
+    assert str(failed.value) == (
+        "[Errno 20] A file or a link is there where a folder of a path is wanted: " + repr(told)
+    )
     assert made == [os.path.join(where, "x")]
     assert (os.listdir(where), os.listdir(target)) == (["x"], [])
     assert not any(opened)
+
+
+def test_a_folder_of_the_way_that_is_a_link_names_its_path_and_the_words_of_a_download(
+    tmp_path,
+):
+    """A folder of the way of a file is a link, put there after the folders of
+    the paths were made. The download ends with `NotADirectoryError` whose
+    name of the file is the path of the folder in the folder given, and
+    whose text is one of a download: the link is not followed. The text of
+    the manifest, which says that the link is not sent, is not used."""
+    where = tmp_path / "out"
+    where.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    root = file_transfer.open_root(where)
+
+    (where / "b").symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(NotADirectoryError) as failed:
+        file_transfer.files_there(root, one_file("b/c.txt", SMALL))
+
+    told = os.path.join(where, "b")
+    assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
+    assert str(failed.value) == (
+        "[Errno 20] The folder b is a symbolic link, which is not followed.: " + repr(told)
+    )
+    assert os.listdir(target) == []
 
 
 def Record(place: int) -> FileRecord:

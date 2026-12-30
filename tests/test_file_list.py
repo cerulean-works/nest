@@ -306,7 +306,7 @@ def test_without_a_handle_a_name_is_looked_at_in_the_folder_of_the_download(
         errno.EEXIST,
         str(where / "b/c/a.bin"),
     )
-    assert "a link is in its place." in str(failed.value)
+    assert "A link is in its place" in str(failed.value)
     assert opened == []
 
 

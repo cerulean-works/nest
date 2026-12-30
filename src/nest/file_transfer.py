@@ -1018,7 +1018,10 @@ def _folder_of(root: manifest.Root, where: str) -> int | str:
     try:
         return manifest.open_folder(root, where)
     except manifest.ManifestRefused as refused:
-        raise NotADirectoryError(errno.ENOTDIR, str(refused)) from None
+        # The words of the manifest are those of a send. In a download the link
+        # is not followed, and the path in the folder is on the error, once.
+        said = str(refused).replace(", which is not sent.", ", which is not followed.")
+        raise NotADirectoryError(errno.ENOTDIR, said, os.path.join(root.given, where)) from None
 
 
 def _removed(folder: int | str, name: str) -> None:
@@ -1381,13 +1384,11 @@ def refuse_own_temporary(entries: Sequence[manifest.Entry], ident: str) -> None:
 def _exists(root: manifest.Root, relative: str, what: str) -> FileExistsError:
     """The error that ends the download before anything of the user is written
     over: something is at `relative` under the folder `root` that is not the
-    file of the file set. The path in the folder is on it and in its text."""
+    file of the file set. The path in the folder is on the error and is in its
+    text once, as the name of the file: the rest of the text says what is
+    there (`what`, a text that ends without a dot)."""
     told = os.path.join(root.given, relative)
-    return FileExistsError(
-        errno.EEXIST,
-        f"The path {manifest.shown(told)} is there already: {what}",
-        told,
-    )
+    return FileExistsError(errno.EEXIST, what, told)
 
 
 def _same(folder: int | str, name: str, entry: manifest.Entry) -> bool | None:
@@ -1418,7 +1419,7 @@ def _kept_if_same(root: manifest.Root, folder: int | str, relative: str, entry) 
     name `entry` says; `None` ends with [`_exists`]."""
     same = _same(folder, relative.rpartition("/")[2], entry)
     if same is None:
-        raise _exists(root, relative, "it is not the same file as the one of the file set.")
+        raise _exists(root, relative, "It is not the same file as the one of the file set")
     return same
 
 
@@ -1452,13 +1453,14 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
 
     Raises:
         `NotADirectoryError`: A file or a link is in the place of the folder;
-            the path in the folder is on the error and in its text. Where no
-            folder can be opened and another call made the folder first, it
-            is looked at again the same way, without following a link.
+            the path in the folder is on the error, once, as the name of the
+            file. Where no folder can be opened and another call made the
+            folder first, it is looked at again the same way, without
+            following a link.
     """
     folder = _folder_of(root, above)
     told = os.path.join(root.given, relative)
-    said = f"The path {manifest.shown(told)} is there already and is not a folder."
+    said = "A file or a link is there where a folder of a path is wanted"
     try:
         if not isinstance(folder, int):
             # By path, as where no folder can be opened: what is at the path
@@ -1562,7 +1564,7 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
             except OSError as error:
                 if error.errno in (errno.EEXIST, errno.EISDIR):
                     if not _kept_if_same(root, folder, link.path, entry):
-                        raise _exists(root, link.path, "another file is there already.") from None
+                        raise _exists(root, link.path, "Another file is there already") from None
                     return False
                 if error.errno not in _NO_LINK:
                     raise
@@ -1625,7 +1627,7 @@ def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
             continue
         except OSError as error:
             if error.errno == errno.ELOOP:
-                raise _exists(root, entry.path, "a link is in its place.") from None
+                raise _exists(root, entry.path, "A link is in its place") from None
             reason = error.strerror or type(error).__name__
             raise FileTransferError(
                 f"The path {manifest.shown(entry.path)} cannot be held by this system: "
