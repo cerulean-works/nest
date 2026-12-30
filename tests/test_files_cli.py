@@ -1,8 +1,12 @@
-"""`nest files upload|download|list|show` over the real SDK and test stand-ins."""
+"""`nest files` commands over the real SDK, protocol and test stand-ins."""
 
+import contextlib
+import errno
+import hashlib
 import io
 import json
 import os
+import ssl
 import subprocess
 import sys
 from dataclasses import replace
@@ -15,9 +19,10 @@ import pytest
 from file_store_standin import FileStore
 from file_transfer_service_standin import TransferServicer
 from test_file_set_rpc import SET
+from test_file_tried_again import breaking
 from test_project_limits_rpc import _serve
 
-from nest import cli, file_set_calls, file_transfer
+from nest import cli, file_set_calls, file_transfer, manifest
 
 IDENT = str(SET)
 BUCKET = "nest-files-cli-test"
@@ -34,11 +39,58 @@ def served(store):
     yield from _serve(TransferServicer(store))
 
 
-def run(monkeypatch, *argv):
-    """Runs the CLI with separate in-memory result and diagnostic streams."""
-    out, err = io.StringIO(), io.StringIO()
+@pytest.fixture
+def tls_served(tmp_path):
+    """A real self-signed TLS store behind the same real file-set RPC stand-in."""
+    key, certificate = tmp_path / "tls.key", tmp_path / "tls.crt"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(certificate),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    held = FileStore(bucket=BUCKET, access_key_id="testing", secret_access_key="secret")
+    held.start(context)
+    try:
+        servicer = TransferServicer(held)
+        with contextlib.contextmanager(_serve)(servicer) as active:
+            yield active, held, certificate
+    finally:
+        held.stop()
+
+
+class Terminal(io.StringIO):
+    """An in-memory stream that is a terminal for an interactive deletion."""
+
+    def isatty(self):
+        return True
+
+
+def run(monkeypatch, *argv, terminal=False, answer=""):
+    """Runs the CLI with separate result and diagnostic streams."""
+    out, err = io.StringIO(), Terminal() if terminal else io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
+    if terminal:
+        monkeypatch.setattr(sys, "stdin", Terminal(answer))
     code = cli.main(["files", *argv])
     return code, out.getvalue(), err.getvalue()
 
@@ -66,6 +118,18 @@ def folder(tmp_path):
     (root / "also.tmp").write_bytes(b"left out")
     (root / ".env").write_bytes(b"not sent")
     return root
+
+
+def uploaded_one(served, store, tmp_path, monkeypatch):
+    """One sealed file, `faces`, with later store answers starting empty."""
+    root = tmp_path / "input"
+    root.mkdir()
+    (root / "keep.txt").write_bytes(b"faces")
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    served.requests.clear()
+    store.link_requests.clear()
+    store.answers.clear()
+    return tmp_path / "out"
 
 
 @pytest.mark.parametrize("action", ["upload", "download"])
@@ -280,7 +344,10 @@ def test_resume_before_the_first_accepted_page_repeats_the_early_counts(
     assert code == 0
     assert json.loads(out)["file_set_id"] == IDENT
     assert "resuming" not in err
-    assert before_pages[0].splitlines()[0] == early
+    resumed_early = before_pages[0].splitlines()[0]
+    assert early.startswith("nest: sending 2 files")
+    assert resumed_early.startswith("nest: the whole folder has 2 files")
+    assert IDENT in resumed_early and "sending 2 files" not in resumed_early
     continued = parsed_continuation(continuation(err))
     assert continued.exclude == ["*.tmp"]
     assert (continued.jobs, continued.json) == (2, True)
@@ -609,6 +676,167 @@ def test_list_pages_once_exposes_the_cursor_and_escapes_labels(served, monkeypat
     assert run(monkeypatch, "list")[1] == "No file sets.\n"
 
 
+def test_files_reads_one_real_page_and_escapes_text_but_not_json(
+    served, store, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(manifest, "PAGE_FILES", 2)
+    root = tmp_path / "input"
+    root.mkdir()
+    for path, body in (("a.txt", b"a"), ("b.txt", b"bb"), ("c.txt", b"ccc")):
+        (root / path).write_bytes(body)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    # A Controller may hold a name written before control characters were refused.
+    served.service.entries[1] = replace(served.service.entries[1], path="b\nname.txt")
+    before = len(served.requests)
+
+    code, out, err = run(monkeypatch, "files", IDENT)
+
+    assert (code, err) == (0, "")
+    assert "b\\x0aname.txt" in out and "b\nname.txt" not in out
+    assert "More files matched; next page: --page 1" in out
+    assert [name for name, _ in served.requests[before:]] == ["GetFileSetFiles"]
+    assert [request.number for name, request in served.requests[before:]] == [0]
+    assert "X-Amz-Signature" not in out + err and store.endpoint_url not in out + err
+
+    code, out, err = run(monkeypatch, "files", IDENT, "--page", "1", "--json")
+
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["next_page"] is None
+    assert [(record["place"], record["path"], record["size"]) for record in payload["files"]] == [
+        (2, "c.txt", 3)
+    ]
+    assert [name for name, _ in served.requests[before + 1 :]] == ["GetFileSetFiles"]
+
+    code, out, _ = run(monkeypatch, "files", IDENT, "--json")
+
+    assert code == 0
+    assert json.loads(out)["files"][1]["path"] == "b\nname.txt"
+    assert json.loads(out)["next_page"] == 1
+    assert [name for name, _ in served.requests[before:]] == ["GetFileSetFiles"] * 3
+
+
+def test_keep_and_delete_use_the_real_rpc_and_show_the_result(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    before = len(served.requests)
+    kept = replace(served.service._view(), kept=True, expires_at=None)
+    served.service.answers["set_kept"] = kept
+
+    code, out, err = run(monkeypatch, "keep", IDENT)
+
+    assert (code, err) == (0, "")
+    assert "  kept:                   yes\n" in out and "  expires:                -\n" in out
+    [(name, request)] = served.requests[before:]
+    assert (name, request.file_set_id, request.kept) == ("SetFileSetKept", IDENT, True)
+
+    before = len(served.requests)
+    served.service.answers["set_kept"] = replace(kept, kept=False)
+    code, out, _ = run(monkeypatch, "keep", IDENT, "--off")
+    assert code == 0 and "  kept:                   no\n" in out
+    [(name, request)] = served.requests[before:]
+    assert (name, request.kept) == ("SetFileSetKept", False)
+
+    before = len(served.requests)
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+    code, out, err = run(monkeypatch, "delete", IDENT, "--remove-names", "--yes")
+    assert (code, err) == (0, "") and "  state:                  deleting\n" in out
+    [(name, request)] = served.requests[before:]
+    assert (name, request.file_set_id, request.remove_names) == (
+        "DeleteFileSet",
+        IDENT,
+        True,
+    )
+
+
+@pytest.mark.parametrize("answer", [" YES \n", "y\n"])
+def test_delete_terminal_affirmation_prompts_on_stderr_and_makes_one_request(
+    served, monkeypatch, answer
+):
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer=answer)
+
+    assert code == 0 and "  state:                  deleting\n" in out
+    assert err == f"Delete file set {IDENT}? This cannot be undone. [y/N] "
+    assert [name for name, _ in served.requests] == ["DeleteFileSet"]
+
+
+@pytest.mark.parametrize("answer", ["no\n", "\n", ""])
+def test_delete_negative_empty_or_eof_cancels_without_any_request(served, monkeypatch, answer):
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer=answer)
+
+    assert (code, out) == (1, "")
+    assert err.endswith("[y/N] nest: deletion cancelled.\n")
+    assert served.requests == []
+
+
+def test_delete_yes_skips_the_prompt_and_nonterminal_never_asks(served, monkeypatch):
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+    code, _, err = run(monkeypatch, "delete", IDENT, "--yes")
+    assert (code, err) == (0, "")
+    assert [name for name, _ in served.requests] == ["DeleteFileSet"]
+
+    before = list(served.requests)
+    code, out, err = run(monkeypatch, "delete", IDENT)
+    assert (code, out) == (2, "")
+    assert "delete needs a terminal answer, or --yes" in err
+    assert "[y/N]" not in err and served.requests == before
+
+
+def test_delete_invalid_id_is_refused_before_a_prompt_or_request(served, monkeypatch):
+    code, out, err = run(monkeypatch, "delete", "not-a-uuid", terminal=True, answer="yes\n")
+
+    assert (code, out) == (2, "")
+    assert "ID is not a valid UUID" in err and "[y/N]" not in err
+    assert served.requests == []
+
+
+def test_delete_ctrl_c_makes_no_request(served, monkeypatch):
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Terminal, "readline", interrupted)
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True)
+
+    assert (code, out) == (130, "")
+    assert "[y/N]" in err and "nest: cancelled" in err
+    assert served.requests == []
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_days_reports_project_or_deployment_retention(served, monkeypatch, own):
+    served.service.answers["days"] = 7 if own else None
+
+    expected = 7 if own else 30
+    code, out, err = run(monkeypatch, "days")
+
+    assert (code, err) == (0, "")
+    assert f"Unkept file sets stay for {expected} days." in out
+    assert f"set by Project: {'yes' if own else 'no (deployment default)'}" in out
+    code, out, _ = run(monkeypatch, "days", "--json")
+    assert code == 0 and json.loads(out) == {"retention_days": expected, "own": own}
+    assert [name for name, _ in served.requests] == ["GetProjectFileDays"] * 2
+
+
+def test_new_id_commands_validate_locally_and_refuse_bad_pages(served, monkeypatch):
+    before = list(served.requests)
+    for argv in (("files", "bad"), ("keep", "bad"), ("show", "bad")):
+        code, out, err = run(monkeypatch, *argv)
+        assert (code, out) == (2, "")
+        assert "ID is not a valid UUID" in err and "file_set_id" not in err
+    code, out, err = run(monkeypatch, "files", IDENT, "--page", "-1")
+    assert (code, out) == (2, "") and "--page is a whole number from 0" in err
+    assert served.requests == before
+
+
+@pytest.mark.parametrize("action", ["keep", "delete"])
+def test_keep_and_delete_have_no_json_option(action):
+    with pytest.raises(SystemExit) as refused:
+        cli._parser().parse_args(["files", action, IDENT, "--json"])
+    assert refused.value.code == 2
+
+
 def test_refusal_wrong_use_and_connection_errors_keep_their_exit_codes(
     served, tmp_path, monkeypatch
 ):
@@ -646,7 +874,7 @@ def test_refusal_wrong_use_and_connection_errors_keep_their_exit_codes(
     assert "nest:" in err
 
 
-@pytest.mark.parametrize("case", ["label", "page", "unmatched", "all_excluded"])
+@pytest.mark.parametrize("case", ["label", "page", "unmatched", "pattern_words", "all_excluded"])
 def test_validation_errors_name_actual_cli_options(served, tmp_path, monkeypatch, case):
     root = folder(tmp_path)
     if case == "label":
@@ -657,10 +885,11 @@ def test_validation_errors_name_actual_cli_options(served, tmp_path, monkeypatch
         argv = ("list", "--page", "not-a-uuid")
         wanted = "--page is the ID of the last file set of the page before."
         unwanted = "after is the file_set_id"
-    elif case == "unmatched":
-        argv = ("upload", str(root), "--exclude", "absent")
-        wanted = 'The pattern "absent" of --exclude matches no file in the folder.'
-        unwanted = " of exclude "
+    elif case in ("unmatched", "pattern_words"):
+        pattern = "absent" if case == "unmatched" else "a of exclude b"
+        argv = ("upload", str(root), "--exclude", pattern)
+        wanted = f'The pattern "{pattern}" of --exclude matches no file in the folder.'
+        unwanted = f'The pattern "{pattern}" of exclude '
     else:
         argv = ("upload", str(root), "--exclude", "*")
         wanted = "--exclude took every file"
@@ -753,6 +982,133 @@ def test_transient_download_failures_print_exact_retry_advice(
     continued = parsed_continuation(continuation(err))
     assert (continued.file_set_id, continued.directory) == (IDENT, str(outdir))
     assert (continued.jobs, continued.json) == (2, True)
+
+
+def test_real_connection_refusal_gets_retry_advice(served, store, tmp_path, monkeypatch):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    store.stop()
+    try:
+        code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+    finally:
+        store.start()
+
+    assert (code, out) == (1, "")
+    assert "the file store could not be reached" in err
+    assert "Take the download up again" in err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        TimeoutError("The read timed out"),
+    ],
+    ids=["reset", "read timeout"],
+)
+def test_real_answer_read_errors_get_retry_advice(served, store, tmp_path, monkeypatch, error):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    asked = []
+    breaking(monkeypatch, error, asked)
+    monkeypatch.setattr(file_set_calls, "_halt", lambda *args: False)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "") and asked == ["GET"] * 3
+    assert "answer of the file store could not be read" in err
+    assert "Take the download up again" in err
+    assert store.link_requests == []
+
+
+def test_real_short_bodies_get_retry_advice(served, store, tmp_path, monkeypatch):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    store.then(times=3, short=2)
+    monkeypatch.setattr(file_set_calls, "_halt", lambda *args: False)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "") and store.link_requests == ["GET"] * 3
+    assert "3 bytes fewer than the size of the file" in err
+    assert "Take the download up again" in err
+
+
+def test_three_real_refused_links_get_retry_advice(served, store, tmp_path, monkeypatch):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    store.refuse_links = 3
+    monkeypatch.setattr(file_set_calls, "_halt", lambda *args: False)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "") and store.link_requests == ["GET"] * 3
+    assert "was refused" in err and "Take the download up again" in err
+
+
+def test_controller_timeout_and_unavailable_file_store_get_retry_advice(
+    served, store, tmp_path, monkeypatch
+):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    served.endings["GetFileSet"] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "deadline")]
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert "Take the download up again" in err
+
+    served.endings.clear()
+    served.requests.clear()
+    served.endings["GetFileSetDownloadLinks"] = [
+        (grpc.StatusCode.UNAVAILABLE, "file store unavailable", "file_store")
+    ]
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+    assert (code, out) == (1, "")
+    assert "Take the download up again" in err
+    assert [name for name, _ in served.requests].count("GetFileSetDownloadLinks") == 1
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT], ids=["ENOSPC", "EDQUOT"])
+def test_real_no_room_write_errors_get_retry_advice(served, store, tmp_path, monkeypatch, number):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+
+    def full(out, block):
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(file_transfer, "_write", full)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "") and store.link_requests == ["GET"]
+    assert "has no space left" in err and "Take the download up again" in err
+
+
+def test_real_preflight_no_room_gets_retry_advice_without_a_store_request(
+    served, store, tmp_path, monkeypatch
+):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    monkeypatch.setattr(file_transfer, "free_bytes", lambda root: 0)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "") and store.link_requests == []
+    assert "Nothing was written" in err and "Take the download up again" in err
+
+
+def test_real_tls_certificate_failure_never_gets_retry_advice(tls_served, tmp_path, monkeypatch):
+    served, store, _certificate = tls_served
+    entries = [manifest.Entry("keep.txt", 5, hashlib.sha256(b"faces").hexdigest())]
+    page = manifest.page(entries, 0)
+    page_hash = manifest.page_hash(page)
+    served.service.entries = entries
+    served.service.hashes = [page_hash]
+    served.service.state = "ready"
+    store._store(f"sets/{IDENT}/pages/0-{page_hash}", page)
+    store._store(f"sets/{IDENT}/files/000000", b"faces")
+    store.link_requests.clear()
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(tmp_path / "out"))
+
+    assert (code, out) == (1, "") and store.link_requests == []
+    assert "the file store could not be reached" in err
+    assert "Take the download up again" not in err
+    assert "nest files download" not in err
 
 
 def test_parser_refuses_missing_exclude_and_unknown_options():

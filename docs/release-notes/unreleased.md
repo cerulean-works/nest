@@ -795,6 +795,18 @@
   `FileSet` response and SDK model now carry optional manifest hash, kept and
   expiry fields; an older Controller leaves them unknown. Listing individual
   files, `keep`, `delete` and `days` are not in this part. No migration.
+- **File transfer, part 4b-3b: inspect, keep and delete file sets (#527).**
+  `nest files files ID [--page N]` lists one manifest page, `nest files keep ID
+  [--off]` changes the kept mark, `nest files delete ID [--remove-names]
+  [--yes]` asks for deletion, and `nest files days` reports retention. Files
+  and days have JSON output; keep and delete do not. Deletion validates its ID
+  locally and otherwise requires an interactive trimmed `y`/`yes`, with no
+  request after refusal, EOF, nonterminal wrong use or a prompt interrupted by
+  Ctrl+C. Retry advice now
+  follows structured transient errors, including timeouts and no-room errors;
+  permanent refusals and TLS certificate failures get none. Resume counts
+  explicitly describe the whole folder, not necessarily files sent again.
+  No protocol or migration change.
 
 ## Run archive
 

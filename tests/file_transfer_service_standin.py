@@ -51,6 +51,9 @@ ACTS = {
     "GetFileSetPages": "pages",
     "GetFileSetFiles": "files",
     "GetFileSetDownloadLinks": "download_links",
+    "SetFileSetKept": "set_kept",
+    "DeleteFileSet": "delete",
+    "GetProjectFileDays": "days",
 }
 """The act of the service behind each call of the protocol a send or a
 download makes; a test may end any of them by itself."""

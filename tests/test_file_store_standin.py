@@ -17,6 +17,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
+from email.message import Message
 from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -27,7 +28,7 @@ import botocore.exceptions
 import pytest
 from botocore.exceptions import ClientError
 from botocore.parsers import ResponseParserError, RestXMLParser
-from file_store_standin import NO_CONFIGURATION, FileStore
+from file_store_standin import NO_CONFIGURATION, FileStore, _Handler
 
 from nest import files
 from nest.files import PASSED, REFUSED, UNREACHABLE, FileBucketClient
@@ -184,6 +185,176 @@ def test_store_read_modify_write_uses_the_owning_lock(store):
         list(store.versions)
     with pytest.raises(AssertionError, match="versions touched without the store lock"):
         store.versions[:] = []
+
+
+class Meeting:
+    """One forced meeting between an operation's read and its replacement.
+
+    The main thread arms the meeting by iterating `versions`. If its outer lock
+    is released while armed, a split implementation lets the competitor finish
+    there. The fixed implementation replaces `versions` first, which disarms
+    the meeting; `finish` then lets the competitor run after the operation.
+    """
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.owner = threading.current_thread()
+        self.armed = False
+        self.released = False
+        self.main_done = False
+        self.competitor_done = False
+
+    def arm(self):
+        if threading.current_thread() is self.owner:
+            self.armed = True
+
+    def disarm(self):
+        if threading.current_thread() is self.owner:
+            self.armed = False
+
+    def outer_released(self):
+        with self.condition:
+            if not self.armed:
+                return
+            self.released = True
+            self.condition.notify_all()
+            assert self.condition.wait_for(lambda: self.competitor_done, timeout=10)
+
+    def finish(self):
+        with self.condition:
+            self.main_done = True
+            self.condition.notify_all()
+
+    def compete(self, call, errors):
+        try:
+            with self.condition:
+                assert self.condition.wait_for(lambda: self.released or self.main_done, timeout=10)
+            call()
+        except Exception as error:  # noqa: BLE001 - a thread's fault is its result
+            errors.append(error)
+        finally:
+            with self.condition:
+                self.competitor_done = True
+                self.condition.notify_all()
+
+
+class MeetingLock:
+    """An RLock wrapper that reports an armed outermost release to `Meeting`."""
+
+    def __init__(self, lock, meeting):
+        self.lock = lock
+        self.meeting = meeting
+        self.local = threading.local()
+
+    def __enter__(self):
+        self.lock.acquire()
+        self.local.depth = getattr(self.local, "depth", 0) + 1
+        return self
+
+    def __exit__(self, *args):
+        outer = self.local.depth == 1
+        self.local.depth -= 1
+        self.lock.release()
+        if outer and threading.current_thread() is self.meeting.owner:
+            self.meeting.outer_released()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+
+
+class MeetingVersions(list):
+    """The read/replacement points of a store operation under `Meeting`."""
+
+    def __init__(self, versions, meeting):
+        super().__init__(versions)
+        self.meeting = meeting
+
+    def __iter__(self):
+        self.meeting.arm()
+        return super().__iter__()
+
+    def __setitem__(self, key, value):
+        self.meeting.disarm()
+        super().__setitem__(key, value)
+
+
+def forced_meeting(store, operation, competitor):
+    """Runs `operation` and `competitor` at the one deterministic meeting."""
+    meeting = Meeting()
+    store._lock = MeetingLock(store._lock, meeting)
+    store.versions = MeetingVersions(store.versions, meeting)
+    errors = []
+    thread = threading.Thread(target=meeting.compete, args=(competitor, errors))
+    thread.start()
+    try:
+        operation()
+    finally:
+        meeting.finish()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_two_uploads_cannot_lose_an_update_at_a_forced_meeting(store):
+    forced_meeting(
+        store,
+        lambda: store.put("dir/main", b"main"),
+        lambda: store.put("dir/other", b"other"),
+    )
+
+    assert {version["key"]: version["body"] for version in store.versions} == {
+        "dir/main": b"main",
+        "dir/other": b"other",
+    }
+
+
+def test_versioned_delete_and_upload_cannot_lose_the_upload_at_a_meeting(store):
+    store.put("dir/file", b"old")
+
+    forced_meeting(
+        store,
+        lambda: store._delete("dir/file", "null"),
+        lambda: store.put("dir/file", b"new"),
+    )
+
+    assert [(version["key"], version["body"]) for version in store.versions] == [
+        ("dir/file", b"new")
+    ]
+
+
+def direct_put(store, body):
+    """One `_Handler._put` with `If-None-Match`, without a socket."""
+    handler = object.__new__(_Handler)
+    headers = Message()
+    headers["if-none-match"] = "*"
+    handler.headers = headers
+    statuses = []
+
+    def send(status, text=""):
+        assert not store._lock._is_owned(), "the response is sent under the store lock"
+        statuses.append(status)
+
+    handler._send = send
+    handler._put(store, "dir/file", {}, body)
+    return statuses
+
+
+def test_conditional_check_and_put_are_atomic_at_a_forced_meeting(store):
+    statuses = {}
+
+    def main():
+        statuses["main"] = direct_put(store, b"main")
+
+    def other():
+        statuses["other"] = direct_put(store, b"other")
+
+    forced_meeting(store, main, other)
+
+    assert statuses == {"main": [200], "other": [412]}
+    assert [(version["key"], version["body"]) for version in store.versions] == [
+        ("dir/file", b"main")
+    ]
 
 
 def test_other_bytes_than_the_link_signed_are_refused(store):

@@ -224,7 +224,10 @@ nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8
 ```
 
 When some files have a name, or are in a folder, that starts with a dot, the
-line says how many between the two sentences:
+line says how many between the two sentences. For a non-ready resume, the
+first sentence instead says that the whole folder has those files and bytes:
+they are not necessarily the files sent again, because accepted pages and
+files already in the store are not sent again.
 
 ```text
 nest: sending 12 files (4.1 MiB) as the file set 5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12. 3 of them have a name, or are in a folder, that starts with a dot; exclude= leaves them out. A send that ends before the seal is taken up again with file_set_id="5f0c1c9e-7b0e-4c3e-9a6a-2d4f6b8e0a12".
@@ -367,6 +370,10 @@ and send the folder again:
 ```python
 sent = nest.send_files("data", file_set_id=file_set_id)
 ```
+
+For a set that is not ready, the early line comes after the set and its pages
+were read and before another page or file is sent. Its file and byte counts
+describe the whole folder, not necessarily the files sent again.
 
 The folder is walked again, and the pages made are compared with those the
 Controller accepted. When they differ, nothing is sent and the send ends with
@@ -651,10 +658,10 @@ the audit log when it is allowed, as its answer holds no name of a file.
 A folder is sent from end to end by `nest.send_files()`, and a file set
 that is `ready` is read back by `nest.download_files()`.
 [File sets on the command line](../files-cli) documents the corresponding
-`nest files upload`, `download`, `list` and `show` commands. Listing the
-individual files of a set, changing its kept mark, deleting it and changing
-retention days are not there yet. [File sets](../projects#file-sets) on the
-page of Projects says who may do what with one.
+`nest files upload`, `download`, `list`, `show`, `files`, `keep`, `delete` and
+`days` commands. Changing retention days is not there yet.
+[File sets](../projects#file-sets) on the page of Projects says who may do
+what with one.
 
 ## Source packaging
 

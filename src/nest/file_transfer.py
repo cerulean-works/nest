@@ -469,10 +469,11 @@ def _tell(line: str) -> None:
         pass
 
 
-def tell(walked: Walked, ident: str, *, command: str | None = None) -> None:
+def tell(walked: Walked, ident: str, *, command: str | None = None, resume: bool = False) -> None:
     """Write the line told once the Controller made the file set `ident` of a
     send, before any page of the folder is sent, to `sys.stderr`: how many
-    files are sent and their bytes together, the ID of the file set, then,
+    files are sent and their bytes together, or for a resume how many the whole
+    folder holds (not how many remain); the ID of the file set, then,
     when some files have a name, or are in a folder, that starts with a dot,
     how many, and that `exclude=` leaves them out, and at the end how a send
     that ends before the seal is taken up again. With no such file the
@@ -486,11 +487,12 @@ def tell(walked: Walked, ident: str, *, command: str | None = None) -> None:
         if walked.dotted
         else ""
     )
-    message = (
-        f"nest: sending {count:,} file{'s' if count != 1 else ''} "
-        f"({_size_text(walked.size)}) as the file set {ident}.{dotted} "
-        "A send that ends before the seal is taken up again"
-    )
+    count_text = f"{count:,} file{'s' if count != 1 else ''} ({_size_text(walked.size)})"
+    if resume:
+        message = f"nest: the whole folder has {count_text}; the file set is {ident}."
+    else:
+        message = f"nest: sending {count_text} as the file set {ident}."
+    message += f"{dotted} A send that ends before the seal is taken up again"
     if command is None:
         _tell(f"{message} with {TAKE_UP.format(ident=ident)}.")
     else:
@@ -1031,7 +1033,10 @@ def _send_file(
         if again:
             raise _Again(
                 FileTransferError(
-                    f"{place}: the file store could not be reached.", link.path, link.place
+                    f"{place}: the file store could not be reached.",
+                    link.path,
+                    link.place,
+                    again=True,
                 )
             )
         if status in REFUSED:
@@ -1043,7 +1048,11 @@ def _send_file(
             return link.size, link.sha256
         if status is None or not 200 <= status < 300:
             error = FileTransferError(
-                f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
+                f"{place}: the file store answered HTTP {status}.",
+                link.path,
+                link.place,
+                status,
+                again=status in AGAIN,
             )
             if status in AGAIN:
                 raise _Again(error)
@@ -1290,7 +1299,10 @@ def _receive(
     if left:
         raise _Again(
             _received(
-                link, ident, f"the file store sent {left} bytes fewer than the size of the file."
+                link,
+                ident,
+                f"the file store sent {left} bytes fewer than the size of the file.",
+                again=True,
             )
         )
     if whole.hexdigest() != link.sha256:
@@ -1300,17 +1312,18 @@ def _receive(
 
 
 def _received(
-    link: FileLink, ident: str, text: str, status: int | None = None
+    link: FileLink, ident: str, text: str, status: int | None = None, *, again: bool = False
 ) -> FileTransferError:
     """The error of a file that could not be read from the store: it names the
     file and its place, says what the store did, and never holds the link or a
-    text of the store. The ID of the file set is on it."""
+    text of the store. The ID of the file set and structured retryability are on it."""
     error = FileTransferError(
         f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
         f"received: {text}",
         link.path,
         link.place,
         status,
+        again=again or status in AGAIN,
     )
     error.file_set_id = ident
     return error
@@ -1326,6 +1339,7 @@ def _no_room(link: FileLink, ident: str, root: manifest.Root) -> FileTransferErr
         f"received: the folder {manifest.shown(root.given)} has no space left.",
         link.path,
         link.place,
+        again=True,
     )
     error.file_set_id = ident
     return error
@@ -1389,7 +1403,7 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     if failed:
         raise _received(link, ident, "the file store could not be reached.")
     if again:
-        raise _Again(_received(link, ident, "the file store could not be reached."))
+        raise _Again(_received(link, ident, "the file store could not be reached.", again=True))
     if answer is not None:
         with answer:
             status = answer.status
@@ -1399,7 +1413,9 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
                 except _Unread:
                     unread = True
     if unread:
-        raise _Again(_received(link, ident, "the answer of the file store could not be read."))
+        raise _Again(
+            _received(link, ident, "the answer of the file store could not be read.", again=True)
+        )
     if status is None or not 200 <= status < 300:
         if status in REFUSED:
             raise _refused(link, 1, ident)
@@ -2062,6 +2078,7 @@ def check_space(root: manifest.Root, wanted: int) -> None:
             f"files still to download are {_size_text(wanted)}. Nothing was written.",
             None,
             None,
+            again=True,
         )
 
 

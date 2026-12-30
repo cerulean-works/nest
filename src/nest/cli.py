@@ -131,6 +131,7 @@ from .errors import (
     FileSetUnavailableError,
     FileTransferError,
     ProjectSelectionError,
+    RpcTimeoutError,
 )
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
@@ -343,6 +344,25 @@ def _parser() -> argparse.ArgumentParser:
     )
     show_file = file_actions.add_parser("show", parents=[as_json], help="describe a file set")
     show_file.add_argument("file_set_id", metavar="ID", help="the file set to describe")
+    manifest_files = file_actions.add_parser(
+        "files", parents=[as_json], help="list one page of a file set's manifest"
+    )
+    manifest_files.add_argument("file_set_id", metavar="ID", help="the file set to list")
+    manifest_files.add_argument(
+        "--page", type=int, default=0, metavar="N", help="the manifest page (default 0)"
+    )
+    keep_file = file_actions.add_parser("keep", help="keep a file set, or let it expire")
+    keep_file.add_argument("file_set_id", metavar="ID", help="the file set to mark")
+    keep_file.add_argument("--off", action="store_true", help="take the kept mark away")
+    delete_file = file_actions.add_parser("delete", help="ask for a file set's deletion")
+    delete_file.add_argument("file_set_id", metavar="ID", help="the file set to delete")
+    delete_file.add_argument(
+        "--remove-names", action="store_true", help="remove its label and file names too"
+    )
+    delete_file.add_argument(
+        "--yes", action="store_true", help="do not ask before the irreversible deletion"
+    )
+    file_actions.add_parser("days", parents=[as_json], help="show how long unkept file sets stay")
     execution = commands.add_parser(
         "execution", help="list executions, or read one's status or log by its ID"
     )
@@ -1602,8 +1622,31 @@ def _print_file_set(found, counts: list[int] | None = None) -> None:
         print(f"  label:                  {shown(found.label)}")
 
 
+def _file_id(text: str) -> str:
+    """A CLI file-set ID, checked locally under the CLI's own argument name."""
+    try:
+        return str(UUID(text))
+    except ValueError:
+        raise ValueError("ID is not a valid UUID.") from None
+
+
+def _delete_confirmed(ident: str, yes: bool) -> bool:
+    """Whether an irreversible deletion was explicitly confirmed on a terminal."""
+    if yes:
+        return True
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise ValueError("delete needs a terminal answer, or --yes without a terminal.")
+    print(
+        f"Delete file set {ident}? This cannot be undone. [y/N] ",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
 def _files(args) -> int:
-    """`nest files upload|download|list|show` over the SDK's file-set calls."""
+    """The `nest files` actions over the SDK's existing file-set calls."""
     from . import file_set_calls
 
     if args.action == "list":
@@ -1636,12 +1679,52 @@ def _files(args) -> int:
                 "of this command with every other option unchanged"
             )
         return 0
+    if args.action == "days":
+        found = file_set_calls.project_file_days()
+        if args.json:
+            print(json.dumps(found.as_dict(), indent=2))
+        else:
+            print(f"Unkept file sets stay for {found.retention_days} days.")
+            print(f"  set by Project: {'yes' if found.own else 'no (deployment default)'}")
+        return 0
+    if args.action == "files":
+        ident = _file_id(args.file_set_id)
+        if args.page < 0:
+            raise ValueError("--page is a whole number from 0.")
+        with file_set_calls._Act() as act:
+            records, after = file_set_calls.files(act, ident, args.page)
+        if args.json:
+            payload = {"files": [record.as_dict() for record in records], "next_page": after}
+            print(json.dumps(payload, indent=2))
+            return 0
+        if not records:
+            print("No files.")
+        for record in records:
+            print(f"{record.place}  {record.size}  {record.sha256}  {shown(record.path)}")
+        if after is not None:
+            print(
+                f"More files matched; next page: --page {after}, in a repeat "
+                "of this command with every other option unchanged"
+            )
+        return 0
     if args.action == "show":
-        found = file_set_calls.file_set(args.file_set_id)
+        found = file_set_calls.file_set(_file_id(args.file_set_id))
         if args.json:
             print(json.dumps(_file_set_json(found), indent=2))
         else:
             _print_file_set(found)
+        return 0
+    if args.action in ("keep", "delete"):
+        ident = _file_id(args.file_set_id)
+        if args.action == "delete" and not _delete_confirmed(ident, args.yes):
+            print("nest: deletion cancelled.", file=sys.stderr)
+            return 1
+        with file_set_calls._Act() as act:
+            if args.action == "keep":
+                found = file_set_calls.set_kept(act, ident, not args.off)
+            else:
+                found = file_set_calls.delete(act, ident, remove_names=args.remove_names)
+        _print_file_set(found)
         return 0
 
     def command(ident: str) -> str:
@@ -1668,7 +1751,7 @@ def _files(args) -> int:
         return 0
     counts: list[int] = []
     found = file_set_calls.download_files(
-        args.file_set_id,
+        _file_id(args.file_set_id),
         args.directory,
         jobs=args.jobs,
         _command=command,
@@ -1833,26 +1916,31 @@ def _warn_login_ends(args, code: int) -> None:
         return
 
 
-_DOWNLOAD_AGAIN_TEXT = (
-    "the file store could not be reached.",
-    "the answer of the file store could not be read.",
-    "bytes fewer than the size of the file.",
-)
-
-
 def _download_again(error: BaseException) -> bool:
-    """Whether another download can mend this error, not a permanent refusal."""
-    if isinstance(error, (ConnectionError, FileSetBusyError)):
+    """Whether the actual error says that another download can help."""
+    if isinstance(error, (ConnectionError, RpcTimeoutError, FileSetBusyError)):
         return True
     if isinstance(error, FileSetUnavailableError):
         return error.reason == "file_store"
-    if not isinstance(error, FileTransferError):
-        return False
-    if error.status is not None:
-        from . import file_transfer
+    return isinstance(error, FileTransferError) and error.again
 
-        return error.status in file_transfer.AGAIN
-    return any(said in str(error) for said in _DOWNLOAD_AGAIN_TEXT)
+
+def _upload_failure_text(text: str) -> str:
+    """CLI option names in fixed SDK sentences, never inside a user's pattern."""
+    text = text.replace(
+        "label names a new file set, so it is not given with file_set_id.",
+        "--label names a new file set, so it is not given with --resume.",
+    )
+    text = text.replace("Every pattern of exclude is text.", "Every pattern of --exclude is text.")
+    text = text.replace("`nest.file_sets()`", "`nest files list`")
+    prefix = 'The pattern "'
+    suffix = '" of exclude matches no file in the folder.'
+    if text.startswith(prefix) and text.endswith(suffix):
+        pattern = text[len(prefix) : -len(suffix)]
+        text = f'{prefix}{pattern}" of --exclude matches no file in the folder.'
+    if text.startswith("exclude took every file of the folder "):
+        text = f"--exclude{text[len('exclude') :]}"
+    return text
 
 
 def _print_failure(args, error: BaseException) -> None:
@@ -1862,17 +1950,7 @@ def _print_failure(args, error: BaseException) -> None:
     ident = getattr(error, "file_set_id", None) if args.command == "files" else None
     continued = False
     if args.command == "files" and args.action == "upload":
-        replacements = (
-            (
-                "label names a new file set, so it is not given with file_set_id.",
-                "--label names a new file set, so it is not given with --resume.",
-            ),
-            (" of exclude ", " of --exclude "),
-            ("exclude took every file", "--exclude took every file"),
-            ("`nest.file_sets()`", "`nest files list`"),
-        )
-        for old, new in replacements:
-            text = text.replace(old, new)
+        text = _upload_failure_text(text)
         if ident is not None:
             text = text.replace(f"`nest.file_set({ident!r})`", f"`nest files show {ident}`")
             old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
@@ -1881,8 +1959,6 @@ def _print_failure(args, error: BaseException) -> None:
             old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
             continued = continued or old in text
             text = text.replace(old, "To go on from what was sent, take it up again as follows")
-    elif args.command == "files" and args.action == "download":
-        text = text.replace("file_set_id is not a valid UUID", "ID is not a valid UUID")
     elif args.command == "files" and args.action == "list":
         text = text.replace(
             "after is the file_set_id of the last file set of the page before.",

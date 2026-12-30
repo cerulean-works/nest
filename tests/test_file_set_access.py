@@ -1198,6 +1198,14 @@ class DaysTests(_Waiting):
         """The row of the settings of the Project, or `None` when it has none."""
         return self.conn.execute(self.ROW, (self.lab,)).fetchone()
 
+    def test_every_member_reads_the_days_in_browser_and_cli_sessions(self):
+        """Reading retention needs membership, not the Owner/Admin right to change it."""
+        self.service.set_days(self.caller("owner"), self.lab, 7)
+        for name in MEMBERS:
+            for kind in ("browser", "cli"):
+                with self.subTest(caller=name, session=kind):
+                    self.assertEqual(self.service.days(self.caller(name, kind), self.lab), 7)
+
     def test_an_owner_and_an_admin_set_and_clear_the_days(self):
         """The days of the Project are set and cleared. Each change is recorded
         once: the actor, the session, the Project and the days after and before."""
@@ -1674,6 +1682,22 @@ class FileListTests(_Base):
         )
         [listed] = self.events("file_set.listed")
         self.assertEqual((listed[1], listed[9]), ("succeeded", {"page": 0, "files": 1}))
+
+    def test_a_refused_file_list_leaks_no_name_manifest_or_page_hash(self):
+        """The real role check answers before the page is read, with no name in its error."""
+        ready = self.sealed(PAGE)
+        page_sha256 = manifest.page_hash(PAGE)
+        for name in ("member", "viewer"):
+            with self.subTest(caller=name), self.assertRaises(AccessDeniedError) as caught:
+                self.service.manifest_page(self.caller(name), ready, 0)
+            text = str(caught.exception)
+            for hidden in (LABEL, FILE, SEALED, page_sha256, str(ready)):
+                self.assertNotIn(hidden, text)
+            seen = self.service.get(self.caller(name), ready)
+            self.assertIsNone(seen.label)
+            self.assertIsNone(seen.manifest_sha256)
+            self.assertFalse(seen.kept)
+            self.assertIsNotNone(seen.expires_at)
 
     def test_a_set_of_artifacts_that_is_ready_is_read_by_the_same_right(self):
         """The User who made the set reads its file list, and an Admin of the
