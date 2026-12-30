@@ -244,6 +244,24 @@ describe.each(['output', 'worker', 'build'] as const)('the %s log: an older read
 	});
 });
 
+describe('reads of different logs', () => {
+	const ORDERS = [
+		['output', 'worker', 'build'],
+		['build', 'worker', 'output']
+	] as const;
+	it.each(ORDERS)('do not make each other out of date (%s, %s, %s)', async (...order) => {
+		const page = await open(FIRST);
+		await page.tab('worker');
+		await page.tab('build');
+		for (const which of order) await of(which)[0].answer(log(`text of the ${which} log`));
+		for (const which of ['build', 'worker', 'output'] as const) {
+			await page.tab(which);
+			expect(page.text()).toContain(`text of the ${which} log`);
+			expect(of(which)).toHaveLength(1);
+		}
+	});
+});
+
 describe('a log that a refresh cleared', () => {
 	/** Output on show and refreshed, with a read of the worker log still on its way. */
 	async function cleared() {
@@ -304,6 +322,44 @@ describe('access lost during a refresh', () => {
 			}
 		}
 	);
+});
+
+describe('the failure of an earlier build log read', () => {
+	it('is not kept when access is lost during a refresh', async () => {
+		const page = await open(FIRST);
+		await page.tab('build');
+		await of('build')[0].answer({ error: 'x', reason: 'x', message: 'older failure' }, 503);
+		expect(page.text()).toContain('older failure');
+		await page.press('Refresh');
+		await runs()[0].answer({ error: 'not_found' }, 404);
+		expect(page.text()).not.toContain('older failure');
+		expect(of('build')).toHaveLength(2);
+	});
+});
+
+describe('a cancellation whose answer is lost', () => {
+	it('leaves the page as it was, and the next refresh shows the new state and log', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('before'));
+		const summary = () =>
+			page.view.container.querySelector('[aria-label="Execution summary"]')!.textContent;
+		// A refresh is on its way when the run is cancelled.
+		await page.press('Refresh');
+		await page.press('Cancel run');
+		await page.press('Cancel run');
+		await asked.find((a) => a.method === 'POST')!.lose();
+		expect(document.body.textContent).toContain('Nest couldn’t be reached');
+		expect(summary()).toContain('Running');
+		expect(page.text()).toContain('before');
+		await runs()[0].answer(detail(FIRST, 'RUNNING'));
+		await of('output')[1].answer(log('before'));
+		expect(page.refreshing()).toBe(false);
+		await page.press('Refresh');
+		await runs()[1].answer(detail(FIRST, 'CANCELLED'));
+		await of('output')[2].answer(log('the last lines'));
+		expect(summary()).toContain('Cancelled');
+		expect(page.text()).toContain('the last lines');
+	});
 });
 
 describe('a refresh of the run', () => {
@@ -414,6 +470,28 @@ describe.each(['output', 'worker', 'build'] as const)(
 		);
 	}
 );
+
+describe('the build log on show, when the run is cancelled while a refresh reads the output', () => {
+	it('is read again too', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('printed'));
+		await page.tab('build');
+		await of('build')[0].answer(log('before'));
+		await page.press('Refresh');
+		await runs()[0].answer(detail(FIRST, 'RUNNING'));
+		expect(of('output')).toHaveLength(2);
+		await page.press('Cancel run');
+		await page.press('Cancel run');
+		await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+		await of('output')[1].answer(log('the older text'));
+		await of('output')[2].answer(log('the newer text'));
+		expect(of('build')).toHaveLength(2);
+		await of('build')[1].answer(log('after'));
+		expect(page.text()).toContain('after');
+		await page.tab('output');
+		expect(page.text()).toContain('the newer text');
+	});
+});
 
 describe('a log not on show when the run is cancelled', () => {
 	it.each(['worker', 'build'] as const)(
