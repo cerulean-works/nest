@@ -183,6 +183,8 @@
 				uncounted={usage.total.uncounted}
 				cpuUncounted={usage.total.cpu_uncounted}
 				failed={view.failed}
+				stale={view.stale}
+				retry={() => view.retry()}
 			/>
 			<Breakdown rows={usage.total.breakdown} label={m.usage_all_by_platform()} />
 			<CpuBreakdown rows={usage.total.cpu_breakdown} label={m.usage_cpu_by_platform()} />

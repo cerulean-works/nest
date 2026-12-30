@@ -4,6 +4,7 @@
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import Rich from '#lib/components/Rich.svelte';
 	import { describe, REASONS } from '#lib/messages.ts';
+	import { Newest } from '#lib/newest.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { DeletionBlocker, DeletionImpact, DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf, revoked } from './admin.ts';
@@ -23,24 +24,24 @@
 	let loadError = $state<string | null>(null);
 	let typed = $state('');
 
-	// Each opening reads the impact again, so the dialog never confirms against stale counts.
-	let wasOpen = false;
+	// Each opening, and another user shown while it is open, reads the impact again, so the dialog
+	// never confirms against stale counts. Only the newest read may change what it says.
+	const id = $derived(user.id);
+	const reads = new Newest();
 	$effect(() => {
-		if (open && !wasOpen) {
-			impact = null;
-			loadError = null;
-			typed = '';
-			const id = user.id;
-			get<DeletionImpact>(`/api/admin/users/${id}/deletion-impact`).then(
-				(r) => {
-					if (id === user.id) impact = r;
-				},
-				(failure) => {
-					if (!revoked(failure)) loadError = describe(failure);
-				}
-			);
-		}
-		wasOpen = open;
+		if (!open) return;
+		impact = null;
+		loadError = null;
+		typed = '';
+		const current = reads.start();
+		get<DeletionImpact>(`/api/admin/users/${id}/deletion-impact`).then(
+			(r) => {
+				if (current()) impact = r;
+			},
+			(failure) => {
+				if (!revoked(failure) && current()) loadError = describe(failure);
+			}
+		);
 	});
 
 	const BLOCKERS: Record<DeletionBlocker, string> = {

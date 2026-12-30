@@ -1239,24 +1239,31 @@ class BuildTests(_StoreBase):
     def test_a_build_that_was_cancelled_is_that_runs_own_failure(self):
         real = SlurmBackend.wait_environment
         ended: list[int] = []
+        built = threading.Event()
 
         def cancelled_once(backend, job_id, **kwargs):
             if ended:
-                return real(backend, job_id, **kwargs)
+                finished = real(backend, job_id, **kwargs)
+                built.set()
+                return finished
             ended.append(job_id)
             error = SlurmJobError(f"Environment build {job_id} failed: CANCELLED", job_id=job_id)
             error.slurm_state = "CANCELLED by 1000"
             raise error
 
+        def ready_once_built(backend, env_dir, *, architecture=None, timeout=None):
+            return built.is_set()
+
         with (
             mock.patch.object(
                 SlurmBackend, "wait_environment", autospec=True, side_effect=cancelled_once
             ),
-            mock.patch.object(SlurmBackend, "environment_ready", return_value=False) as ready,
+            mock.patch.object(
+                SlurmBackend, "environment_ready", autospec=True, side_effect=ready_once_built
+            ),
         ):
             call, other = self.two_projects()
             self.assertEqual(self.failure(call).code(), grpc.StatusCode.INTERNAL)
-            ready.side_effect = [False, True]
             self.ended_there(other, "SUCCEEDED")
         self.assertEqual((len(self.builds()), self.marks()), (2, 0))
 

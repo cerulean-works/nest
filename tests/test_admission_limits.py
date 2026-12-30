@@ -99,10 +99,10 @@ class _LimitsBase(_Base):
         # The owner of `alpha` also submits, to share the Project's limits.
         self.token_owner = self.token(self.owner)
 
-    def limited_admission(self, db=None, limits=None) -> RegistryAdmission:
+    def limited_admission(self, db=None, limits=None, backend=None) -> RegistryAdmission:
         return RegistryAdmission(
             db or self.db,
-            self.backend,
+            backend or self.backend,
             self.profile,
             self.platform_id,
             audit=self.audit,
@@ -371,8 +371,6 @@ class OutageTests(_LimitsBase):
 
 
 class LifecycleTests(_LimitsBase):
-    ssh_timeout = 2.0
-
     def test_a_missing_outcome_keeps_its_reservation_until_the_sweep_decides(self):
         # The job completes, but its outcome record is not visible yet.
         original = SlurmBackend.wait_result
@@ -410,9 +408,17 @@ class LifecycleTests(_LimitsBase):
         )
 
     def test_unknown_outcome_keeps_its_reservation_until_reconciled(self):
+        self.enterContext(self.hpc.timeout_from_hung_command())
+        # The hung submission needs a short SSH timeout; normal submissions keep
+        # the base timeout so load cannot turn a slow success into an unknown.
+        hung = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=2.0))
+        stub = self.serve(self.limited_admission(backend=hung), hung)
         self.hpc.hang_ssh("sbatch --parsable", after=True)
-        error = self.refused(self.batch)
+        error = self.refused(lambda: self.batch(stub=stub))
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
+        self.assertEqual(len(self.sbatch_calls()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
@@ -1394,6 +1400,8 @@ class SlurmPolicyTests(_LimitsBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(self.batch)
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
@@ -1599,27 +1607,27 @@ class BoundedResultTests(_LimitsBase):
 
     def assert_times_out_and_reaps(self, command):
         backend = SlurmBackend(
-            dataclasses.replace(self.backend.config, max_result_bytes=self.LIMIT, ssh_timeout=0.5)
+            dataclasses.replace(self.backend.config, max_result_bytes=self.LIMIT, ssh_timeout=5.0)
         )
         pid_file = self.hpc.state / "child.pid"
         started = time.monotonic()
         with self.assertRaises(SSHTimeoutError):
-            backend._ssh_bounded(f"echo $$ > {pid_file}; {command}", self.LIMIT)
+            backend._ssh_bounded(f"{command}; echo $$ > {pid_file}; exec sleep 30", self.LIMIT)
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 3.0)  # 0.5 s timeout; the command sleeps for 30 s
+        self.assertLess(elapsed, 10.0)  # 5 s timeout; the command sleeps for 30 s
         pid = int(pid_file.read_text())
         # The child was killed and reaped: no process, not even a zombie, remains.
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
     def test_stdout_closed_before_exit_still_times_out(self):
-        self.assert_times_out_and_reaps("exec 1>&-; exec sleep 30")
+        self.assert_times_out_and_reaps("exec 1>&-")
 
     def test_both_pipes_closed_before_exit_still_times_out(self):
-        self.assert_times_out_and_reaps("exec 1>&- 2>&-; exec sleep 30")
+        self.assert_times_out_and_reaps("exec 1>&- 2>&-")
 
     def test_stderr_held_open_after_stdout_closes_still_times_out(self):
-        self.assert_times_out_and_reaps("printf partial; exec 1>&-; exec sleep 30")
+        self.assert_times_out_and_reaps("printf partial; exec 1>&-")
 
     def test_error_after_partial_output_keeps_its_status(self):
         backend = self.bounded_backend()

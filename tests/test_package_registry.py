@@ -872,12 +872,14 @@ class SharedPreparationTests(_PackagesBase):
 
     def test_a_real_deadlock_is_tried_again_at_once(self):
         """Recovery updates the same rows in another order, and PostgreSQL ends the
-        update of the waiting runs."""
+        update of the waiting runs. The retry waits for recovery to end so it cannot
+        meet another deadlock with the same transaction."""
         low, high = self.attempt(), self.attempt()
         name = self.one("SELECT current_database()")[0]
         # Whoever has waited this long looks for a deadlock and is ended by it.
         self.conn.execute(f"ALTER DATABASE \"{name}\" SET deadlock_timeout = '3s'")
         states: list[str | None] = []
+        recovery_done = threading.Event()
 
         class Watched(PackageRegistry):
             def keep_waiting(self, waiting):
@@ -885,6 +887,8 @@ class SharedPreparationTests(_PackagesBase):
                     kept = super().keep_waiting(waiting)
                 except DatabaseError as error:
                     states.append(error.sqlstate)
+                    if error.sqlstate == "40P01" and not recovery_done.wait(10):
+                        raise TimeoutError("recovery did not end before the retry") from None
                     raise
                 states.append(None)
                 return kept
@@ -907,10 +911,13 @@ class SharedPreparationTests(_PackagesBase):
         update = "UPDATE execution_attempts SET error_message = error_message WHERE id = %s"
         with connect(self.url) as recovery:
             recovery.execute("SET deadlock_timeout = '60s'")
-            with recovery.transaction():
-                recovery.execute(update, (high,))
-                finish = self.when_blocked(recovery, shared.tick)
-                recovery.execute(update, (low,))
+            try:
+                with recovery.transaction():
+                    recovery.execute(update, (high,))
+                    finish = self.when_blocked(recovery, shared.tick)
+                    recovery.execute(update, (low,))
+            finally:
+                recovery_done.set()
             finish()
         self.assertEqual(states, ["40P01", None])
         self.assertTrue(self.fresh(low) and self.fresh(high))

@@ -883,3 +883,85 @@ class SealFileSetRequest(_message.Message):
     manifest_sha256: str
     kept: bool
     def __init__(self, file_set_id: _Optional[str] = ..., manifest_sha256: _Optional[str] = ..., kept: _Optional[bool] = ...) -> None: ...
+
+class FileSetList(_message.Message):
+    __slots__ = ("file_sets", "next_after", "held_bytes")
+    FILE_SETS_FIELD_NUMBER: _ClassVar[int]
+    NEXT_AFTER_FIELD_NUMBER: _ClassVar[int]
+    HELD_BYTES_FIELD_NUMBER: _ClassVar[int]
+    file_sets: _containers.RepeatedCompositeFieldContainer[FileSet]
+    next_after: str
+    held_bytes: int
+    def __init__(self, file_sets: _Optional[_Iterable[_Union[FileSet, _Mapping]]] = ..., next_after: _Optional[str] = ..., held_bytes: _Optional[int] = ...) -> None: ...
+
+class ListFileSetsRequest(_message.Message):
+    __slots__ = ("after",)
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    after: str
+    def __init__(self, after: _Optional[str] = ...) -> None: ...
+
+class FileSetPages(_message.Message):
+    __slots__ = ("page_sha256",)
+    PAGE_SHA256_FIELD_NUMBER: _ClassVar[int]
+    page_sha256: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, page_sha256: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class GetFileSetPagesRequest(_message.Message):
+    __slots__ = ("file_set_id",)
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    def __init__(self, file_set_id: _Optional[str] = ...) -> None: ...
+
+class GetFileSetDownloadLinksRequest(_message.Message):
+    __slots__ = ("file_set_id", "number", "after")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    after: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ..., after: _Optional[int] = ...) -> None: ...
+
+class SetFileSetKeptRequest(_message.Message):
+    __slots__ = ("file_set_id", "kept")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    KEPT_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    kept: bool
+    def __init__(self, file_set_id: _Optional[str] = ..., kept: _Optional[bool] = ...) -> None: ...
+
+class GetProjectFileDaysRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ProjectFileDays(_message.Message):
+    __slots__ = ("retention_days", "own")
+    RETENTION_DAYS_FIELD_NUMBER: _ClassVar[int]
+    OWN_FIELD_NUMBER: _ClassVar[int]
+    retention_days: int
+    own: bool
+    def __init__(self, retention_days: _Optional[int] = ..., own: _Optional[bool] = ...) -> None: ...
+
+class DeleteFileSetRequest(_message.Message):
+    __slots__ = ("file_set_id", "remove_names")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    REMOVE_NAMES_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    remove_names: bool
+    def __init__(self, file_set_id: _Optional[str] = ..., remove_names: _Optional[bool] = ...) -> None: ...
+
+class GetFileSetFilesRequest(_message.Message):
+    __slots__ = ("file_set_id", "number")
+    FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
+    NUMBER_FIELD_NUMBER: _ClassVar[int]
+    file_set_id: str
+    number: int
+    def __init__(self, file_set_id: _Optional[str] = ..., number: _Optional[int] = ...) -> None: ...
+
+class FileSetFilesPage(_message.Message):
+    __slots__ = ("files", "next_number")
+    FILES_FIELD_NUMBER: _ClassVar[int]
+    NEXT_NUMBER_FIELD_NUMBER: _ClassVar[int]
+    files: _containers.RepeatedCompositeFieldContainer[FileRecord]
+    next_number: int
+    def __init__(self, files: _Optional[_Iterable[_Union[FileRecord, _Mapping]]] = ..., next_number: _Optional[int] = ...) -> None: ...

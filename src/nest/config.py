@@ -423,7 +423,6 @@ LIBPQ_TLS_ENVIRONMENT = (
 unset, so the `NEST_DATABASE_*` settings are the only source of the TLS policy."""
 
 EMAIL_PROVIDERS = ("smtp",)
-SMTP_TLS_MODES = ("starttls", "implicit")
 DEFAULT_SMTP_STARTTLS_PORT = 587
 DEFAULT_SMTP_IMPLICIT_TLS_PORT = 465
 DEFAULT_SMTP_TIMEOUT = 30.0
@@ -432,29 +431,6 @@ DEFAULT_EMAIL_RETRY_DELAY = 60.0
 DEFAULT_EMAIL_RETRY_MAX_DELAY = 3600.0
 DEFAULT_EMAIL_POLL_INTERVAL = 15.0
 DEFAULT_EMAIL_TIMEZONE = "UTC"
-
-EMAIL_SETTINGS = (
-    "NEST_EMAIL_ENABLED",
-    "NEST_EMAIL_PROVIDER",
-    "NEST_EMAIL_FROM",
-    "NEST_EMAIL_MAX_ATTEMPTS",
-    "NEST_EMAIL_RETRY_DELAY",
-    "NEST_EMAIL_RETRY_MAX_DELAY",
-    "NEST_EMAIL_POLL_INTERVAL",
-    "NEST_EMAIL_TIMEZONE",
-    "NEST_SMTP_HOST",
-    "NEST_SMTP_PORT",
-    "NEST_SMTP_STARTTLS",
-    "NEST_SMTP_IMPLICIT_TLS",
-    "NEST_SMTP_USERNAME",
-    "NEST_SMTP_PASSWORD",
-    "NEST_SMTP_PASSWORD_FILE",
-    "NEST_SMTP_CA",
-    "NEST_SMTP_CA_FILE",
-    "NEST_SMTP_TIMEOUT",
-)
-"""Email delivery settings, read by [`config.load_controller_config`] only when
-`NEST_EMAIL_ENABLED=true`."""
 
 DEFAULT_AUTH_HTTP_BIND = "127.0.0.1:8080"
 
@@ -555,17 +531,6 @@ CONTROLLER_AUTH_MODES = ("session", "none")
 """`NEST_CONTROLLER_AUTH` values: `session` authenticates every gRPC call with a Nest
 CLI session; `none` accepts any caller that can reach the listener."""
 
-CONTROLLER_AUTH_SETTINGS = (
-    "NEST_CONTROLLER_AUTH",
-    "NEST_CONTROLLER_ALLOW_PLAINTEXT",
-    "NEST_PROVIDER_ALLOWED_PROJECTS",
-    "NEST_PROVIDER_APPROVALS",
-    "NEST_EXECUTION_REGISTRY",
-    "NEST_EXECUTION_AUTHORITIES",
-)
-"""gRPC authentication, transport and Provider approval settings, read by
-[`config.load_controller_config`]."""
-
 PROVIDER_APPROVAL_MODES = ("database", "environment")
 """`NEST_PROVIDER_APPROVALS` values: `database` reads Provider approvals from
 PostgreSQL at every submission (`nest-db provider`, or the privileged management
@@ -610,18 +575,6 @@ GOOGLE_SETTINGS = (
 """Google sign-in settings, read by [`config.load_controller_config`] when any of the
 `NEST_GOOGLE_*` settings is set."""
 
-WORKLOAD_SETTINGS = (
-    "NEST_WORKLOAD_OIDC_AUDIENCE",
-    "NEST_WORKLOAD_TOKEN_TTL",
-    "NEST_SERVICE_EXECUTION",
-    "NEST_SERVICE_SESSION_LIMIT_MAX",
-)
-"""CI workload identity settings (B09, D10), read by [`config.load_controller_config`].
-`NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange; it needs Google sign-in (the
-auth listener), the database and `NEST_CONTROLLER_AUTH=session`.
-`NEST_SERVICE_EXECUTION=enabled` additionally lets granted service principals run
-CI Executions (D10); it is off by default."""
-
 SERVICE_EXECUTION_MODES = ("disabled", "enabled")
 """Values of `NEST_SERVICE_EXECUTION`; `disabled` is the default."""
 
@@ -636,10 +589,6 @@ DEFAULT_SERVICE_SESSION_LIMIT_MAX = 20
 
 MAX_SERVICE_SESSION_LIMIT = 100
 """Largest `max_active_sessions` a service principal may have (the schema's bound)."""
-
-BOOTSTRAP_SETTINGS = ("NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL",)
-"""The one-time platform administrator bootstrap, read by
-[`config.load_controller_config`]. Needs `NEST_DATABASE_URL`."""
 
 RESERVED_SETTINGS = (
     "NEST_AUTH_TOKEN_FILE",
@@ -781,9 +730,6 @@ ENV_LINK_MODES = ("hardlink", "copy")
 DEFAULT_ENV_LINK_MODE = "copy"
 """`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
 until it is verified on the Platform's filesystem."""
-DEFAULT_ENV_BUILD_APPTAINER = "apptainer"
-"""The executable an environment build runs when neither `ENV_BUILD_APPTAINER` nor
-`CONTAINER_EXECUTABLE` is set: `apptainer` found on the build node's `PATH`."""
 CONTAINER_PROGRAMS = ("apptainer", "singularity")
 """The container programs a Platform's `CONTAINER_EXECUTABLE` may name: Apptainer, or
 SingularityCE (#485)."""
@@ -3707,7 +3653,10 @@ def _ssh_policy(reader: _Reader, profiles: list[PlatformProfile]) -> SSHPolicy:
 
 
 def _bootstrap_admin_email(reader: _Reader, database: DatabaseConfig | None) -> str | None:
-    """Reads `NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL`. The value is never echoed in errors."""
+    """
+    Reads `NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL`, the one-time platform administrator
+    bootstrap. Needs `NEST_DATABASE_URL`. The value is never echoed in errors.
+    """
     name = "NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL"
     raw = reader.get(name)
     if raw is None:
@@ -5559,9 +5508,12 @@ def _workload(
     Reads `NEST_WORKLOAD_OIDC_AUDIENCE`, `NEST_WORKLOAD_TOKEN_TTL` (B09) and
     `NEST_SERVICE_EXECUTION` (D10) and `NEST_SERVICE_SESSION_LIMIT_MAX`.
 
-    The exchange is served by the auth listener, stores principals and sessions in
-    the database, and is meaningless without session authentication, so each is
-    required rather than silently leaving the exchange off.
+    `NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange. The exchange is served by the
+    auth listener (Google sign-in), stores principals and sessions in the database,
+    and is meaningless without session authentication, so each is required rather
+    than silently leaving the exchange off. `NEST_SERVICE_EXECUTION=enabled`
+    additionally lets granted service principals run CI Executions; it is off by
+    default.
     """
     audience = reader.get("NEST_WORKLOAD_OIDC_AUDIENCE")
     # Validated either way: the Compose files forward `disabled` by default, and

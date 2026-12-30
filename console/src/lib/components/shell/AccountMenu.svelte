@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { Avatar, DropdownMenu, Icon, toast, type IconName } from '@cerulean-works/ui';
+	import { Avatar, DropdownMenu, Icon, toast } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Session } from '#lib/api.ts';
 	import { choose, getLocale, languageName, offered, saveLocale } from '#lib/i18n.ts';
 	import { describe } from '#lib/messages.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
+	import { currentTheme, parseTheme, setTheme, themes } from '#lib/theme.svelte.ts';
 
 	interface Props {
 		session: Session;
@@ -17,15 +17,6 @@
 	let { session, admin, onsignout }: Props = $props();
 
 	const name = $derived(session.display_name || session.email || m.account_signed_in());
-
-	// app.html's script set it before the first paint; the menu only reads and changes it.
-	let theme = $state<Theme>(parseTheme(document.documentElement.dataset.theme));
-
-	const THEMES: readonly { value: Theme; label: string; icon: IconName }[] = [
-		{ value: 'light', label: m.account_theme_light(), icon: 'sun' },
-		{ value: 'dark', label: m.account_theme_dark(), icon: 'moon' },
-		{ value: 'system', label: m.account_theme_system(), icon: 'monitor' }
-	];
 
 	// Only where this Nest offers more than English (NEST_CONSOLE_LANGUAGES).
 	const LOCALES = offered();
@@ -76,10 +67,9 @@
 		<DropdownMenu.Group>
 			<DropdownMenu.GroupHeading>{m.account_theme()}</DropdownMenu.GroupHeading>
 			<DropdownMenu.RadioGroup
-				bind:value={theme}
-				onValueChange={(value: string) => setTheme(parseTheme(value))}
+				bind:value={currentTheme, (value: string) => setTheme(parseTheme(value))}
 			>
-				{#each THEMES as t (t.value)}
+				{#each themes() as t (t.value)}
 					<DropdownMenu.RadioItem value={t.value}>
 						<span class="flex items-center gap-2">
 							<Icon name={t.icon} size="sm" class="text-muted-foreground" />

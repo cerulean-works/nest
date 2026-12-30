@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
+import fake_hpc
 from fake_hpc import FakeHpc, _kill_hung_commands
 
 from nest.backends.slurm import RUNTIME_READY_MARK, SlurmAccounting, SlurmBackend, SlurmConfig
@@ -173,10 +174,13 @@ class _FakeHpcContract(_ContractBase):
             backend.status(1)
 
     def test_sbatch_timeout_is_unknown_and_never_resubmitted(self):
+        self.enterContext(self.hpc.timeout_from_hung_command())
         backend = self.make_backend(ssh_timeout=1)
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         with self.assertRaises(SubmissionUnknownError):
             self.submit(backend)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(len(self.hpc.calls("sbatch")), 1)
 
     def test_prepare_reads_the_runtime(self):
@@ -259,6 +263,37 @@ class HungCommandCleanupTests(unittest.TestCase):
                 time.sleep(0.02)
             for other in others:
                 self.assertIsNone(other.poll(), other.args)
+
+
+class SSHReadyGuardTests(unittest.TestCase):
+    """The timeout guard cleans up failed spawns."""
+
+    def test_a_missing_marker_kills_reaps_the_child_and_closes_its_pipes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hpc = FakeHpc(root / "hpc", nvidia_driver=False, project_checkout=False)
+            script = hpc.bin / "ssh"
+            script.write_text("#!/bin/sh\nexec sleep 3600\n")
+            script.chmod(0o755)
+            with (
+                mock.patch.object(
+                    fake_hpc, "_kill_and_reap_process", wraps=fake_hpc._kill_and_reap_process
+                ) as cleanup,
+                hpc.timeout_from_hung_command(ready_timeout=0.2),
+                self.assertRaisesRegex(AssertionError, "did not start"),
+            ):
+                subprocess.Popen(
+                    [str(script), hpc.host, "true"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            self.assertIsNotNone(cleanup.call_args, "the guard did not clean up the child")
+            process = cleanup.call_args.args[0]
+            self.assertIsNotNone(process.returncode)
+            self.assertTrue(process.stdin.closed)
+            self.assertTrue(process.stdout.closed)
+            self.assertTrue(process.stderr.closed)
 
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):

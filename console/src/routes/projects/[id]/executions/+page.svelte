@@ -72,16 +72,14 @@
 
 	/** The first page, as it came with the page; null when it couldn't be read. */
 	const base = $derived(data.first?.ok ? data.first.value : null);
-	/** What tells one listing from another: its filters and the `now` that fixed its range. */
-	const key = $derived(listQuery(data.filters, data.now));
 
 	/** Why a read gave no listing: the server's error code, and what it says in words. */
 	type Failure = { code: string | null; text: string };
 
-	/** A page read in place: the further pages of `for`, the first page they continue. */
+	/** The further pages read in place, and the read of the next one. */
 	interface Read {
-		/** The listing's key: further pages belong to the page shown only while it is the same. */
-		for: string;
+		/** The first page they continue: they belong to the page shown only while it is this one. */
+		of: ExecutionList;
 		rows: ExecutionRow[];
 		next: string | null;
 		platform: string;
@@ -89,9 +87,10 @@
 		failure: Failure | null;
 		loading: boolean;
 	}
-	let read = $state<Read | null>(null);
-	/** The read that belongs to the page shown; one asked for by an earlier page's filters is left alone. */
-	const mine = $derived(read && read.for === key ? read : null);
+	// Raw, so that a read, and the first page it continues, can be told from others by identity.
+	let read = $state.raw<Read | null>(null);
+	/** The read that belongs to the page shown; one that continues an earlier page is left alone. */
+	const mine = $derived(read && read.of === base ? read : null);
 
 	const shown = $derived(mine?.rows ?? base?.executions ?? []);
 	const more = $derived(mine ? mine.next : (base?.next_page_token ?? null));
@@ -105,15 +104,17 @@
 		const page = base;
 		if (!page || loading) return;
 		const token = more;
-		read = {
-			for: key,
-			rows: shown,
+		const rows = shown;
+		const asked: Read = {
+			of: page,
+			rows,
 			next: token,
 			platform: page.platform,
 			reason: page.reason,
 			failure: null,
 			loading: true
 		};
+		read = asked;
 		// The token is only for the filters, and the `now` that fixed their range, it was made for.
 		let answer: { value: ExecutionList | null; failure: Failure | null };
 		try {
@@ -129,11 +130,12 @@
 				failure: { code: error instanceof ApiError ? error.code : null, text: describe(error) }
 			};
 		}
-		// Chosen since, or the page was opened for other filters: that listing is not this one.
-		if (read?.for !== key) return;
+		// Another read has begun: this answer isn't its own. (`mine` leaves one alone that continues
+		// a first page no longer shown.)
+		if (read !== asked) return;
 		read = {
-			...read,
-			rows: answer.value ? [...shown, ...answer.value.executions] : shown,
+			...asked,
+			rows: answer.value ? [...rows, ...answer.value.executions] : rows,
 			next: answer.value ? answer.value.next_page_token : token,
 			platform: answer.value?.platform ?? page.platform,
 			reason: answer.value?.reason ?? page.reason,

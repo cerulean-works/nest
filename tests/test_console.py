@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ from admin_fixture import owned_project
 from browser_fixture import BrowserTestCase, PlaywrightError
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, Account, FakeGoogle
 from test_authz import _Base, browser
-from test_google_auth import Browser, free_port
+from test_google_auth import Browser, free_port, start_on_free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
@@ -99,32 +100,41 @@ class _ConsoleBase(_Base):
         """The listener's email service (a `mail.EmailService`); email is off by default."""
         return None
 
+    def prepare_listener_origin(self, base: str) -> None:
+        """Adjusts origin-dependent settings before the listener's config is loaded."""
+
     def setUp(self):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+        eligibility, email = self.eligibility(), self.email_service()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            self.prepare_listener_origin(base)
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                    **self.console_env,
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(
+                config,
+                self.db,
+                sign_in=sign_in,
+                provider_policy=self.provider_policy,
+                eligibility=eligibility,
+                email=email,
+            )
+
+        port, self.http = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-                **self.console_env,
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.http = start_auth_service(
-            config,
-            self.db,
-            sign_in=sign_in,
-            provider_policy=self.provider_policy,
-            eligibility=self.eligibility(),
-            email=self.email_service(),
-        )
         self.addCleanup(self.http.stop)
         self.sessions = SessionStore(self.db)
 
@@ -167,6 +177,42 @@ class _ConsoleBase(_Base):
             body = {}
         status, _, text = self.request(method, path, cookie=cookie, headers=headers, body=body)
         return status, json.loads(text or "{}")
+
+
+class ListenerPortRetryTests(_ConsoleBase):
+    """A listener setup retries a lost port without repeating one-time work."""
+
+    def eligibility(self) -> ExecutionAccess | None:
+        self.platforms = PlatformStore(self.db)
+        self.nano = self.platforms.create_platform("nano", "Nano", **OPS)
+        return ExecutionAccess(
+            self.db,
+            DatabaseProviderApprovals(self.db),
+            provider_id="nano",
+            platform_id=self.nano.id,
+        )
+
+    def setUp(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            chosen: list[int] = []
+
+            def chosen_port() -> int:
+                if not chosen:
+                    chosen.append(occupied.getsockname()[1])
+                else:
+                    chosen.append(free_port())
+                return chosen[-1]
+
+            with mock.patch("test_google_auth.free_port", side_effect=chosen_port):
+                super().setUp()
+            self.chosen_ports = chosen
+
+    def test_setup_retries_without_repeating_eligibility(self):
+        self.assertGreaterEqual(len(self.chosen_ports), 2)
+        self.assertEqual(self.base, f"http://127.0.0.1:{self.chosen_ports[-1]}")
+        self.assertEqual([p.slug for p in self.platforms.list_platforms()], ["nano"])
 
 
 UUID_EXAMPLE = "0b8f1c9e-3f43-4c1a-9a57-5d1f0f7c2e11"
@@ -1863,10 +1909,28 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.nav.get_by_role("link", name="Users").click()
         more = self.page.get_by_role("button", name="Load more")
         more.wait_for()
-        # The shell is read again after each navigation: let that settle before the role goes.
-        self.page.wait_for_load_state("networkidle")
-        self.identities.revoke_platform_role(me, **OPS)
-        more.click()
+        revoked: list[str] = []
+
+        def revoke_when_loaded(route):
+            if route.request.method == "GET" and "after=" in route.request.url:
+                # Another administrator removes this admin's role as the next page is loaded.
+                self.identities.revoke_platform_role(me, **OPS)
+                revoked.append(route.request.url)
+            route.continue_()
+
+        self.page.route("**/api/admin/users?*", revoke_when_loaded)
+        with self.page.expect_response(
+            lambda r: (
+                r.request.method == "GET" and "/api/admin/users?" in r.url and "after=" in r.url
+            )
+        ) as response:
+            more.click()
+        self.page.unroute("**/api/admin/users?*")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(response.value.status, 403)
+        self.assertEqual(
+            response.value.json(), {"error": "forbidden", "reason": "platform_admin_required"}
+        )
         self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.assert_clean()
@@ -1933,9 +1997,27 @@ class ConsoleAdminRevocationTests(_AdminBrowserBase):
         # the server and the Console drops its Platform pages.
         self.page.get_by_role("button", name="Grant a Platform").click()
         dialog = self.dialog()
-        self.page.wait_for_load_state("networkidle")
-        self.identities.revoke_platform_role(me, **OPS)
-        dialog.get_by_role("button", name="Grant Platform").click()
+        grant = f"/api/admin/projects/{pid}/platforms/grant"
+        revoked: list[str] = []
+
+        def revoke_when_posted(route):
+            if route.request.method == "POST":
+                # Another administrator removes this admin's role as the dialog posts its change.
+                self.identities.revoke_platform_role(me, **OPS)
+                revoked.append(route.request.url)
+            route.continue_()
+
+        self.page.route(f"**{grant}", revoke_when_posted)
+        with self.page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith(grant)
+        ) as response:
+            dialog.get_by_role("button", name="Grant Platform").click()
+        self.page.unroute(f"**{grant}")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(response.value.status, 403)
+        self.assertEqual(
+            response.value.json(), {"error": "forbidden", "reason": "platform_admin_required"}
+        )
         self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.assertEqual(

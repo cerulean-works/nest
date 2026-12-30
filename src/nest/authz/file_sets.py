@@ -339,13 +339,13 @@ class FileSetService:
         Raises [`db.DatabaseError`]: The transaction is not open (`INTRANS`)
             when the block ends. Three cases leave it so: a statement failed and
             the block caught its error (the transaction is in error); the
-            transaction was rolled back by hand or its connection was closed
-            (the connection is idle); the connection was lost (its status is
-            unknown to the driver). In none of them can the commit that ends
-            the block commit the work of the act, and the driver raises nothing.
-            So the helper looks before the connection goes back and commits: the
-            act ends with an error, reports no change that was not made and
-            writes no line.
+            transaction was rolled back by hand (the connection is idle); the
+            connection was lost or closed (its status is unknown to the
+            driver). In none of them can the commit that ends the block commit
+            the work of the act, and the driver raises nothing. So the helper
+            looks before the connection goes back and commits: the act ends
+            with an error, reports no change that was not made and writes no
+            line.
         """
         with self.database.connection() as conn:
             with transaction(self.database, conn, what) as cursor:
@@ -369,7 +369,8 @@ class FileSetService:
         """Runs the block in one transaction only if the caller may do `action` now.
 
         The transaction is opened by [`FileSetService._transaction`], which ends
-        the act with an error when it is in error at the end of the block.
+        the act with an error when its transaction is not open at the end of
+        the block.
 
         The row of the Project is locked first; the role of the caller and the row
         of the file set are read after the lock, so a removal or a demotion of the
@@ -1137,6 +1138,11 @@ class FileSetService:
         Marks a file set that is ready kept, so that it does not expire, or not kept. The
         User who made it while they are not a viewer, and the Owners and Admins.
 
+        A call that asks for the mark the file set has already changes nothing: the
+        file set is answered as it stands and no row is written. The time of
+        expiry is set from the days of the Project only when a kept file set
+        stops being kept.
+
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
         Raises [`db.FileSetStateError`]: As `FileSetStore.set_kept`.
         """
@@ -1171,8 +1177,14 @@ class FileSetService:
         Asks for the deletion of a file set, with or without its names. The User who made
         the file set, whoever their role is now, and the Owners and Admins.
 
+        A deletion asked again is answered as the set stands, and no row is written,
+        as nothing changed. With the names, when they are still there on a set that is
+        `deleting` or `deleted`, they are removed and `file_set.names_removed` is
+        written alone. The right is checked first in every case.
+
         Raises [`db.FileSetNotFoundError`], [`authz.AccessDeniedError`]: As `get`.
-        Raises [`db.FileSetStateError`]: As `FileSetStore.request_deletion`.
+        Raises [`db.FileSetStateError`]: The file set is `deleted` and its names are
+            not asked for, or are gone already. No row is written.
         """
         events: list[PendingEvent] = []
         with self._allowed(
@@ -1186,20 +1198,23 @@ class FileSetService:
             found = self.store.request_deletion(
                 grant.found.id, remove_names=remove_names, conn=grant.conn
             )
-            events.append(
-                self._record(
-                    grant.cursor,
-                    principal,
-                    "file_set.delete_requested",
-                    found.project_id,
-                    {
-                        "from_state": grant.found.state,
-                        "remove_names": remove_names,
-                        **_totals(found),
-                    },
-                    resource_id=str(found.id),
+            # A deletion asked again changes nothing and is recorded by no row;
+            # the names, when they go, are recorded alone.
+            if grant.found.state != found.state:
+                events.append(
+                    self._record(
+                        grant.cursor,
+                        principal,
+                        "file_set.delete_requested",
+                        found.project_id,
+                        {
+                            "from_state": grant.found.state,
+                            "remove_names": remove_names,
+                            **_totals(found),
+                        },
+                        resource_id=str(found.id),
+                    )
                 )
-            )
             self._names_removed(principal, grant, found, events)
         self.audit.log_and_seal(events)
         return FileSetView.of(found, names=True)
@@ -1259,7 +1274,34 @@ class FileSetService:
         ):
             role = self._role_in(cursor, pid, principal.user_id)
             seen = decide(principal, role, Action.FILE_SET_SEE)
-            held = self.store.held_bytes(pid)
+            if seen:
+                # On the connection of the act: a second one is not taken.
+                held = self.store.held_bytes(pid, conn=cursor.connection)
         if not seen:
             self._refuse(principal, Action.FILE_SET_SEE, seen, pid, hidden=_NO_PROJECT)
         return held
+
+    def days(self, principal: Principal, project_id: UUID | str) -> int | None:
+        """
+        The days the Project set for its file sets, or `None` when the days of
+        the deployment apply to it. Every member reads them, viewers too.
+        Nothing is recorded: a read of the days is no change.
+
+        Raises [`db.FileSetNotFoundError`]: No Project with that ID that is not
+            deleted, or the caller is not a member of it.
+        Raises [`authz.AccessDeniedError`]: The session of the caller may not
+            read the Project.
+        """
+        pid = as_uuid(project_id, "project_id")
+        days: int | None = None
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "read the days of a Project") as cursor,
+        ):
+            role = self._role_in(cursor, pid, principal.user_id)
+            seen = decide(principal, role, Action.PROJECT_READ)
+            if seen:
+                days = self.store.retention_days(pid, conn=cursor.connection)
+        if not seen:
+            self._refuse(principal, Action.PROJECT_READ, seen, pid, hidden=_NO_PROJECT)
+        return days

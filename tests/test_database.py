@@ -814,9 +814,12 @@ class ControllerDatabaseTests(PostgresTestCase):
 
     def test_ambiguous_submission_record_names_its_execution_directory(self):
         url, hpc, settings = self.slurm_controller_settings()
-        hpc.hang_ssh("sbatch --parsable", after=True)
+        # The fake SSH runs the command to its end before exiting 255, so the one
+        # sbatch call has finished before the Controller reports the lost connection;
+        # no wall-clock timeout races starting the fake SSH.
+        hpc.drop_ssh("sbatch --parsable")
         with (
-            controller_at_free_port(**settings, NEST_SSH_TIMEOUT="1") as (_, stub, _a),
+            controller_at_free_port(**settings) as (_, stub, _a),
             self.assertRaises(grpc.RpcError) as caught,
         ):
             stub.Execute(
@@ -833,15 +836,19 @@ class ControllerDatabaseTests(PostgresTestCase):
         self.assertEqual(row["status"], "unknown")
         self.assertEqual(row["error_kind"], "submission_unknown")
         self.assertIsNone(row["slurm_job_id"])
+        # Why is in the record; the caller gets the text of the kind.
+        self.assertIn("SSH disconnected during sbatch", row["error_message"])
+        details = error.details() or ""  # ty: ignore[missing-attribute]
+        self.assertNotIn("SSH disconnected", details)
+        self.assertTrue(
+            details.startswith("Nest could not confirm whether Slurm accepted the job"), details
+        )
         # The record alone is enough to find the execution directory and its output.
         self.assertEqual(row["execution_id"], execution_id)
         self.assertEqual(row["job_dir"], str(hpc.base / "jobs" / execution_id))
         self.assertTrue((hpc.base / "jobs" / execution_id / "input.pkl").exists())
         # The caller has the ID of the record and of the log line that names the directory.
-        self.assertIn(
-            f"Request ID: {row['request_id']}.",
-            error.details(),  # ty: ignore[missing-attribute]
-        )
+        self.assertIn(f"Request ID: {row['request_id']}.", details)
 
     def test_failure_before_submission_is_recorded_without_a_slurm_job(self):
         url, hpc, settings = self.slurm_controller_settings()

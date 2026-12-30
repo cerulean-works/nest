@@ -59,9 +59,10 @@ The CPU-hours are left out by the same `running`, `pending` and `unavailable`
 attempts. For `incomplete` each figure has its own rule: an attempt is incomplete
 for the CPU-hours when its record has no `cpu=` or no start and end. The Console
 knows only the counts, not which attempts they are, so when either figure leaves
-an attempt out as incomplete it shows a second notice as well, *For the
-CPU-hours: …*, with the counts of the CPU-hours. An attempt without `cpu=` is
-never counted as zero.
+an attempt out as incomplete it shows a notice for each that leaves any out, *For
+the GPU-hours: …* and *For the CPU-hours: …*, with the counts of that figure.
+Where both leave out the same attempts, one notice says so for both. An attempt
+without `cpu=` is never counted as zero.
 
 ### Time ranges
 
@@ -80,10 +81,14 @@ was picked, or after the range picked was read again, changes nothing. When the
 page's first read ends that way, it shows the error with *Try again* and no
 figure. The Console checks the shape of every answer of this page before it
 draws a figure from it. A Project's usage page and the admin usage page get the
-same correction: only the newest of their reads counts. On them, a read made
-after the range changes ends after the same 30 seconds, and their first read has
-no limit. They do not check the shape of an answer and do not mark figures as
-from an earlier range.
+same correction: only the newest of their reads counts. They too mark figures
+from an earlier range and offer *Try again* after a read that failed. On them, a
+read made after the range changes ends after the same 30 seconds, and their first
+read has no limit. They do not check the shape of an answer.
+
+*This month* is the UTC month in which it was picked or tried again. An answer
+that comes just after that month has ended still shows it, until another range
+is picked and *This month* again.
 
 ### CPU-hours
 

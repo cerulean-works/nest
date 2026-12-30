@@ -13,8 +13,10 @@
 	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { UsageView } from '#lib/usage-view.svelte.ts';
 	import {
+		cpuUncountedText,
 		elsewhereText,
 		hours,
+		leftOutDifferently,
 		readOwnUsage,
 		sumUncounted,
 		uncountedText,
@@ -79,9 +81,12 @@
 	];
 	let sort = $state({ id: 'own', desc: true });
 	// Attempts the Projects' totals leave out (counts only: no member is named).
-	const projectsLeftOut = $derived(
-		uncountedText(sumUncounted(usage.projects.map((p) => p.total.uncounted)))
+	const projectsUncounted = $derived(sumUncounted(usage.projects.map((p) => p.total.uncounted)));
+	const projectsLeftOut = $derived(uncountedText(projectsUncounted));
+	const projectsCpuUncounted = $derived(
+		sumUncounted(usage.projects.map((p) => p.total.cpu_uncounted))
 	);
+	const projectsCpuLeftOut = $derived(cpuUncountedText(projectsCpuUncounted, projectsUncounted));
 	const elsewhere = $derived(elsewhereText(usage.elsewhere));
 </script>
 
@@ -128,7 +133,14 @@
 				/>
 				{#if projectsLeftOut}
 					<p class="mt-2 text-body text-muted-foreground">
-						{m.usage_projects_left_out({ left: projectsLeftOut })}
+						{leftOutDifferently(projectsCpuUncounted, projectsUncounted)
+							? m.usage_projects_left_out_gpu({ left: projectsLeftOut })
+							: m.usage_projects_left_out({ left: projectsLeftOut })}
+					</p>
+				{/if}
+				{#if projectsCpuLeftOut}
+					<p class="mt-2 text-body text-muted-foreground">
+						{m.usage_projects_left_out_cpu({ left: projectsCpuLeftOut })}
 					</p>
 				{/if}
 				{#if elsewhere}

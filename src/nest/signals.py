@@ -80,9 +80,10 @@ SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     # good because it was not a plain file in the attempt's directory (`refused`),
     # or a try that failed and stays due (`retry`).
     "input_delete": {"outcome": ("deleted", "missing", "refused", "retry")},
-    # Environment GC: an environment removed, a stale runtime of one removed, or
-    # a pass that failed before it finished (`failed`).
-    "env_gc": {"outcome": ("removed", "runtime_removed", "failed")},
+    # Environment GC: an environment removed, a stale runtime of one removed, one of
+    # them moved away and not put back (`stranded`), or a pass that failed before it
+    # finished (`failed`).
+    "env_gc": {"outcome": ("removed", "runtime_removed", "stranded", "failed")},
     # The wheel store's cleanup, one line per pass and outcome: it `removed` something,
     # `put_back` files that a run needed again, `kept` files aside that it could neither
     # delete nor put back, or `failed` before it finished.

@@ -39,7 +39,7 @@ import psycopg
 from admin_fixture import owned_project
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from postgres_fixture import PostgresTestCase, connect
-from test_google_auth import free_port
+from test_google_auth import start_on_free_port
 from test_registry_admission import _Base as _AdmissionBase
 
 from nest.admission import AdmissionRefusedError, RegistryAdmission, SubmissionRequest
@@ -1187,25 +1187,29 @@ class AdminHTTPTests(_Base):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(
+                config,
+                self.db,
+                sign_in=sign_in,
+                provider_policy=ProviderPolicy("environment", "nano"),
+            )
+
+        port, self.http = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.http = start_auth_service(
-            config,
-            self.db,
-            sign_in=sign_in,
-            provider_policy=ProviderPolicy("environment", "nano"),
-        )
         self.addCleanup(self.http.stop)
         self.sessions = SessionStore(self.db)
         self.tokens: list[str] = []
@@ -1734,25 +1738,29 @@ class AdminInterconnectHTTPTests(_AdmissionBase):
         super().setUp()
         self.fake = FakeGoogle()
         self.addCleanup(self.fake.close)
-        port = free_port()
+
+        def start(port: int):
+            base = f"http://127.0.0.1:{port}"
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": self.url,
+                    "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
+                    "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
+                    "NEST_GOOGLE_REDIRECT_URL": f"{base}/auth/google/callback",
+                    "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
+                }
+            ).google
+            assert config is not None
+            sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
+            return start_auth_service(
+                config,
+                self.db,
+                sign_in=sign_in,
+                provider_policy=ProviderPolicy("environment", "nano"),
+            )
+
+        port, self.http = start_on_free_port(start)
         self.base = f"http://127.0.0.1:{port}"
-        config = load_controller_config(
-            {
-                "NEST_DATABASE_URL": self.url,
-                "NEST_GOOGLE_CLIENT_ID": CLIENT_ID,
-                "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
-                "NEST_GOOGLE_REDIRECT_URL": f"{self.base}/auth/google/callback",
-                "NEST_AUTH_HTTP_BIND": f"127.0.0.1:{port}",
-            }
-        ).google
-        assert config is not None
-        sign_in = GoogleSignIn(config, self.db, endpoints=self.fake.endpoints, timeout=5)
-        self.http = start_auth_service(
-            config,
-            self.db,
-            sign_in=sign_in,
-            provider_policy=ProviderPolicy("environment", "nano"),
-        )
         self.addCleanup(self.http.stop)
         self.tokens: list[str] = []
         self.operator = self.identities.create_user(display_name="operator").id

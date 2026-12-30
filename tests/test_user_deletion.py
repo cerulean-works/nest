@@ -613,7 +613,11 @@ class DeletionConcurrencyTests(_DeletionBase):
         self.fail(f"expected {count} waiters: {query}")
 
     def wait_for_lock_waiters(self, count: int):
-        self.wait_for("SELECT count(*) FROM pg_locks WHERE NOT granted", count)
+        self.wait_for(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+            "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()",
+            count,
+        )
 
     def in_background(self, call):
         outcome: dict[str, object] = {}

@@ -8,6 +8,9 @@ name: HPC runtime image
 
 on:
   pull_request:
+    paths-ignore:
+      - docs/**
+      - console/**
   push:
     branches: [main]
     tags: ["v*"]

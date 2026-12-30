@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar
+from unittest import mock
 
 from test_console import _evidence
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
@@ -24,6 +25,7 @@ from test_registry_admission import browser
 
 from nest.auth import INSECURE_SESSION_COOKIE
 from nest.authz import AdminService
+from nest.authz.usage import parse_range
 
 SLURM_TIME = "%Y-%m-%dT%H:%M:%S"
 
@@ -650,7 +652,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         tile = page.get_by_label("Your CPU-hours", exact=True)
         tile.wait_for()
         self.assertIn("26", tile.inner_text())
-        self.assertIn("6", page.get_by_label("Your GPU-hours", exact=True).inner_text())
+        self.assertEqual(
+            page.get_by_label("Your GPU-hours", exact=True).inner_text(), "6\nGPU-hours"
+        )
         page.get_by_text("The CPU-hours are CPUs allocated", exact=False).wait_for()
         # One Platform: no table that would repeat the total.
         self.assertEqual(page.get_by_role("table", name="CPU-hours by Platform").count(), 0)
@@ -681,7 +685,8 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             "For the CPU-hours: 1 attempt isn’t counted: 1 without a complete Slurm record.",
             exact=True,
         ).wait_for()
-        # Nothing is left out of the GPU-hours: no notice without the prefix.
+        # Nothing is left out of the GPU-hours: no notice for them, with the prefix or without.
+        self.assertEqual(page.get_by_text("For the GPU-hours:", exact=False).count(), 0)
         self.assertEqual(
             page.get_by_text(
                 "1 attempt isn’t counted: 1 without a complete Slurm record.", exact=True
@@ -1175,11 +1180,18 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
     def setUp(self):
         super().setUp()
         # The runs are from the days before this month: `Last 30 days` holds them, `This
-        # month` holds nothing, so the figures of the two ranges differ. The browser's clock
-        # is on a day after them; Nest is never asked for a range that lies in the future.
+        # month` holds nothing, so the figures of the two ranges differ. Both clocks are on
+        # a fixed day after them, so the test does not depend on the day it runs; Nest is
+        # never asked for a range that lies in the future.
+        self.clock_time = datetime(2026, 12, 28, 5, tzinfo=UTC)
+        patcher = mock.patch(
+            "nest.auth.usage_api.parse_range",
+            lambda start, end: parse_range(start, end, now=self.clock_time),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.ran_late()
         self.scenario()
-        self.clock_time = datetime(2026, 12, 28, 5, tzinfo=UTC)
 
     def ran_late(self):
         self.start = datetime(2026, 11, 29, 12, tzinfo=UTC)
@@ -1222,6 +1234,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
 
     def test_a_malformed_answer_shows_the_error_and_a_retry_reads_the_figures(self):
         page = self.open_as(self.member)
+        page.clock.install(time=self.clock_time)
         page.set_viewport_size({"width": 360, "height": 800})
         asked: list[str] = []
 
@@ -1251,7 +1264,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         again.click()
         page.get_by_role("table", name=self.TABLE).wait_for()
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_role("button", name="Try again", exact=True).count(), 0)
         self.assertEqual(self.reads(), 2)
         self.assertEqual(self.problems, [])
@@ -1261,7 +1274,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.set_viewport_size({"width": 360, "height": 800})
         asked: list[str] = []
         held = self.holds(page, asked)
-        page.clock.install()
+        page.clock.install(time=self.clock_time)
         # The page is not waited for: its first read is the one never answered.
         page.goto(f"{self.base}/console#/usage")
         self.wait_for_reads(page, asked, 1)
@@ -1279,7 +1292,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.get_by_role("button", name="Try again", exact=True).click()
         page.get_by_role("table", name=self.TABLE).wait_for()
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(self.reads(), 2)
         self.assertEqual(self.problems, [])
 
@@ -1293,7 +1306,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         page.set_viewport_size({"width": 360, "height": 800})
         self.go("/usage", "GPU usage", page)
         page.get_by_role("table", name=self.TABLE).wait_for()
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_role("alert").count(), 0)
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
         asked: list[str] = []
@@ -1302,7 +1315,7 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         self.wait_for_reads(page, asked, 1)
         old = page.get_by_text(self.OLD, exact=False)
         old.wait_for()
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(asked, ["/api/usage?from=2026-12-01"])
         self.assertEqual(page.get_by_role("alert").count(), 0)
         self.snapshot("old-pending", page)
@@ -1310,14 +1323,14 @@ class UsageAnswerBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         error = page.get_by_role("alert")
         error.wait_for()
         self.assertIn("These figures couldn’t be read for that range.", error.inner_text())
-        self.assertIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "6\nGPU-hours")
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 1)
         self.snapshot("old-failed", page)
         self.release(page, held)
         page.get_by_role("button", name="Try again", exact=True).click()
         old.wait_for(state="hidden")
         self.assertEqual(page.get_by_role("alert").count(), 0)
-        self.assertNotIn("6", self.gpu_hours(page))
+        self.assertEqual(self.gpu_hours(page), "0\nGPU-hours")
         self.assertEqual(page.get_by_text(self.OLD, exact=False).count(), 0)
         # Both reads of that range were made: the one never answered and the retry.
         self.assertEqual(

@@ -311,7 +311,8 @@ class RoleConcurrencyTests(_RoleBase):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             waiting = self.sql(
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
             )[0][0]
             if waiting >= count:
                 return

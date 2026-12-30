@@ -565,14 +565,18 @@ def test_a_poll_that_cannot_renew_the_login_does_not_affect_the_call(fast_polls)
     progress, stream = plain()
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    for _ in range(100):
-        if progress._lost:
-            break
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._text == "Waiting (last seen: queued on Slurm)"
-    progress.finished()
-    assert polls.count == 2
-    assert lines(stream)[1:] == ["nest: Queued on Slurm (job 4)", "nest: Finished in 0s"]
+    try:
+        assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
+        assert progress._text == "Waiting (last seen: queued on Slurm)"
+        progress.finished()
+        assert polls.count == 2
+        assert lines(stream)[1:] == ["nest: Queued on Slurm (job 4)", "nest: Finished in 0s"]
+    finally:
+        progress.close()
 
 
 def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_polls):
@@ -582,18 +586,22 @@ def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_pol
     progress, stream = plain(clock)
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    for _ in range(100):
-        if progress._lost:
-            break
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._text == "Waiting (last seen: queued on Slurm)"
-    clock.advance(3720)
-    progress.failed(ConnectionError("gone"))
-    assert lines(stream)[-1] == (
-        "nest: Failed after 1h 02m (last seen: queued on Slurm). "
-        "Error: ConnectionError: gone. "
-        f"See `nest execution status {EXECUTION_ID}`."
-    )
+    try:
+        assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
+        assert progress._text == "Waiting (last seen: queued on Slurm)"
+        clock.advance(3720)
+        progress.failed(ConnectionError("gone"))
+        assert lines(stream)[-1] == (
+            "nest: Failed after 1h 02m (last seen: queued on Slurm). "
+            "Error: ConnectionError: gone. "
+            f"See `nest execution status {EXECUTION_ID}`."
+        )
+    finally:
+        progress.close()
 
 
 def test_polling_ends_once_the_call_runs(fast_polls):
@@ -1313,11 +1321,19 @@ def test_catch_up_waits_out_an_active_rate_limit_backoff(fast_polls):
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
     progress.observe(recorded("PREPARING", BUILDING, "environment_build"))
-    deadline = time.monotonic() + 5
-    while polls.count < 1 and time.monotonic() < deadline:
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while polls.count < 1 and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    threading.Event().wait(0.05)  # the poller is now backing off for 60 s or more
-    assert polls.count == 1
+    assert polls.count == 1, (polls.count, poller.is_alive())
+    deadline = time.monotonic() + 30
+    while (
+        progress._not_before <= time.monotonic()
+        and poller.is_alive()
+        and time.monotonic() < deadline
+    ):
+        threading.Event().wait(0.01)
+    assert progress._not_before > time.monotonic(), (progress._not_before, poller.is_alive())
     progress.catch_up()
     assert polls.count == 1  # skipped: no GetExecution before the backoff ends
     progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
@@ -1333,10 +1349,11 @@ def test_polling_gives_up_after_bounded_rate_limit_refusals(fast_polls, monkeypa
     progress, _ = plain()
     progress.start()
     progress.accepted(EXECUTION_ID, poll=polls)
-    deadline = time.monotonic() + 5
-    while not progress._lost and time.monotonic() < deadline:
+    poller = next(t for t in progress._threads if t.name == "nest-progress-poller")
+    deadline = time.monotonic() + 30
+    while not progress._lost and poller.is_alive() and time.monotonic() < deadline:
         threading.Event().wait(0.01)
-    assert progress._lost
+    assert progress._lost, (progress._lost, poller.is_alive(), polls.count)
     assert polls.count == polling_module.MAX_REFUSALS + 1
     progress.close()
 

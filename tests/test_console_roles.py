@@ -189,11 +189,31 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         self.open_person("builder", "Bob Builder")
         self.page.get_by_role("button", name="Make administrator").click()
         dialog = self.dialog()
-        self.page.wait_for_load_state("networkidle")
-        # Another administrator removes this admin's role while the dialog is open.
-        self.identities.revoke_platform_role(me, revoked_by_user_id=carol, reason="rotation")
         dialog.get_by_label("Reason", exact=True).fill("late change")
-        dialog.get_by_role("button", name="Make administrator", exact=True).click()
+        grant = f"/api/admin/users/{self.bob}/platform-admin/grant"
+        revoked: list[str] = []
+
+        def revoke_when_posted(route):
+            if route.request.method == "POST":
+                # Another administrator removes this admin's role as the dialog posts its
+                # change, before the server sees it, so the server refuses the change.
+                self.identities.revoke_platform_role(
+                    me, revoked_by_user_id=carol, reason="rotation"
+                )
+                revoked.append(route.request.url)
+            route.continue_()
+
+        self.page.route(f"**{grant}", revoke_when_posted)
+        with self.page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith(grant)
+        ) as response:
+            dialog.get_by_role("button", name="Make administrator", exact=True).click()
+        self.page.unroute(f"**{grant}")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(response.value.status, 403)
+        self.assertEqual(
+            response.value.json(), {"error": "forbidden", "reason": "platform_admin_required"}
+        )
         self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="Users").count(), 0)
         self.assertEqual(self.roles(self.bob), [])

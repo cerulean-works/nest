@@ -7,9 +7,9 @@
 		<title>Nest Console</title>
 		<link rel="icon" href="/console/cerulean-mark.png" type="image/png" />
 		<script>
-			// The appearance chosen in the account menu (#lib/theme.ts), applied before the body
-			// paints; `system` follows the operating system while the page is open. The listener
-			// allows this one inline script by its hash.
+			// The appearance chosen in the account menu (#lib/theme.svelte.ts), applied before the
+			// body paints; `system` follows the operating system while the page is open. The
+			// listener allows this one inline script by its hash.
 			(() => {
 				const root = document.documentElement;
 				const media = matchMedia('(prefers-color-scheme: dark)');
@@ -24,7 +24,7 @@
 				media.addEventListener('change', apply);
 			})();
 		</script>
-		<link href="/console/_app/immutable/bundle.Dunf64rC.js" rel="modulepreload">
+		<link href="/console/_app/immutable/bundle.B4THHELI.js" rel="modulepreload">
 		
 		<link href="/console/_app/immutable/assets/bundle.WijLfJHP.css" rel="stylesheet">
 	</head>
@@ -40,7 +40,7 @@
 
 					const element = document.currentScript.parentElement;
 
-					import("/console/_app/immutable/bundle.Dunf64rC.js").then((app) => {
+					import("/console/_app/immutable/bundle.B4THHELI.js").then((app) => {
 						app.start(element)
 					});
 				}

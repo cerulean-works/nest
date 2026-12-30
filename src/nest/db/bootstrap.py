@@ -30,13 +30,6 @@ logger = get_logger("nest.db.bootstrap")
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 """The issuer values Google uses in ID tokens."""
 
-AUDIT_EVENTS = (
-    "bootstrap_completed",
-    "bootstrap_refused",
-    "platform_role_granted",
-    "platform_role_revoked",
-)
-
 _CLAIM_REASON = "First verified sign-in of NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL"
 
 _AUDIT_COLUMNS = (

@@ -22,6 +22,15 @@ export class UsageView<T> {
 	/** The API query of the figures shown; empty for the load's answer, which has no query. */
 	#loaded = $state('');
 	#again = $state(0);
+	/**
+	 * The API query of the range picked, or null when it has none. Worked out when the range is
+	 * picked and at each try, not from the clock in between: "This month" is another query once the
+	 * month ends, and a read on its way then would answer neither.
+	 */
+	#picked = $derived.by(() => {
+		void this.#again;
+		return rangeQuery(this.range);
+	});
 	#newest = 0;
 	#path: () => string;
 	#initial: () => T;
@@ -62,7 +71,8 @@ export class UsageView<T> {
 		});
 		$effect(() => {
 			void this.#again;
-			const query = rangeQuery(this.range);
+			void rangeQuery(this.range); // Follows the range itself, also when it asks for the same.
+			const query = this.#picked;
 			// A range with no query (custom dates that are incomplete or reversed) is not being
 			// read: nothing is asked and nothing failed, so no failure is shown.
 			if (query === null) {
@@ -79,12 +89,12 @@ export class UsageView<T> {
 			this.failed = false;
 			this.#read(this.#path(), asked, USAGE_TIMEOUT_MS).then(
 				(answer) => {
-					if (number !== this.#newest || rangeQuery(this.range) !== asked) return;
+					if (number !== this.#newest || this.#picked !== asked) return;
 					this.#loaded = asked;
 					this.value = answer;
 				},
 				() => {
-					if (number !== this.#newest || rangeQuery(this.range) !== asked) return;
+					if (number !== this.#newest || this.#picked !== asked) return;
 					this.failed = true;
 				}
 			);
@@ -98,8 +108,7 @@ export class UsageView<T> {
 
 	/** The figures shown are not those of the range picked: its read is pending or has failed. */
 	get stale(): boolean {
-		const query = rangeQuery(this.range);
-		return query !== null && query !== this.#loaded;
+		return this.#picked !== null && this.#picked !== this.#loaded;
 	}
 
 	/** Reads the range picked again, after a read that failed. */

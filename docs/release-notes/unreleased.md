@@ -711,6 +711,91 @@
   and the address of the client, and `controller` when the Controller does
   the act on its own. Before, it said `database`. The seven other calls,
   the SDK and the CLI come with the next parts. No migration.
+- **File transfer, part 4b-1b (#527).** Nothing changes for users of the SDK
+  or of the CLI yet: no call of the SDK and no command of the CLI reaches a
+  file set before the next parts. The Controller now serves the seven other
+  calls of its protocol on file sets, so a client that speaks gRPC can call
+  them: `ListFileSets` (the file sets of a Project, newest first, 100 at a
+  time, with what they hold together in bytes on the first page),
+  `GetFileSetPages` (the hash of each page of the manifest),
+  `GetFileSetFiles` (the file list of a set that is `ready`, one page of the
+  manifest at a time), `GetFileSetDownloadLinks` (the download links of one
+  page, cut when its links alone pass 3 MiB), `SetFileSetKept`, `GetProjectFileDays`
+  (the days that apply to a file set of the Project, for every member) and
+  `DeleteFileSet` (with or without the names of the set). They run
+  `nest.authz.FileSetService` under the rights of the parts before, and each
+  refusal sets `nest-error-kind`. As the six calls before them, the seven
+  end with `FAILED_PRECONDITION` and the kind `file_sets_unavailable` on a
+  Controller that has no database or has authentication off, and an error
+  the Controller did not expect ends them with `INTERNAL` and one fixed
+  sentence. `ListFileSets` and `GetProjectFileDays` write no row in the audit
+  log when they are allowed, and `GetFileSetPages` writes none either, since
+  its answer holds no name of a file; the other four write the rows the parts
+  before named, with where the call came from, and their lines are written
+  after the transaction of the act. No migration.
+- **File transfer, part 4b-1b: a deletion asked again (#527).** `DeleteFileSet`
+  on a file set whose deletion was asked answers the set as it stands and writes
+  no row in the audit log, as nothing changed. With `remove_names`, when the
+  names are still there on a file set that is `deleting` or `deleted`, the names
+  are removed and `file_set.names_removed` is written alone. A file set that is
+  `deleted` is not deleted again, unless the call removes names that are still
+  there. The right is checked first in every case. No migration.
+- **File transfer, part 4b-1b: a kept mark asked for again (#527).** A call
+  of `SetFileSetKept` that asks for the mark the file set has already changes
+  nothing: the file set is answered as it stands, its row does not change and
+  no row is written in the audit log. The time of expiry is set from the days
+  of the Project only when a kept file set stops being kept. No migration.
+- **File transfer, part 4b-1b: the kind `file_store_off` (#527).** On a Controller
+  that has the file store off, a call that needs the file store answers
+  `UNAVAILABLE` with the kind `file_store_off` and the message "This Controller
+  has the file store off. Ask the operator to turn it on." A file store that is
+  set but cannot be reached or that refuses keeps the kind `file_store`, with
+  "unavailable, try again". No migration.
+- **File transfer, part 4b-2a (#527).** The SDK now reads the file sets of a
+  Project: `nest.file_set(file_set_id)` answers one file set,
+  `nest.file_sets()` answers them newest first, 100 at a time, and
+  `nest.project_file_days()` answers how many days a file set that is not kept
+  stays. Each needs a session of a User and names the Project of the call. A
+  call on a file set that the Controller refuses raises one of nine classes
+  under `nest.errors.FileSetError`, with the message of the Controller as it
+  was sent; a link to a file is written to no log. On file sets the SDK sends
+  20 calls at once, then 20 more at once every 5 seconds (4 calls a second on
+  average), at one rate for the process. After the Controller refused a call
+  for its rate, the SDK sends it again: at most 8 times with the kind
+  `rate_limited`, at most 3 times with no kind, and each count is for one
+  call alone. A call that changes a file set is sent again only after a
+  refusal with the kind `rate_limited`; when such a call ends and its answer
+  does not say whether it ran, `nest.errors.FileSetUnknownError` is raised.
+  The message of the Controller comes through only with a kind it names on a
+  call on file sets; with none, or with any other kind, the error has a text
+  Nest writes itself, and nothing of the call that ended is chained to an error.
+  A seal has a deadline of 300 seconds and is asked again for at most 20
+  minutes, and no call of it is sent or ends after them. Still no file goes
+  through a link, so a folder cannot be sent from end to end before the next
+  parts. See *File sets* on the pages of the SDK and of the errors. No migration.
+- **File transfer, part 4b-2b (#527).** The SDK now sends a folder from end to
+  end. `nest.send_files(directory, *, label="", file_set_id=None, jobs=4,
+  exclude=())` walks the folder, makes a file set, puts the pages of its
+  manifest, sends each file through its link and seals the set, and answers the
+  file set in the state `ready`. With `file_set_id` it takes up again a set
+  that was not sealed and sends only the pages the set did not accept and the
+  files it has not got; a folder that is no longer the one of the set raises
+  `FileChangedError` and sends nothing. Files are sent at most `jobs` at a
+  time (from 1 to 16). `exclude=` takes patterns on the paths of the files and
+  leaves the matching files out. One line on stderr says how many files and
+  bytes are sent, before the first call. A link the file store refused is asked
+  for again, three times in all. Three errors made on the machine of the user
+  are added: `InvalidManifestError`, `FileChangedError` and `FileTransferError`.
+  No command of the command line sends a folder before the next parts. No
+  migration. See *Send a folder* on the page of the SDK and *Errors made on
+  your machine* on the page of the errors.
+- **File transfer, part 4b-2b: the wait for a new file (#527).** Before a file
+  is hashed, the SDK now waits until it is two seconds old, at most three
+  seconds for one file and none for an older file, so that a rewrite of the
+  same size inside the second of its last change is seen on a file system that
+  keeps whole seconds. A file that is still too new then ends the send with
+  `InvalidManifestError`. The wait does not close every case: see *A file
+  changed just before the send* on the page of the SDK. No migration.
 
 ## Run archive
 
@@ -845,6 +930,18 @@
     stops at 20,000 names without saying so; and `environments/.gc-trash` can
     be replaced after its check.
 - **The S3 settings are handled like the other credentials.** No setting changes.
+
+- **Environment GC looks twice (#435).** This changes `NEST_ENV_GC_DAYS` on
+  every Platform; it stays off by default and behind
+  `NEST_MAINTENANCE_ALLOW_UNSAFE`. After an environment or a runtime is moved
+  away, its use mark is read again, and it is put back if a run renewed the mark
+  since the first look. The database is read again before each login-node command
+  (at most 400 environments) instead of once for the whole pass. If a directory
+  can't be put back, the command fails, deletes nothing and records it as stranded
+  (a count in `environment.collected`, and `nest_env_gc_total{outcome="stranded"}`).
+  GC only renames, never copies: it moves nothing when `.gc-trash` is on another file
+  system, keeps an environment whose `runtimes` is, stops when a move turns out to
+  be a copy, and never deletes what is on another file system.
 
 ## Platforms
 

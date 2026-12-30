@@ -49,6 +49,29 @@ class FileSetServiceStandIn:
     def get(self, principal: Any, file_set_id: Any) -> Any:
         return self._asked("get", principal, file_set_id)
 
+    def pages(self, principal: Any, file_set_id: Any) -> Any:
+        return self._asked("pages", principal, file_set_id)
+
+    def manifest_page(self, principal: Any, file_set_id: Any, number: Any) -> Any:
+        return self._asked("manifest_page", principal, file_set_id, number)
+
+    def list(self, principal: Any, project_id: Any, *, after: Any = None) -> Any:
+        return self._asked("list", principal, project_id, after=after)
+
+    def held_bytes(self, principal: Any, project_id: Any) -> Any:
+        return self._asked("held_bytes", principal, project_id)
+
+    def days(self, principal: Any, project_id: Any) -> Any:
+        return self._asked("days", principal, project_id)
+
+    def remove_names(self, principal: Any, file_set_id: Any) -> Any:
+        return self._asked("remove_names", principal, file_set_id)
+
+    def request_deletion(
+        self, principal: Any, file_set_id: Any, *, remove_names: bool = False
+    ) -> Any:
+        return self._asked("request_deletion", principal, file_set_id, remove_names=remove_names)
+
     def put_page(self, principal: Any, file_set_id: Any, data: bytes, *, limits: Any) -> Any:
         return self._asked("put_page", principal, file_set_id, data, limits=limits)
 
@@ -57,6 +80,12 @@ class FileSetServiceStandIn:
 
     def missing(self, principal: Any, file_set_id: Any, number: int) -> Any:
         return self._asked("missing", principal, file_set_id, number)
+
+    def download_links(self, principal: Any, file_set_id: Any, number: Any) -> Any:
+        return self._asked("download_links", principal, file_set_id, number)
+
+    def set_kept(self, principal: Any, file_set_id: Any, kept: Any, *, limits: Any) -> Any:
+        return self._asked("set_kept", principal, file_set_id, kept, limits=limits)
 
     def seal(
         self,

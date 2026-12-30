@@ -41,7 +41,10 @@ import base64
 import hashlib
 import hmac
 import os
+import ssl
 import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self, cast
@@ -54,6 +57,8 @@ XML_HEAD = '<?xml version="1.0" encoding="UTF-8"?>\n'
 S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 NO_CONFIGURATION = "The bucket does not have this configuration."
+PUT_PART = 1024 * 1024
+"""How many bytes of the body of a `PUT` are read before `during_put` is called."""
 
 
 class FileStore:
@@ -124,8 +129,33 @@ class FileStore:
         self.failures: list[str] = []
         self.now = _now
         """The clock; a test sets it to make a link expired."""
+        self.refuse_links = 0
+        """How many requests through a link are refused next, be it one to upload
+        or one to download, each with the 403 a store answers to a link that
+        ran out or was not signed right; each such request takes one off the
+        count."""
+        self.during_put: Callable[[str], None] | None = None
+        """A call made after the first `PUT_PART` bytes of the body of a `PUT`
+        were read and before the rest, with the key of the object: a test
+        changes a file in the middle of its sending. The body of any other
+        request is read at once."""
+        self.early: tuple[int, int, float] | None = None
+        """When set, the status the stand-in answers to the next upload through a
+        link, the bytes of its body it reads first, and for how many seconds it
+        then holds the connection open without reading on; the rest of the body
+        is not read."""
+        self.silent: float = 0.0
+        """When above zero, for how many seconds the next upload through a link
+        is held with nothing of its body read and nothing answered: a store
+        that answers nothing. The count is set back to zero then."""
+        self.refuse_unread = 0
+        """How many requests through a link are refused next before their body
+        is read, each with the 403 a store answers to a link that ran out. The
+        connection is closed then, with its body unread."""
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
+        self._scheme = "http"
+        """What the server speaks: `http`, or `https` when it was started over TLS."""
 
     def _running(self) -> tuple[_Server, threading.Thread]:
         """The server and its thread; stops when the stand-in is not started."""
@@ -136,10 +166,14 @@ class FileStore:
     @property
     def endpoint_url(self) -> str:
         server, _ = self._running()
-        return f"http://{LOOPBACK}:{server.server_address[1]}"
+        return f"{self._scheme}://{LOOPBACK}:{server.server_address[1]}"
 
-    def start(self) -> None:
+    def start(self, context: ssl.SSLContext | None = None) -> None:
+        """Starts the server, over TLS when a `context` is given."""
         self._server = _Server((LOOPBACK, 0), _Handler)
+        if context is not None:
+            self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
+            self._scheme = "https"
         self._server.store = self
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -418,6 +452,11 @@ def _error(code: str, message: str) -> str:
 class _Server(ThreadingHTTPServer):
     """The stand-in's server: it holds the store, and prints no traceback."""
 
+    # The queue of 5 that is the default is shorter than the 16 connections
+    # that a send with jobs=16 opens at once, so a connection was reset or
+    # timed out at times on a busy machine.
+    request_queue_size = 128
+
     store: FileStore
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -444,10 +483,42 @@ class _Handler(BaseHTTPRequestHandler):
 
     def answer(self) -> None:
         store = cast(_Server, self.server).store
+        early = store.early
+        if early is not None and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            status, read, held = early
+            store.early = None
+            try:
+                self.rfile.read(read)
+            except OSError:
+                pass
+            self._send(status)
+            if held:
+                # The connection stays open, with the rest of the body unread.
+                time.sleep(held)
+            return
+        if store.silent and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            held, store.silent = store.silent, 0.0
+            time.sleep(held)
+            return
+        if store.refuse_unread and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+            store.refuse_unread -= 1
+            self._send(403, _error("AccessDenied", "Access Denied."))
+            return
         try:
-            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            length = int(self.headers.get("Content-Length", "0"))
+            if store.during_put is None or self.command != "PUT":
+                body = self.rfile.read(length)
+            else:
+                first = self.rfile.read(min(length, PUT_PART))
         except ValueError, OSError:
-            body = b""
+            body, length, first = b"", 0, b""
+        if store.during_put is not None and self.command == "PUT":
+            key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
+            store.during_put(key)
+            try:
+                body = first + self.rfile.read(length - len(first))
+            except OSError:
+                body = first
         try:
             self._answer(store, body)
         except Exception as exc:  # noqa: BLE001
@@ -474,6 +545,10 @@ class _Handler(BaseHTTPRequestHandler):
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         if bucket != store.bucket:
             self._send(404, _error("NoSuchBucket", "The specified bucket does not exist."))
+            return
+        if store.refuse_links and "X-Amz-Algorithm" in query:
+            store.refuse_links -= 1
+            self._send(403, _error("AccessDenied", "Access Denied."))
             return
         code = store.auth_error(self.command, parts.path, parts.query, self.headers, body)
         if code is not None:
