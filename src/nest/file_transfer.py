@@ -127,6 +127,77 @@ def open_root(directory) -> manifest.Root:
         raise InvalidManifestError(_unread("folder", shown, error)) from None
 
 
+WINDOWS = os.name == "nt"
+"""Whether the process runs on Windows, as `os.name` tells it. There some
+names cannot be made that Linux and macOS hold; a test stands in another
+answer."""
+
+_WINDOWS_FORBIDDEN = frozenset(r'<>:"\|?*')
+"""The characters a name may not hold on Windows. A control character, a
+backslash and a colon that names a drive are refused with them."""
+
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{kind}{number}" for kind in ("COM", "LPT") for number in range(1, 10)}
+)
+"""The names Windows keeps for devices, in any case and also with an ending
+after a dot, as `NUL.txt`. A digit in the form of an exponent, as `COM¹`,
+stands for the digit."""
+
+_WINDOWS_DIGITS = str.maketrans("¹²³", "123")
+"""How the digits in the form of an exponent are read in a reserved name."""
+
+
+def unheld_on_windows(path: str) -> str | None:
+    """The first part of `path` that Windows cannot hold, or `None` when it can
+    hold each of them. A part is a name of a file or of a folder, between two
+    `/`. The answer asks nothing of the system and is the same on every
+    system, so that a download on Windows refuses a path before its first
+    folder is made. The rules are those of Windows, as `ntpath` shows them
+    when it joins paths.
+
+    Windows cannot hold a name with a forbidden character or a control
+    character, with a reserved name, or with a dot or a space at its end. A
+    drive is a name with a colon, as `C:x`: `ntpath.join("D:\\out", "C:x")`
+    gives `C:x`, which leaves the folder, and the colon is a forbidden
+    character."""
+    for part in path.split("/"):
+        stem = part.partition(".")[0]
+        if (
+            not part
+            or any(letter in _WINDOWS_FORBIDDEN or ord(letter) < 32 for letter in part)
+            or part[-1] in " ."
+            or stem.translate(_WINDOWS_DIGITS).upper() in _WINDOWS_RESERVED
+        ):
+            return part
+    return None
+
+
+def refuse_unheld_on_windows(entries: Sequence[manifest.Entry]) -> None:
+    """On Windows ([`WINDOWS`]), before the first folder or file of a
+    download is made, ends it when a part of a path of `entries` is one
+    Windows cannot hold ([`unheld_on_windows`]). On another system nothing
+    is looked at.
+
+    Raises:
+        [`errors.FileTransferError`]: The first path, in the order of the
+            files, whose part Windows cannot hold; the part is named.
+    """
+    if not WINDOWS:
+        return
+    for place, entry in enumerate(entries):
+        part = unheld_on_windows(entry.path)
+        if part is not None:
+            raise FileTransferError(
+                f"The path {manifest.shown(entry.path)} (at place {place}) has the name "
+                f"{manifest.shown(part)}, which Windows cannot hold: it has a character "
+                "Windows refuses, is a name Windows keeps for a device, or ends with a "
+                "dot or a space. Nothing was written.",
+                entry.path,
+                place,
+            )
+
+
 def _under(
     root: manifest.Root, top: str, leaving: _Leaving | None = None
 ) -> Iterator[tuple[str, _Seen]]:

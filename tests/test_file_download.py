@@ -686,3 +686,108 @@ def test_a_folder_that_is_no_path_or_an_empty_name_ends_the_download_before_any_
     assert not hasattr(ended.value, "file_set_id")
     assert len(served.requests) == asked
     assert sorted(name.name for name in tmp_path.iterdir()) == ["folder"]
+
+
+@pytest.mark.parametrize(
+    ("path", "part"),
+    [
+        ("a:b/c.txt", "a:b"),
+        ("out/C:x", "C:x"),
+        ('name<"tag">/file', 'name<"tag">'),
+        ("where|either?either*", "where|either?either*"),
+        ("back\\slash", "back\\slash"),
+        ("a\x01b", "a\x01b"),
+        ("NUL", "NUL"),
+        ("nul.txt", "nul.txt"),
+        ("aux.tar.gz", "aux.tar.gz"),
+        ("data/com1", "com1"),
+        ("LPT9.txt", "LPT9.txt"),
+        ("COM¹", "COM¹"),
+        ("folder/PRN/x.bin", "PRN"),
+        ("name.", "name."),
+        ("name ", "name "),
+        ("", ""),
+        ("a//b", ""),
+    ],
+)
+def test_a_name_windows_cannot_hold_is_found_by_the_rules_of_windows(path, part, monkeypatch):
+    """Each part of a path is read with the rules of Windows: a forbidden
+    character or a control character, a drive as its colon, a reserved name
+    in any case and with an ending, and a dot or a space at its end. The
+    first such part is the answer. The function asks nothing
+    of the system: it answers the same on Linux and on macOS."""
+    asked = []
+    real_stat, real_open = os.stat, os.open
+
+    def noting(call):
+        """A stand-in of a call on the system that notes that it was asked."""
+        return lambda *given, **named: (asked.append(1), call(*given, **named))[1]
+
+    monkeypatch.setattr(os, "stat", noting(real_stat))
+    monkeypatch.setattr(os, "open", noting(real_open))
+    assert file_transfer.WINDOWS is False
+
+    found = file_transfer.unheld_on_windows(path)
+
+    assert found == part
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a.bin",
+        "data/deeper/notes.txt",
+        "COM10",
+        "COM0",
+        "LPT10",
+        "console",
+        "auxiliary",
+        "NULx",
+        "NULx.txt",
+        "x.NUL",
+        "a..b",
+        ".hidden",
+        "ends-with-dash-",
+        "über/日本語.txt",
+    ],
+)
+def test_a_name_windows_can_hold_is_not_refused(path):
+    """A name Windows holds is left alone: a number over 9 after COM or LPT
+    is no device, a name that only begins like one, an ending after the name
+    that makes another name, any letter and a name that starts with a dot."""
+    assert file_transfer.unheld_on_windows(path) is None
+
+
+def test_on_windows_a_path_windows_cannot_hold_ends_the_download_before_a_folder_is_made(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Where the system is Windows, a path of the set with a name Windows
+    cannot hold ends the download with `FileTransferError` before the first
+    folder is made: the error names the path, its name and the place, and
+    carries the ID of the set. The system of the test is made to answer that
+    it is Windows. With the answer of this system, Linux here, the same set
+    is downloaded and each name is made as it is."""
+    files = (("ok/a.txt", b"one"), ("data/NUL.bin", b"two"), ("z.txt", b"three"))
+    made = nest.send_files(folder(tmp_path, *files))
+    out = tmp_path / "out"
+
+    with monkeypatch.context() as held:
+        held.setattr(file_transfer, "WINDOWS", True)
+        with pytest.raises(FileTransferError) as refused:
+            nest.download_files(made.file_set_id, out)
+
+    error = refused.value
+    assert str(error).startswith(
+        "The path data/NUL.bin (at place 0) has the name NUL.bin, which Windows cannot hold: "
+    )
+    assert (error.path, error.place, error.file_set_id) == ("data/NUL.bin", 0, made.file_set_id)
+    assert not out.exists()
+    assert file_transfer.WINDOWS is False
+
+    nest.download_files(made.file_set_id, out)
+
+    assert files_in(out) == sorted(files)
