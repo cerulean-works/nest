@@ -9,10 +9,12 @@ import logging
 import os
 import re
 import socket
+import sys
 import threading
 import urllib.error
 import urllib.request
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -105,6 +107,29 @@ def test_a_correct_upload_is_taken(store):
     url, headers, body = link(client(store))
     assert answer(url, headers, body) == (200, "")
     assert [(v["key"], v["body"]) for v in store.versions] == [("dir/file", body)]
+
+
+def test_concurrent_uploads_keep_every_object(store):
+    """Real simultaneous writes cannot overwrite one another's store additions."""
+    calls = [(f"dir/{number:04}", str(number).encode()) for number in range(1008)]
+
+    def write(group):
+        for key, body in group:
+            store.put(key, body)
+
+    previous = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.000001)
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            list(pool.map(write, (calls[number::16] for number in range(16))))
+    finally:
+        sys.setswitchinterval(previous)
+
+    assert len(store.versions) == len(calls)
+    assert {version["key"] for version in store.versions} == {
+        f"dir/{number:04}" for number in range(1008)
+    }
+    assert store.failures == []
 
 
 def test_other_bytes_than_the_link_signed_are_refused(store):
