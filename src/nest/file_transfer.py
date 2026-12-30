@@ -767,8 +767,13 @@ class _Body:
     def _check(self) -> None:
         """Says, at the last byte of the file, whether it is still the one the
         link was made for: as many bytes as the link says, their SHA-256, and
-        the size and times of `fstat` as they were read first."""
-        after = os.fstat(self._source.fileno())
+        the size and times of `fstat` as they were read first. An error of
+        the system on `fstat` is kept alone, as one of a read is: the file
+        could not be looked at."""
+        try:
+            after = os.fstat(self._source.fileno())
+        except OSError as error:
+            raise _UnreadFile(error) from None
         if (
             self._read != self._link.size
             or self._whole.hexdigest() != self._link.sha256

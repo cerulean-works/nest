@@ -11,8 +11,10 @@ request.
 
 import errno
 import http.client
+import os
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
 from threading import Event
@@ -765,10 +767,31 @@ def test_a_link_that_http_client_refuses_before_it_sends_anything_ends_the_file(
     assert store.link_requests == [] and pauses.lengths == []
 
 
-def unreadable(monkeypatch, failing: int) -> list[int]:
+def unstatable(monkeypatch) -> None:
+    """Stands in for `fstat` of a file of a send: it fails with `EIO` for
+    the file of the send alone, as a disk of the user's does; every other
+    call is made as it is."""
+    real_opened, real_fstat = file_transfer._opened, os.fstat
+    handles: list[int] = []
+
+    def opening(root, path):
+        source, before = real_opened(root, path)
+        handles.append(source.fileno())
+        return source, before
+
+    def failing(handle: int):
+        if handle in handles:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fstat(handle)
+
+    monkeypatch.setattr(file_transfer, "_opened", opening)
+    monkeypatch.setattr(os, "fstat", failing)
+
+
+def unreadable(monkeypatch, failing: int, number: int = errno.EIO) -> list[int]:
     """Stands in for the opening of a file of a send: the read number
-    `failing` of the open file fails with `EIO`, as a disk of the user's
-    does. Answers the number of reads made so far."""
+    `failing` of the open file fails with the error of the system `number`,
+    as a disk of the user's does. Answers the number of reads made so far."""
     real, reads = file_transfer._opened, []
 
     class Reading:
@@ -780,7 +803,7 @@ def unreadable(monkeypatch, failing: int) -> list[int]:
         def read(self, size=-1):
             reads.append(1)
             if len(reads) == failing:
-                raise OSError(errno.EIO, "Input/output error")
+                raise OSError(number, os.strerror(number))
             return self._source.read(size)
 
         def fileno(self):
@@ -801,9 +824,13 @@ def unreadable(monkeypatch, failing: int) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    ("body, failing"),
-    [(BODY, 1), (BIG, 3)],
-    ids=["at its first block", "after a block went to the store"],
+    ("body, failing, number"),
+    [
+        (BODY, 1, errno.EIO),
+        (BIG, 3, errno.ESTALE),
+        (BODY, 1, errno.EACCES),
+    ],
+    ids=["at its first block", "after a block went to the store", "without the right to read"],
 )
 def test_a_file_that_cannot_be_read_ends_the_send_after_one_try(
     store,  # noqa: F811
@@ -814,20 +841,59 @@ def test_a_file_that_cannot_be_read_ends_the_send_after_one_try(
     capsys,
     body,
     failing,
+    number,
 ):
-    """A file of a send that cannot be read, as one on a disk that failed.
-    The send ends with `FileTransferError` that names the file and does not
-    say that the store could not be reached. At most one request is made:
-    the file is not tried again. When a block went to the store before the
-    read failed, the store keeps no part of the file. Nothing is printed
-    for the try. Before, the error came back as one of the store, and the file
-    was tried three times."""
+    """A file of a send that cannot be read, as one on a disk that failed
+    or whose right to read was taken. The send ends with `FileTransferError`
+    that names the file and does not say that the store could not be
+    reached. At most one request is made: the file is not tried again, and
+    the send does not wait the time limit of one call for an answer of the
+    store. When a block went to the store before the read failed, the store
+    keeps no part of the file. Nothing is printed for the try. Before, the
+    error came back as one of the store, the send waited that time limit,
+    and the file was tried three times."""
     where = folder(tmp_path, ("a.bin", body))
-    unreadable(monkeypatch, failing)
+    unreadable(monkeypatch, failing, number)
+    began = time.monotonic()
 
     with pytest.raises(FileTransferError) as failed:
         nest.send_files(where)
 
+    assert time.monotonic() - began < file_transfer.SEND_SECONDS
+    assert str(failed.value) == (
+        f"The file a.bin (place 0) could not be sent: the file could not be read "
+        f"({os.strerror(number)}). The ID of the file set is {IDENT}."
+    )
+    assert (failed.value.path, failed.value.place) == ("a.bin", 0)
+    assert len(store.link_requests) <= 1
+    assert held(store) == []
+    assert pauses.lengths == []
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_a_file_whose_fstat_fails_ends_the_send_after_one_try(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    capsys,
+):
+    """A file of a send that can be read but not looked at with `fstat`,
+    as one on a disk of the user that failed. The send ends as one of a
+    file that cannot be read: `FileTransferError` names the file, at most
+    one request is made, the file is not tried again and the send does not
+    wait the time limit of one call for an answer of the store. Nothing is
+    printed for the try. Before, the error said that the store could not be
+    reached, and the send waited that time limit."""
+    where = folder(tmp_path, ("a.bin", BIG))
+    unstatable(monkeypatch)
+    began = time.monotonic()
+
+    with pytest.raises(FileTransferError) as failed:
+        nest.send_files(where)
+
+    assert time.monotonic() - began < file_transfer.SEND_SECONDS
     assert str(failed.value) == (
         "The file a.bin (place 0) could not be sent: the file could not be read "
         f"(Input/output error). The ID of the file set is {IDENT}."
