@@ -125,9 +125,12 @@ const DAY = 86_400_000;
 
 const iso = (time: number) => new Date(time).toISOString().slice(0, 10);
 
-/** The default: the last 30 days, with custom dates prefilled to the same span. */
+/**
+ * The default: the last 30 days, to the second, as the server counts them. Custom dates are whole
+ * UTC days, so they are prefilled to 30 of them, today included: about the same span, not the same.
+ */
 export function initialRange(now = new Date()): Range {
-	return { kind: '30d', from: iso(now.getTime() - 30 * DAY), to: iso(now.getTime()) };
+	return { kind: '30d', from: iso(now.getTime() - 29 * DAY), to: iso(now.getTime()) };
 }
 
 /**

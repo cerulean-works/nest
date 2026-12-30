@@ -20,6 +20,37 @@ import {
 
 const NOW = new Date('2026-12-21T15:00:00Z');
 
+describe('initialRange', () => {
+	const zone = process.env.TZ;
+	afterEach(() => {
+		if (zone === undefined) delete process.env.TZ;
+		else process.env.TZ = zone;
+	});
+
+	it.each([
+		['just before midnight', '2026-12-21T23:59:59.999Z', '2026-11-22', '2026-12-21'],
+		['at midnight', '2026-12-22T00:00:00Z', '2026-11-23', '2026-12-22'],
+		['over the end of February', '2026-03-01T12:00:00Z', '2026-01-31', '2026-03-01'],
+		['over that of a leap year', '2028-03-01T12:00:00Z', '2028-02-01', '2028-03-01'],
+		['over the new year', '2027-01-01T00:00:00Z', '2026-12-03', '2027-01-01']
+	])('prefills 30 UTC days, today included: %s', (_, now, from, to) => {
+		// West and east of UTC: the reader's own day may be the one before or after.
+		for (const [name, offset] of [
+			['Pacific/Pago_Pago', 660],
+			['UTC', 0],
+			['Pacific/Kiritimati', -840]
+		] as const) {
+			process.env.TZ = name;
+			expect(new Date(now).getTimezoneOffset()).toBe(offset);
+			const range = initialRange(new Date(now));
+			expect(range).toEqual({ kind: '30d', from, to });
+			const query = new URLSearchParams(rangeQuery({ ...range, kind: 'custom' })!);
+			const days = Date.parse(query.get('to')!) - Date.parse(query.get('from')!);
+			expect(days / 86_400_000).toBe(30);
+		}
+	});
+});
+
 describe('rangeQuery', () => {
 	it('leaves the last 30 days to the server', () => {
 		expect(rangeQuery({ ...initialRange(NOW), kind: '30d' }, NOW)).toBe('');
