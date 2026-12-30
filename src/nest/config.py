@@ -676,6 +676,12 @@ SECRET_FILE_SETTINGS = (
 """The settings that name a file with a secret. Errors name the setting and leave its value
 out, because the value can be the secret itself, set in the wrong variable."""
 
+CERTIFICATE_FILE_SETTINGS = ("NEST_DATABASE_SSLCERT", "NEST_TLS_CERT_FILE")
+"""The settings that name a file with a certificate that has a private key of its own."""
+
+HIDDEN_FILE_SETTINGS = SECRET_FILE_SETTINGS + CERTIFICATE_FILE_SETTINGS
+"""The settings whose value no message shows. A private key can be in the certificate's place."""
+
 PLATFORMS_ENV = "NEST_PLATFORMS_ENV"
 """Inline HPC Platform settings: the lines of a `platforms.env` file in one value."""
 
@@ -741,6 +747,21 @@ class Secret:
 
     def __hash__(self) -> int:
         return hash(self._value)
+
+
+def database_url_secrets(url: str) -> dict[str, str]:
+    """
+    The `password` and `sslpassword` that libpq takes from a connection URL: decoded, and
+    the last one if there are several. Empty if libpq can't read the URL.
+    """
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        found = conninfo_to_dict(url)
+    except psycopg.Error:
+        return {}
+    return {key: str(found[key]) for key in ("password", "sslpassword") if found.get(key)}
 
 
 def redact_url(url: str) -> str:
@@ -1359,7 +1380,7 @@ class SSHPolicy:
 
 def read_secret_file(setting: str, path: str) -> bytes:
     """
-    Reads the file that `setting`, one of [`config.SECRET_FILE_SETTINGS`], names.
+    Reads the file that `setting`, one of [`config.HIDDEN_FILE_SETTINGS`], names.
 
     Raises:
         `OSError`: If it can't be read. The message names the setting, not the path.
@@ -1407,8 +1428,7 @@ class TLSConfig:
         if self.cert_pem is not None:
             cert = self.cert_pem.encode()
         else:
-            with open(str(self.cert_file), "rb") as handle:
-                cert = handle.read()
+            cert = read_secret_file("NEST_TLS_CERT_FILE", str(self.cert_file))
         return key, cert
 
 
@@ -2893,17 +2913,20 @@ class _Reader:
         if path is None:
             return None
         if not os.path.isabs(path):
-            shown = " (value not shown)" if name in SECRET_FILE_SETTINGS else f", got {path!r}"
+            shown = " (value not shown)" if name in HIDDEN_FILE_SETTINGS else f", got {path!r}"
             self.fail(f"{name} must be an absolute path{shown}")
         elif not os.path.isfile(path) or not os.access(path, os.R_OK):
-            shown = "a path (not shown)" if name in SECRET_FILE_SETTINGS else repr(path)
-            self.fail(f"{name} points to {shown}, which is not a readable file")
+            self._not_readable(name, path)
         return path
+
+    def _not_readable(self, name: str, path: str) -> None:
+        shown = "a path (not shown)" if name in HIDDEN_FILE_SETTINGS else repr(path)
+        self.fail(f"{name} points to {shown}, which is not a readable file")
 
     @staticmethod
     def _file(name: str, path: str) -> str:
-        """The file that setting `name` names, for a message: a secret's without the path."""
-        return f"The file of {name}" if name in SECRET_FILE_SETTINGS else f"{name} {path!r}"
+        """The file that setting `name` names, for a message: a hidden one without the path."""
+        return f"The file of {name}" if name in HIDDEN_FILE_SETTINGS else f"{name} {path!r}"
 
     def warn_if_short(self, what: str, secret: str) -> None:
         """Warns, without the secret or its length, that the log handler can't mask it."""
@@ -2921,8 +2944,14 @@ class _Reader:
 
     def private_file(self, name: str) -> str | None:
         path = self.readable_file(name)
-        if path and os.path.isfile(path) and os.stat(path).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            self.fail(f"{self._file(name, path)} is readable by other users; chmod 600 it")
+        if path and os.path.isfile(path):
+            try:
+                mode = os.stat(path).st_mode
+            except OSError:  # Removed since.
+                self._not_readable(name, path)
+                return path
+            if mode & (stat.S_IRWXG | stat.S_IRWXO):
+                self.fail(f"{self._file(name, path)} is readable by other users; chmod 600 it")
         return path
 
     def _file_text(self, name: str, path: str) -> str | None:
@@ -2938,6 +2967,12 @@ class _Reader:
             return None
         return text
 
+    def secret_value(self, direct: str, file: str) -> tuple[str | None, bool]:
+        """[`secret_source`] for a secret that is used right away: its text, whichever setting
+        has it, and whether either was set. A file is read once."""
+        raw, _, text, given = self._secret(direct, file)
+        return (raw if text is None else text.strip()), given
+
     def secret_source(self, direct: str, file: str) -> tuple[str | None, str | None, bool]:
         """
         Reads a one-line secret given directly in `direct` or in the file named by `file`.
@@ -2951,29 +2986,36 @@ class _Reader:
             `tuple[str | None, str | None, bool]`: The direct value, the file path, and
                 whether either was set (even if invalid), for "needs a secret" checks.
         """
+        raw, path, _, given = self._secret(direct, file)
+        return raw, path, given
+
+    def _secret(self, direct: str, file: str) -> tuple[str | None, str | None, str | None, bool]:
+        """The direct value, the file's path and text, and whether either was set."""
         raw = self.get(direct)
         file_set = self.get(file) is not None
         if raw is not None and file_set:
             self.fail(f"Set only one of {direct} and {file}")
-            return None, None, True
+            return None, None, None, True
         if raw is not None:
             if "\n" in raw or "\r" in raw:
                 self.fail(f"{direct} must be a single line; remove the line break")
-                return None, None, True
+                return None, None, None, True
             self.warn_if_short(direct, raw)
-            return raw, None, True
+            return raw, None, None, True
         if not file_set:
-            return None, None, False
+            return None, None, None, False
         before = len(self.problems)
         path = self.readable_file(file)
         if path is None or len(self.problems) > before:
-            return None, None, True
+            return None, None, None, True
         text = self._file_text(file, path)
         if text is not None and "\n" in text.strip():
             self.fail(f"{self._file(file, path)} must hold the secret on one line")
         elif text is not None:
             self.warn_if_short(f"The secret in the file of {file}", text)
-        return None, (path if len(self.problems) == before else None), True
+        if len(self.problems) > before:
+            return None, None, None, True
+        return None, path, text, True
 
     def content_source(
         self, direct: str, file: str, *, kind: str | None = None, private: bool = False
@@ -3849,9 +3891,8 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "Set the database password in only one of NEST_DATABASE_URL, "
             "NEST_DATABASE_PASSWORD and NEST_DATABASE_PASSWORD_FILE"
         )
-    for secret in (parts.password, *query.get("password", ())):
-        if secret:
-            reader.warn_if_short("The password in NEST_DATABASE_URL", secret)
+    for key, secret in database_url_secrets(raw).items():
+        reader.warn_if_short(f"The {key} in NEST_DATABASE_URL", secret)
 
     url_sslmode = query.get("sslmode", [None])[-1]
     if url_sslmode is not None and url_sslmode not in DATABASE_SSLMODES:
@@ -5101,7 +5142,7 @@ def _s3(
     path_style = reader.boolean(names["path_style"])
     prefix = reader.get(names["prefix"]) if "prefix" in names else None
     access_key_id = reader.get(names["access_key_id"])
-    secret_raw, secret_file, has_secret = reader.secret_source(
+    secret, has_secret = reader.secret_value(
         names["secret_access_key"], names["secret_access_key_file"]
     )
     if bucket is None:
@@ -5161,17 +5202,14 @@ def _s3(
         reader.fail(f"{owner} needs the s3 extra: install cerulean-nest[s3]")
     if len(reader.problems) > before:
         return None
-    if secret_file is not None:
-        secret_raw = reader._file_text(names["secret_access_key_file"], secret_file)
-    if secret_raw is None or bucket is None or region is None or access_key_id is None:
+    if secret is None or bucket is None or region is None or access_key_id is None:
         return None
-    secret_raw = secret_raw.strip()
-    register_secret(secret_raw)
+    register_secret(secret)
     return {
         "bucket": bucket,
         "region": region,
         "access_key_id": access_key_id,
-        "secret_access_key": Secret(secret_raw),
+        "secret_access_key": Secret(secret),
         "endpoint_url": endpoint.rstrip("/") if endpoint else None,
         "path_style": path_style,
         "prefix": prefix,

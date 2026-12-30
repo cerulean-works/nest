@@ -58,11 +58,12 @@ after a libpq or OpenSSH option has no `_FILE`, so its direct form adds `_DATA`.
 - **Both forms set** is an error naming both variables; the value is never shown.
 - **Files** must be absolute, readable, UTF-8 and not empty. A private key file
   must not be readable by group or others.
-- **Messages about a secret's file** name the setting and leave its value out.
-  `nest-controller config show` shows the path only if that file exists, otherwise
+- **Nest's own messages about the file of a secret or of the TLS or database client
+  certificate** name the setting and leave its value out. A message of libpq or OpenSSH
+  about a file they read later can have its path. `nest-controller config show` shows the path only if that file exists, otherwise
   `<set, but no such file>` or `<set, but not an absolute path>`.
-- **A one-line secret, or a password in `NEST_DATABASE_URL`, of fewer than 8 characters**
-  can't be masked in the logs. The Controller warns at startup and names the setting.
+- **A one-line secret of fewer than 8 characters,** or such a `password` or `sslpassword`
+  in `NEST_DATABASE_URL` (counted as libpq decodes it), can't be masked in the logs. The Controller warns at startup and names the setting.
 - **One-line secrets** are trimmed. A line break inside one is an error. Any
   other character is allowed: the database password goes to libpq as its own
   keyword, never spliced into `NEST_DATABASE_URL`.

@@ -850,9 +850,9 @@
     stops at 20,000 names without saying so; and `environments/.gc-trash` can
     be replaced after its check.
 - **The S3 settings are handled like the other credentials.** No setting changes.
-- **Messages about a secret's file name the setting, not its value.** That covers a
-  setting that names the file of a password, private key or client secret, such as
-  `NEST_DATABASE_PASSWORD_FILE`. `nest-controller config show` shows the path only if
+- **Nest's messages about a secret's file name the setting, not its value.** That covers a
+  setting that names the file of a password, private key, client secret or the certificate
+  of the Controller or of its database client, such as `NEST_DATABASE_PASSWORD_FILE`. `nest-controller config show` shows the path only if
   that file exists, otherwise `<set, but no such file>` or `<set, but not an absolute
   path>`. No setting changes.
 - **The Controller warns at startup about a secret of fewer than 8 characters,** which
