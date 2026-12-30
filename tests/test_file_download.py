@@ -305,7 +305,7 @@ def interrupting(monkeypatch) -> list[str]:
     from the thread that reads, as Ctrl+C in it: the file is not read and its
     temporary file is taken away. The paths of the files the reading began are
     noted."""
-    real = file_transfer.receive_file
+    real = file_transfer._receive_file
     began: list[str] = []
 
     def interrupted(link, entries, root, ident, *, opener=None, stop=None):
@@ -316,7 +316,7 @@ def interrupting(monkeypatch) -> list[str]:
             pass
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(file_transfer, "receive_file", interrupted)
+    monkeypatch.setattr(file_transfer, "_receive_file", interrupted)
     return began
 
 
@@ -1489,3 +1489,39 @@ def test_a_link_and_a_folder_with_a_temporary_name_are_left_by_the_sweep_by_path
     assert link.is_symlink() and outside.read_bytes() == b"outside"
     assert folder.is_dir()
     assert taken == [None]
+
+
+def test_a_junction_that_appears_after_the_folders_were_made_ends_the_sweep(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used, as on Windows: the folders of the ways
+    were made, and a junction is in the place of a folder of the way when
+    the sweep comes (a stand-in answers for `os.path.isjunction`, as Linux
+    has none). `sweep_folders` ends with `NotADirectoryError` that names
+    the folder, and the old temporary file that is there is left in place.
+    Before, only the making of the folders refused a junction."""
+    walked = file_transfer.walk(folder(tmp_path, *FILES))
+    out = tmp_path / "out"
+    out.mkdir()
+    root = file_transfer.open_root(out)
+    file_transfer.make_folders(root, walked.entries)
+    old = out / "d" / ".nest-00000000-0000-4000-8000-000000000000-2-0123456789abcdef.part"
+    old.write_bytes(b"of an earlier call")
+    before = file_transfer._now() - 2 * file_transfer.DAY
+    os.utime(old, (before, before))
+    named = out / "d"
+    real = os.path.isjunction
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda path: os.fspath(path) == str(named) or real(path)
+    )
+
+    with pytest.raises(NotADirectoryError) as refused:
+        file_transfer.sweep_folders(root, walked.entries, "00000000-0000-4000-8000-000000000000")
+
+    assert (refused.value.errno, refused.value.filename) == (errno.ENOTDIR, str(named))
+    assert str(refused.value) == (
+        "[Errno 20] The folder d is a junction, which is not followed.: " + repr(str(named))
+    )
+    assert old.read_bytes() == b"of an earlier call"
