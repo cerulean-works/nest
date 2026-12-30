@@ -23,6 +23,10 @@ Usage:
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
     nest limits [--json]                     # your Project's usage limits and current use
+    nest files upload DIR [--label L] [--resume ID] [--jobs N] [--exclude PATTERN]...
+    nest files download ID DIR [--jobs N]
+    nest files list [--page CURSOR] [--json]
+    nest files show ID [--json]
     nest execution list [--limit N] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE]
                          [--since TIME] [--until TIME] [--partition NAME] [--submitter ID|me]
                          [--page CURSOR] [--json]
@@ -100,6 +104,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -136,6 +141,7 @@ from .login import (
     status,
 )
 from .login_notice import remaining_text, show_login_warning, write_line
+from .manifest import shown
 from .package_status import EnvironmentRebuildWarning, download_text, notice_text
 from .platforms import (
     PlatformInfo,
@@ -305,6 +311,32 @@ def _parser() -> argparse.ArgumentParser:
         "limits", help="show your Project's usage limits and what its live Runs hold"
     )
     limits.add_argument("--json", action="store_true", help="print JSON")
+    files = commands.add_parser("files", help="send, download and inspect file sets")
+    file_actions = files.add_subparsers(dest="action", required=True)
+    upload = file_actions.add_parser("upload", parents=[as_json], help="send a folder")
+    upload.add_argument("directory", metavar="DIR", help="the folder to send")
+    upload.add_argument("--label", default="", metavar="L", help="name the new file set")
+    upload.add_argument("--resume", metavar="ID", help="take up an earlier upload")
+    upload.add_argument("--jobs", type=int, default=4, metavar="N", help="files sent at once")
+    upload.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="leave out matching paths; repeat for several patterns",
+    )
+    download = file_actions.add_parser(
+        "download", parents=[as_json], help="download a file set into a folder"
+    )
+    download.add_argument("file_set_id", metavar="ID", help="the file set to download")
+    download.add_argument("directory", metavar="DIR", help="the folder to write")
+    download.add_argument("--jobs", type=int, default=4, metavar="N", help="files read at once")
+    list_files = file_actions.add_parser("list", parents=[as_json], help="list file sets")
+    list_files.add_argument(
+        "--page", default="", metavar="CURSOR", help="continue after an earlier listing"
+    )
+    show_file = file_actions.add_parser("show", parents=[as_json], help="describe a file set")
+    show_file.add_argument("file_set_id", metavar="ID", help="the file set to describe")
     execution = commands.add_parser(
         "execution", help="list executions, or read one's status or log by its ID"
     )
@@ -1500,6 +1532,128 @@ def _list_executions(args) -> int:
     return 0
 
 
+def _file_set_json(found) -> dict[str, object]:
+    """A file set as JSON, with its times as ISO 8601 text."""
+    payload = found.as_dict()
+    for name in ("created_at", "expires_at"):
+        if payload[name] is not None:
+            payload[name] = payload[name].isoformat()
+    return payload
+
+
+def _file_command(args, ident: str) -> str:
+    """The command that takes a transfer up again, safe to show on a terminal."""
+    words = ["nest", "files", args.action]
+    if args.action == "upload":
+        words.append(shown(args.directory))
+        words.extend(("--resume", ident))
+    else:
+        words.extend((ident, shown(args.directory)))
+    if args.jobs != 4:
+        words.extend(("--jobs", str(args.jobs)))
+    for pattern in getattr(args, "exclude", []):
+        words.extend(("--exclude", shown(pattern)))
+    return shlex.join(words)
+
+
+def _print_file_set(found, counts: list[int] | None = None) -> None:
+    """The result of one file-set command as text, with names made safe."""
+    print(f"File set {found.file_set_id}")
+    if counts is not None:
+        print(f"  files written:          {counts[0]}")
+        print(f"  files already present:  {counts[1]}")
+    print(f"  state:                  {found.state}")
+    print(f"  files:                  {found.files}")
+    print(f"  bytes:                  {found.bytes}")
+    print(f"  manifest sha256:        {found.manifest_sha256 or '-'}")
+    kept = "unknown" if found.kept is None else ("yes" if found.kept else "no")
+    print(f"  kept:                   {kept}")
+    print(f"  expires:                {found.expires_at.isoformat() if found.expires_at else '-'}")
+    if found.label is not None:
+        print(f"  label:                  {shown(found.label)}")
+
+
+def _files(args) -> int:
+    """`nest files upload|download|list|show` over the SDK's file-set calls."""
+    from . import file_set_calls
+
+    if args.action == "list":
+        page = file_set_calls.file_sets(after=args.page or None)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "file_sets": [_file_set_json(found) for found in page.file_sets],
+                        "next_after": page.next_after,
+                        "held_bytes": page.held_bytes,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if not page.file_sets:
+            print("No file sets.")
+        for found in page.file_sets:
+            kept = "unknown" if found.kept is None else ("yes" if found.kept else "no")
+            expires = found.expires_at.isoformat() if found.expires_at else "-"
+            label = f"  label={shown(found.label)}" if found.label is not None else ""
+            print(
+                f"{found.file_set_id}  {found.state}  files={found.files} bytes={found.bytes} "
+                f"manifest={found.manifest_sha256 or '-'} kept={kept} expires={expires}{label}"
+            )
+        if page.next_after:
+            print(
+                f"More file sets matched; next page: --page {page.next_after}, in a repeat "
+                "of this command with every other option unchanged"
+            )
+        return 0
+    if args.action == "show":
+        found = file_set_calls.file_set(args.file_set_id)
+        if args.json:
+            print(json.dumps(_file_set_json(found), indent=2))
+        else:
+            _print_file_set(found)
+        return 0
+    command = _file_command(args, file_set_calls._COMMAND_ID)
+    if args.action == "upload":
+        if args.resume is not None:
+            args.resume = str(UUID(args.resume))
+            continuation = command.replace(file_set_calls._COMMAND_ID, args.resume)
+            print(
+                f"nest: resuming file set {args.resume}. A send that ends before the seal "
+                f"is taken up again with {continuation}.",
+                file=sys.stderr,
+            )
+        found = file_set_calls.send_files(
+            args.directory,
+            label=args.label,
+            file_set_id=args.resume,
+            jobs=args.jobs,
+            exclude=args.exclude,
+            _command=command,
+        )
+        if args.json:
+            print(json.dumps(_file_set_json(found), indent=2))
+        else:
+            _print_file_set(found)
+        return 0
+    counts: list[int] = []
+    found = file_set_calls.download_files(
+        args.file_set_id,
+        args.directory,
+        jobs=args.jobs,
+        _command=command,
+        _counts=counts,
+    )
+    if args.json:
+        payload = _file_set_json(found)
+        payload.update(files_written=counts[0], files_already_present=counts[1])
+        print(json.dumps(payload, indent=2))
+    else:
+        _print_file_set(found, counts)
+    return 0
+
+
 def _execution(args) -> int:
     """`nest execution list|status|logs`: detached executions, for scripts and CI."""
     import warnings
@@ -1595,6 +1749,7 @@ _WARNED_COMMANDS = frozenset(
         "gpu-types",
         "gpu-type",
         "limits",
+        "files",
         "execution",
     }
 )
@@ -1649,19 +1804,38 @@ def _warn_login_ends(args, code: int) -> None:
         return
 
 
+def _print_failure(args, error: BaseException) -> None:
+    """Prints an error, adding the CLI continuation a file transfer can use."""
+    plain = isinstance(error, grpc.RpcError) and not isinstance(error, RuntimeError)
+    text = _rpc_text(error) if plain else str(error)
+    ident = getattr(error, "file_set_id", None) if args.command == "files" else None
+    if ident is not None:
+        old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
+        text = text.replace(old, f"Take the send up again with {_file_command(args, ident)}.")
+    print(f"nest: {text}", file=sys.stderr)
+    if ident is not None and args.action == "download":
+        print(
+            f"nest: take it up again with {_file_command(args, ident)}: "
+            "the files that are whole are kept.",
+            file=sys.stderr,
+        )
+
+
 def _run(args) -> int:
     """Runs the parsed command `args`. Returns the exit status."""
     if args.command == "version":
         print(_version_line())
         return 0
-    if args.command in ("execution", "limits"):
+    if args.command in ("execution", "limits", "files"):
         try:
+            if args.command == "files":
+                return _files(args)
             return _limits(args) if args.command == "limits" else _execution(args)
         except (ConfigError, ValueError) as exc:
-            print(f"nest: {exc}", file=sys.stderr)
+            _print_failure(args, exc)
             return 2
         except (ConnectionError, NestUnavailableError) as exc:
-            print(f"nest: {exc}", file=sys.stderr)
+            _print_failure(args, exc)
             return 3
         except KeyboardInterrupt:
             print("\nnest: cancelled", file=sys.stderr)
@@ -1669,8 +1843,7 @@ def _run(args) -> int:
         except (PermissionError, RuntimeError, OSError, AuthError, grpc.RpcError) as exc:
             # Refused, not found, not signed in, or a Controller error: never a pass.
             _note_refusal(args, exc)
-            plain = isinstance(exc, grpc.RpcError) and not isinstance(exc, RuntimeError)
-            print(f"nest: {_rpc_text(exc) if plain else exc}", file=sys.stderr)
+            _print_failure(args, exc)
             return 1
     if args.command in ("profile", "profiles"):
         try:

@@ -649,11 +649,12 @@ the audit log when it is allowed, as its answer holds no name of a file.
 ### What is not there yet
 
 A folder is sent from end to end by `nest.send_files()`, and a file set
-that is `ready` is read back by `nest.download_files()`. No command of
-`nest` sends one or reads one back: both come with later parts of file
-transfer.
-[File sets](../projects#file-sets) on the page of Projects says who may do
-what with one.
+that is `ready` is read back by `nest.download_files()`.
+[File sets on the command line](../files-cli) documents the corresponding
+`nest files upload`, `download`, `list` and `show` commands. Listing the
+individual files of a set, changing its kept mark, deleting it and changing
+retention days are not there yet. [File sets](../projects#file-sets) on the
+page of Projects says who may do what with one.
 
 ## Source packaging
 

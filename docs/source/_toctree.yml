@@ -35,6 +35,8 @@ guide:
         title: Choose the Project your calls run in
       - local: cli-login
         title: Sign in from the command line
+      - local: files-cli
+        title: File sets on the command line
       - local: github-actions
         title: Run Nest from GitHub Actions
       - local: projects
