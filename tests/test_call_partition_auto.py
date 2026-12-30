@@ -496,6 +496,7 @@ class UnknownAutoPlacementTests(_AutoMixin, _LimitsBase):
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "unknown")
         self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(len(self.sbatch_calls()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         retry = self.refused(call)

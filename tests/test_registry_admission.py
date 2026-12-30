@@ -1264,6 +1264,7 @@ class UnknownOutcomeTests(_Base):
             ("unknown", None, "submission_unknown"),
         )
         self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         [job] = self.sbatch_calls()  # sbatch ran remotely; its job ID never arrived
         (self.hpc.state / "ssh-fault.json").unlink()
         # A retry with the same key is refused until the outcome is reconciled.
@@ -1294,6 +1295,7 @@ class UnknownOutcomeTests(_Base):
     def test_reconciled_not_submitted_allows_a_retry(self):
         self.hpc.hang_ssh("sbatch --parsable", after=False)
         self.refused(lambda: self.submit(x_nest_idempotency_key="run-2"))
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(self.sbatch_calls(), [])
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "unknown")
@@ -1322,6 +1324,8 @@ class UnknownOutcomeTests(_Base):
             (second["attempt_number"], second["status"], second["slurm_job_id"]),
             (2, "submitted", response.job_id),
         )
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 2)
+        self.assertEqual(len(self.sbatch_calls()), 1)
 
     def test_lost_worker_acknowledgement_in_execute_is_unknown(self):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
@@ -1330,6 +1334,7 @@ class UnknownOutcomeTests(_Base):
         [attempt] = self.attempts()
         self.assertEqual((attempt["status"], attempt["slurm_job_id"]), ("unknown", None))
         self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(len(self.sbatch_calls()), 1)
 
     def nest_db(self, *args):

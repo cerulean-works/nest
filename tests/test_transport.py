@@ -11,6 +11,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -179,6 +180,7 @@ class _FakeHpcContract(_ContractBase):
         with self.assertRaises(SubmissionUnknownError):
             self.submit(backend)
         self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(len(self.hpc.calls("sbatch")), 1)
 
     def test_prepare_reads_the_runtime(self):
@@ -261,6 +263,46 @@ class HungCommandCleanupTests(unittest.TestCase):
                 time.sleep(0.02)
             for other in others:
                 self.assertIsNone(other.poll(), other.args)
+
+
+@unittest.skipUnless(Path("/proc/self/fd").exists(), "needs /proc")
+class SSHReadyGuardTests(unittest.TestCase):
+    """The timeout guard cleans up failed spawns."""
+
+    def test_a_missing_marker_kills_reaps_the_child_and_closes_its_pipes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hpc = FakeHpc(root / "hpc", nvidia_driver=False, project_checkout=False)
+            pidfile = root / "pid"
+            marker = root / "marker"
+            late = root / "late"
+            script = hpc.bin / "ssh"
+            script.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(2)\n"
+                f"pathlib.Path({str(marker)!r}).write_text('ready')\n"
+                f"pathlib.Path({str(late)!r}).write_text('late')\n"
+            )
+            script.chmod(0o755)
+            fds_before = len(os.listdir("/proc/self/fd"))
+            with (
+                hpc.timeout_from_hung_command(ready_timeout=1.0),
+                self.assertRaisesRegex(AssertionError, "did not start"),
+            ):
+                subprocess.Popen(
+                    [str(script), hpc.host, "true"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            self.assertEqual(len(os.listdir("/proc/self/fd")), fds_before)
+            pid = int(pidfile.read_text())
+            self.assertFalse(Path("/proc", str(pid)).exists())
+            time.sleep(1.2)
+            self.assertFalse(marker.exists())
+            self.assertFalse(late.exists())
 
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):

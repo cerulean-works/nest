@@ -1348,6 +1348,7 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     # SSH timeout can fire before the fake sbatch has even logged the submission, or
     # while it still runs the job: wait for it before reading either.
     assert hpc.wait_for_hung_command() == 0
+    assert len(hpc.sbatch_ssh_attempts()) == 1
     [job] = _worker_jobs(hpc)
     assert hpc.job_state(job["job_id"]) == "COMPLETED"
     assert error.code() == grpc.StatusCode.UNKNOWN
@@ -1433,6 +1434,7 @@ def test_ambiguous_submit_job_rpc_reports_unknown_kind(start_slurm_controller, h
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert _metadata(error)[ERROR_KIND_METADATA] == "submission_unknown"
     assert hpc.wait_for_hung_command() == 0
+    assert len(hpc.sbatch_ssh_attempts()) == 1
     assert len(hpc.calls("sbatch")) == 1
 
 
