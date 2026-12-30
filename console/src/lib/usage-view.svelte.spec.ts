@@ -1,5 +1,5 @@
 import { flushSync } from 'svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { UsageView } from './usage-view.svelte.ts';
 import type { Range } from './usage.ts';
 
@@ -235,4 +235,73 @@ describe('UsageView: a load made again', () => {
 		expect(view.stale).toBe(true);
 		stop();
 	});
+});
+
+describe('UsageView: a month that ends while it is read', () => {
+	afterEach(() => void vi.useRealTimers());
+
+	/** This month picked in the last second of December, UTC; its read ends in January. */
+	function december() {
+		vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-31T23:59:59Z') });
+		const shown = page();
+		shown.pick(MONTH);
+		expect(shown.reads.map((r) => r.query)).toEqual(['?from=2026-12-01']);
+		vi.setSystemTime(new Date('2027-01-01T00:00:00.100Z'));
+		return shown;
+	}
+
+	it('shows the figures of the month that was picked', async () => {
+		const { view, reads, stop } = december();
+		await reads[0].answer('december');
+		expect(view.value).toBe('december');
+		expect(view.query).toBe('?from=2026-12-01');
+		expect(view.stale).toBe(false);
+		expect(view.failed).toBe(false);
+		stop();
+	});
+
+	it('shows a failure, and Try again reads the month it is by then', async () => {
+		const { view, reads, stop } = december();
+		await reads[0].fail();
+		expect(view.value).toBe('load');
+		expect(view.stale).toBe(true);
+		expect(view.failed).toBe(true);
+		view.retry();
+		flushSync();
+		expect(reads.map((r) => r.query)).toEqual(['?from=2026-12-01', '?from=2027-01-01']);
+		await reads[1].answer('january');
+		expect(view.value).toBe('january');
+		expect(view.stale).toBe(false);
+		expect(view.failed).toBe(false);
+		stop();
+	});
+
+	it('reads the new month when it is picked again', async () => {
+		const { view, reads, pick, stop } = december();
+		await reads[0].answer('december');
+		pick(LAST_30_DAYS);
+		await reads[1].answer('last 30 days');
+		pick(MONTH);
+		expect(reads[2].query).toBe('?from=2027-01-01');
+		await reads[2].answer('january');
+		expect(view.value).toBe('january');
+		expect(view.stale).toBe(false);
+		stop();
+	});
+
+	it.each(['answers', 'fails'])(
+		'changes nothing when the read %s just before another range is picked',
+		async (how) => {
+			const { view, reads, stop } = december();
+			// The read has ended, but the page hears of it only after the new range was picked and
+			// before the view's effects have run.
+			const ended = how === 'answers' ? reads[0].answer('december') : reads[0].fail();
+			view.range = { ...CUSTOM };
+			await ended;
+			expect(view.value).toBe('load');
+			expect(view.failed).toBe(false);
+			expect(view.stale).toBe(true);
+			stop();
+		}
+	);
 });
