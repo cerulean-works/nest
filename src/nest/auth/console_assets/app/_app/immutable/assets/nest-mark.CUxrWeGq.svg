@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <style>
+    .s0 { stop-color: #5caef3; }
+    .s1 { stop-color: #097ade; }
+    .s2 { stop-color: #025bc1; }
+    .s3 { stop-color: #05337f; }
+    .s4 { stop-color: #01153b; }
+    @media (prefers-color-scheme: dark) {
+      .s0 { stop-color: #dae8fb; }
+      .s1 { stop-color: #93c4f8; }
+      .s2 { stop-color: #2f92eb; }
+      .s3 { stop-color: #066bd1; }
+      .s4 { stop-color: #0345a3; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="cerulean-nest" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" class="s0" />
+      <stop offset="28%" class="s1" />
+      <stop offset="52%" class="s2" />
+      <stop offset="76%" class="s3" />
+      <stop offset="100%" class="s4" />
+    </linearGradient>
+  </defs>
+  <g fill="url(#cerulean-nest)">
+    <path fill-rule="evenodd" d="M 128 24 L 218 76 V 180 L 128 232 L 38 180 V 76 Z M 128 43 L 55 85 L 128 127 L 201 85 Z M 136 141 V 210 L 202 172 V 103 Z" />
+    <polygon points="128,67 160,85 128,103 96,85" />
+  </g>
+</svg>
