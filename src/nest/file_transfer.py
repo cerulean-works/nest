@@ -1128,8 +1128,10 @@ def receive_file(
             not be reached, or its answer could not be read; or the answer is
             shorter than the size of the file, longer, or of another SHA-256.
         `_Stopped`: `stop` said so.
-        [`errors.FileTransferError`]: The folder of the path has no space
-            left for the file: the folder is named with the file.
+        [`errors.FileTransferError`]: The folder of the path has no room
+            left for the file, as the system says with `ENOSPC` or `EDQUOT`
+            at a write or at the close of the file: the folder is named with
+            the file.
         `OSError`: The folder of the path could not be opened, or the file
             could not be made in it or written.
         `KeyboardInterrupt`: The user ended the reading.
@@ -1150,10 +1152,19 @@ def receive_file(
         except BaseException as error:
             os.close(out)
             _removed(folder, name)
-            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+            if isinstance(error, OSError) and error.errno in NO_ROOM:
                 raise _no_room(link, ident, root) from None
             raise
-        os.close(out)
+        try:
+            os.close(out)
+        except OSError as error:
+            # The close lets the handle go even where it fails, and another
+            # file of the download may have taken the handle since: it is not
+            # closed a second time.
+            _removed(folder, name)
+            if error.errno in NO_ROOM:
+                raise _no_room(link, ident, root) from None
+            raise
         return _Written(where, name, (after.st_dev, after.st_ino))
     finally:
         if isinstance(folder, int):
@@ -1163,6 +1174,11 @@ def receive_file(
 DAY = 24 * 60 * 60
 """How old the temporary file of an earlier call must be before a call on the
 folder of it, for the same file set, takes it out: no call keeps one so long."""
+
+NO_ROOM = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", None)} - {None})
+"""What the system says where a file cannot be written for want of room: the
+device is full, or the quota of the user is. It is said at a write, and by
+some systems at the close of the file only."""
 
 _NO_LINK = frozenset({errno.EPERM, errno.EACCES, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP})
 """What the system says where it cannot make a link between two names of one

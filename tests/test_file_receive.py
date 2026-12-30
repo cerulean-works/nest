@@ -901,3 +901,63 @@ def test_without_a_handle_the_sweep_stays_in_the_folder_of_the_download(
     assert elsewhere.read_bytes() == b"of an earlier call"
     assert os.listdir(held) == [young.name]
     assert opened == []
+
+
+def test_a_quota_that_is_full_ends_as_a_folder_without_room(store, tmp_path, monkeypatch):
+    """A write that fails because the quota of the user is full (`EDQUOT`) ends
+    as one that fails for want of space: `FileTransferError` that names the
+    file and the folder, with the ID of the set, and the file made in the
+    folder is removed."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+
+    def over_quota(out: int, block: bytes) -> None:
+        raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+    monkeypatch.setattr(file_transfer, "_write", over_quota)
+
+    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+
+    assert str(error) == (
+        f"The file {NAMED} (at place 2) could not be received: the folder "
+        f"{manifest.shown(root.given)} has no space left."
+    )
+    assert (error.path, error.place, error.status, error.file_set_id) == (NAMED, 2, None, SET)
+    assert left(where) == []
+
+
+def test_what_the_system_tells_at_the_close_of_the_file_ends_the_read(store, tmp_path, monkeypatch):
+    """Some systems tell only at the close of a file that it could not be
+    written. A close that says the device is full (`ENOSPC`) or that the quota
+    is exceeded (`EDQUOT`) ends as a write that says so: `FileTransferError`
+    that names the file and the folder. Another error of the close is raised
+    as it is. In each case the temporary file is removed, and the file never
+    gets its real name."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    real = os.close
+    told = {"errno": None}
+
+    def closing(fd: int) -> None:
+        """`os.close` of a system that closes the file and then tells of an
+        error; it is told for a file only, not for a folder."""
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return real(fd)
+        real(fd)
+        raise OSError(told["errno"], "Told at the close")
+
+    monkeypatch.setattr(os, "close", closing)
+    expected = (
+        f"The file {NAMED} (at place 2) could not be received: the folder "
+        f"{manifest.shown(root.given)} has no space left."
+    )
+    for said in errno.ENOSPC, errno.EDQUOT:
+        told["errno"] = said
+        error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+        assert (str(error), error.file_set_id) == (expected, SET)
+        assert left(where) == []
+    told["errno"] = errno.EIO
+    with pytest.raises(OSError) as caught:
+        file_transfer.receive_file(link, entries(), root, SET)
+    assert caught.value.errno == errno.EIO
+    assert left(where) == []

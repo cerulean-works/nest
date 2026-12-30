@@ -615,3 +615,41 @@ def test_an_old_temporary_file_is_taken_out_before_the_first_file_is_read(
     )
     assert events.count("swept") == 3
     assert "swept" not in events[events.index("read") :]
+
+
+def test_no_room_told_at_the_close_of_a_file_ends_the_download_and_no_file_is_there(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A close of the file read that says the quota of the user is exceeded
+    ends the download with `FileTransferError`, as a write that fails for want
+    of space: it names the file and the folder and carries the ID of the set.
+    The temporary file is removed and the file never gets its real name: no
+    file of the set is in the folder. The files are read one at a time, so the
+    first is the one whose close fails."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    real = os.close
+
+    def closing(fd: int) -> None:
+        """`os.close` of a system that closes a file and then says that the
+        quota is exceeded; a folder is closed as it is."""
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return real(fd)
+        real(fd)
+        raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+    with monkeypatch.context() as held:
+        held.setattr(os, "close", closing)
+        with pytest.raises(FileTransferError) as filled:
+            nest.download_files(made.file_set_id, out, jobs=1)
+
+    error = filled.value
+    assert str(error).startswith("The file a.bin (at place 0) could not be received: the folder ")
+    assert str(error).endswith(
+        "has no space left. The ID of the file set is " + made.file_set_id + "."
+    )
+    assert (error.path, error.place, error.file_set_id) == ("a.bin", 0, made.file_set_id)
+    assert nothing(out) == []
