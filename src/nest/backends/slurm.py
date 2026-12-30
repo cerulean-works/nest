@@ -1810,6 +1810,9 @@ ENVIRONMENT_GC_LOCK = ".gc.lock"
 """The lock in `environments/` that cache hits hold shared and environment GC exclusively."""
 ENVIRONMENT_GC_TRASH = ".gc-trash"
 """Where environment GC moves what it removes, under the lock, before deleting it."""
+MAX_ENVIRONMENT_FILES = (1024 * 1024, 8 * 1024 * 1024)
+"""Most bytes of an environment's `pyproject.toml` and `uv.lock` that are read back: what
+[`wheel_selection.SelectionLimits`] accepts."""
 MAX_LISTED_ENVIRONMENTS = 20000
 """Most environments one GC pass lists."""
 GC_RUNTIME_LINES_PER_ENVIRONMENT = 16
@@ -5508,6 +5511,46 @@ class SlurmBackend:
             65 * MAX_LISTED_ENVIRONMENTS + 1,
         )
         return [line for line in output.decode().split() if re.fullmatch(r"[0-9a-f]{64}", line)]
+
+    @operation(logger, "Slurm environment_files")
+    def environment_files(self, env_id: str) -> tuple[bytes, bytes] | None:
+        """
+        An environment's own `pyproject.toml` and `uv.lock`, as they are on the login node.
+        Reads only, and renews no use mark.
+
+        Returns:
+            `tuple[bytes, bytes] | None`: Files that belong to this ID: it is made from
+                their contents. `None` if one is missing, no plain file, larger than
+                [`backends.slurm.MAX_ENVIRONMENT_FILES`], or not the one that was staged.
+
+        Raises:
+            `ValueError`: If the ID is invalid or `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the command fails.
+        """
+        if not re.fullmatch(r"[0-9a-f]{64}", env_id):
+            raise ValueError("Invalid environment ID")
+        names = ("pyproject.toml", "uv.lock")
+        directory = shlex.quote(f"{self._environments_dir()}/{env_id}")
+        self._require_session(Operation.PREPARE)
+        command = (
+            f"test -L {directory} && exit 0; cd -P -- {directory} 2>/dev/null || exit 0; "
+            f"for f in {' '.join(names)}; do test -f $f && ! test -L $f || exit 0; done; "
+            f"a=$(stat -c %s {names[0]}) && b=$(stat -c %s {names[1]}) || exit 0; "
+            + " && ".join(
+                f'[ "${name}" -le {most} ]'
+                for name, most in zip("ab", MAX_ENVIRONMENT_FILES, strict=True)
+            )
+            + " || exit 0; "
+            f'echo "nest-files $a $b"; head -c "$a" {names[0]}; head -c "$b" {names[1]}'
+        )
+        output = self._ssh_bounded(command, sum(MAX_ENVIRONMENT_FILES) + 64)
+        head, _, content = output.partition(b"\n")
+        found = re.fullmatch(rb"nest-files ([0-9]{1,9}) ([0-9]{1,9})", head)
+        if found is None:
+            return None
+        # The ID also shows a part that is missing.
+        files = content[: int(found[1])], content[int(found[1]) :]
+        return files if environment_id(*files) == env_id else None
 
     _GC_LINE = re.compile(
         r"nest-gc (removed|unmarked|recent|absent|otherfs) ([0-9a-f]{64})"

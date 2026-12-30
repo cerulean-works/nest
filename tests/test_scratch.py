@@ -17,15 +17,17 @@ import threading
 import time
 import unittest
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 from unittest import mock
 
 from test_detached import payload
 from test_execution_logs import _LogBase
 
 from nest.audit import AuditLog
+from nest.backends import slurm
 from nest.backends.slurm import (
     ENVIRONMENT_USE_MARK,
     GC_RUNTIME_LINES_PER_ENVIRONMENT,
@@ -46,7 +48,13 @@ from nest.errors import (
 )
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
-from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
+from nest.scratch import (
+    ENV_GC_PER_PASS,
+    DiskThresholds,
+    Rebuildable,
+    ScratchMaintainer,
+    disk_level,
+)
 
 EXECUTION = "0" * 31 + "1"
 PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n'
@@ -1295,6 +1303,91 @@ class MountTests(_Shell):
             self.assertEqual((tools / f"canary.{n}").read_text(), "canary\n")
 
 
+class EnvironmentFilesTests(_Shell):
+    """An environment's own files, read back for its check."""
+
+    def setUp(self):
+        self.backend = self.make_backend()
+        self.env_id = environment_id(PYPROJECT, LOCK)
+        self.directory = self.workdir / "environments" / self.env_id
+        self.directory.mkdir(parents=True)
+        (self.directory / "pyproject.toml").write_bytes(PYPROJECT)
+        (self.directory / "uv.lock").write_bytes(LOCK)
+
+    def read(self):
+        return self.backend.environment_files(self.env_id)
+
+    def test_the_files_come_back_byte_for_byte(self):
+        self.assertEqual(self.read(), (PYPROJECT, LOCK))
+        files = b"a\n\n\r\n\0nest-files 1 2\n", bytes(range(256)) * 9
+        other = self.directory.with_name(environment_id(*files))
+        other.mkdir()
+        for name, data in zip(("pyproject.toml", "uv.lock"), files, strict=True):
+            (other / name).write_bytes(data)
+        self.assertEqual(self.backend.environment_files(other.name), files)
+        self.assertEqual({p.name for p in other.iterdir()}, {"pyproject.toml", "uv.lock"})
+
+    def test_files_of_another_environment_are_none(self):
+        for name in ("pyproject.toml", "uv.lock"):
+            with self.subTest(name=name):
+                kept = (self.directory / name).read_bytes()
+                (self.directory / name).write_bytes(kept + b" ")
+                self.assertIsNone(self.read())
+                (self.directory / name).write_bytes(kept)
+        self.assertIsNotNone(self.read())
+
+    def test_what_is_no_plain_file_is_never_opened(self):
+        lock = self.directory / "uv.lock"
+        near = "n" * len(LOCK)  # So that the link is as large as the file.
+        for change in (
+            lambda: None,
+            lambda: lock.mkdir(),
+            lambda: os.mkfifo(lock),
+            lambda: lock.symlink_to("/dev/zero"),
+            lambda: lock.symlink_to(self.root / "same"),
+            lambda: lock.symlink_to(near),
+        ):
+            (self.root / "same").write_bytes(LOCK)
+            (self.directory / near).write_bytes(LOCK)
+            shutil.rmtree(lock) if lock.is_dir() else lock.unlink()
+            change()
+            self.assertIsNone(self.read())
+            lock.write_bytes(b"") if not os.path.lexists(lock) else None
+
+    def command(self) -> str:
+        with mock.patch.object(self.backend, "_ssh_bounded", return_value=b"") as run:
+            self.read()
+        return run.call_args.args[0]
+
+    def test_an_answer_that_is_cut_is_none(self):
+        real = self.backend._ssh_bounded
+        for cut in (1, len(LOCK), len(LOCK) + len(PYPROJECT)):
+            with self.subTest(cut):
+                answer = real(self.command(), 10**6)[:-cut]
+                with mock.patch.object(self.backend, "_ssh_bounded", return_value=answer):
+                    self.assertIsNone(self.read())
+
+    def test_a_directory_that_is_a_link_or_gone_is_none(self):
+        moved = self.directory.rename(self.root / "elsewhere")
+        self.assertIsNone(self.read())
+        self.directory.symlink_to(moved)
+        self.assertIsNone(self.read())
+
+    def test_a_file_over_its_limit_is_none(self):
+        with mock.patch.object(slurm, "MAX_ENVIRONMENT_FILES", (len(PYPROJECT), len(LOCK))):
+            self.assertIsNotNone(self.read())
+        for limits in ((len(PYPROJECT) - 1, len(LOCK)), (len(PYPROJECT), len(LOCK) - 1)):
+            with mock.patch.object(slurm, "MAX_ENVIRONMENT_FILES", limits):
+                self.assertIsNone(self.read())
+
+    def test_an_invalid_id_runs_nothing(self):
+        self.backend._ssh_bounded = mock.Mock()
+        for bad in ("../x", "E" * 64, "e" * 63):
+            with self.assertRaises(ValueError):
+                self.backend.environment_files(bad)
+        self.backend._ssh_bounded.assert_not_called()
+
+
 class BoundedAnswerTests(unittest.TestCase):
     def test_an_answer_over_its_limit_carries_what_arrived(self):
         transport = object.__new__(SlurmTransport)
@@ -1597,6 +1690,63 @@ class MaintainerTests(unittest.TestCase):
         audit.record.assert_called_once()
         self.assertEqual(logs.records[-1].getMessage(), "signal env_gc outcome=failed")
         self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
+
+    def reviewed(self, ids, *answers):
+        """A maintainer whose reviewer gives these answers, one for each group."""
+        maintainer, asked, _ = self.groups(ids, lambda index, n: None)
+        reviewer = mock.Mock()
+        reviewer.rebuildable.side_effect = answers
+        maintainer.reviewer = reviewer
+        return maintainer, asked, reviewer
+
+    def test_only_what_could_be_built_again_reaches_the_login_node(self):
+        good, bad, unknown, recent = (c * 64 for c in "abcd")
+        when = datetime(2026, 1, 1, tzinfo=UTC)
+        unchecked = {(unknown, "x86_64"): when, (recent, "x86_64"): None}
+        answer = Rebuildable({good, recent}, {bad}, unchecked)
+        maintainer, asked, reviewer = self.reviewed([good, bad, unknown, recent], answer)
+        cast(Any, maintainer.index).expired = {good, bad, unknown}
+        with self.assertLogs("nest.scratch", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), 1)
+        # Neither whole nor its old runtimes.
+        self.assertEqual(asked, [([good], [good, recent])])
+        self.assertIn("refused=1 unknown=1 to_check=2", logs.output[-1])
+        self.assertIn(" expired=1 ", logs.output[-2])
+        reviewer.review.assert_called_once_with(unchecked)
+
+    def test_the_unknown_ones_of_every_group_are_checked(self):
+        ids = sorted(f"{i:064x}" for i in range(2 * MAX_GC_CHUNK))
+        first, last = ({(env, "x86_64"): None} for env in (ids[0], ids[-1]))
+        answers = (Rebuildable(unchecked=dict(first)), Rebuildable(unchecked=dict(last)))
+        maintainer, _, reviewer = self.reviewed(ids, *answers)
+        self.assertEqual(maintainer.collect_environments(), 0)
+        reviewer.review.assert_called_once_with({**first, **last})
+
+    def test_an_environment_in_use_by_now_is_not_checked(self):
+        kept, used = "a" * 64, "b" * 64
+        answer = Rebuildable(unchecked={(kept, "x86_64"): None, (used, "x86_64"): None})
+        maintainer, asked, reviewer = self.reviewed([kept, used], answer)
+        index = cast(Any, maintainer.index)
+
+        def rebuildable(ids):
+            index.idle.discard(used)
+            return answer
+
+        reviewer.rebuildable.side_effect = rebuildable
+        with self.assertLogs("nest.scratch", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), 0)
+        self.assertEqual(asked, [])
+        self.assertIn("refused=0 unknown=1 to_check=1", logs.output[-1])
+        reviewer.review.assert_called_once_with({(kept, "x86_64"): None})
+
+    def test_without_an_answer_from_uv_nothing_more_is_removed(self):
+        ids = sorted(f"{i:064x}" for i in range(3 * MAX_GC_CHUNK))
+        first = ids[:MAX_GC_CHUNK]
+        maintainer, asked, _ = self.reviewed(ids, Rebuildable(set(first)), None)
+        with self.assertLogs("nest.scratch", logging.WARNING):
+            self.assertEqual(maintainer.collect_environments(), MAX_GC_CHUNK)
+        self.assertEqual(asked, [(first, first)])
+        self.assertEqual(maintainer._gc_cursor, first[-1])
 
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()

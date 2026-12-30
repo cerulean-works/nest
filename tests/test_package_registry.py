@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import psycopg
 from postgres_fixture import connect
@@ -17,6 +17,7 @@ from test_executions import _Base
 from test_wheel_store import DATA, SYSTEM, LocalShell, _wheel
 
 from nest.db import DatabaseError, ExecutionNotFoundError
+from nest.db.executions import ResolvedOption
 from nest.db.packages import DownloadProgress, PackageRegistry
 from nest.package_download import PackageDownloader, Turns
 from nest.shared_preparation import DownloadSlots, Key, Outcome, Preparations
@@ -767,6 +768,85 @@ class SelectionTests(_PackagesBase):
         for changes in ({"architecture": "x86 64"}, {"policy": "short"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.link(attempt, **changes)
+        self.assertEqual(self.one("SELECT count(*) FROM environment_selections")[0], 0)
+
+
+class EnvironmentUseTests(_PackagesBase):
+    """What environment GC asks on a Platform with a package store."""
+
+    def used(self, partition: Any = None, env: str = ENV) -> int:
+        """An attempt of a run with this environment."""
+        execution, _ = self.register(options={"environment_digest": f"sha256:{env}"})
+        options = {}
+        if partition is not None:
+            options["partition"] = ResolvedOption.defaulted(partition, "platform")
+        return self.begin(execution.execution_id, options=options).id
+
+    def uses(self, *envs: str, policy: str = POLICY):
+        return self.packages.environment_uses(self.alpha.id, envs or (ENV,), policy=policy)
+
+    def propose(self, env: str = ENV, architecture: str = "x86_64", policy: str = POLICY):
+        return self.packages.propose_selection(
+            self.alpha.id, env, architecture=architecture, policy=policy
+        )
+
+    def test_every_partition_an_environment_was_used_on_is_named(self):
+        self.used("gpu")
+        self.used("gpu")
+        self.used("cpu,big")
+        self.assertEqual(self.uses()[ENV].partitions, {"gpu", "cpu,big"})
+        self.used()  # Without a record of its partition.
+        self.assertEqual(self.uses()[ENV].partitions, {"gpu", "cpu,big", None})
+        self.used(7, env="d" * 64)
+        self.assertEqual(self.uses("d" * 64)["d" * 64].partitions, {None})
+        self.assertEqual(self.uses("f" * 64), {})
+        self.assertEqual(self.packages.environment_uses(self.beta.id, [ENV], policy=POLICY), {})
+
+    def test_only_results_of_todays_policy_count(self):
+        self.used("gpu")
+        old = self.propose(policy="0" * 64)
+        assert old is not None
+        self.packages.decide_selection(old, ())
+        self.assertEqual((self.uses()[ENV].results, self.uses()[ENV].tried), ({}, {}))
+        for architecture, refusals in (("x86_64", ()), ("aarch64", (Refusal("a", "1", "b"),))):
+            check = self.propose(architecture=architecture)
+            assert check is not None
+            self.packages.decide_selection(check, refusals)
+            self.assertIsNone(self.propose(architecture=architecture))
+        self.assertEqual(self.uses()[ENV].results, {"x86_64": "supported", "aarch64": "refused"})
+        self.assertEqual(self.uses(policy="0" * 64)[ENV].results, {"x86_64": "supported"})
+
+    def test_only_results_of_this_platform_count(self):
+        self.used("gpu")
+        check = self.packages.propose_selection(
+            self.beta.id, ENV, architecture="x86_64", policy=POLICY
+        )
+        assert check is not None
+        self.packages.decide_selection(check, ())
+        self.assertEqual(self.uses()[ENV].results, {})
+
+    def test_a_check_for_no_run_is_the_same_as_for_one(self):
+        attempt = self.used("gpu")
+        check = self.propose()
+        assert check is not None
+        self.assertEqual(self.propose(), check)
+        values = {"architecture": "x86_64", "policy": POLICY}
+        self.assertEqual(self.packages.link_selection(attempt, ENV, **values), check)
+        use = self.uses()[ENV]
+        self.assertEqual((use.results, use.tried, use.waits), ({"x86_64": "unknown"}, {}, set()))
+        self.assertTrue(self.packages.claim_selection(check))
+        self.assertIsNone(self.propose())
+        use = self.uses()[ENV]
+        self.assertEqual((set(use.tried), use.waits), ({"x86_64"}, {"x86_64"}))
+        self.conn.execute("UPDATE environment_selections SET tried_at = now() - interval '25 h'")
+        self.assertEqual(self.propose(), check)
+        use = self.uses()[ENV]
+        self.assertEqual((set(use.tried), use.waits), ({"x86_64"}, set()))
+
+    def test_bad_values_record_nothing(self):
+        for changes in ({"architecture": "x86 64"}, {"policy": "short"}, {"env": "short"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.propose(**changes)
         self.assertEqual(self.one("SELECT count(*) FROM environment_selections")[0], 0)
 
 

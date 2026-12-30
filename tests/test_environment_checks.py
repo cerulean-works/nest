@@ -18,12 +18,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 import pytest
 
 from nest import environment_checks, selection_child, wheel_selection
 from nest.db.connection import DatabaseError
-from nest.environment_checks import EnvironmentChecks
+from nest.environment_checks import EnvironmentChecks, Review
 from nest.errors import SSHError
 from nest.shared_preparation import Key
 from nest.wheel_selection import (
@@ -36,6 +37,7 @@ from nest.wheel_selection import (
 
 PYPROJECT = b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.14"\n'
 FILES = (PYPROJECT, b'version = 1\nrequires-python = ">=3.14"\n')
+PLATFORM = uuid4()
 REFUSALS = (Refusal("demo-canary", "1.0", "no_wheel"),)
 
 
@@ -52,7 +54,7 @@ def until(what: Callable[[], Any], seconds: float = 10) -> Any:
 
 
 class Registry:
-    """`PackageRegistry`'s three methods, in memory. Every environment has one result."""
+    """`PackageRegistry`'s methods, in memory. Every environment has one result."""
 
     def __init__(self) -> None:
         self.links: dict[int, tuple[str, str, str]] = {}
@@ -67,6 +69,11 @@ class Registry:
         row = (environment_id, architecture, policy)
         found = self.ids.setdefault(row, len(self.ids) + 1)
         self.links[attempt_id] = row
+        return None if found in self.claimed or found in self.results else found
+
+    def propose_selection(self, platform_id, environment_id, *, architecture, policy):
+        assert platform_id == PLATFORM
+        found = self.ids.setdefault((environment_id, architecture, policy), len(self.ids) + 1)
         return None if found in self.claimed or found in self.results else found
 
     def claim_selection(self, selection_id):
@@ -106,12 +113,19 @@ class Selector:
 
 @pytest.fixture
 def make(request):
-    def make(selector: Any = None, architecture=lambda name: name, start=True, clock=None):
+    def make(
+        selector: Any = None,
+        architecture=lambda name: name,
+        start=True,
+        clock=None,
+        could_hold=lambda wheels: True,
+    ):
         registry = Registry()
         checks = EnvironmentChecks(
             cast(Any, registry),
             selector if selector is not None else cast(Any, Selector()),
             architecture,
+            could_hold,
             clock=clock or time.monotonic,
         )
 
@@ -155,6 +169,160 @@ def test_only_an_answer_about_the_lock_is_recorded(make, caplog, answer, result)
     assert registry.links == {1: (key().environment_id, "x86_64", "d" * 64)}
     assert selector.calls == [(*FILES, "x86_64", "background")]
     assert "canary" not in caplog.text
+
+
+@pytest.mark.parametrize("run", [True, False])
+def test_wheels_over_the_stores_limits_are_no_answer(make, caplog, run):
+    """The same whether a run or environment GC asked. Not an answer about the lock."""
+    caplog.set_level(logging.INFO, "nest")
+    asked: list = []
+    checks, registry = make(could_hold=lambda wheels: bool(asked.append(wheels)))
+    if run:
+        checks.offer(1, FILES, key())
+    else:
+        checks.review(PLATFORM, reviews(1), lambda env: FILES)
+    until(lambda: asked and quiet(checks) and empty(checks))
+    assert (asked, registry.claimed, registry.results) == ([()], [1], {})
+    assert "don't fit the store's limits" in caplog.text
+
+
+def reviews(*numbers: int) -> list[Review]:
+    return [Review(key(number).environment_id, "x86_64") for number in numbers]
+
+
+def quiet(checks: EnvironmentChecks) -> bool:
+    return empty(checks) and not checks._reviews and not checks._reviewing
+
+
+def test_environments_without_a_run_are_checked_one_after_the_other(make):
+    selector, read = Selector(), []
+    checks, registry = make(selector)
+    checks.review(PLATFORM, reviews(2, 1), lambda env: read.append(env) or FILES)
+    until(lambda: quiet(checks) and len(registry.results) == 2)
+    assert read == [key(2).environment_id, key(1).environment_id]
+    assert selector.calls == [(*FILES, "x86_64", "background")] * 2
+    assert (registry.results, registry.links) == ({1: (), 2: ()}, {})
+    checks.review(PLATFORM, [Review(key(3).environment_id, "aarch64")], lambda env: FILES)
+    until(lambda: quiet(checks) and len(registry.results) == 3)
+    assert selector.calls.pop() == (*FILES, "aarch64", "background")
+    # Decided already: its files aren't read again.
+    checks.review(PLATFORM, reviews(1), lambda env: 1 / 0)
+    until(lambda: quiet(checks))
+    assert len(selector.calls) == 2
+
+
+def test_every_run_comes_before_an_environment_without_one(make):
+    selector = Selector()
+    selector.gate.clear()
+    checks, registry = make(selector, start=False)
+    checks.review(PLATFORM, reviews(1, 2, 3), lambda env: FILES)
+    checks.offer(1, FILES, key(9))
+    checks.start()
+    assert selector.reached.wait(10)
+    assert registry.claimed == [registry.ids[key(9).environment_id, "x86_64", "d" * 64]]
+    selector.reached.clear()
+    selector.gate.set()
+    until(lambda: quiet(checks) and len(registry.results) == 4)
+    # One comes while the first of them is read: it is next.
+    order: list[str] = []
+    select = selector.select
+
+    def noted(pyproject, lock, machine, *, user, wanted):
+        order.append(lock.decode())
+        return select(pyproject, lock, machine, user=user, wanted=wanted)
+
+    cast(Any, selector).select = noted
+
+    def read(env):
+        if not order:
+            checks.offer(2, (PYPROJECT, b"run"), key(8))
+        return PYPROJECT, env[-1:].encode()
+
+    checks.review(PLATFORM, reviews(4, 5), read)
+    until(lambda: quiet(checks) and len(order) == 3)
+    assert order == ["4", "run", "5"]
+
+
+def test_one_without_files_is_not_the_first_again(make, caplog):
+    caplog.set_level(logging.INFO, "nest")
+    selector = Selector()
+    checks, registry = make(selector)
+
+    def read(env):
+        assert registry.claimed
+        if env == key(1).environment_id:
+            return
+        raise SSHError("canary-host")
+
+    checks.review(PLATFORM, reviews(1, 2), read)
+    until(lambda: len(registry.claimed) == 2 and quiet(checks))
+    assert (registry.results, selector.calls) == ({}, [])
+    assert "own files" in caplog.text and "canary" not in caplog.text
+
+
+def test_only_so_many_are_checked_and_only_for_so_long(make, caplog):
+    caplog.set_level(logging.INFO, "nest")
+    now = [0.0]
+    checks, registry = make(clock=lambda: now[0], start=False)
+    checks.review(PLATFORM, reviews(*range(100)), lambda env: FILES)
+    assert len(checks._reviews) == environment_checks.MAX_REVIEWS == 50
+    read: list[str] = []
+
+    def slow(env):
+        read.append(env)
+        now[0] += environment_checks.REVIEW_SECONDS / 2
+        return FILES
+
+    # What was left of the first call is forgotten.
+    checks.review(PLATFORM, reviews(1, 2, 3, 4), slow)
+    checks.start()
+    until(lambda: quiet(checks))
+    assert read == [key(1).environment_id, key(2).environment_id]
+    assert "No time was left to check environments count=2" in caplog.text
+    checks.review(PLATFORM, reviews(3), slow)  # The next pass has its own time.
+    until(lambda: quiet(checks) and len(registry.results) == 3)
+
+
+def test_the_files_of_one_without_a_run_count_in_the_limit(make):
+    checks, _ = make(start=False)
+    reading, go = threading.Event(), threading.Event()
+
+    def read(env):
+        reading.set()
+        assert go.wait(10)
+        return FILES
+
+    checks.review(PLATFORM, reviews(1), read)
+    checks.start()
+    assert reading.wait(10)
+    large = (b"", b"x" * (8 * 1024 * 1024))
+    for attempt in range(8):
+        checks.offer(attempt, large, key(attempt + 10))
+    assert len(checks._waiting) == 6
+    go.set()
+    until(lambda: quiet(checks))
+
+
+def test_close_forgets_environments_without_a_run(make):
+    selector = Selector()
+    selector.gate.clear()
+    checks, registry = make(selector)
+    checks.review(PLATFORM, reviews(1, 2), lambda env: FILES)
+    assert selector.reached.wait(10)
+    checks.close()
+    assert checks.join(5)
+    checks.review(PLATFORM, reviews(3), lambda env: FILES)
+    assert not checks._reviews and registry.results == {}
+
+
+def test_an_answer_of_another_uv_is_not_kept_for_one_without_a_run(make):
+    selector = Selector()
+    policies = iter(["d" * 64, "e" * 64])
+    cast(Any, selector).policy = lambda: next(policies)
+    checks, registry = make(selector)
+    checks.review(PLATFORM, reviews(1), lambda env: FILES)
+    until(lambda: selector.calls and quiet(checks))
+    assert registry.results == {}
 
 
 def test_a_run_of_a_checked_environment_is_linked_and_not_checked_again(make):
@@ -541,7 +709,7 @@ def test_no_process_is_left_when_the_controller_ends_before_the_check(selections
         wheel_selection._read_output = lambda *args, **kwargs: time.sleep(60)
         limits = wheel_selection.SelectionLimits(seconds=2, extra_processes=2000)
         selector = wheel_selection.WheelSelector(uv={program!r}, limits=limits)
-        checks = EnvironmentChecks(Registry(), selector, lambda name: name)
+        checks = EnvironmentChecks(Registry(), selector, lambda name: name, bool)
         checks.start()
         checks.offer(1, {FILES!r}, Key("0" * 64, "x86_64"))
         input()

@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Collection, Hashable, Mapping
+from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Self
 
@@ -42,7 +43,7 @@ from .db.connection import DatabaseError
 from .db.executions import ExecutionRegistryError
 from .db.packages import PackageRegistry
 from .detached import DetachedRunner
-from .environment_checks import EnvironmentChecks
+from .environment_checks import EnvironmentChecks, Review
 from .errors import InfrastructureError, SlurmJobError
 from .package_audit import CleanupAudit, DownloadAudit, Requester
 from .package_download import PackageDownloader, Space, Turns
@@ -54,6 +55,7 @@ from .package_errors import (
     waiting_full_error,
 )
 from .rpc_guard import TokenBuckets
+from .scratch import Rebuildable
 from .shared_preparation import (
     DownloadSlots,
     Key,
@@ -66,10 +68,16 @@ from .shared_preparation import (
     WaitingFull,
 )
 from .store_cleanup import BuildJobs, StoreCleaner
-from .wheel_selection import Wheel, WheelSelector
+from .wheel_selection import SelectionError, Wheel, WheelSelector
 from .wheel_store import WheelStore, build_end
 
-__all__ = ["ControllerStoppingError", "PackageRun", "PackageRuns", "preparation_key"]
+__all__ = [
+    "ControllerStoppingError",
+    "EnvironmentGoneError",
+    "PackageRun",
+    "PackageRuns",
+    "preparation_key",
+]
 
 logger = get_logger(__name__)
 
@@ -120,6 +128,14 @@ class ControllerStoppingError(Exception):
         super().__init__("The Controller is stopping; nothing was submitted")
 
 
+class EnvironmentGoneError(Exception):
+    """The run's environment was ready before its admission, and is gone since. Nothing was
+    submitted: call [`package_runs.PackageRun.admitted`] again, and wait again."""
+
+    def __init__(self) -> None:
+        super().__init__("The environment that was ready is gone")
+
+
 class PackageRun:
     """
     One run with an environment. A context manager: every way out leaves the shared
@@ -138,6 +154,7 @@ class PackageRun:
         self._admission: Admission | None = None
         self._since = 0.0
         self._list: str | None = None
+        self._gone = False
         self.ready = False
 
     def __enter__(self) -> Self:
@@ -184,7 +201,7 @@ class PackageRun:
             self.ready = True
             self._member.leave()
 
-    def _join(self, architecture: str, *, limited: bool = False) -> None:
+    def _join(self, architecture: str, *, limited: bool = False, fresh: bool = False) -> None:
         owner = self._owner
         if self._member is not None:
             self._member.leave()
@@ -196,6 +213,7 @@ class PackageRun:
                 self._principal,
                 size=self._size,
                 may_start=owner._may_start if limited else None,
+                fresh=fresh,
             )
         except WaitingFull:
             raise waiting_full_error() from None
@@ -211,7 +229,8 @@ class PackageRun:
 
     def admitted(self, admission: Admission, principal: Principal | ServiceCaller) -> None:
         """
-        The run is admitted. It waits from now on, unless its environment is ready.
+        The run is admitted. It waits from now on, unless its environment is ready. Once
+        more after an [`package_runs.EnvironmentGoneError`]: then it always waits.
 
         Raises:
             [`package_errors.PackageError`]: If too many runs wait. The caller records it.
@@ -219,9 +238,10 @@ class PackageRun:
         self._admission = admission
         # Only admission knows the partition for certain.
         architecture = self._owner.admission.cache_architecture(admission.partition) or _LOGIN_NODE
-        if self._key is None or self._key.architecture != architecture:
+        if self._gone or self._key is None or self._key.architecture != architecture:
             self.ready = False
-            self._join(architecture)
+            self._since = 0.0
+            self._join(architecture, fresh=self._gone)
         elif self.ready:
             return
         who = _requester(admission, principal)
@@ -341,16 +361,29 @@ class PackageRun:
 
     def before_build(self) -> None:
         """
-        Raises for a run that waited for a ready environment and finds none, for example
-        because it was removed since: only a run with a list and a build slot builds.
+        Raises for a run whose environment was ready and that finds none, because it was
+        removed since: only a run with a list and a build slot builds.
+
+        That can happen once, between the look before admission and the run's record. From
+        then on, environment GC knows that the run needs it. A run whose download has a
+        record was admitted before anybody looked.
+
+        Raises:
+            [`package_runs.EnvironmentGoneError`]: The first time.
+            [`package_errors.PackageError`]: Afterwards.
         """
-        if self._list is None:
-            logger.warning(
-                "A ready environment is gone key=%s execution_id=%s",
-                self._key,
-                self._admission.execution_id if self._admission is not None else None,
-            )
+        if self._list is not None:
+            return
+        logger.warning(
+            "A ready environment is gone key=%s execution_id=%s",
+            self._key,
+            self._admission.execution_id if self._admission is not None else None,
+        )
+        assert self._member is not None
+        if self._gone or self._member.recorded:
             raise self._error(Outcome("failed", "internal"))
+        self._gone = True
+        raise EnvironmentGoneError
 
     def built(self) -> None:
         """The environment is ready, for every run that waits for it."""
@@ -464,17 +497,18 @@ class PackageRuns:
             CleanupAudit(admission.audit, admission.platform_id),
             BuildJobs(self._registry, admission.backend, admission.platform_id),
         )
+        downloader = PackageDownloader(
+            store,
+            self._registry,
+            admission.platform_id,
+            turns,
+            space=space,
+            make_room=self.cleaner.make_room,
+        )
         self.preparations = Preparations(
             self._ready,
             self._select,
-            PackageDownloader(
-                store,
-                self._registry,
-                admission.platform_id,
-                turns,
-                space=space,
-                make_room=self.cleaner.make_room,
-            ),
+            downloader,
             self._registry,
             admission.platform_id,
             DownloadSlots(downloads),
@@ -482,7 +516,9 @@ class PackageRuns:
             audit=DownloadAudit(admission.audit),
             clock=clock,
         )
-        self.checks = EnvironmentChecks(self._registry, background, self._architecture)
+        self.checks = EnvironmentChecks(
+            self._registry, background, self._architecture, downloader.could_hold
+        )
         self._lock = threading.Lock()
         self._runs: dict[int, PackageRun] = {}  # The admitted ones, by attempt.
         self._entries: list[_Entry] = []  # Detached runs whose wait is over, in order.
@@ -525,6 +561,70 @@ class PackageRuns:
         """
         return PackageRun(self, files, _principal(principal), size)
 
+    # Environment GC -------------------------------------------------------------------------
+
+    def rebuildable(self, environment_ids: Collection[str]) -> Rebuildable | None:
+        """
+        Which of these environments could be built again if they were removed. Any doubt
+        about one, also about where it was used, makes it unknown.
+
+        Returns:
+            [`scratch.Rebuildable`] | `None`: `None` if uv doesn't answer: then nothing is
+                known about any of them.
+        """
+        try:
+            policy = self.checks.policy()
+        except SelectionError:
+            return None
+        uses = self._registry.environment_uses(
+            self.admission.platform_id, environment_ids, policy=policy
+        )
+        found = Rebuildable()
+        for env, use in uses.items():
+            machines = {self._used_architecture(partition) for partition in use.partitions}
+            results = {m: use.results.get(m, "unknown") for m in machines if m is not None}
+            if "refused" in results.values():
+                found.refused.add(env)
+            elif None in machines:
+                continue  # No check could change that.
+            elif set(results.values()) == {"supported"}:
+                found.supported.add(env)
+            else:
+                found.unchecked.update(
+                    ((env, m), use.tried.get(m))
+                    for m, result in results.items()
+                    if result == "unknown" and m not in use.waits
+                )
+        return found
+
+    def review(self, unchecked: Mapping[tuple[str, str], datetime | None]) -> None:
+        """Has some of these [`scratch.Rebuildable.unchecked`] environments checked in the
+        background: first those that never were, then those whose last try is oldest."""
+        order = sorted(
+            unchecked,
+            key=lambda e: (
+                (when := unchecked[e]) is not None,
+                when.timestamp() if when else 0.0,
+                e,
+            ),
+        )
+        self.checks.review(
+            self.admission.platform_id,
+            [Review(*environment) for environment in order],
+            self.admission.backend.environment_files,
+        )
+
+    def _used_architecture(self, partition: str | None) -> str | None:
+        """The compute nodes' architecture in a partition that a run used, or `None` when
+        the inventory doesn't say it (any more), or there is none. The login node's is no
+        answer here: the run may have used another."""
+        if partition is None:
+            return None
+        try:
+            return self.admission.cache_architecture(partition)
+        except ValueError:
+            return None
+
     def blocking_deadline(self) -> float:
         """When a blocking call that starts now stops waiting for its packages. The one
         place that decides it."""
@@ -551,7 +651,8 @@ class PackageRuns:
 
         Args:
             task (`Callable`): Prepares and submits the run, on a thread of the detached
-                runner, and releases the slot it gets. Must record its own outcome.
+                runner, and releases the slot it gets. Must record its own outcome, or
+                enqueue the run again.
             failed (`Callable`): Records why the run ends instead. Neither is called when
                 the Controller stops.
         """
@@ -623,11 +724,15 @@ class PackageRuns:
         with self._lock:
             self._active += 1
 
+        member = entry.run._member
+
         def work() -> None:
             try:
                 entry.task(slot)
             finally:
-                entry.run.leave()
+                # Unless it waits again: see `EnvironmentGoneError`.
+                if entry.run._member is member:
+                    entry.run.leave()
                 with self._lock:
                     self._active -= 1
                 self._wake.set()

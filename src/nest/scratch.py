@@ -17,7 +17,10 @@ Three tasks, each off by default, run by one daemon thread per served Platform
   ([`db.scratch.ScratchIndex.collectable_environments`]) and the login node's
   own use mark, renewed by every cache hit under a shared lock, must agree
   ([`backends.slurm.SlurmBackend.collect_environments`]). An environment this
-  database does not know, or one without a use mark, is never removed.
+  database does not know, or one without a use mark, is never removed. On a
+  Platform with a package store, neither is one that couldn't be built again
+  there, or of which nobody knows ([`scratch.Rebuildable`]); some of those are
+  then checked in the background.
 - **Disk reports** (`NEST_DISK_CHECK`): how full the work file systems are,
   as a level against `NEST_DISK_HIGH_PERCENT` and `NEST_DISK_CRITICAL_PERCENT`.
 
@@ -30,9 +33,10 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Sequence
-from datetime import timedelta
-from typing import TYPE_CHECKING
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from . import signals
@@ -46,7 +50,13 @@ if TYPE_CHECKING:
     from .backends.slurm import SlurmBackend
     from .db.scratch import ScratchIndex
 
-__all__ = ["DiskThresholds", "ScratchMaintainer", "disk_level"]
+__all__ = [
+    "DiskThresholds",
+    "EnvironmentReviewer",
+    "Rebuildable",
+    "ScratchMaintainer",
+    "disk_level",
+]
 
 logger = get_logger(__name__)
 
@@ -90,6 +100,35 @@ def _reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
+@dataclass
+class Rebuildable:
+    """
+    Which environments could be built again on a Platform with a package store. One that is
+    neither `supported` nor `refused` is unknown.
+
+    Attributes:
+        supported (`set[str]`): Its lock has a wheel that fits for every package, for each
+            architecture the environment was used on, by today's settings. Whether the
+            package index still serves them isn't known.
+        refused (`set[str]`): Not so for one of them.
+        unchecked (`dict[tuple[str, str], datetime | None]`): What a check could find out:
+            the environment and an architecture, and when it was last tried.
+    """
+
+    supported: set[str] = field(default_factory=set)
+    refused: set[str] = field(default_factory=set)
+    unchecked: dict[tuple[str, str], datetime | None] = field(default_factory=dict)
+
+
+class EnvironmentReviewer(Protocol):
+    """What environment GC asks on a Platform with a package store
+    ([`package_runs.PackageRuns`])."""
+
+    def rebuildable(self, environment_ids: Collection[str]) -> Rebuildable | None: ...
+
+    def review(self, unchecked: Mapping[tuple[str, str], datetime | None]) -> None: ...
+
+
 class ScratchMaintainer:
     """
     Runs the enabled scratch tasks for one Platform on a daemon thread. See the
@@ -107,6 +146,8 @@ class ScratchMaintainer:
         env_gc_days (`int | None`): Environment GC's period; `None` is off.
         disk (`DiskThresholds | None`): Check disk usage; `None` is off.
         audit ([`audit.AuditLog`], *optional*): Records environment removals.
+        reviewer ([`scratch.EnvironmentReviewer`], *optional*): On a Platform with a package
+            store: environment GC leaves alone what it doesn't call `supported`.
     """
 
     def __init__(
@@ -122,6 +163,7 @@ class ScratchMaintainer:
         env_gc_days: int | None = None,
         disk: DiskThresholds | None = None,
         audit: AuditLog | None = None,
+        reviewer: EnvironmentReviewer | None = None,
     ):
         if interval <= 0 or batch < 1 or (env_gc_days is not None and env_gc_days < 1):
             raise ValueError("interval, batch and env_gc_days must be positive")
@@ -135,6 +177,7 @@ class ScratchMaintainer:
         self.env_gc_days = env_gc_days
         self.disk = disk
         self.audit = audit
+        self.reviewer = reviewer
         self._last_gc: float | None = None
         self._gc_cursor = ""
         self._input_failures: dict[int, tuple[int, float]] = {}
@@ -216,13 +259,32 @@ class ScratchMaintainer:
         start = next((i for i, env in enumerate(ordered) if env > self._gc_cursor), 0)
         considered = (ordered[start:] + ordered[:start])[:ENV_GC_PER_PASS]
         result, due = EnvironmentCollection(done=True), 0
+        refused = unknown = 0
+        unchecked: dict[tuple[str, str], datetime | None] = {}
         for i in range(0, len(considered), MAX_GC_CHUNK):
             asked = considered[i : i + MAX_GC_CHUNK]
+            again = None
+            if self.reviewer is not None:
+                again = self.reviewer.rebuildable(asked)
+                if again is None:
+                    logger.warning(
+                        "Environment GC can't tell which environments could be built again: "
+                        "nothing more is removed"
+                    )
+                    break
             # Read again right before the command: a run may have been admitted since.
             idle, expired = self.index.collectable_environments(
                 self.platform_id, asked, days=self.env_gc_days
             )
             chunk = [env for env in asked if env in idle]
+            if again is not None:
+                refused += sum(env in again.refused for env in chunk)
+                unknown += sum(
+                    env not in again.refused and env not in again.supported for env in chunk
+                )
+                unchecked.update((e, when) for e, when in again.unchecked.items() if e[0] in idle)
+                chunk = [env for env in chunk if env in again.supported]
+                expired &= set(chunk)
             if not chunk:
                 self._gc_cursor = asked[-1]
                 continue
@@ -261,6 +323,14 @@ class ScratchMaintainer:
             sum(1 for why in result.kept.values() if why == "otherfs"),
             "skipped" if result.image_unreadable else "checked",
         )
+        if self.reviewer is not None:
+            logger.info(
+                "Environment GC kept what may not be built again refused=%s unknown=%s to_check=%s",
+                refused,
+                unknown,
+                len(unchecked),
+            )
+            self.reviewer.review(unchecked)
         return len(result.removed) + len(result.runtimes)
 
     def _record_gc(

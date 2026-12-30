@@ -270,6 +270,96 @@ def test_a_ready_environment_needs_no_slot(world):
     world.settled()
 
 
+def _again(world: World) -> Member:
+    """An admitted run whose environment was ready, and is gone."""
+    member = world.shared.join(KEY, FILES, "bob", size=1, fresh=True)
+    world.admit(member)
+    return member
+
+
+def test_a_run_whose_environment_is_gone_gets_no_old_answer(world):
+    world.answers = [True, False]
+    with world.join() as other:
+        assert other.check(1).state == "ready"
+        with _again(world) as member:
+            world.downloading()
+            assert (len(world.asked), state(member)) == (2, None)
+            world.admit(other)  # The new answer is for everybody.
+            world.finish_download()
+            world.until(lambda: member.outcome is not None)
+            assert (state(member), state(other)) == (("build", None), None)
+            member.built("ready")
+            assert state(other) == ("ready", None)
+    world.settled()
+
+
+def test_an_environment_that_is_there_again_is_asked_about_once(world):
+    world.answers = [True, True]
+    with world.join() as other:
+        assert other.check(1).state == "ready"
+        with _again(world) as member:
+            world.until(lambda: state(member) == ("ready", None))
+            assert len(world.asked) == 2
+    world.settled()
+
+
+def test_a_run_that_joins_a_ready_environment_doesnt_ask_again(world):
+    world.answers = [True]
+    with world.join() as first:
+        assert first.check(1).state == "ready"
+        with world.join("bob") as second:
+            assert second.check(1).state == "ready"
+            assert len(world.asked) == 1
+    world.settled()
+
+
+@pytest.mark.parametrize("answers", [[True, False], [True, True], [None, False], [False]])
+def test_a_question_that_was_asked_before_the_environment_was_gone(world, monkeypatch, answers):
+    """Only its yes is out of date."""
+    asked, go = threading.Event(), threading.Event()
+    world.answers = list(answers)
+    ready = world.shared._ready
+
+    def held(key, timeout):
+        answer = ready(key, timeout)
+        if len(world.asked) == 1:
+            asked.set()
+            assert go.wait(WAIT)
+        return answer
+
+    monkeypatch.setattr(world.shared, "_ready", held)
+    with world.join() as other:
+        found: list[Check] = []
+        thread = threading.Thread(target=lambda: found.append(other.check(WAIT)))
+        thread.start()
+        assert asked.wait(WAIT)
+        with _again(world) as member:
+            go.set()
+            thread.join(WAIT)
+            if answers == [True, True]:  # It is there again.
+                world.until(lambda: state(member) == ("ready", None))
+                assert found[0].state == "ready"
+            else:
+                world.now += 20
+                world.downloading()
+                assert found[0].state == ("no_answer" if answers[0] is None else "download")
+                world.downloads.end.set()
+            assert len(world.asked) == len(answers)
+            assert not member._group.outdated
+    world.settled()
+
+
+def test_a_run_whose_environment_is_gone_leaves_a_known_no_alone(world):
+    with world.join() as other:
+        assert other.check(1).state == "download"
+        with _again(world) as member:
+            assert member._group is other._group
+            world.downloading()
+            assert len(world.asked) == len(world.selected) == 1
+    world.finish_download()
+    world.settled()
+
+
 def test_refused_packages_are_the_same_object_before_and_after_admission(world):
     world.selections = [UnsupportedPackagesError(REFUSALS)] * 2
     with world.join() as first, world.join("bob") as second:

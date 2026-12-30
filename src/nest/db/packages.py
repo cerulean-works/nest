@@ -142,6 +142,27 @@ class StoreUse:
     idle: timedelta
 
 
+@dataclass(frozen=True)
+class EnvironmentUse:
+    """
+    Where an environment was used on a Platform, and what is known about building it again.
+
+    Attributes:
+        partitions (`frozenset[str | None]`): Of every attempt, as it was admitted (a
+            comma-separated list for an automatic placement). `None`: not recorded.
+        results (`Mapping[str, str]`): `unknown`, `supported` or `refused` by architecture,
+            under the policy that was asked about.
+        tried (`Mapping[str, datetime]`): When the check of an `unknown` one was last
+            started, by architecture.
+        waits (`frozenset[str]`): The architectures whose check isn't due again yet.
+    """
+
+    partitions: frozenset[str | None]
+    results: Mapping[str, str]
+    tried: Mapping[str, datetime]
+    waits: frozenset[str]
+
+
 class PackageRegistry:
     """
     Records and reads for package downloads.
@@ -537,6 +558,80 @@ class PackageRegistry:
                 (attempt_id, row["id"]),
             )
         return row["id"] if row["due"] else None
+
+    def propose_selection(
+        self, platform_id: UUID | str, environment_id: str, *, architecture: str, policy: str
+    ) -> int | None:
+        """As [`db.packages.PackageRegistry.link_selection`], but for no attempt."""
+        if not _ARCHITECTURE.fullmatch(architecture):
+            raise ValueError("Invalid architecture")
+        values = {
+            "platform": as_uuid(platform_id, "platform_id"),
+            "environment": _hash(environment_id, "environment_id"),
+            "architecture": architecture,
+            "policy": _hash(policy, "policy"),
+            "retry": SELECTION_RETRY,
+        }
+        with transaction(self.database, None, "record an environment's check") as cursor:
+            cursor.execute(
+                "INSERT INTO environment_selections "
+                "(platform_id, environment_id, architecture, policy) "
+                "VALUES (%(platform)s, %(environment)s, %(architecture)s, %(policy)s) "
+                "ON CONFLICT (platform_id, environment_id, architecture, policy) DO NOTHING",
+                values,
+            )
+            row = cursor.execute(
+                "SELECT id FROM environment_selections WHERE platform_id = %(platform)s "
+                "AND environment_id = %(environment)s AND architecture = %(architecture)s "
+                "AND policy = %(policy)s AND result = 'unknown' "
+                "AND (tried_at IS NULL OR tried_at < now() - %(retry)s)",
+                values,
+            ).fetchone()
+        return None if row is None else row["id"]
+
+    def environment_uses(
+        self, platform_id: UUID | str, environment_ids: Iterable[str], *, policy: str
+    ) -> dict[str, EnvironmentUse]:
+        """Where each of these environments was used, and the results of its checks under
+        `policy`. One that no attempt on this Platform asked for isn't in the answer."""
+        ids = sorted({_hash(e, "environment_id") for e in environment_ids})
+        values = {
+            "platform": as_uuid(platform_id, "platform_id"),
+            "ids": ids,
+            "digests": ["sha256:" + e for e in ids],
+            "policy": _hash(policy, "policy"),
+            "retry": SELECTION_RETRY,
+        }
+        with transaction(self.database, None, "read environments' checks") as cursor:
+            used = cursor.execute(
+                "SELECT e.requested_options ->> 'environment_digest' AS digest, "
+                "array_agg(DISTINCT CASE WHEN jsonb_typeof(o.value) = 'string' "
+                "THEN o.value #>> '{}' END) AS partitions "
+                "FROM executions e JOIN execution_attempts a USING (execution_id) "
+                "LEFT JOIN execution_attempt_options o "
+                "ON o.attempt_id = a.id AND o.name = 'partition' "
+                "WHERE a.platform_id = %(platform)s "
+                "AND e.requested_options ->> 'environment_digest' = ANY(%(digests)s) GROUP BY 1",
+                values,
+            ).fetchall()
+            checks = cursor.execute(
+                "SELECT environment_id, architecture, result, tried_at, "
+                "result = 'unknown' AND tried_at >= now() - %(retry)s AS waits "
+                "FROM environment_selections WHERE platform_id = %(platform)s "
+                "AND policy = %(policy)s AND environment_id = ANY(%(ids)s)",
+                values,
+            ).fetchall()
+        found = {}
+        for row in used:
+            env = row["digest"].removeprefix("sha256:")
+            own = {c["architecture"]: c for c in checks if c["environment_id"] == env}
+            found[env] = EnvironmentUse(
+                frozenset(row["partitions"]),
+                {machine: check["result"] for machine, check in own.items()},
+                {m: c["tried_at"] for m, c in own.items() if c["tried_at"] is not None},
+                frozenset(m for m, c in own.items() if c["waits"]),
+            )
+        return found
 
     def claim_selection(self, selection_id: int) -> bool:
         """Takes a check that is due, right before it runs: `True` for one caller only,

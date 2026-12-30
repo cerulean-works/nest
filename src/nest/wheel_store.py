@@ -477,6 +477,11 @@ class WheelStore:
         self.max_store_bytes = max_store_bytes
         self._tools = tools
 
+    def too_large(self, wheel: Wheel) -> bool:
+        """Whether the lock's size alone shows that [`wheel_store.WheelStore.fetch`]
+        refuses the wheel."""
+        return wheel.size is not None and wheel.size > self.max_wheel_bytes
+
     def prepare(self, wheels: Sequence[Wheel]) -> StoreState:
         """
         Creates the store when needed, checks it, and says which wheels it has.
@@ -535,7 +540,7 @@ class WheelStore:
             seconds = min(SLICE_SECONDS, longest)
         if not 1 <= seconds <= longest:
             raise ValueError(f"A download step takes 1 to {longest} seconds, not {seconds}")
-        if wheel.size is not None and wheel.size > self.max_wheel_bytes:
+        if self.too_large(wheel):
             raise WheelStoreError("too_large")
         if not wheel.url.startswith("https://") or not wheel.url.isascii():
             raise ValueError("Not an HTTPS URL")
