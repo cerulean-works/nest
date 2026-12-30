@@ -17,6 +17,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { describe, when } from '#lib/messages.ts';
+	import { Newest } from '#lib/newest.ts';
 	import Rich from '#lib/components/Rich.svelte';
 	import { gap } from '#lib/i18n.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -105,6 +106,8 @@
 			requestId = null;
 			fresh = [queued, ...tests.filter((t) => t.id !== queued.id)];
 			watchUntil = Date.now() + WATCH_MS;
+			// A history read that began before may not know this test: a new one takes its place.
+			if (refreshing) void refresh();
 			toast.success(m.admin_email_queued({ address }));
 		} catch (failure) {
 			if (failure instanceof ApiError) requestId = null;
@@ -121,20 +124,32 @@
 	// Watching: while a message is on its way, read the history every few seconds, for a while.
 	const POLL_MS = 3000;
 	const WATCH_MS = 5 * 60_000;
+	/** How long one read may take: one that never ends must not stop the watching. */
+	const READ_TIMEOUT_MS = 30_000;
 	let watchUntil = $state(Date.now() + WATCH_MS);
 	let refreshing = $state(false);
 	let refreshError = $state<string | null>(null);
 	const unsent = $derived(tests.some((t) => t.status === 'pending' || t.status === 'sending'));
 
+	const newest = new Newest();
+
 	async function refresh() {
+		const current = newest.start();
 		refreshing = true;
 		try {
-			fresh = (await get<{ tests: TestEmail[] }>('/api/admin/email/tests')).tests;
+			const read = await get<{ tests: TestEmail[] }>(
+				'/api/admin/email/tests',
+				undefined,
+				READ_TIMEOUT_MS
+			);
+			if (!current()) return;
+			fresh = read.tests;
 			refreshError = null;
 		} catch (failure) {
+			if (!current()) return;
 			if (!revoked(failure)) refreshError = describe(failure);
 		} finally {
-			refreshing = false;
+			if (current()) refreshing = false;
 		}
 	}
 

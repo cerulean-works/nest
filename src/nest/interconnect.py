@@ -2277,11 +2277,6 @@ def _normalize_libraries(value: Any, drops: _Drops, *, strict: bool) -> dict[str
     return out
 
 
-def _valid_nccl_name(name: Any) -> bool:
-    """An environment variable name only: `NCCL_*`, never a `NAME=value` string."""
-    return TEXT_FORMATS["node.nccl_env"](name) is not None
-
-
 def _normalize_nccl_env(value: Any, drops: _Drops, *, strict: bool) -> list[str]:
     """The names of set `NCCL_*` variables, never their values."""
     if value is None:

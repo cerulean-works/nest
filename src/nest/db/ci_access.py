@@ -61,8 +61,6 @@ __all__ = [
 REQUESTABLE_CAPABILITIES = ("run.submit", "run.read", "run.cancel", "project.read")
 """What a Project may ask for in the Console: a subset of [`db.SERVICE_CAPABILITIES`]."""
 
-RUN_CAPABILITIES = frozenset({"run.submit", "run.read", "run.cancel"})
-
 CI_REQUEST_STATUSES = ("pending", "approved", "rejected", "withdrawn", "expired", "revoked")
 
 REQUEST_TTL_DAYS = 14

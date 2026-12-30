@@ -1495,11 +1495,6 @@ class Attempt:
     call: CallIdentity = field(default_factory=lambda: CallIdentity())
     interconnect: dict[str, Any] | None = None
 
-    @property
-    def no_sbatch_issued(self) -> bool:
-        """Whether the durable fence proves no `sbatch` was issued for the attempt."""
-        return self.sbatch_fence == "armed"
-
 
 @dataclass(frozen=True)
 class InterconnectResult:

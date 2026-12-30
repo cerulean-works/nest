@@ -70,7 +70,8 @@ export default defineConfig({
 						'$app/navigation': fileURLToPath(
 							new URL('./src/test-stubs/app-navigation.ts', import.meta.url)
 						),
-						'$app/paths': fileURLToPath(new URL('./src/test-stubs/app-paths.ts', import.meta.url))
+						'$app/paths': fileURLToPath(new URL('./src/test-stubs/app-paths.ts', import.meta.url)),
+						'$app/state': fileURLToPath(new URL('./src/test-stubs/app-state.ts', import.meta.url))
 					}
 				},
 				test: {

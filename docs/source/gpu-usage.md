@@ -80,10 +80,14 @@ was picked, or after the range picked was read again, changes nothing. When the
 page's first read ends that way, it shows the error with *Try again* and no
 figure. The Console checks the shape of every answer of this page before it
 draws a figure from it. A Project's usage page and the admin usage page get the
-same correction: only the newest of their reads counts. On them, a read made
-after the range changes ends after the same 30 seconds, and their first read has
-no limit. They do not check the shape of an answer and do not mark figures as
-from an earlier range.
+same correction: only the newest of their reads counts. They too mark figures
+from an earlier range and offer *Try again* after a read that failed. On them, a
+read made after the range changes ends after the same 30 seconds, and their first
+read has no limit. They do not check the shape of an answer.
+
+*This month* is the UTC month in which it was picked or tried again. An answer
+that comes just after that month has ended still shows it, until the range is
+picked again.
 
 ### CPU-hours
 

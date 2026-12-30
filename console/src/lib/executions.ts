@@ -332,9 +332,10 @@ export function checkNotice(value: unknown): RebuildNotice | Malformed | null {
  */
 export async function readExecution(
 	path: string,
-	fetch: typeof globalThis.fetch = globalThis.fetch
+	fetch: typeof globalThis.fetch = globalThis.fetch,
+	timeoutMs?: number
 ): Promise<ExecutionDetail> {
-	const detail = await get<ExecutionDetail>(path, fetch);
+	const detail = await get<ExecutionDetail>(path, fetch, timeoutMs);
 	const { execution, attempts } = detail;
 	if (isRecord(execution)) execution.package_download = checkDownload(execution.package_download);
 	for (const attempt of attempts) {

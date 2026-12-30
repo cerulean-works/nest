@@ -43,7 +43,7 @@ from typing import Any, cast
 import grpc
 
 from ._logging import get_logger
-from .config import AUTO_PARTITION, ClientConfig, check_call_partition
+from .config import ClientConfig, check_call_partition
 from .project_selection import read_private_json, write_private_json
 from .proto import execution_pb2, execution_pb2_grpc
 
@@ -304,11 +304,6 @@ def how_to_change(choice: PartitionChoice) -> str:
             "`nest partitions use <NAME>` or `nest partitions forget`."
         )
     return ""
-
-
-def is_auto(partition: str | None) -> bool:
-    """Whether `partition` asks the Controller to place the call itself."""
-    return partition == AUTO_PARTITION
 
 
 # Command line ---------------------------------------------------------------------

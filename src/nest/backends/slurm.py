@@ -991,14 +991,6 @@ def environment_build_allocation(
     )
 
 
-def worker_allocation(gpu: int, cpu: int) -> tuple[int, int]:
-    """
-    The GPUs per node and CPUs per task a worker job holds for a request: the
-    request, or `scripts/worker.sbatch`'s default where it asks for `0`.
-    """
-    return (gpu or WORKER_DEFAULT_GPUS, cpu or WORKER_DEFAULT_CPUS)
-
-
 @dataclass(frozen=True)
 class WorkerShape:
     """
