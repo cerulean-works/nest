@@ -10,8 +10,10 @@ import os
 import stat
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
+from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
 
 import nest
@@ -511,3 +513,105 @@ def test_each_page_is_asked_for_its_links_in_the_order_of_the_pages(
     assert asked == [0, 1]
     assert len(files_in(out)) == 1001
     assert nothing(out) == sorted(f"many/{number:05}.txt" for number in range(1001))
+
+
+def listings(without_handles, out) -> list[str]:
+    """The folders under and with `out` that were listed, from what the fixture
+    without handles noted: once for each listing, in their order."""
+    _, listed = without_handles
+    return [name for name in listed if name == str(out) or name.startswith(str(out) + os.sep)]
+
+
+def test_a_folder_is_listed_once_for_a_page_of_many_files_in_it(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    as_windows,  # noqa: F811
+):
+    """Every folder of the paths of the set is listed once for the sweep: not
+    once for each file in it. A page of many files in one folder makes one
+    listing of that folder, and a folder that no path names is not listed."""
+    files = (("top.bin", b"at the top"), ("b/c.txt", b"of the test"))
+    files += tuple((f"many/f{number:02}.bin", b"x") for number in range(30))
+    made = nest.send_files(folder(tmp_path, *files))
+    out = tmp_path / "out"
+
+    nest.download_files(made.file_set_id, out)
+
+    assert listings(as_windows, out) == [str(out), str(out / "b"), str(out / "many")]
+    assert files_in(out) == sorted(files)
+
+
+def test_a_folder_is_listed_once_for_the_pages_with_files_in_it(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    as_windows,  # noqa: F811
+):
+    """A folder with files in more than one page is listed once: the sweep
+    is made once for each folder before the first file is read, not once for
+    a page. The set has 1001 files in one folder, which are two pages."""
+    many = tuple((f"many/{number:05}.txt", b"x") for number in range(1001))
+    made = nest.send_files(folder(tmp_path, *many), jobs=16)
+    out = tmp_path / "out"
+
+    nest.download_files(made.file_set_id, out, jobs=16)
+
+    assert listings(as_windows, out) == [str(out / "many")]
+    assert len(files_in(out)) == 1001
+
+
+def test_an_old_temporary_file_is_taken_out_before_the_first_file_is_read(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """In every folder of the paths, a regular file with a temporary name of
+    this file set that is more than a day old is taken out before the first
+    file is read. A younger one and one of another file set are left as they
+    are. Each folder is swept once in the call. The age is read with the
+    clock of the module, which the test steps."""
+    clock = file_transfer._now
+    monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    held = out / "b"
+    held.mkdir(parents=True)
+    events: list[str] = []
+    swept, answered = file_transfer._swept, file_transfer._answered
+
+    def sweep(folder, ident):
+        events.append("swept")
+        swept(folder, ident)
+
+    def answer(*given, **named):
+        events.append("read")
+        return answered(*given, **named)
+
+    monkeypatch.setattr(file_transfer, "_swept", sweep)
+    monkeypatch.setattr(file_transfer, "_answered", answer)
+    now = clock()
+    age = now - 23 * 3600
+
+    def earlier(ident: str, random: str, changed: float) -> Path:
+        """A temporary file of the file set `ident` for the file of place 1, as
+        an earlier call left it, last changed at `changed`."""
+        left_behind = held / file_transfer.TEMPORARY.format(ident=ident, place=1, random=random)
+        left_behind.write_bytes(b"of an earlier call")
+        os.utime(left_behind, (changed, changed))
+        return left_behind
+
+    old = earlier(made.file_set_id, "0123456789abcdef", age)
+    young = earlier(made.file_set_id, "fedcba9876543210", now)
+    other = earlier("00000000-0000-4000-8000-000000000009", "0123456789abcdef", age)
+
+    nest.download_files(made.file_set_id, out)
+
+    assert not old.exists()
+    assert young.read_bytes() == other.read_bytes() == b"of an earlier call"
+    assert nothing(out) == sorted(
+        [path for path, _ in FILES] + [str(young.relative_to(out)), str(other.relative_to(out))]
+    )
+    assert events.count("swept") == 3
+    assert "swept" not in events[events.index("read") :]

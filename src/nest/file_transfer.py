@@ -1103,9 +1103,7 @@ def receive_file(
     the real name of the file: that is the work of the step after, which also
     gives the file its name or takes it for one that is the same file.
 
-    Temporary files that an earlier call of the same file set left in the
-    folder, more than a day old, are taken out first ([`_swept`]). The link is
-    one of the list of the files then ([`checked`]): by its place, its path,
+    The link is one of the list of the files ([`checked`]): by its place, its path,
     its size and its SHA-256. The answer of the store is read as it
     is, with no compression asked for, in waits like those of a send. At most
     the size of the file is written and its SHA-256 is made while they are.
@@ -1142,7 +1140,6 @@ def receive_file(
     where = link.path.rpartition("/")[0]
     folder = _folder_of(root, where)
     try:
-        _swept(folder, ident)
         try:
             name, out = _created(folder, ident, link.place)
         except FileExistsError:
@@ -1203,6 +1200,28 @@ def _swept(folder: int | str, ident: str) -> None:
                         os.unlink(_held(folder, entry.name), **_through(folder))
     except OSError:
         pass
+
+
+def sweep_folders(root: manifest.Root, entries: Sequence[manifest.Entry], ident: str) -> None:
+    """Takes out of every folder of the paths of `entries` under the folder
+    `root`, once for each folder and before the first file is read, the
+    temporary files of the file set `ident` that an earlier call left there
+    and that are more than a day old ([`_swept`]). The folder `root` itself
+    is one of them when the set has a file in it.
+
+    Raises:
+        `NotADirectoryError`: A folder of the way is a link or is not a
+            folder; the text names it by its path under the root.
+        `OSError`: A folder cannot be opened or listed.
+    """
+    where_all = sorted({entry.path.rpartition("/")[0] for entry in entries})
+    for where in where_all:
+        folder = _folder_of(root, where)
+        try:
+            _swept(folder, ident)
+        finally:
+            if isinstance(folder, int):
+                os.close(folder)
 
 
 def _exists(root: manifest.Root, relative: str, what: str) -> FileExistsError:

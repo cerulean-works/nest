@@ -578,11 +578,12 @@ OTHER_SET = "00000000-0000-4000-8000-000000000009"
 def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_left(
     store, tmp_path, monkeypatch
 ):
-    """In the folder where a file is read, a regular file with a temporary
-    name of this file set that is more than a day old is taken out before the
-    file is made. A younger one, one of another file set, one of another form,
-    a link and a folder with such a name are left as they are. The age is read
-    with the clock of the module, which the test steps."""
+    """Before a file is read, the sweep of every folder of the paths takes out
+    of the folder where the file is read a regular file with a temporary name
+    of this file set that is more than a day old. A younger one, one of another
+    file set, one of another form, a link and a folder with such a name are
+    left as they are. The age is read with the clock of the module, which the
+    test steps."""
     clock = file_transfer._now
     now = clock()
     monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
@@ -614,6 +615,7 @@ def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_l
     for named in (link_named, folder_named):
         os.utime(named, (old_time, old_time), follow_symlinks=False)
 
+    file_transfer.sweep_folders(root, entries(), SET)
     written = file_transfer.receive_file(link, entries(), root, SET)
 
     assert not old.exists()
