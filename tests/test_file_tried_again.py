@@ -9,6 +9,7 @@ then about four; and what is never tried again, which makes exactly one
 request.
 """
 
+import email.message
 import errno
 import http.client
 import os
@@ -1069,3 +1070,162 @@ def test_no_other_file_starts_while_the_caller_does_not_have_the_error_yet(
         nothing_left(tmp_path)
     else:
         assert held(store) == []
+
+
+def test_a_second_try_opens_the_file_again(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+):
+    """The store answers 503 to the first two requests and takes the file
+    on the third. Each try opens the file of the send again and reads it
+    from its start: the file is opened three times."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    real, opened = file_transfer._opened, []
+
+    def opening(root, path):
+        opened.append(path)
+        return real(root, path)
+
+    monkeypatch.setattr(file_transfer, "_opened", opening)
+    store.then(status=503, times=2)
+
+    assert nest.send_files(where).state == "ready"
+
+    assert opened == ["a.bin"] * 3
+    assert store.link_requests == ["PUT"] * 3
+    assert held(store) == [BODY]
+    assert pauses.lengths == ABOUT
+
+
+def breaking(monkeypatch, error: OSError, asked: list[str]) -> None:
+    """An opener whose answer holds the first bytes of the file and breaks
+    off then, with `error`: a connection that was reset or timed out while
+    its answer was read. Each request gets a new answer, and each one is
+    noted by its method."""
+    first = len(BODY) // 2
+
+    class Broken:
+        """The answer of the store that breaks off while it is read."""
+
+        code = status = 200
+        msg = "Answered"
+
+        def __init__(self):
+            self._left = BODY[:first]
+
+        def info(self):
+            return email.message.Message()
+
+        def read(self, size=-1):
+            if not self._left:
+                raise error
+            got, self._left = self._left[:size], b""
+            return got
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *given):
+            return False
+
+    class Opening(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_open(self, request):
+            asked.append(request.get_method())
+            return Broken()
+
+    monkeypatch.setattr(file_transfer, "_opener", lambda: urllib.request.build_opener(Opening()))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        TimeoutError("The read timed out"),
+    ],
+    ids=["reset", "timed out"],
+)
+def test_a_download_whose_answer_breaks_off_while_it_is_read_is_tried_again(
+    tmp_path, monkeypatch, pauses, error
+):
+    """The store answers with the first bytes of the file, and the
+    connection is reset or times out while the answer is read. The file is
+    tried again from its start, three times in all, and the error of the last
+    try ends the download. Nothing is left in the folder of the download."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, "http://of.the.test/of/the/link", {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+    asked: list[str] = []
+    breaking(monkeypatch, error, asked)
+
+    with pytest.raises(
+        FileTransferError, match="answer of the file store could not be read"
+    ) as failed:
+        file_set_calls._files_sent(
+            OnTheWire([link]),
+            SET,
+            0,
+            absent,
+            _taking(tmp_path, walked.entries),
+            1,
+            walked.entries,
+            ask=file_set_calls.download_links,
+        )
+
+    assert str(failed.value).count(" It was tried 3 times.") == 1
+    assert asked == ["GET"] * 3
+    assert pauses.lengths == ABOUT
+    assert [p.name for p in tmp_path.rglob("*") if p.is_file()] == ["a.bin"]
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+def test_the_error_after_the_last_try_is_the_one_of_the_last_try(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    pauses,
+):
+    """The store answers 503 to the first two requests and 500 to the
+    third. The error after the last try is the one of that try, with the
+    status it got; the one of the first try is not raised."""
+    answered: list = []
+
+    def answering():
+        store.then(status=503, times=2)
+        store.then(status=500)
+        answered.append(1)
+
+    with pytest.raises(FileTransferError, match=" HTTP 500. It was tried 3 times.") as failed:
+        ways(way, answering)
+
+    assert answered == [1] and "503" not in str(failed.value)
+    assert store.link_requests == [METHOD[way]] * 3
+    assert pauses.lengths == ABOUT
+
+
+def test_the_real_pause_between_two_tries_waits_and_ends_at_once_when_stopped(monkeypatch):
+    """The pause between two tries of the SDK itself, with no stand-in: it
+    waits about the time given, and it ends at once when the round is told
+    to stop meanwhile."""
+    monkeypatch.undo()
+    halt, stopped = file_set_calls._halt, Event()
+
+    began = time.monotonic()
+    assert not halt(stopped, 0.05)
+    assert 0.04 <= time.monotonic() - began < 5.0
+
+    stopped.set()
+    began = time.monotonic()
+    assert halt(stopped, 30.0)
+    assert time.monotonic() - began < 1.0
