@@ -196,6 +196,36 @@
 		buildLogLoading = false;
 	}
 
+	/** Reads the log on show again; the others are read again when they are next shown. */
+	async function readLogs(current: () => boolean) {
+		if (!current()) return;
+		if (logTab !== 'build') clearBuildLog();
+		if (reads(shown)) {
+			clearLog(shown === 'output' ? 'worker' : 'output');
+			await readLog(shown);
+		}
+		if (current() && readsBuildLog && logTab === 'build') await readBuildLog();
+	}
+
+	/** Cancels the run, then reads the page and the logs again: what was read before is out of date. */
+	async function cancel() {
+		let current = () => false;
+		await change(
+			async () => {
+				const outcome = await post<CancelOutcome>(`${path}/cancel`);
+				// Left meanwhile: there is no page to read again.
+				if (!left) current = newest.run.start();
+				refreshing = false;
+				fresh = null;
+				return outcome;
+			},
+			(r) =>
+				(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
+		);
+		// Not waited for: the dialog closes now.
+		void readLogs(current);
+	}
+
 	async function refresh() {
 		const current = newest.run.start();
 		refreshing = true;
@@ -224,12 +254,7 @@
 				}
 				refreshError = describe(error);
 			}
-			if (reads(shown)) {
-				// The other log is read again when it is next shown.
-				clearLog(shown === 'output' ? 'worker' : 'output');
-				await readLog(shown);
-			}
-			if (current() && readsBuildLog && logTab === 'build') await readBuildLog();
+			await readLogs(current);
 		} finally {
 			if (current()) refreshing = false;
 		}
@@ -261,7 +286,9 @@
 			}, 10_000);
 		return () => clearInterval(timer);
 	});
+	let left = false;
 	onDestroy(() => {
+		left = true;
 		for (const read of Object.values(newest)) read.drop();
 		clearInterval(timer);
 	});
@@ -772,19 +799,7 @@
 		confirmLabel={m.exec_detail_cancel_run()}
 		cancelLabel={m.exec_detail_keep_running()}
 		danger
-		onconfirm={() =>
-			change(
-				async () => {
-					const outcome = await post<CancelOutcome>(`${path}/cancel`);
-					// The page is read again with the run's new state: a refresh from before is out of date.
-					newest.run.drop();
-					refreshing = false;
-					fresh = null;
-					return outcome;
-				},
-				(r) =>
-					(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
-			)}
+		onconfirm={cancel}
 	/>
 {/if}
 

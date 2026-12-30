@@ -6,6 +6,14 @@ import type { PageProps } from './$types';
 
 type Data = PageProps['data'];
 
+/** Reading the page again, as a change does when it is done: a test may hold it. */
+const navigation = vi.hoisted(() => ({ reload: async () => {} }));
+vi.mock('$app/navigation', () => ({
+	invalidate: async () => {},
+	invalidateAll: () => navigation.reload(),
+	goto: async () => {}
+}));
+
 const FIRST = '1'.repeat(32);
 const SECOND = '2'.repeat(32);
 
@@ -162,7 +170,10 @@ async function open(eid: string, state?: string) {
 beforeEach(() => {
 	asked = holdRequests();
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+	vi.unstubAllGlobals();
+	navigation.reload = async () => {};
+});
 
 describe.each(['output', 'worker', 'build'] as const)('the %s log: an older read', (which) => {
 	/** The page with a read of the log still on its way, and a newer one that a refresh began. */
@@ -323,8 +334,8 @@ describe('a refresh of the run', () => {
 			expect(page.summary()).toContain('Cancelled');
 			expect(page.summary()).not.toContain('Running');
 			expect(page.text()).not.toContain('older failure');
-			// Nor does it go on to read the logs.
-			expect(of('output')).toHaveLength(1);
+			// Nor does it go on to read the logs: the one read since is the cancellation's own.
+			expect(of('output')).toHaveLength(2);
 		}
 	);
 
@@ -336,8 +347,18 @@ describe('a refresh of the run', () => {
 		await runs()[0].answer(detail(FIRST, 'RUNNING'));
 		expect(page.refreshing()).toBe(true);
 		await runs()[1].answer(detail(FIRST, 'CANCELLED'));
-		await of('output')[1].answer(log('printed'));
+		await of('output')[2].answer(log('printed'));
 		expect(page.refreshing()).toBe(false);
+	});
+
+	it('reads no log after a cancellation once the page is left', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('printed'));
+		await page.press('Cancel run');
+		await page.press('Cancel run');
+		page.view.unmount();
+		await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+		expect(of('output')).toHaveLength(1);
 	});
 
 	it('reads no further log once the page is left', async () => {
@@ -351,4 +372,65 @@ describe('a refresh of the run', () => {
 		await of('output')[1].answer(log('printed'));
 		expect(of('build')).toHaveLength(1);
 	});
+});
+
+describe.each(['output', 'worker', 'build'] as const)(
+	'the %s log of a run that was cancelled',
+	(which) => {
+		it.each(['answers', 'fails'])(
+			'is read again once the page has the new state; a read from before changes nothing when it %s',
+			async (how) => {
+				const page = await open(FIRST, 'RUNNING');
+				await of('output')[0].answer(log('before'));
+				if (which !== 'output') {
+					await page.tab(which);
+					await of(which)[0].answer(log('before'));
+				}
+				// The refresh has the run, still running, and waits for its log.
+				await page.press('Refresh');
+				await runs()[0].answer(detail(FIRST, 'RUNNING'));
+				if (which === 'build') await of('output').at(-1)!.answer(log('before'));
+				expect(of(which)).toHaveLength(2);
+				let reloaded!: () => void;
+				navigation.reload = () => new Promise<void>((resolve) => (reloaded = resolve));
+				await page.press('Cancel run');
+				await page.press('Cancel run');
+				await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+				const outputs = of('output').length;
+				expect(of(which)).toHaveLength(2);
+				await page.view.rerender({ data: opened(FIRST, 'CANCELLED') } as PageProps);
+				reloaded();
+				await settled();
+				// With the build log on show, the output is read again first.
+				if (which === 'build') await of('output')[outputs].answer(log('after'));
+				expect(of(which)).toHaveLength(3);
+				if (how === 'answers') await of(which)[1].answer(log('the older text'));
+				else await of(which)[1].answer({ error: 'x', reason: 'x', message: 'older failure' }, 503);
+				expect(page.text()).not.toMatch(/older (text|failure)/);
+				await of(which)[2].answer(log('the newer text'));
+				expect(page.text()).toContain('the newer text');
+				expect(of(which)).toHaveLength(3);
+			}
+		);
+	}
+);
+
+describe('a log not on show when the run is cancelled', () => {
+	it.each(['worker', 'build'] as const)(
+		'is read again when the %s log is next shown',
+		async (which) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('printed'));
+			await page.tab(which);
+			await of(which)[0].answer(log('before'));
+			await page.tab('output');
+			await page.press('Cancel run');
+			await page.press('Cancel run');
+			await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+			await page.tab(which);
+			expect(of(which)).toHaveLength(2);
+			await of(which)[1].answer(log('after'));
+			expect(page.text()).toContain('after');
+		}
+	);
 });
