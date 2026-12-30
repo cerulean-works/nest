@@ -877,3 +877,60 @@ def test_a_name_the_system_cannot_hold_ends_the_download_before_anything_is_writ
     assert seen == ["c.txt"]
     assert asking_for == {"GET": 0}
     assert files_in(out) == []
+
+
+@pytest.mark.parametrize("in_folder", [False, True], ids=["the file", "a folder of the way"])
+def test_a_path_in_the_form_of_a_temporary_file_of_its_own_set_ends_the_download(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    in_folder,
+):
+    """A path of the set has a part with the form of a temporary file of the file set
+    itself: the file, or a folder of its way. The download ends before the first folder
+    is made, with `FileTransferError` that names the path, the part (which holds the ID
+    of the set) and the place and carries the ID of the set as its attribute: the sweep
+    of a later download would take a finished file under that name out as one that an
+    earlier call left. The paths are changed on the way from the service by a stand-in of
+    the call that reads them. A part in the form of a temporary file of another file set
+    is not refused."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    listed = file_set_calls._listed
+    own = file_transfer.TEMPORARY.format(ident=made.file_set_id, place=1, random="0123456789abcdef")
+
+    def renamed(entry):
+        if entry.path != "b/c.txt":
+            return entry
+        path = f"b/{own}/c.txt" if in_folder else f"b/{own}"
+        return manifest.Entry(path, entry.size, entry.sha256)
+
+    def pages(act, ident):
+        return tuple(tuple(renamed(entry) for entry in page) for page in listed(act, ident))
+
+    monkeypatch.setattr(file_set_calls, "_listed", pages)
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(made.file_set_id, out)
+
+    path = f"b/{own}/c.txt" if in_folder else f"b/{own}"
+    assert str(refused.value) == (
+        f"The path {manifest.shown(path)} (at place 1) has the name {manifest.shown(own)}, which "
+        "is the form of a temporary file of this file set: a later download would take a file "
+        "under it out as one that an earlier call left. Nothing was written."
+    )
+    assert (refused.value.path, refused.value.place) == (path, 1)
+    assert vars(refused.value)["file_set_id"] == made.file_set_id
+    assert asking_for == {"GET": 0}
+    assert not out.exists()
+
+    # The form of a temporary file of another file set is not one of this set.
+    other = file_transfer.TEMPORARY.format(
+        ident="00000000-0000-4000-8000-000000000009", place=1, random="0123456789abcdef"
+    )
+    file_transfer.refuse_own_temporary(
+        (manifest.Entry(f"b/{other}", 3, "0" * 64), manifest.Entry("b/c.txt", 3, "0" * 64)),
+        made.file_set_id,
+    )

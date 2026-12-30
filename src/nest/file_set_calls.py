@@ -1856,7 +1856,8 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
             file of the set, or the place of a folder of a path is taken by a
             file; the path in the folder is on it.
         [`errors.FileTransferError`]: The system cannot hold a name of a path,
-            or, on Windows, a name of a path is one Windows does not allow;
+            or, on Windows, a name of a path is one Windows does not allow; a
+            name of a path has the form of a temporary file of this file set;
             the free room of the folder is less than the bytes still to
             download; a file of the set is in parts; the list of the files is
             not the manifest the Controller accepted; the store answered
@@ -1884,6 +1885,7 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
             pages = _listed(act, ident)
             entries = sum(pages, ())
             file_transfer.refuse_unheld_on_windows(entries)
+            file_transfer.refuse_own_temporary(entries, ident)
             _made(directory)
             opened = file_transfer.open_root(directory)
             file_transfer.make_folders(opened, entries)

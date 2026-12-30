@@ -1343,6 +1343,41 @@ def sweep_folders(root: manifest.Root, entries: Sequence[manifest.Entry], ident:
                 os.close(folder)
 
 
+def own_temporary(path: str, ident: str) -> str | None:
+    """The first part of `path` that has the form of a temporary file
+    ([`TEMPORARY`]) of the file set `ident` itself, or `None` when no part
+    does."""
+    for part in path.split("/"):
+        found = _OLD.fullmatch(part)
+        if found is not None and found["ident"] == ident:
+            return part
+    return None
+
+
+def refuse_own_temporary(entries: Sequence[manifest.Entry], ident: str) -> None:
+    """Before the first folder or file of a download of the file set `ident` is
+    made, ends it when a part of a path of `entries` has the form of a
+    temporary file of this file set itself ([`own_temporary`]). A file
+    written under such a name would be taken out by the sweep of a later
+    download as one that an earlier call left.
+
+    Raises:
+        [`errors.FileTransferError`]: The first such path, in the order of the
+            files; the part is named.
+    """
+    for place, entry in enumerate(entries):
+        part = own_temporary(entry.path, ident)
+        if part is not None:
+            raise FileTransferError(
+                f"The path {manifest.shown(entry.path)} (at place {place}) has the name "
+                f"{manifest.shown(part)}, which is the form of a temporary file of this "
+                "file set: a later download would take a file under it out as one that an "
+                "earlier call left. Nothing was written.",
+                entry.path,
+                place,
+            )
+
+
 def _exists(root: manifest.Root, relative: str, what: str) -> FileExistsError:
     """The error that ends the download before anything of the user is written
     over: something is at `relative` under the folder `root` that is not the
