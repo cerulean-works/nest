@@ -762,3 +762,48 @@ describe.each(['output', 'worker', 'build'] as const)(
 		});
 	}
 );
+
+describe('the text that Copy gives', () => {
+	const failure = { error: 'x', reason: 'x', message: 'the newer failure' };
+
+	it.each(['output', 'worker', 'build'] as const)(
+		'is not an older %s log beside the failure of a newer read',
+		async (which) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('before'));
+			if (which !== 'output') {
+				await page.tab(which);
+				await of(which)[0].answer(log('before'));
+			}
+			expect(await copied(page)).toBe('before');
+			await page.press('Refresh');
+			await runs()[0].answer(detail(FIRST, 'RUNNING'));
+			await of(which)[1].answer(failure, 503);
+			expect(page.text()).toContain('the newer failure');
+			expect(await copied(page)).toBeNull();
+			// Another log is on show: its own failure alone decides.
+			if (which !== 'output') {
+				await page.tab('output');
+				await of('output').at(-1)!.answer(log('output'));
+				expect(await copied(page)).toBe('output');
+				await page.tab(which);
+				expect(await copied(page)).toBeNull();
+			}
+			// The next read that ends well can be copied again.
+			await page.press('Refresh');
+			await runs()[1].answer(detail(FIRST, 'RUNNING'));
+			await of(which).at(-1)!.answer(log('after'));
+			expect(await copied(page)).toBe('after');
+		}
+	);
+
+	it('is the build log on show, also when the output could not be read', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(failure, 503);
+		expect(page.text()).toContain('the newer failure');
+		expect(await copied(page)).toBeNull();
+		await page.tab('build');
+		await of('build')[0].answer(log('built'));
+		expect(await copied(page)).toBe('built');
+	});
+});

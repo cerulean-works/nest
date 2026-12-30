@@ -168,11 +168,13 @@
 		if (!buildShown) stream = value === 'worker' ? 'worker' : 'output';
 	}
 	let buildLog = $state<ExecutionLog | null>(null);
-	// The log on show, as read: what Copy gives (escape sequences included), like the download.
-	const logText = $derived(
-		(logTab === 'build' ? buildLog : detail?.output.log === 'batch' ? null : log)?.text ?? ''
-	);
 	let buildLogError = $state<string | null>(null);
+	// The log on show, as read: what Copy gives (escape sequences included), like the download.
+	// Nothing while a failure is shown in its place.
+	const logText = $derived.by(() => {
+		if (logTab === 'build') return (buildLogError ? null : buildLog)?.text ?? '';
+		return (logError || detail?.output.log === 'batch' ? null : log)?.text ?? '';
+	});
 	let buildLogLoading = $state(false);
 	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
 	// Only the latest attempt's environment: an earlier one's no longer matters.
