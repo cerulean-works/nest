@@ -859,6 +859,42 @@ def test_two_paths_that_differ_by_case_only_end_the_download_where_they_cannot_b
         assert files_in(out) == []
 
 
+def test_a_file_under_the_name_of_the_try_of_the_case_is_left_as_it_is(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A file is there already under the name that the try of two paths which
+    differ by case only would make, as a temporary file of another download
+    may be. The download ends with `FileTransferError` that names the two
+    paths and says that the try could not be made. No file was written and
+    none was asked for, and the file that was there is left with what it had
+    in it. Before, that file was taken out at the end of a try that had not
+    made it."""
+    sent = nest.send_files(folder(tmp_path, ("A/x.txt", b"faces"), ("a/y.txt", b"of the test")))
+    out = tmp_path / "out"
+    out.mkdir()
+    name = file_transfer.TEMPORARY.format(
+        ident=sent.file_set_id, place=0, random="0123456789abcdef"
+    )
+    (out / name).write_bytes(b"of another call")
+    monkeypatch.setattr(file_transfer.secrets, "token_hex", lambda width: "0123456789abcdef")
+    asking_for, _ = told(monkeypatch)
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(sent.file_set_id, out)
+
+    assert str(refused.value) == (
+        "The paths A and a differ by case only, and whether this folder tells them apart could "
+        "not be tried: a file is there already under a name of the try. Nothing was written. "
+        f"The ID of the file set is {sent.file_set_id}."
+    )
+    assert (refused.value.path, refused.value.place) == ("A", 0)
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == [(name, b"of another call")]
+
+
 def refusing(monkeypatch, call: str, names: str, said: int) -> None:
     """Stands in the call `call` of the system, one of `os.open`, `os.link`
     and `os.rename`, by one that answers the error `said` for what `names`

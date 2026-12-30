@@ -1712,6 +1712,20 @@ def _by_case(entries: Sequence[manifest.Entry]) -> tuple[int, str, str] | None:
     return None
 
 
+def _untried(first: str, second: str, place: int) -> FileTransferError:
+    """The error that ends the download where the try of two paths that differ
+    by case only cannot be made, because a file is there already under the
+    name of the try: that file is not named as taken out, and nothing was
+    written."""
+    return FileTransferError(
+        f"The paths {manifest.shown(first)} and {manifest.shown(second)} differ by case only, "
+        "and whether this folder tells them apart could not be tried: a file is there already "
+        "under a name of the try. Nothing was written.",
+        first,
+        place,
+    )
+
+
 def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry]) -> None:
     """Shows that the folder `root` tells apart the paths of the files of
     `entries`, and those of the folders of their ways, that differ by case
@@ -1719,7 +1733,8 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
     the folder really cannot tell them apart: it is tried once, with a file
     made in the folder `root` under a name of the form
     [`TEMPORARY`] written with small letters and asked for again with capital
-    letters. The file is removed after the try.
+    letters. A file the try made is removed after it; a file that is there
+    under such a name already is left as it is, and the try is not made.
 
     Raises:
         [`errors.FileTransferError`]: Two paths of the set, of files or of
@@ -1739,8 +1754,17 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
     small = TEMPORARY.format(ident=ident, place=0, random=random)
     capital = TEMPORARY.format(ident=ident, place=0, random=random).upper()
     folder = _folder_of(root, "")
+    # Only a file this call made is taken out at the end. One that was there
+    # under such a name already is left as it is, and the download does not
+    # go on with it.
+    made: list[str] = []
     try:
-        os.close(os.open(_held(folder, small), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder)))
+        try:
+            handle = os.open(_held(folder, small), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder))
+        except FileExistsError:
+            raise _untried(first, second, place) from None
+        made.append(small)
+        os.close(handle)
         try:
             again = os.open(_held(folder, capital), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder))
         except FileExistsError:
@@ -1750,12 +1774,13 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
                 first,
                 place,
             ) from None
+        made.append(capital)
         os.close(again)
-        _removed(folder, capital)
     except OSError as error:
         raise _placed(error, root.given) from None
     finally:
-        _removed(folder, small)
+        for name in made:
+            _removed(folder, name)
         if isinstance(folder, int):
             os.close(folder)
 
