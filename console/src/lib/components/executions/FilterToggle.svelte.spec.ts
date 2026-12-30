@@ -23,6 +23,8 @@ describe('FilterToggle', () => {
 		const seen: boolean[] = [];
 		render(FilterToggle, { onchange: (on: boolean) => seen.push(on), children: label });
 		const button = page.getByRole('button', { name: 'Only mine' });
+		// Without a click before it, the page does not have the focus and Tab goes elsewhere.
+		window.focus();
 		await userEvent.tab();
 		await expect.element(button).toHaveFocus();
 		await userEvent.keyboard(' ');

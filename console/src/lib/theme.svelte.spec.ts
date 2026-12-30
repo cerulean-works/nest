@@ -191,18 +191,25 @@ describe('the first paint', () => {
 		// Chosen again, System takes up the system's setting at once.
 		palette.choose('System');
 		expect(root.classList.contains('dark')).toBe(true);
+		palette.choose('Dark');
+		turn(false);
+		expect(root.classList.contains('dark')).toBe(true);
+		palette.choose('System');
+		expect(root.classList.contains('dark')).toBe(false);
 		palette.close();
 		await account.open();
 		expect((await account.shows()).current).toEqual(['System']);
 	});
 
 	it.each([
-		['nest-theme=dark', 'dark'],
-		['a=b; nest-theme=light; c=d', 'light'],
-		['nest-theme=sepia', 'system'],
-		['', 'system']
-	])('reads the cookie "%s" as %s', (saved, theme) => {
+		['nest-theme=dark', 'dark', true],
+		['a=b; nest-theme=light; c=d', 'light', false],
+		['nest-theme=sepia', 'system', false],
+		['', 'system', false]
+	])('reads the cookie "%s" as %s', (saved, theme, dark) => {
+		root.classList.toggle('dark', !dark);
 		paint(saved);
 		expect(root.dataset.theme).toBe(theme);
+		expect(root.classList.contains('dark')).toBe(dark);
 	});
 });
