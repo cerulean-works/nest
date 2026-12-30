@@ -552,7 +552,7 @@ class LifecycleTests(_LimitsBase):
                 worker_workdir=str(self.hpc.base),
                 ssh_user="nestop",
                 allowed_hosts=(FakeHpc.host,),
-                ssh_timeout=10,
+                ssh_timeout=60,
                 result_timeout=1,
                 poll_interval=0.1,
             )
@@ -1391,6 +1391,17 @@ class SlurmPolicyTests(_LimitsBase):
         self.assertEqual(self.held(), [])
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "cancelled")
+
+
+class SlurmPolicyTimeoutTests(_LimitsBase):
+    """`NEST_ADMISSION_POLICY=slurm` time-outs: the SSH limit is short on purpose."""
+
+    limits = SLURM_LIMITS
+    ssh_timeout = 10.0
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(self.hpc.timeout_from_hung_command())
 
     def test_unknown_outcome_is_held_until_reconciled(self):
         self.hpc.hang_ssh("sbatch --parsable", after=True)

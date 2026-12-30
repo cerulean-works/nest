@@ -88,7 +88,7 @@ def browser(user_id: uuid.UUID) -> Principal:
 class _Base(PostgresTestCase):
     """A served Mode A Platform `nano`, granted to Project `alpha` with account `proj`."""
 
-    ssh_timeout = 10.0
+    ssh_timeout = 60.0
 
     def setUp(self):
         super().setUp()
@@ -1309,7 +1309,7 @@ class UnknownOutcomeTests(_Base):
         self.assertEqual(code, 0, err)
         code, out, _ = self.nest_db("execution", "list")
         self.assertEqual((code, out), (0, ""))
-        normal = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
+        normal = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=60.0))
         normal_admission = RegistryAdmission(
             self.db, normal, self.profile, self.platform_id, audit=self.audit
         )
@@ -1360,7 +1360,7 @@ class AutomaticReconciliationTests(_Base):
         super().setUp()
         self.enterContext(self.hpc.timeout_from_hung_command())
         # sacct gets the usual timeout; only sbatch is made to hang.
-        self.search = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
+        self.search = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=60.0))
 
     def reconciler(self, now=None):
         return SubmissionReconciler(

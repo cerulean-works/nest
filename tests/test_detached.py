@@ -598,6 +598,40 @@ class CancellationTests(_Limited):
         self.assertEqual(self.get(status.execution_id).state, "CANCELLED")
         self.assertEqual(self.held(), [])
 
+    def test_cancelling_a_blocking_execute_records_the_cancellation(self):
+        self.hpc.hold_jobs("RUNNING")
+        outcome: dict = {}
+
+        def run():
+            try:
+                self.execute()
+            except grpc.RpcError as exc:
+                outcome["error"] = cast(grpc.Call, exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 30
+        while not self.sbatch_calls() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        [execution] = self.sql("SELECT execution_id FROM executions")
+        requested = self.cancel(execution["execution_id"])
+        self.assertEqual(requested.outcome, "CANCEL_REQUESTED")
+        thread.join(30)
+        self.assertIn("error", outcome)
+        [attempt] = self.attempts()
+        self.assertEqual((attempt["status"], attempt["slurm_state"]), ("cancelled", "CANCELLED"))
+        self.assertEqual(self.held(), [])
+
+
+class UnknownCancellationTests(_Limited):
+    """Cancelling an unknown submission: the SSH limit is short on purpose."""
+
+    ssh_timeout = 10.0
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(self.hpc.timeout_from_hung_command())
+
     def test_cancel_an_unknown_submission_keeps_it_and_its_reservation(self):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         status = self.submit_detached()
@@ -626,30 +660,6 @@ class CancellationTests(_Limited):
         self.assertEqual(
             dict(no_result.trailing_metadata() or ()).get("nest-error-kind"), "execution_unknown"
         )
-
-    def test_cancelling_a_blocking_execute_records_the_cancellation(self):
-        self.hpc.hold_jobs("RUNNING")
-        outcome: dict = {}
-
-        def run():
-            try:
-                self.execute()
-            except grpc.RpcError as exc:
-                outcome["error"] = cast(grpc.Call, exc)
-
-        thread = threading.Thread(target=run)
-        thread.start()
-        deadline = time.monotonic() + 30
-        while not self.sbatch_calls() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        [execution] = self.sql("SELECT execution_id FROM executions")
-        requested = self.cancel(execution["execution_id"])
-        self.assertEqual(requested.outcome, "CANCEL_REQUESTED")
-        thread.join(30)
-        self.assertIn("error", outcome)
-        [attempt] = self.attempts()
-        self.assertEqual((attempt["status"], attempt["slurm_state"]), ("cancelled", "CANCELLED"))
-        self.assertEqual(self.held(), [])
 
 
 class RecoveryTests(_Limited):

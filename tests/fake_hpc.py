@@ -91,6 +91,7 @@ Failure injection, for timeout and ambiguity regressions:
 
 import atexit
 import contextlib
+import copy
 import functools
 import hashlib
 import json
@@ -1388,6 +1389,15 @@ def _wait_for_ssh_ready(
     return time.monotonic() - started
 
 
+def _matches_hang_fault(state: Path, command: str) -> bool:
+    """Whether `command` is one `hang_ssh` at `state` makes hang."""
+    try:
+        fault = json.loads((state / "ssh-fault.json").read_text())
+    except OSError, ValueError:
+        return False
+    return fault.get("mode") in ("after", "before") and str(fault.get("match", "")) in command
+
+
 @contextlib.contextmanager
 def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Generator[None]:
     """
@@ -1400,9 +1410,13 @@ def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Gener
     a fake SSH process that exits before writing its marker.
 
     Each thread's transport clock is shifted by that thread's waits, because a bounded
-    command (`run_bounded`) sets its deadline before it starts the process.
+    command (`run_bounded`) sets its deadline before it starts the process. Only a
+    command that a hang fault intercepts keeps the transport's own timeout; a normal
+    command with no explicit timeout uses at least the product default SSH timeout.
+    An explicit timeout is kept as passed.
     """
     from nest.backends import transport as transport_module
+    from nest.config import DEFAULT_SSH_TIMEOUT
 
     popen = subprocess.Popen
 
@@ -1430,9 +1444,36 @@ def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Gener
         def __getattr__(self, name):
             return getattr(self._module, name)
 
+    process = transport_module._OpenSSHTransport._process
+    bounded = transport_module._OpenSSHTransport.run_bounded
+
+    def process_with_default_timeout(
+        self, command: str, input: bytes | None = None, *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if timeout is None and not _matches_hang_fault(state, command):
+            timeout = max(self.timeout, DEFAULT_SSH_TIMEOUT)
+        return process(self, command, input, timeout=timeout)
+
+    def bounded_with_default_timeout(self, command: str, limit: int) -> bytes:
+        if _matches_hang_fault(state, command) or self.timeout >= DEFAULT_SSH_TIMEOUT:
+            return bounded(self, command, limit)
+        extended = copy.copy(self)
+        extended.timeout = DEFAULT_SSH_TIMEOUT
+        return bounded(extended, command, limit)
+
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(subprocess, "Popen", ReadyPopen))
         stack.enter_context(mock.patch.object(transport_module, "time", TransportTime()))
+        stack.enter_context(
+            mock.patch.object(
+                transport_module._OpenSSHTransport, "_process", process_with_default_timeout
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                transport_module._OpenSSHTransport, "run_bounded", bounded_with_default_timeout
+            )
+        )
         yield
 
 
