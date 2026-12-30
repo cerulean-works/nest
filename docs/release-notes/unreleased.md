@@ -909,10 +909,10 @@
   be a copy, and never deletes what is on another file system.
 - **Environment GC keeps what can't be built again (#435).** Only on Platforms
   with a package store, which can't be turned on yet. There it removes an
-  environment only if a check found that all its wheels can still be provided,
-  for every architecture it was used on, and has up to 50 unknown ones checked in
-  the background after each pass. A run whose ready environment is removed before
-  it is admitted now waits once more and builds it, instead of failing.
+  environment only if a check found that all its wheels can still be provided, for
+  every architecture it was used on, and has up to 50 unknown ones checked in the
+  background after each pass. A run whose ready environment is removed before it
+  is admitted now waits once more and builds it, instead of failing.
 
 ## Platforms
 
