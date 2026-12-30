@@ -18,6 +18,7 @@ import base64
 import contextlib
 import dataclasses
 import hashlib
+import html.parser
 import http.client
 import json
 import os
@@ -177,6 +178,35 @@ class _ConsoleBase(_Base):
             body = {}
         status, _, text = self.request(method, path, cookie=cookie, headers=headers, body=body)
         return status, json.loads(text or "{}")
+
+    def listener_pages(self) -> dict[str, str]:
+        """A path that serves each kind of the listener's own pages to a signed-in browser."""
+        status, _, answer = self.request("POST", "/auth/cli/start", body={"client_name": "nest"})
+        self.assertEqual(status, 200, answer)
+        approve = json.loads(answer)["verification_uri_complete"]
+        return {
+            "message": "/auth/cli/approve?code=BCDF-GHJK",
+            "code": "/auth/cli/approve",
+            "approval": approve.removeprefix(self.base),
+            "invitation": "/invitations/accept",
+        }
+
+
+class _Icons(html.parser.HTMLParser):
+    """The icon links (`href`, `type`, `sizes`) and the images of a page."""
+
+    def __init__(self, page: str):
+        super().__init__()
+        self.links: list[tuple[str | None, ...]] = []
+        self.images: list[str | None] = []
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        found = dict(attrs)
+        if tag == "link" and "icon" in (found.get("rel") or "").split():
+            self.links.append((found.get("href"), found.get("type"), found.get("sizes")))
+        elif tag == "img":
+            self.images.append(found.get("src"))
 
 
 class ListenerPortRetryTests(_ConsoleBase):
@@ -360,6 +390,24 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertNotIn("script-src 'self'", csp)
         self.assertIn(f'href="{CONSOLE_STYLESHEET}"', page)
         self.assertNotIn("style=", page)
+
+    def test_every_page_links_both_favicons(self):
+        # The ICO names its size: with `any`, Chromium takes it instead of the SVG, which
+        # alone has colours for a dark tab bar.
+        links = [
+            ("/console/favicon.svg", "image/svg+xml", None),
+            ("/console/favicon.ico", None, "32x32"),
+        ]
+        cookie = self.token(self.user("someone"))
+        for kind, path in {"Console": "/console", **self.listener_pages()}.items():
+            with self.subTest(page=kind):
+                _, headers, page = self.request("GET", path, cookie=cookie)
+                self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+                icons = _Icons(page)
+                self.assertEqual(icons.links, links)
+                # The Console's script adds its mark: see the browser test.
+                expected = [] if kind == "Console" else ["/console/favicon.svg"]
+                self.assertEqual(icons.images, expected)
 
     def test_the_mark_is_a_plain_image(self):
         # The mark is a bitmap (Cerulean's disc, cropped round): nothing in it can run or load.
@@ -1252,6 +1300,29 @@ class _EligibilityBrowserBase(_BrowserBase):
 
 
 class ConsoleBrowserTests(_BrowserBase):
+    def assert_shows_the_mark(self, image):
+        """`image` is Nest's SVG mark, loaded and visible."""
+        image.wait_for()
+        self.page.wait_for_function("i => i.complete", arg=image.element_handle())
+        self.assertGreater(image.evaluate("i => i.naturalWidth"), 0)
+        answer = self.context.request.get(image.evaluate("i => i.currentSrc"))
+        self.assertEqual(answer.headers["content-type"], "image/svg+xml")
+        self.assertEqual(answer.body(), ASSETS.joinpath("favicon.svg").read_bytes())
+
+    def test_every_page_shows_the_mark(self):
+        self.page.goto(self.base + "/console")
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        with self.subTest(page="Console sign-in"):
+            self.assert_shows_the_mark(self.page.locator("main img"))
+        self.sign_in()
+        with self.subTest(page="Console sidebar"):
+            self.assert_shows_the_mark(self.page.locator("aside img"))
+        for kind, path in self.listener_pages().items():
+            with self.subTest(page=kind):
+                self.page.goto(self.base + path)
+                self.assert_shows_the_mark(self.page.locator(".page-brand img"))
+        self.assertEqual(self.problems, [])
+
     def test_home_shows_only_the_steps_that_apply(self):
         me = self.sign_in()
         steps = self.page.locator(
