@@ -11,8 +11,8 @@ times its final state is observed, and the audit log records each decision with
 its actor, Project and reason but no credential.
 """
 
+from dataclasses import replace
 from datetime import timedelta
-from typing import cast
 
 import grpc
 from test_admission_limits import LIMITS, _LimitsBase
@@ -22,7 +22,7 @@ from nest.config import ControllerConfig, RpcPolicy
 from nest.controller import ExecutionService, build_server
 from nest.db import ProviderApprovalStore
 from nest.proto import execution_pb2, execution_pb2_grpc
-from nest.rpc_guard import RpcGuard
+from nest.rpc_guard import RpcGuard, TokenBuckets
 
 
 class PilotIntegrationTests(_LimitsBase):
@@ -121,22 +121,27 @@ class PilotIntegrationTests(_LimitsBase):
             self.assertNotIn(token, text)
 
     def test_rate_limited_and_unauthenticated_calls_reserve_nothing(self):
-        self.guard.users.rate = 6
-        self.guard.users.capacity = 5.0
-        self.guard.users.per_second = 0.1
-        codes = []
-        for _ in range(8):
-            try:
-                self.batch()
-            except grpc.RpcError as exc:
-                codes.append(cast(grpc.Call, exc).code())
-        self.assertIn(grpc.StatusCode.RESOURCE_EXHAUSTED, codes)
-        sent = len(self.sbatch_calls())
-        self.assertEqual(
-            self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": sent}]
+        # Only the rate limit may refuse here, and slow calls must not refill its burst.
+        self.admission.limits = replace(
+            LIMITS, active_per_user=50, active_per_project=50, active_per_platform=50
         )
-        self.refused(lambda: self.batch(token="nope"))
-        self.assertEqual(len(self.sbatch_calls()), sent)
+        self.guard.users = TokenBuckets(6, burst=5, clock=lambda: 1000.0)
+        for _ in range(5):
+            self.batch()
+        reserved = self.sql("SELECT attempt_id FROM execution_reservations ORDER BY attempt_id")
+        self.assertEqual((len(reserved), len(self.sbatch_calls())), (5, 5))
+
+        for _ in range(3):
+            error = self.refused(self.batch)
+            self.assertEqual(error.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+            self.assertEqual(dict(error.trailing_metadata())["nest-error-kind"], "rate_limited")
+        error = self.refused(lambda: self.batch(token="nope"))
+        self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
+
+        self.assertEqual(
+            self.sql("SELECT attempt_id FROM execution_reservations ORDER BY attempt_id"), reserved
+        )
+        self.assertEqual(len(self.sbatch_calls()), 5)
 
     def test_local_execution_stays_blocked_for_an_authenticated_listener(self):
         service = ExecutionService(executor="local", access=self.access, local_execution=False)

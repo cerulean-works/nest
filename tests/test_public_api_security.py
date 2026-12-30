@@ -573,7 +573,8 @@ class CredentialTests(_Base):
         self.assertEqual(error.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
         # Failed authentication is not charged to the User whose token was guessed.
         for _ in range(10):
-            self.refused(lambda: self.execute(token="guess"))
+            error = self.refused(lambda: self.execute(token="guess"))
+            self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
 
     def test_logs_never_carry_credentials(self):
         token = self.token(self.member)
