@@ -1122,10 +1122,10 @@ def test_a_link_and_a_folder_with_a_temporary_name_are_left_by_the_sweep_by_path
     """Where no folder can be opened, as on Windows, and each file of the
     sweep is taken out by its path: a regular file with a temporary name of
     this file set, more than a day old, is taken out of the folder of the
-    the folder of the download. A link with such a name, which points to a
-    file outside the folder that is more than a day old too, and a folder
-    with such a name are left, and the file the link points to is left too:
-    the sweep reads the link itself, not its file."""
+    download. A link with such a name, which points to a file outside the
+    folder that is more than a day old too, and a folder with such a name
+    are left, and the file the link points to is left too: the sweep reads
+    the link itself, not its file."""
     request.getfixturevalue("as_windows")
     taken = []
     real = os.unlink
