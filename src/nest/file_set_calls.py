@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
+import random
 import threading
 import time
 from collections import deque
@@ -1339,6 +1340,43 @@ def _no_bytes(number: int) -> FileSetBusyError:
     )
 
 
+FILE_TRIES = 3
+"""How many tries a file gets in all through its link when a try may be mended
+by the next ([`file_transfer._Again`]): the store could not be reached or
+timed out, the connection broke, the answer was shorter than the size of the
+file, or the store answered 429, 500, 502, 503 or 504. Each try begins from
+the start of the file. A refusal of a link is counted by [`LINK_TRIES`], not
+here."""
+
+PAUSES = (1.0, 4.0)
+"""About how many seconds lie between two tries of a file: about a second
+before the second try and about four before the third."""
+
+_WAITING = (0.5, 1.5)
+"""Between which two numbers the random part of a pause scales [`PAUSES`]."""
+
+
+def _pause(number: int) -> float:
+    """How many seconds to wait before the try number `number` (2 or 3) of a
+    file: about [`PAUSES`], each with a random part of at most its half, so that
+    the files that waited together do not ask again all at once."""
+    return PAUSES[number - 2] * random.uniform(*_WAITING)
+
+
+def _halt(stopped: Event, seconds: float) -> bool:
+    """Waits `seconds`, or less when `stopped` is set meanwhile, and says
+    whether it is set then. A test stands this in, so that it takes no
+    time."""
+    return stopped.wait(seconds)
+
+
+def _tried(error: Exception) -> Exception:
+    """The error of a file after its last try: the error of that try, whose
+    text says in a last sentence how many tries were made in all."""
+    error.args = (f"{error.args[0]} It was tried {FILE_TRIES} times.",)
+    return error
+
+
 def _whole(name: str, value: object) -> int:
     """`value` as a whole number named `name`, or `TypeError`."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1434,10 +1472,21 @@ def _sent(
     by the store, and the error is raised then. After the first refusal that
     does not count no more file of the round starts: its link may have run out
     while its file waited, and so may the links of the files that wait still.
-    The files being sent go on. Nothing
-    of a dropped file reaches the store. A link that is not the link of the
+    The files being sent go on, and a file that waits between two of its tries
+    makes its next try then, through its link. Nothing of a dropped file
+    reaches the store. A link that is not the link of the
     file at its place in `entries`, the files of the folder as they were
     walked, ends the send before any file is opened.
+
+    What is done on a file is one try. A try that the next may mend, which
+    ends with [`file_transfer._Again`], is made again through the same link
+    and from the start of the file, [`FILE_TRIES`] tries in all, with a pause
+    of [`_pause`] before each of the next; the time each try began is what
+    [`counts`] reads, so a refusal of a link that comes late does not count.
+    After the last try the error of that one is raised, as [`_tried`] makes
+    it. A refusal of a link is not such a try: it is `FileSetBusyError`,
+    raised as it is, and it ends the tries of the file in that round. The
+    error of a try that is not to be made again ends the file at once.
 
     `issued` says when the link of each place was given, on the clock of
     [`_now`]. A refusal counts towards [`LINK_TRIES`] only when the request
@@ -1476,7 +1525,7 @@ def _sent(
 
         def sending(link: FileLink, stop: Callable[[], bool]) -> None:
             """The action of an upload: the file is sent from `done`."""
-            file_transfer.send_file(link, done, stop=stop)
+            file_transfer._send_file(link, done, stop=stop)
 
         action = sending
 
@@ -1487,32 +1536,56 @@ def _sent(
 
     def send(link: FileLink) -> None:
         """Does the action on one file, unless the round stopped, or the
-        gate to start files was closed, before it began."""
+        gate to start files was closed, before it began. A try that the
+        next may mend is tried again through the same link, from the start
+        of the file, [`FILE_TRIES`] tries in all, with [`_pause`] before
+        each of the next: the time the last try began is what [`counts`]
+        reads. A round that stops, as another file failed or Ctrl+C came,
+        ends a pause at once, and the file is not one that was sent. After
+        the last try the error of that one is raised, as [`_tried`] makes
+        it, and the round is stopped first, as after any other error."""
         with gate:
             if stopped.is_set() or no_start.is_set():
                 return
-            began[link.place] = _now()
-        try:
-            action(link, stopped.is_set)
-            stored.add(link.place)
-        except file_transfer._Stopped:
-            # The round stopped, as another file failed or Ctrl+C came: the error
-            # of that ends the send, and this file is not one that was sent.
-            return
-        except FileSetBusyError:
-            # A link refused once more ends the send: no other file is to start.
-            if not counts(link.place):
-                # A refusal that does not count does not end the send, but
-                # closes the gate: the link may have run out while its file
-                # waited, and so may the links of the files that wait still.
-                with gate:
-                    no_start.set()
-            elif link.place in last:
+        error: Exception | None = None
+        for number in range(1, FILE_TRIES + 1):
+            if number > 1 and _halt(stopped, _pause(number)):
+                return
+            with gate:
+                if stopped.is_set() or (number == 1 and no_start.is_set()):
+                    return
+                began[link.place] = _now()
+            try:
+                action(link, stopped.is_set)
+                stored.add(link.place)
+                return
+            except file_transfer._Again as again:
+                # Nothing is printed and no other file is told: the next try
+                # may mend it.
+                error = again.error
+            except file_transfer._Stopped:
+                # The round stopped, as another file failed or Ctrl+C came: the error
+                # of that ends the send, and this file is not one that was sent.
+                return
+            except FileSetBusyError:
+                # A link refused once more ends the send: no other file is to start.
+                if not counts(link.place):
+                    # A refusal that does not count does not end the send, but
+                    # closes the gate: the link may have run out while its file
+                    # waited, and so may the links of the files that wait still.
+                    with gate:
+                        no_start.set()
+                elif link.place in last:
+                    stopped.set()
+                raise
+            except BaseException:
                 stopped.set()
-            raise
-        except BaseException:
-            stopped.set()
-            raise
+                raise
+        assert error is not None
+        # As after any other error of a file: no other file starts while the
+        # thread of the caller does not yet have the error.
+        stopped.set()
+        raise _tried(error)
 
     sent: dict[Future[None], FileLink] = {}
     pool = ThreadPoolExecutor(max_workers=jobs)
@@ -1675,6 +1748,16 @@ def send_files(
     sent and the seal is not asked. A folder that is not the one of every page
     of that set ends the send with [`errors.FileChangedError`].
 
+    A file whose try the next may mend is tried again through the same
+    link and from its start, [`FILE_TRIES`] tries in all, after pauses of
+    about [`PAUSES`] seconds: when the file store could not be reached, the
+    wait ran out of time, the connection broke in the middle, or the
+    store answered one of [`file_transfer.AGAIN`]. A refused link (401 or
+    403) waits for a new link in a new round, and every other error ends
+    the send with the error of that one try; after the last try that error
+    says how many tries were made, and Ctrl+C, or an error of another
+    file, ends the wait between two tries at once.
+
     Args:
         directory: The folder, as text, as bytes or as a path object. It may
             be a link: the folder is opened once, before the walk, as it was
@@ -1707,8 +1790,12 @@ def send_files(
         [`errors.FileSetError`]: If the Controller refused a call; the class
             says which. [`errors.FileSetBusyError`] also ends the send when the
             file store refused the link of a file three times.
-        [`errors.FileTransferError`]: If the file store answered another status
-            than the one that takes the file, or could not be reached.
+        [`errors.FileTransferError`]: If a file could not be read during its
+            send, or its link is one that no request can be made for; if the
+            file store answered a status that neither takes the file nor says
+            to ask again; or when each of the tries of a file could not be
+            reached, ran out of time, broke off or got a status that says to
+            ask again: the text then says how many tries were made.
         `ConnectionError`: If the Controller cannot be reached.
     """
 
@@ -1784,14 +1871,17 @@ def _made(directory) -> None:
 
 def _taking(root: manifest.Root, entries: Sequence[manifest.Entry], ident: str) -> OnFile:
     """What is done on one file in a download: it is read through its link into
-    the folder `root` ([`file_transfer.receive_file`]) and put under its real
+    the folder `root` ([`file_transfer._receive_file`]) and put under its real
     name ([`file_transfer.keep_file`]). `entries` is the list of every file of
-    the set, by place in the set, as every link names its file by that place."""
+    the set, by place in the set, as every link names its file by that place.
+    A try that the next may mend raises [`file_transfer._Again`], which the
+    loop of the tries in [`_sent`] handles; a download makes a new temporary
+    file for each try."""
 
     def take(link: FileLink, stop: Callable[[], bool]) -> None:
         from . import file_transfer
 
-        written = file_transfer.receive_file(link, entries, root, ident, stop=stop)
+        written = file_transfer._receive_file(link, entries, root, ident, stop=stop)
         file_transfer.keep_file(link, written, root, ident)
 
     return take
@@ -1832,6 +1922,17 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     given its real name when it is whole. A new file has no right to be run and the
     rights the umask of the user leaves.
 
+    A file whose try the next may mend is tried again through the same
+    link and from its start, [`FILE_TRIES`] tries in all, each in a new
+    temporary file and after pauses of about [`PAUSES`] seconds: when the
+    file store could not be reached, the wait ran out of time, the connection
+    broke in the middle, the answer came shorter than the size of the file,
+    or the store answered one of [`file_transfer.AGAIN`]. A refused link (401
+    or 403) waits for a new link in a new round, and every other error ends
+    the download with the error of that one try; after the last try that
+    error says how many tries were made, and Ctrl+C, or an error of another
+    file, ends the wait between two tries at once.
+
     An error after the arguments were checked carries the ID of the file set
     as `file_set_id` and names it in its last sentence. No link and no text
     of the store is in any error.
@@ -1864,8 +1965,11 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
             the free room of the folder is less than the bytes still to
             download; a file of the set is in parts; the list of the files is
             not the manifest the Controller accepted; the store answered
-            another status than the one that gives the file, could not be
-            reached, or the answer is not the file.
+            a status that neither gives the file nor says to ask again,
+            the answer is not the file, or each of the tries of a file
+            could not be reached, ran out of time, broke off, came shorter
+            than the size of the file or got a status that says to ask
+            again: the text then says how many tries were made.
         [`errors.FileSetError`]: If the Controller refused a call; the class
             says which. [`errors.FileSetBusyError`] also ends the download
             when the file store refused the link of a file three times.

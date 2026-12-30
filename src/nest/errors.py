@@ -1032,9 +1032,10 @@ class FileTransferError(OSError):
     """
     A file could not be sent to the file store through its link or read from
     it: the store answered another status than the one that takes the file or
-    gives it, it could not be reached, its answer could not be read, the link
-    is one that `urllib` refuses, or the link is not the link of a file of the
-    folder as it was walked or of the page as the store has it. A file that is
+    gives it, it could not be reached, its answer could not be read, the file
+    could not be read on this machine, no request can be made for the link, or
+    the link is not the link of a file of the folder as it was walked or of
+    the page as the store has it. A file that is
     read may also come shorter than its size, longer, or with another SHA-256.
     Nothing was changed in the file set by the error.
 
@@ -1043,6 +1044,11 @@ class FileTransferError(OSError):
     its answer could not be read; or that the link is not one of the folder.
     It never holds a link, a header sent with it, or what the store wrote in
     its answer.
+
+    Where a try of a file may be mended by the next, as when the store could
+    not be reached or answered 429, 500, 502, 503 or 504, the file is tried
+    three times in all before this error ends a send or a download; its
+    message then says in a sentence how many tries were made.
 
     Attributes:
         path (`str | None`): The path of the file as the caller gave it, or

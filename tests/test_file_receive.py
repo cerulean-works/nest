@@ -86,10 +86,13 @@ def left(where: Path) -> list[str]:
 
 
 def take_error(call) -> FileTransferError:
-    """The `FileTransferError` that `call` raises."""
-    with pytest.raises(FileTransferError) as caught:
+    """The `FileTransferError` that `call` raises. A try of a file that the
+    next may mend ([`file_transfer._Again`]) raises that one, which holds
+    the error that ends the file when its tries are over."""
+    with pytest.raises((FileTransferError, file_transfer._Again)) as caught:
         call()
-    return caught.value
+    again = caught.value
+    return again.error if isinstance(again, file_transfer._Again) else again
 
 
 class Noting(urllib.request.BaseHandler):
@@ -148,7 +151,7 @@ def test_the_file_is_read_whole_under_a_temporary_name(store, tmp_path, request,
     where, root = out_folder(tmp_path)
     ask, noting = asking()
 
-    written = file_transfer.receive_file(link, entries(), root, SET, opener=ask)
+    written = file_transfer._receive_file(link, entries(), root, SET, opener=ask)
 
     assert written.where == "b/c"
     assert FORM.fullmatch(written.name)
@@ -187,7 +190,7 @@ def test_an_answer_that_is_not_the_file_ends_with_an_error_and_no_file(
     link = link_for(store, held)
     where, root = out_folder(tmp_path)
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     text = str(error)
     assert f"{manifest.shown(NAMED)} (at place 2) could not be received: {words}" in text
@@ -211,7 +214,7 @@ def test_no_byte_over_the_size_of_the_file_is_written(store, tmp_path, monkeypat
     monkeypatch.setattr(file_transfer, "_removed", removing)
 
     with pytest.raises(FileTransferError, match="more bytes than the size of the file"):
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     assert taken == [BODY[: file_transfer.BLOCK]]
     assert left(where) == []
@@ -230,11 +233,11 @@ def test_an_old_link_and_a_refusing_store(store, tmp_path):
     store.now = lambda: real() + datetime.timedelta(days=2)
 
     with pytest.raises(FileSetBusyError) as old:
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     store.now = real
     store.refusal = 503
-    refused = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    refused = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     assert str(old.value) == (
         f"The link of the file {NAMED} (place 2) was refused once by the file store; "
@@ -257,11 +260,11 @@ def test_a_link_refused_once_ends_with_busy_and_the_next_link_is_answered(store,
     store.refuse_links = 1
 
     with pytest.raises(FileSetBusyError) as refused:
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     assert str(refused.value).startswith(f"The link of the file {NAMED} (place 2) was refused once")
     assert left(where) == []
-    written = file_transfer.receive_file(link, entries(), root, SET)
+    written = file_transfer._receive_file(link, entries(), root, SET)
     assert left(where) == [f"b/c/{written.name}"]
     assert (where / "b/c" / written.name).read_bytes() == BODY
     assert store.refuse_links == 0
@@ -277,7 +280,7 @@ def test_a_store_that_cannot_be_reached_ends_with_an_error(store, tmp_path):
     link = dataclasses.replace(link_for(store), url=f"http://127.0.0.1:{port}/of/the/test")
     where, root = out_folder(tmp_path)
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     assert "(at place 2) could not be received: the file store could not be reached." in str(error)
     assert (error.path, error.status, error.file_set_id) == (NAMED, None, SET)
@@ -292,7 +295,7 @@ def test_an_answer_that_cannot_be_read_to_its_end_ends_with_an_error(store, tmp_
         link = dataclasses.replace(link_for(store), url=url)
         where, root = out_folder(tmp_path)
 
-        error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+        error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     words = "(at place 2) could not be received: the answer of the file store could not be read."
     assert words in str(error)
@@ -308,7 +311,7 @@ def test_a_reading_that_is_stopped_ends_with_stopped_and_no_file(store, tmp_path
     where, root = out_folder(tmp_path)
 
     with pytest.raises(file_transfer._Stopped):
-        file_transfer.receive_file(link, entries(), root, SET, stop=lambda: True)
+        file_transfer._receive_file(link, entries(), root, SET, stop=lambda: True)
 
     assert left(where) == []
 
@@ -327,7 +330,7 @@ def test_ctrl_c_while_the_link_is_read_ends_with_it_and_no_file(store, tmp_path)
         return False
 
     with pytest.raises(KeyboardInterrupt):
-        file_transfer.receive_file(link, entries(), root, SET, stop=stopping)
+        file_transfer._receive_file(link, entries(), root, SET, stop=stopping)
 
     assert len(asks) == 2
     assert left(where) == []
@@ -349,7 +352,7 @@ def test_a_file_that_cannot_be_written_for_want_of_room_ends_with_the_error_of_t
 
     monkeypatch.setattr(file_transfer, "_write", failing)
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     assert str(error) == (
         f"The file {NAMED} (at place 2) could not be received: the folder "
@@ -364,7 +367,7 @@ def test_a_file_that_cannot_be_written_for_want_of_room_ends_with_the_error_of_t
     monkeypatch.setattr(file_transfer, "_write", read_only)
 
     with pytest.raises(OSError) as caught:
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     assert caught.value.errno == errno.EROFS
     assert left(where) == []
@@ -377,7 +380,7 @@ def test_a_link_that_is_not_one_of_the_list_is_never_asked(store, tmp_path):
     where, root = out_folder(tmp_path)
     ask, noting = asking()
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET, opener=ask))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET, opener=ask))
 
     assert "is not the link of the file" in str(error)
     assert (noting.asked, left(where)) == ([], [])
@@ -396,7 +399,7 @@ def test_no_free_temporary_name_ends_with_an_error_and_the_file_there_stays(
     taken.write_bytes(b"of another call")
     ask, noting = asking()
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET, opener=ask))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET, opener=ask))
 
     assert "no temporary name was free in the folder of its path" in str(error)
     assert taken.read_bytes() == b"of another call"
@@ -408,7 +411,7 @@ def received(store, tmp_path):
     the link, the folder of the files, its root and what the reading left."""
     link = link_for(store)
     where, root = out_folder(tmp_path)
-    return link, where, root, file_transfer.receive_file(link, entries(), root, SET)
+    return link, where, root, file_transfer._receive_file(link, entries(), root, SET)
 
 
 def real(where: Path, named: str = NAMED) -> Path:
@@ -619,7 +622,7 @@ def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_l
         os.utime(named, (old_time, old_time), follow_symlinks=False)
 
     file_transfer.sweep_folders(root, entries(), SET)
-    written = file_transfer.receive_file(link, entries(), root, SET)
+    written = file_transfer._receive_file(link, entries(), root, SET)
 
     assert not old.exists()
     assert young.read_bytes() == b"of an earlier call"
@@ -933,7 +936,7 @@ def taking(root: manifest.Root):
     is read through its link and put under its real name."""
 
     def take(link: FileLink, stop) -> None:
-        written = file_transfer.receive_file(link, entries(), root, SET, stop=stop)
+        written = file_transfer._receive_file(link, entries(), root, SET, stop=stop)
         file_transfer.keep_file(link, written, root, SET)
 
     return take
@@ -1007,7 +1010,7 @@ def test_a_refusal_that_an_opener_gives_as_an_answer_ends_with_busy(store, tmp_p
     store.refuse_links = 1
 
     with pytest.raises(FileSetBusyError) as refused:
-        file_transfer.receive_file(link, entries(), root, SET, opener=giving_as_it_is())
+        file_transfer._receive_file(link, entries(), root, SET, opener=giving_as_it_is())
 
     assert str(refused.value).startswith(
         f"The link of the file {NAMED} (place 2) was refused once by the file store"
@@ -1073,7 +1076,7 @@ def test_a_quota_that_is_full_ends_as_a_folder_without_room(store, tmp_path, mon
 
     monkeypatch.setattr(file_transfer, "_write", over_quota)
 
-    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
 
     assert str(error) == (
         f"The file {NAMED} (at place 2) could not be received: the folder "
@@ -1110,12 +1113,12 @@ def test_what_the_system_tells_at_the_close_of_the_file_ends_the_read(store, tmp
     )
     for said in errno.ENOSPC, errno.EDQUOT:
         told["errno"] = said
-        error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+        error = take_error(lambda: file_transfer._receive_file(link, entries(), root, SET))
         assert (str(error), error.file_set_id) == (expected, SET)
         assert left(where) == []
     told["errno"] = errno.EIO
     with pytest.raises(OSError) as caught:
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
     assert caught.value.errno == errno.EIO
     assert left(where) == []
 
@@ -1147,7 +1150,7 @@ def test_a_close_that_fails_after_a_write_that_failed_keeps_the_error_of_the_wri
     monkeypatch.setattr(os, "close", closing)
 
     with pytest.raises(OSError) as failed:
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     assert failed.value.errno == errno.EIO
     assert (failed.value.__context__, failed.value.__cause__) == (None, None)
@@ -1188,10 +1191,89 @@ def test_a_file_is_not_closed_a_second_time_after_a_close_that_failed(store, tmp
             monkeypatch.setattr(file_transfer, "_write", failing)
         root = out_folder(tmp_path / str(reading))[1]
         with pytest.raises(OSError) as caught:
-            file_transfer.receive_file(link, entries(), root, SET)
+            file_transfer._receive_file(link, entries(), root, SET)
 
         assert caught.value.errno == errno.EIO
         assert len(calls[reading]) == 1
+
+
+def failing_close(monkeypatch, number: int) -> list[int]:
+    """Closes each regular file, then reports `number`; notes every file call."""
+    real, calls = os.close, []
+
+    def closing(fd: int) -> None:
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            calls.append(fd)
+            raise
+        if not regular:
+            return real(fd)
+        calls.append(fd)
+        real(fd)
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(os, "close", closing)
+    return calls
+
+
+@pytest.mark.parametrize("answer", ["short", "broken"])
+@pytest.mark.parametrize(
+    "number, ended",
+    [(errno.ENOSPC, FileTransferError), (errno.EIO, OSError)],
+    ids=["no room", "another local error"],
+)
+def test_a_close_error_ends_a_download_whose_try_would_be_repeated(
+    store, tmp_path, monkeypatch, answer, number, ended
+):
+    """A short or broken answer could be tried again, but the close also
+    fails. Its local error ends the file, with no room mapped as today; the
+    temporary file is removed and its handle is not closed twice."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    if answer == "short":
+        store.then(short=2)
+    else:
+        store.then(drop="read")
+    calls = failing_close(monkeypatch, number)
+
+    with pytest.raises(ended) as caught:
+        file_transfer._receive_file(link, entries(), root, SET)
+
+    if ended is FileTransferError:
+        assert "has no space left" in str(caught.value)
+        assert caught.value.file_set_id == SET
+    else:
+        assert caught.value.errno == number
+    assert left(where) == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "primary",
+    [OSError(errno.EIO, "Input/output error"), KeyboardInterrupt()],
+    ids=["a terminal error", "an interruption"],
+)
+def test_a_close_error_does_not_replace_a_terminal_error_or_interrupt(
+    store, tmp_path, monkeypatch, primary
+):
+    """A close that says no room follows a terminal write error or Ctrl+C.
+    The first error stays the one raised, and cleanup still closes just once."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+
+    def failing(out: int, block: bytes) -> None:
+        raise primary
+
+    monkeypatch.setattr(file_transfer, "_write", failing)
+    calls = failing_close(monkeypatch, errno.ENOSPC)
+
+    with pytest.raises(type(primary)) as caught:
+        file_transfer._receive_file(link, entries(), root, SET)
+
+    assert caught.value is primary
+    assert left(where) == []
+    assert len(calls) == 1
 
 
 class Answering(urllib.request.BaseHandler):
@@ -1231,11 +1313,14 @@ def test_no_error_of_a_read_keeps_the_link_behind_it(store, tmp_path):
     for code in (403, 500, 302):
         ask = file_transfer._opener.__wrapped__()
         ask.add_handler(Answering(code))
-        with pytest.raises(FileSetBusyError if code == 403 else FileTransferError) as caught:
-            file_transfer.receive_file(link, entries(), root, SET, opener=ask)
-        found.append(caught.value)
+        ended = FileSetBusyError if code == 403 else (FileTransferError, file_transfer._Again)
+        with pytest.raises(ended) as caught:
+            file_transfer._receive_file(link, entries(), root, SET, opener=ask)
+        found.append(
+            caught.value.error if isinstance(caught.value, file_transfer._Again) else caught.value
+        )
     elsewhere = dataclasses.replace(link, url=f"http://127.0.0.1:{port}/of/the/test")
-    found.append(take_error(lambda: file_transfer.receive_file(elsewhere, entries(), root, SET)))
+    found.append(take_error(lambda: file_transfer._receive_file(elsewhere, entries(), root, SET)))
 
     for error in found:
         assert (error.__cause__, error.__context__) == (None, None)
@@ -1247,7 +1332,8 @@ def test_no_error_of_a_read_keeps_the_link_behind_it(store, tmp_path):
 
 def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, tmp_path):
     """A link whose scheme is not `http` or `https`, as `file:`, `data:` or
-    one with no scheme, ends the read before any request is made with
+    one with no scheme, and a link with no host or a port that is no
+    number, ends the read before any request is made with
     `FileTransferError` that names the file and holds neither the link nor
     its text: before, the link was in the `ValueError` of `urllib`. No file
     is left in the folder."""
@@ -1265,16 +1351,24 @@ def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, t
 
     ask = file_transfer._opener.__wrapped__()
     ask.add_handler(Refusing())
-    for url in ("file:///etc/hosts", "data:text/plain,faces", "of/the/test", "http://[::1"):
+    for url in (
+        "file:///etc/hosts",
+        "data:text/plain,faces",
+        "of/the/test",
+        "http://[::1",
+        "http:///of/the/test",
+        "http://of.the.test:port/of/the/link",
+    ):
         link_now = dataclasses.replace(link, url=url)
 
         def reading(given=link_now):
-            return file_transfer.receive_file(given, entries(), root, SET, opener=ask)
+            return file_transfer._receive_file(given, entries(), root, SET, opener=ask)
 
         error = take_error(reading)
 
         assert str(error).endswith(
-            "could not be received: its link is not one of HTTP or HTTPS, so no request was made."
+            "could not be received: its link is one that no request can be made for, "
+            "so no request was made."
         )
         assert (error.path, error.status, error.file_set_id) == (NAMED, None, SET)
         assert url not in str(error) + repr(vars(error))
@@ -1347,3 +1441,38 @@ def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, m
 
     assert failed.value.errno == said
     assert failed.value.filename == str(where / "a.txt")
+
+
+@pytest.mark.parametrize("way", ["with handles", "without handles"])
+def test_where_no_link_can_be_made_a_file_under_the_temporary_name_after_the_rename_is_left(
+    store, tmp_path, monkeypatch, request, way
+):
+    """Where the system cannot make a link, the temporary file is renamed to
+    the real name. A file that another call puts under the temporary name
+    after that rename is left as it is: the name is no longer the name of
+    this call. Before, the way out of the call took that file away."""
+    opened = request.getfixturevalue("as_windows")[0] if way == "without handles" else None
+
+    def no_link(*given, **named):
+        del given, named
+        raise OSError(errno.EPERM, "A link cannot be made here")
+
+    monkeypatch.setattr(os, "link", no_link)
+    link, where, root, written = received(store, tmp_path)
+    real_rename = os.rename
+
+    def renaming(*given, **named):
+        real_rename(*given, **named)
+        (where / "b/c" / written.name).write_bytes(b"of another call")
+
+    monkeypatch.setattr(os, "rename", renaming)
+
+    assert file_transfer.keep_file(link, written, root, SET) is True
+
+    kept = real(where)
+    assert (kept.read_bytes(), of_file(kept)) == (BODY, written.written)
+    assert (where / "b/c" / written.name).read_bytes() == b"of another call"
+    assert sorted(found.name for found in (where / "b/c").iterdir()) == sorted(
+        [NAMED.rpartition("/")[2], written.name]
+    )
+    assert opened is None or not any(opened)

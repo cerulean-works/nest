@@ -305,7 +305,7 @@ def interrupting(monkeypatch) -> list[str]:
     from the thread that reads, as Ctrl+C in it: the file is not read and its
     temporary file is taken away. The paths of the files the reading began are
     noted."""
-    real = file_transfer.receive_file
+    real = file_transfer._receive_file
     began: list[str] = []
 
     def interrupted(link, entries, root, ident, *, opener=None, stop=None):
@@ -316,7 +316,7 @@ def interrupting(monkeypatch) -> list[str]:
             pass
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(file_transfer, "receive_file", interrupted)
+    monkeypatch.setattr(file_transfer, "_receive_file", interrupted)
     return began
 
 
@@ -1489,3 +1489,114 @@ def test_a_link_and_a_folder_with_a_temporary_name_are_left_by_the_sweep_by_path
     assert link.is_symlink() and outside.read_bytes() == b"outside"
     assert folder.is_dir()
     assert taken == [None]
+
+
+def test_a_junction_that_appears_after_the_folders_were_made_ends_the_sweep(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used, as on Windows: the folders of the ways
+    were made, and a junction is in the place of a folder of the way when
+    the sweep comes (a stand-in answers for `os.path.isjunction`, as Linux
+    has none). `sweep_folders` ends with `NotADirectoryError` that names
+    the folder, and the old temporary file that is there is left in place.
+    Before, only the making of the folders refused a junction."""
+    walked = file_transfer.walk(folder(tmp_path, *FILES))
+    out = tmp_path / "out"
+    out.mkdir()
+    root = file_transfer.open_root(out)
+    file_transfer.make_folders(root, walked.entries)
+    old = out / "d" / ".nest-00000000-0000-4000-8000-000000000000-2-0123456789abcdef.part"
+    old.write_bytes(b"of an earlier call")
+    before = file_transfer._now() - 2 * file_transfer.DAY
+    os.utime(old, (before, before))
+    named = out / "d"
+    real = os.path.isjunction
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda path: os.fspath(path) == str(named) or real(path)
+    )
+
+    with pytest.raises(NotADirectoryError) as refused:
+        file_transfer.sweep_folders(root, walked.entries, "00000000-0000-4000-8000-000000000000")
+
+    assert (refused.value.errno, refused.value.filename) == (errno.ENOTDIR, str(named))
+    assert str(refused.value) == (
+        "[Errno 20] The folder d is a junction, which is not followed.: " + repr(str(named))
+    )
+    assert old.read_bytes() == b"of an earlier call"
+
+
+@pytest.mark.parametrize("ending", [".part", ".PART"], ids=["the small name", "the capital name"])
+def test_a_close_that_fails_after_the_create_of_a_name_of_the_case_takes_the_file_out(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    ending,
+):
+    """The try of two paths which differ by case only made a file under one
+    of its two names, and the close of that file fails. The file that was
+    made is taken out: nothing of the try is left in the folder, and the
+    download ends with the error of the system before any file is asked
+    for."""
+    made = nest.send_files(folder(tmp_path, ("A/x", b"faces"), ("a/y", b"of the test")))
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    real_open, real_close, of_name = os.open, os.close, []
+
+    def opening(path, flags, *args, **kwargs):
+        handle = real_open(path, flags, *args, **kwargs)
+        if os.path.basename(os.fsdecode(path)).endswith(ending):
+            of_name.append(handle)
+        return handle
+
+    def closing(handle):
+        real_close(handle)
+        if handle in of_name:
+            raise OSError(errno.EIO, "Told at the close")
+
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "close", closing)
+
+    with pytest.raises(OSError) as failed:
+        nest.download_files(made.file_set_id, out)
+
+    assert failed.value.errno == errno.EIO
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == []
+
+
+@pytest.mark.parametrize(
+    ("paths", "first", "second"),
+    [(("A/x.txt", "a/y.txt"), "A", "a"), (("sub/A.txt", "sub/a.txt"), "sub/A.txt", "sub/a.txt")],
+)
+def test_a_file_under_the_capital_name_of_the_try_of_the_case_is_left_as_it_is(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    paths,
+    first,
+    second,
+):
+    """A file is there already under the capital name that the try of two
+    paths which differ by case only would make, and under no other: the
+    download ends with `FileTransferError`. No file was written and none
+    was asked for, and the file that was there is left as it was."""
+    sent = nest.send_files(folder(tmp_path, (paths[0], b"faces"), (paths[1], b"of the test")))
+    out = tmp_path / "out"
+    (out / os.path.dirname(first)).mkdir(parents=True)
+    name = file_transfer.TEMPORARY.format(
+        ident=sent.file_set_id, place=0, random="0123456789abcdef"
+    ).upper()
+    (out / os.path.dirname(first) / name).write_bytes(b"of another call")
+    monkeypatch.setattr(file_transfer.secrets, "token_hex", lambda width: "0123456789abcdef")
+    asking_for, _ = told(monkeypatch)
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(sent.file_set_id, out)
+
+    assert (refused.value.path, refused.value.place) == (first, 0)
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == [(os.path.join(os.path.dirname(first), name), b"of another call")]

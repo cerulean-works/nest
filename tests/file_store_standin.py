@@ -44,6 +44,7 @@ import os
 import ssl
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -152,6 +153,13 @@ class FileStore:
         """How many requests through a link are refused next before their body
         is read, each with the 403 a store answers to a link that ran out. The
         connection is closed then, with its body unread."""
+        self.answers: deque[dict[str, Any]] = deque()
+        """The answers made for the next requests through a link, one per
+        request, in order ([`FileStore.then`]). A request through a link that
+        has no answer made goes on as the stand-in answers it."""
+        self.link_requests: list[str] = []
+        """The methods of the requests made through a link, as `PUT` or `GET`,
+        since the test cleared the list."""
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
         self._scheme = "http"
@@ -191,6 +199,17 @@ class FileStore:
 
     def __exit__(self, *_: object) -> None:
         self.stop()
+
+    def then(self, times: int = 1, **what: Any) -> None:
+        """Makes the answer of each of the next `times` requests through a
+        link. `status` is the status the stand-in answers, with a text that
+        says `MARKER` (as the text of a store that failed); `drop` closes the
+        connection without an answer, after reading the body when the value is
+        `read`; `hold` keeps the connection open for that many seconds without
+        reading the body or answering; `short` answers a download with the
+        first so many bytes of the file only. With `keep` true, an upload is
+        kept before its answer, as one is whose answer of 200 was lost."""
+        self.answers.extend([what] * times)
 
     def put(self, key: str, body: bytes) -> None:
         self._store(key, body)
@@ -483,6 +502,35 @@ class _Handler(BaseHTTPRequestHandler):
 
     def answer(self) -> None:
         store = cast(_Server, self.server).store
+        through = "X-Amz-Algorithm" in self.path
+        if through:
+            store.link_requests.append(self.command)
+        if through and store.answers:
+            what = store.answers.popleft()
+            if "drop" in what:
+                if what["drop"] == "read":
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                return
+            if "hold" in what:
+                time.sleep(float(what["hold"]))
+                return
+            if "short" in what:
+                key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
+                latest = [w for w in store.versions if w["key"] == key][-1:]
+                body = latest[0]["body"][: int(what["short"])] if latest else b""
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(latest[0]["body"])))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if what.get("keep") and self.command == "PUT":
+                # The upload is kept as the stand-in keeps one, as a store does
+                # that took the body and lost its answer.
+                key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
+                store._store(key, self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            self._send(int(what["status"]), "MARKER")
+            return
         early = store.early
         if early is not None and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
             status, read, held = early

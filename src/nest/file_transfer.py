@@ -543,6 +543,14 @@ class _Answering(http.client.HTTPConnection):
     """The answer read after the body broke off, waiting for the call that
     asks for the answer."""
 
+    def _gone(self) -> bool:
+        """Whether no answer can be read on the connection: none was made,
+        or the socket was closed meanwhile. `ssl` closes the socket when it
+        cannot make it ready, as when a handshake times out: the socket is
+        still there then, without a handle. The error of the socket is the
+        one that ends the call."""
+        return self.sock is None or self.sock.fileno() == -1
+
     def request(self, *args: Any, **kwargs: Any) -> None:
         try:
             super().request(*args, **kwargs)
@@ -550,7 +558,7 @@ class _Answering(http.client.HTTPConnection):
             # The body could not be sent to its end in time. The store may have
             # answered while the body waited and read on no more: an answer
             # that is there already is read, and else the call ran out of time.
-            if self.sock is None or not _waiting(self.sock):
+            if self._gone() or not _waiting(self.sock):
                 raise
             try:
                 # Bytes may wait on the connection that are no answer, as the
@@ -566,9 +574,10 @@ class _Answering(http.client.HTTPConnection):
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
         except OSError as error:
-            if self.sock is None:
-                # No connection was made, so there is no answer to read: the
-                # error of the socket is the one that ends the call.
+            if self._gone():
+                # No connection was made or none is left, so there is no
+                # answer to read: the error of the socket is the one that
+                # ends the call.
                 raise error from None
             try:
                 self._early = self._kept()
@@ -695,6 +704,21 @@ class _Stopped(Exception):
     it."""
 
 
+class _UnreadFile(Exception):
+    """The body of a file could not read the file: an error of the system
+    ([`_Body`]) is on it. What went to the store before is a part of the
+    file without its last block, and nothing of the file counts as sent.
+    The error is of the user's folder, not of the store, so it is an error
+    of its own: one of the system would be wrapped by `urllib` as one that
+    says the store could not be reached, and the connection would wait for
+    an answer of the store. Only the send of that file handles it."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(type(error).__name__)
+        self.error = error
+        """The error of the system on the read of the file."""
+
+
 class _Body:
     """The body of the `PUT` that sends a file: the bytes of the open file,
     read by blocks of `BLOCK`. The SHA-256 is made as the bytes pass, and the
@@ -708,6 +732,11 @@ class _Body:
 
     Raises [`errors.FileChangedError`]: from `read`, when the file is not the
         one the link was made for. The store then gets no last block.
+
+    An error of the system on a read of the file is raised as `_UnreadFile`,
+    an error of its own: left as it is, it would come back from the request
+    as one that says the store could not be reached, and the connection
+    would wait for an answer of the store to a body that broke off.
     """
 
     def __init__(
@@ -747,8 +776,13 @@ class _Body:
     def _check(self) -> None:
         """Says, at the last byte of the file, whether it is still the one the
         link was made for: as many bytes as the link says, their SHA-256, and
-        the size and times of `fstat` as they were read first."""
-        after = os.fstat(self._source.fileno())
+        the size and times of `fstat` as they were read first. An error of
+        the system on `fstat` is kept alone, as one of a read is: the file
+        could not be looked at."""
+        try:
+            after = os.fstat(self._source.fileno())
+        except OSError as error:
+            raise _UnreadFile(error) from None
         if (
             self._read != self._link.size
             or self._whole.hexdigest() != self._link.sha256
@@ -759,7 +793,10 @@ class _Body:
     def _fill(self) -> None:
         """Reads on until a block may be answered: one that is not held back."""
         while not self._block:
-            fresh = self._source.read(BLOCK)
+            try:
+                fresh = self._source.read(BLOCK)
+            except OSError as error:
+                raise _UnreadFile(error) from None
             self._pass(fresh)
             self._block, self._held = self._held, fresh
             if fresh == b"":
@@ -777,6 +814,39 @@ class _Body:
         take = self._block if size is None or size < 0 else self._block[:size]
         self._block = self._block[len(take) :]
         return take
+
+
+def _no_request(url: str) -> bool:
+    """Whether no request can be made for `url`, so that none is to be made
+    or tried again: the link has no scheme that is HTTP or HTTPS, no host, a
+    port that is no number or out of its range, or it cannot be cut into its
+    parts, or it holds a space or a character of control. It is looked at
+    before any request: `urllib` refuses such a link or asks for it wrongly,
+    and the next try would end the same way. `urllib` takes a tab, a line
+    break and a return out of a link before it cuts it, which makes another
+    link of it, and `http.client` refuses the others before it sends
+    anything; a space or a character of control in the name of the host
+    would be looked up on the network."""
+    if any(ord(character) < 0x21 or ord(character) == 0x7F for character in url):
+        return True
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme, host = parts.scheme, parts.hostname
+        _ = parts.port
+    except ValueError:
+        return True
+    return scheme not in ("http", "https") or not host
+
+
+def _no_request_error(link: FileLink, place: str) -> FileTransferError:
+    """The error of a file whose link no request can be made for: it names
+    the file and says that no request was made, and holds no part of the
+    link."""
+    return FileTransferError(
+        f"{place}: its link is one that no request can be made for, so no request was made.",
+        link.path,
+        link.place,
+    )
 
 
 REFUSED = (401, 403)
@@ -800,16 +870,56 @@ def _refused(link: FileLink, times: int, ident: str | None = None) -> FileSetBus
     return error
 
 
-def send_file(
+AGAIN = frozenset({429, 500, 502, 503, 504})
+"""The statuses with which the store says to ask for the file again: a try
+that gets one of them raises [`_Again`], and the file is tried again. Every
+other status ends the file as before."""
+
+
+class _Again(Exception):
+    """A try of a file that the next try may mend: the store could not be
+    reached or timed out, the connection broke, the answer was shorter than
+    the size of the file, or the store answered with one of [`AGAIN`]. It
+    holds the error that ends the file when the tries are over, which names
+    the file and never the link or a text of the store.
+
+    It never leaves the SDK. The worker that has the file makes the tries
+    ([`file_set_calls._sent`]), each from the start, and raises the error
+    after the last. A refusal of a link is not a try to be made again: it is
+    `FileSetBusyError`, raised as it is, and the file waits for a new round
+    with a new link."""
+
+    def __init__(self, error: FileTransferError) -> None:
+        super().__init__(type(error).__name__)
+        self.error = error
+
+
+def _certificate(error: BaseException) -> bool:
+    """Whether `error` says that the certificate of the store does not check
+    out. Such a try is never made again: the next would end the same way."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, ssl.SSLCertVerificationError)
+
+
+def _send_file(
     link: FileLink,
     root,
     *,
     opener: OpenerDirector | None = None,
     stop: Callable[[], bool] | None = None,
 ) -> tuple[int, str]:
-    """Send the file at `link.path` under the folder `root` through `link`, with
-    its last block held back until the file is still the one the link was made
-    for. Nothing here asks for a new link: the one given is used once.
+    """One try to send the file at `link.path` under the folder `root` through
+    `link`, with its last block held back until the file is still the one the
+    link was made for. Nothing here asks for a new link: the one given is used
+    once, and the caller that makes more tries gives the same link again.
+
+    A try the next may mend raises [`_Again`] with the error that ends the file
+    when the tries are over: the store could not be reached or timed out, the
+    connection broke, or it answered with one of [`AGAIN`]. Every other ending
+    raises its error as it is, also a refusal of the link ([`REFUSED`]) and
+    a certificate of the store that does not check out. A link that no request
+    can be made for ([`_no_request`]) ends the try before the file is opened,
+    with no request made.
 
     Args:
         link (`FileLink`): The link of the file and what it was made for.
@@ -827,24 +937,29 @@ def send_file(
         or that the store had already: its answer 412 says the file is there,
         as the link lets no file be replaced and is signed for both.
     Raises:
+        `_Again`: The try may be mended by the next.
         [`errors.InvalidManifestError`]: The file is a link, is not a regular
             file or cannot be opened. Nothing was sent.
         [`errors.FileChangedError`]: The file is not the one the link was made
             for. The store got no last block of it.
         [`errors.FileSetBusyError`]: The store refused the link.
-        [`errors.FileTransferError`]: The store answered another status, or
-            could not be reached; or its answer could not be read, or the link
-            is one that `urllib` refuses. Also when the store answered that
+        [`errors.FileTransferError`]: No request was made for the link, as
+            it is one that no request can be made for; the file could not be
+            read; the store answered another status or could not be reached;
+            or its answer could not be read. Also when the store answered that
             the file was taken and the whole file was not sent; that answer
             names its status.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
+    if _no_request(link.url):
+        raise _no_request_error(link, place)
     source, before = _opened(root, link.path)
     with source:
         if before.st_size != link.size:
             raise _changed(link.path)
         body = _Body(source, before, link, stop)
-        status, failed, stopped = None, False, False
+        status, refused, failed, again, stopped = None, False, False, False, False
+        unread: OSError | None = None
         try:
             # Made here: a link that urllib refuses raises ValueError, with the link
             # in the text of that error.
@@ -862,22 +977,49 @@ def send_file(
             # Raised again below, outside this block: its frames keep the
             # connection to the store open until they are gone.
             stopped = True
+        except _UnreadFile as error:
+            # The error of the system on the read is kept alone, and the error
+            # of the send is made below, outside this block.
+            unread = error.error
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
-        except http.client.HTTPException, ValueError:
+        except http.client.InvalidURL:
+            # `http.client` refuses the link before it sends anything, as one
+            # with a control character in its path: no request was made.
+            refused = True
+        except http.client.HTTPException:
             # An answer of the store with a bad status line raises HTTPException,
-            # and its text holds the line the store wrote.
-            failed = True
-        except OSError:
-            failed = True
+            # and its text holds the line the store wrote: the connection broke.
+            again = True
+        except ValueError as error:
+            # A link that `urllib` refuses, before any request was made. An
+            # error of `ssl` is a `ValueError` too: it is one of the store,
+            # which could not be reached, as before.
+            failed, refused = isinstance(error, OSError), not isinstance(error, OSError)
+        except OSError as error:
+            failed, again = _certificate(error), not _certificate(error)
         # The errors are made here and not in the blocks above: an error of
         # `urllib` holds the link, and no error of the SDK may keep it.
         if stopped:
             raise _Stopped
+        if refused:
+            raise _no_request_error(link, place)
+        if unread is not None:
+            raise FileTransferError(
+                f"{place}: the file could not be read ({unread.strerror or str(unread)}).",
+                link.path,
+                link.place,
+            )
         if failed:
             raise FileTransferError(
                 f"{place}: the file store could not be reached.", link.path, link.place
+            )
+        if again:
+            raise _Again(
+                FileTransferError(
+                    f"{place}: the file store could not be reached.", link.path, link.place
+                )
             )
         if status in REFUSED:
             raise _refused(link, 1)
@@ -887,9 +1029,12 @@ def send_file(
             # sent.
             return link.size, link.sha256
         if status is None or not 200 <= status < 300:
-            raise FileTransferError(
+            error = FileTransferError(
                 f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
             )
+            if status in AGAIN:
+                raise _Again(error)
+            raise error
         if not body.whole:
             # A guard that no way of the SDK itself reaches now: an answer of 2xx
             # comes only after the body was read to its end, and an answer of
@@ -969,7 +1114,7 @@ is not followed."""
 
 @dataclass(frozen=True)
 class _Written:
-    """What [`receive_file`] leaves in the folder of a file it read whole.
+    """What [`_receive_file`] leaves in the folder of a file it read whole.
 
     Attributes:
         where (`str`): The folder of the path under the root, with `/` between
@@ -1098,8 +1243,10 @@ def _receive(
     link. When `stop` says so, the reading stops between two of its reads.
 
     Raises:
-        [`errors.FileTransferError`]: The answer is shorter than the size of
-            the file, longer, or of another SHA-256.
+        `_Again`: The answer is shorter than the size of the file; a next try
+            may read the file whole.
+        [`errors.FileTransferError`]: The answer is longer than the size of
+            the file or of another SHA-256.
         `_Unread`: The answer could not be read to its end.
         `_Stopped`: When `stop` says so.
         `OSError`: The file could not be written.
@@ -1128,8 +1275,10 @@ def _receive(
         _write(out, block)
         left -= len(block)
     if left:
-        raise _received(
-            link, ident, f"the file store sent {left} bytes fewer than the size of the file."
+        raise _Again(
+            _received(
+                link, ident, f"the file store sent {left} bytes fewer than the size of the file."
+            )
         )
     if whole.hexdigest() != link.sha256:
         raise _received(
@@ -1177,21 +1326,24 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     Raises:
         [`errors.FileSetBusyError`]: The store refused the link, as it answers
             [`REFUSED`]. The file waits for a new round with a new link.
-        [`errors.FileTransferError`]: The link is not one of HTTP or HTTPS,
-            and no request was made for it; the store answered another status
-            than one that takes the file, could not be reached, or its answer
-            could not be read to the end. No error keeps the link: the errors
-            are made outside the blocks that handle an error of `urllib`,
-            which would be the context of an error made in them and holds it.
+        [`errors.FileTransferError`]: No request was made for the link, as
+            it is not one of HTTP or HTTPS, has no host, a port that is no
+            number, or a space or a character of control; the store answered
+            another status than one that takes the file or one of [`AGAIN`],
+            could not be
+            reached, or its answer could not be read to the end. No error
+            keeps the link: the errors are made outside the blocks that handle
+            an error of `urllib`, which would be the context of an error made
+            in them and holds it.
+        `_Again`: The store could not be reached or timed out, the connection
+            broke, the answer was shorter than the size of the file, or the
+            store answered with one of [`AGAIN`]. The error of the try is on
+            it.
     """
     ask = opener if opener is not None else _opener()
-    try:
-        scheme = urllib.parse.urlsplit(link.url).scheme
-    except ValueError:
-        scheme = ""
-    if scheme not in ("http", "https"):
+    if _no_request(link.url):
         raise _received(
-            link, ident, "its link is not one of HTTP or HTTPS, so no request was made."
+            link, ident, "its link is one that no request can be made for, so no request was made."
         )
     # Made here: a link that urllib refuses raises ValueError, with the link
     # in the text of that error.
@@ -1199,19 +1351,32 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
         link.url, headers={"Accept-Encoding": "identity"}, method="GET"
     )
     answer: IO[bytes] | None = None
-    status, failed, unread = None, False, False
+    status, failed, again, unread, refused = None, False, False, False, False
     try:
         answer = ask.open(request, timeout=SEND_SECONDS)
     except urllib.error.HTTPError as error:
         status = error.code
         error.close()
-    except http.client.HTTPException, ValueError:
-        failed = True
-    except OSError:
-        failed = True
-    # The errors are made here and not in the blocks above, as in `send_file`.
+    except http.client.InvalidURL:
+        # `http.client` refuses the link before it sends anything.
+        refused = True
+    except http.client.HTTPException:
+        again = True
+    except ValueError as error:
+        # A link that `urllib` refuses, before any request was made. An error
+        # of `ssl` is a `ValueError` too: it is one of the store, as in a send.
+        failed, refused = isinstance(error, OSError), not isinstance(error, OSError)
+    except OSError as error:
+        failed, again = _certificate(error), not _certificate(error)
+    # The errors are made here and not in the blocks above, as in `_send_file`.
+    if refused:
+        raise _received(
+            link, ident, "its link is one that no request can be made for, so no request was made."
+        )
     if failed:
         raise _received(link, ident, "the file store could not be reached.")
+    if again:
+        raise _Again(_received(link, ident, "the file store could not be reached."))
     if answer is not None:
         with answer:
             status = answer.status
@@ -1221,14 +1386,17 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
                 except _Unread:
                     unread = True
     if unread:
-        raise _received(link, ident, "the answer of the file store could not be read.")
+        raise _Again(_received(link, ident, "the answer of the file store could not be read."))
     if status is None or not 200 <= status < 300:
         if status in REFUSED:
             raise _refused(link, 1, ident)
-        raise _received(link, ident, f"the file store answered HTTP {status}.", status)
+        error = _received(link, ident, f"the file store answered HTTP {status}.", status)
+        if status in AGAIN:
+            raise _Again(error)
+        raise error
 
 
-def receive_file(
+def _receive_file(
     link: FileLink,
     entries: Sequence[manifest.Entry],
     root: manifest.Root,
@@ -1237,10 +1405,15 @@ def receive_file(
     opener: OpenerDirector | None = None,
     stop: Callable[[], bool] | None = None,
 ) -> _Written:
-    """Read the file of `link`, a download link of the file set `ident`, into a
-    file made in the folder of its path under the folder `root` ([`TEMPORARY`]),
-    and say where that file is and which file it is. Nothing is written under
-    the real name of the file: that is the work of the step after, which also
+    """One try to read the file of `link`, a download link of the file set
+    `ident`, into a file made in the folder of its path under the folder
+    `root` ([`TEMPORARY`]), and say where that file is and which file it is.
+    The caller that makes more tries calls this again with the same link: each
+    try makes a new temporary file, and the one of the try before is removed
+    before, with any other ending. An old temporary file that cannot be taken
+    out is left where it is, and the sweep of a later call on the folder
+    takes it out ([`sweep_folders`]). Nothing is written under the real name
+    of the file: that is the work of the step after, which also
     gives the file its name or takes it for one that is the same file.
 
     The link is one of the list of the files ([`checked`]): by its place, its path,
@@ -1260,13 +1433,18 @@ def receive_file(
         What was left in the folder: where, under which name, and which file.
 
     Raises:
+        `_Again`: The store could not be reached or timed out, the connection
+            broke, the answer was shorter than the size of the file, or the
+            store answered with one of [`AGAIN`]. A next try may read the
+            file whole; the error of the try is on it.
         [`errors.FileSetBusyError`]: The store refused the link ([`REFUSED`]),
             as it does to one that ran out. The file waits for a new round
             with a new link.
         [`errors.FileTransferError`]: The link is not one of the list, the
-            store answered another status than one that takes the file, could
-            not be reached, or its answer could not be read; or the answer is
-            shorter than the size of the file, longer, or of another SHA-256.
+            store answered another status than one that takes the file or one
+            of [`AGAIN`], could not be reached, or its answer could not be
+            read; or the answer is longer than the size of the file or of
+            another SHA-256.
         `_Stopped`: `stop` said so.
         [`errors.FileTransferError`]: The folder of the path has no room
             left for the file, as the system says with `ENOSPC` or `EDQUOT`
@@ -1293,13 +1471,20 @@ def receive_file(
             _answered(link, ident, out, opener, stop)
             after = os.fstat(out)
         except BaseException as error:
-            # The close may fail too, as where the write failed for want of
-            # room: the error of the close is not put over the first error,
-            # and the file is still taken out. The handle is let go even
-            # where the close fails, and is not closed a second time.
-            with contextlib.suppress(OSError):
+            # A close error replaces only an error whose try could be repeated;
+            # a terminal error or an interruption stays the one that is raised.
+            # The file is still taken out, and the handle is not closed twice.
+            close_error = None
+            try:
                 os.close(out)
+            except OSError as error_of_close:
+                if isinstance(error, _Again):
+                    close_error = error_of_close
             _removed(folder, name)
+            if close_error is not None:
+                if close_error.errno in NO_ROOM:
+                    raise _no_room(link, ident, root) from None
+                raise close_error from None
             if isinstance(error, OSError) and error.errno in NO_ROOM:
                 raise _no_room(link, ident, root) from None
             raise
@@ -1612,11 +1797,13 @@ def _linked(folder: int | str, source: str, target: str) -> None:
 
 
 def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str) -> bool:
-    """Gives the file that [`receive_file`] left as `written` the real name of
+    """Gives the file that [`_receive_file`] left as `written` the real name of
     the file of `link`, in the folder of its path under `root`: `True` when the
     file was put under its name, and `False` when the same file was there
     already and is kept. The temporary file is removed in both cases, and in
     each ending with an error, when it is still the file that was written.
+    After a rename that worked, the temporary name is no longer the name of
+    this call: a file that appears under it is left as it is.
 
     The temporary file is opened again first, through the handle of its folder
     and without following a link, and `fstat` shows that it is still the file
@@ -1636,6 +1823,7 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
     entry = manifest.Entry(link.path, link.size, link.sha256)
     name = link.path.rpartition("/")[2]
     folder = _folder_of(root, written.where)
+    renamed = False
     try:
         _still_written(link, written, folder, ident)
         try:
@@ -1657,11 +1845,13 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
                     src_dir_fd=giving.get("dir_fd"),
                     dst_dir_fd=giving.get("dir_fd"),
                 )
+                renamed = True
             return True
         except OSError as error:
             raise _placed(error, os.path.join(root.given, written.where)) from None
         finally:
-            _removed(folder, written.name)
+            if not renamed:
+                _removed(folder, written.name)
     finally:
         if isinstance(folder, int):
             os.close(folder)
