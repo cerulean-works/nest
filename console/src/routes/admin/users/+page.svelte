@@ -125,7 +125,7 @@
 				>
 			</div>
 		</div>
-		{#if view === 'deleted'}
+		{#if list.asked.deleted}
 			<p class="mb-3 max-w-2xl text-body text-muted-foreground" data-testid="deleted-view">
 				{m.adminu_deleted_view_note()}
 			</p>
@@ -139,7 +139,7 @@
 			/>
 		</div>
 		<Table
-			label={view === 'deleted'
+			label={list.asked.deleted
 				? list.asked.q
 					? m.adminu_table_deleted_matching({ term: list.asked.q })
 					: m.adminu_table_deleted()
@@ -156,7 +156,7 @@
 				<EmptyState
 					title={list.asked.q
 						? m.adminu_nobody_matches({ term: list.asked.q })
-						: view === 'deleted'
+						: list.asked.deleted
 							? m.adminu_none_deleted()
 							: m.adminu_nobody_signed_in()}
 					class="py-4"

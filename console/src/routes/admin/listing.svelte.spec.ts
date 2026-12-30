@@ -246,4 +246,25 @@ describe('the admin list of Users', () => {
 			expect(page.names()).toEqual(['one', 'two', 'three']);
 		}
 	);
+
+	it('names the list on show, not the view that is still being read or failed', async () => {
+		const page = await open('Users');
+		const NOTE = 'Deleted users, kept as records.';
+		await page.press('Deleted');
+		expect(page.pressed('Deleted')).toBe(true);
+		expect(page.table()).toBe('Users');
+		expect(page.text()).not.toContain(NOTE);
+		await asked[0].answer(FAILURE, 503);
+		expect(page.table()).toBe('Users');
+		expect(page.text()).not.toContain(NOTE);
+		await page.press('Current');
+		await asked[1].answer(page.answer([]));
+		expect(page.text()).toContain('Nobody has signed in yet');
+		await page.press('Deleted');
+		expect(page.text()).toContain('Nobody has signed in yet');
+		await asked[2].answer(page.answer([]));
+		expect(page.table()).toBe('Deleted users');
+		expect(page.text()).toContain('No user has been deleted');
+		expect(page.text()).toContain(NOTE);
+	});
 });
