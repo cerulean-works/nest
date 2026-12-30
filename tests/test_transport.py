@@ -11,7 +11,6 @@ import hashlib
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
+import fake_hpc
 from fake_hpc import FakeHpc, _kill_hung_commands
 
 from nest.backends.slurm import RUNTIME_READY_MARK, SlurmAccounting, SlurmBackend, SlurmConfig
@@ -265,7 +265,6 @@ class HungCommandCleanupTests(unittest.TestCase):
                 self.assertIsNone(other.poll(), other.args)
 
 
-@unittest.skipUnless(Path("/proc/self/fd").exists(), "needs /proc")
 class SSHReadyGuardTests(unittest.TestCase):
     """The timeout guard cleans up failed spawns."""
 
@@ -273,22 +272,14 @@ class SSHReadyGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             hpc = FakeHpc(root / "hpc", nvidia_driver=False, project_checkout=False)
-            pidfile = root / "pid"
-            marker = root / "marker"
-            late = root / "late"
             script = hpc.bin / "ssh"
-            script.write_text(
-                f"#!{sys.executable}\n"
-                "import os, pathlib, time\n"
-                f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
-                "time.sleep(2)\n"
-                f"pathlib.Path({str(marker)!r}).write_text('ready')\n"
-                f"pathlib.Path({str(late)!r}).write_text('late')\n"
-            )
+            script.write_text("#!/bin/sh\nexec sleep 3600\n")
             script.chmod(0o755)
-            fds_before = len(os.listdir("/proc/self/fd"))
             with (
-                hpc.timeout_from_hung_command(ready_timeout=1.0),
+                mock.patch.object(
+                    fake_hpc, "_kill_and_reap_process", wraps=fake_hpc._kill_and_reap_process
+                ) as cleanup,
+                hpc.timeout_from_hung_command(ready_timeout=0.2),
                 self.assertRaisesRegex(AssertionError, "did not start"),
             ):
                 subprocess.Popen(
@@ -297,12 +288,12 @@ class SSHReadyGuardTests(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-            self.assertEqual(len(os.listdir("/proc/self/fd")), fds_before)
-            pid = int(pidfile.read_text())
-            self.assertFalse(Path("/proc", str(pid)).exists())
-            time.sleep(1.2)
-            self.assertFalse(marker.exists())
-            self.assertFalse(late.exists())
+            self.assertIsNotNone(cleanup.call_args, "the guard did not clean up the child")
+            process = cleanup.call_args.args[0]
+            self.assertIsNotNone(process.returncode)
+            self.assertTrue(process.stdin.closed)
+            self.assertTrue(process.stdout.closed)
+            self.assertTrue(process.stderr.closed)
 
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):
