@@ -251,6 +251,116 @@ def test_a_connection_is_refused_at_once_while_all_are_answered(serve, caplog):
     assert get(server).endswith(b"ok")
 
 
+def test_a_refusal_waits_for_no_client(serve):
+    server = serve(limit=2)
+    answered = [connect(server, b"GET /held HTTP/1.0\r\n\r\n") for _ in range(2)]
+    for _ in answered:
+        assert server.entered.acquire(timeout=10)
+    silent = [connect(server) for _ in range(5)]
+    began = time.monotonic()
+    assert get(server).startswith(b"HTTP/1.0 503 ")
+    assert time.monotonic() - began < 2
+    for client in silent:
+        assert read(client).startswith(b"HTTP/1.0 503 ")
+    server.leave.set()
+    for client in answered:
+        assert read(client).endswith(b"ok")
+
+
+def test_the_whole_wait_counts_not_the_current_read(serve):
+    server = serve(limit=2)
+    server.request_seconds = 30
+    slow = connect(server, b"GET /")
+    until(lambda: server.open_connections() == 1)
+    time.sleep(SECONDS)
+    silent = connect(server)
+    until(lambda: server.open_connections() == 2)
+    for _ in range(5):  # Its current read is always the newest.
+        slow.sendall(b"a")
+        time.sleep(0.05)
+    assert get(server).endswith(b"ok")
+    assert read(slow) == b""
+    silent.sendall(b"GET / HTTP/1.0\r\n\r\n")
+    assert read(silent).endswith(b"ok")
+
+
+@pytest.mark.parametrize("path", ["/", None], ids=["answered", "closed by its client"])
+def test_a_finished_connection_costs_no_waiting_one_its_place(serve, path):
+    server = serve(limit=2)
+    server.request_seconds = 30
+    waiting = connect(server, b"GET /")
+    until(lambda: server.open_connections() == 1)
+    closing, go = threading.Event(), threading.Event()
+    real = LimitedHTTPServer.close_request
+
+    def close_request(request):
+        if not closing.is_set():
+            closing.set()
+            assert go.wait(20)
+        real(server, request)
+
+    with mock.patch.object(server, "close_request", close_request):
+        finished = connect(server, b"GET / HTTP/1.0\r\n\r\n" if path else b"")
+        if path is None:
+            finished.close()
+        assert closing.wait(10)
+        # The new one takes the place of the connection that is being closed.
+        new = connect(server, b"POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n")
+        until(lambda: server.open_connections() == 2)
+        go.set()
+    waiting.sendall(b" HTTP/1.0\r\n\r\n")
+    assert read(waiting).endswith(b"ok")
+    new.sendall(b"hi")
+    assert read(new).endswith(b"got hi")
+    finished.close()
+    until(lambda: server.open_connections() == 0)
+
+
+def test_data_that_arrives_after_the_limit_is_not_used(serve):
+    server = serve()
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        connection = listener._Connection(ours, time.monotonic())
+        reader = listener._RequestReader(server, connection, 7)
+        real = server.begin_wait
+
+        def begin_wait(connection):
+            left = real(connection)
+            time.sleep(SECONDS * 1.1)  # The thread doesn't run for a while.
+            theirs.sendall(b"GET /")
+            return left
+
+        with mock.patch.object(server, "begin_wait", begin_wait), pytest.raises(TimeoutError):
+            reader.readinto(bytearray(10))
+
+
+def test_closing_and_refusing_are_each_logged_once_a_minute(serve, caplog):
+    server = serve(limit=1)
+    server.request_seconds = 30
+    with caplog.at_level(logging.WARNING, logger="nest"):
+        waiting = connect(server, b"GET /")
+        until(lambda: server.open_connections() == 1)
+        for _ in range(2):  # Each closes the one before.
+            with connect(server, b"GET /"):
+                until(lambda: len(caplog.records) == 1)
+        assert read(waiting) == b""
+        until(lambda: server.open_connections() == 0)
+        held = connect(server, b"GET /held HTTP/1.0\r\n\r\n")
+        assert server.entered.acquire(timeout=10)
+        for _ in range(3):
+            assert get(server).startswith(b"HTTP/1.0 503 ")
+        server.leave.set()
+        assert read(held).endswith(b"ok")
+        lines = [record.getMessage() for record in caplog.records]
+        assert ["closing" in lines[0], "refusing" in lines[1], len(lines)] == [True, True, 2]
+        server._logged_at = {key: at - 60 for key, at in server._logged_at.items()}
+        first = connect(server, b"GET /")
+        until(lambda: server.open_connections() == 1)
+        assert get(server).endswith(b"ok")
+        assert read(first) == b""
+        assert "closing" in caplog.records[2].getMessage()
+
+
 def test_a_connection_whose_thread_does_not_start_is_not_counted(serve, capsys):
     server = serve(limit=1)
     server.request_seconds = 30

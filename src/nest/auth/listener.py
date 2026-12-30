@@ -8,6 +8,10 @@ handler or in sending the answer doesn't count.
 At most [`listener.connection_limit`] connections are open at once. One more closes the
 connection that has waited longest for its request, never one whose request is being
 answered. When every connection is being answered, the new one gets a `503` instead.
+
+A closed connection keeps its file and its thread until that thread has seen the end of
+its read, which waits for no client. So for a moment a few more files than the limit can
+be open.
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ RETRY_AFTER = 5
 """Seconds after which a refused client may try again."""
 
 _LOG_EVERY = 60.0
-"""Seconds between two log lines on the limit."""
+"""Seconds between two log lines that say the same about the limit."""
 
 _REFUSAL_TEXT = b"Nest is busy. Try again in a few seconds.\n"
 _REFUSAL = (
@@ -137,7 +141,7 @@ class LimitedHTTPServer(ThreadingHTTPServer):
         self.max_connections = connection_limit()
         self._connections: dict[Any, _Connection] = {}
         self._lock = threading.Lock()
-        self._logged_at: float | None = None
+        self._logged_at: dict[bool, float] = {}  # Whether it admitted -> when.
         super().__init__(address, handler)
 
     # One connection -----------------------------------------------------------
@@ -167,6 +171,8 @@ class LimitedHTTPServer(ThreadingHTTPServer):
             connection.waiting_since = None
             if connection.closed:
                 raise RequestNotReceivedError("The connection was closed for another one")
+            if connection.waited >= self.request_seconds:
+                raise RequestNotReceivedError("The request did not arrive in time")
 
     # All connections ----------------------------------------------------------
 
@@ -177,12 +183,11 @@ class LimitedHTTPServer(ThreadingHTTPServer):
             self._refuse(request)
 
     def shutdown_request(self, request: Any) -> None:
-        # Every accepted connection ends here, also one whose thread didn't start.
-        try:
-            super().shutdown_request(request)
-        finally:
-            with self._lock:
-                self._connections.pop(request, None)
+        # Every accepted connection ends here, also one whose thread didn't start. Its
+        # place is free before it is closed, so a new one doesn't close another for it.
+        with self._lock:
+            self._connections.pop(request, None)
+        super().shutdown_request(request)
 
     def _admit(self, request: Any) -> bool:
         with self._lock:
@@ -205,9 +210,10 @@ class LimitedHTTPServer(ThreadingHTTPServer):
             admitted = not full or closed is not None
             if admitted:
                 self._connections[request] = _Connection(request, now)
-            log = full and (self._logged_at is None or now - self._logged_at >= _LOG_EVERY)
+            last = self._logged_at.get(admitted)
+            log = full and (last is None or now - last >= _LOG_EVERY)
             if log:
-                self._logged_at = now
+                self._logged_at[admitted] = now
         if log:
             logger.warning(
                 "Web listener at its limit connections=%d %s",

@@ -329,8 +329,11 @@ that failed, such as `check=ExpiredSignatureError`.
   it.
 
 The Controller logs `Web listener at its limit connections=1000` at `WARNING` when the
-limit is reached, at most once a minute. A reverse proxy in front of the listener may
-have limits of its own.
+limit is reached. It does so at most once a minute for closing waiting connections, and
+at most once a minute for refusing new ones.
+
+The limit counts all clients together. Set limits for each client address in the proxy.
+A reverse proxy in front of the listener may have limits of its own.
 
 ## Change the sign-in origin
 
