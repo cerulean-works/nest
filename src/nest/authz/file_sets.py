@@ -127,6 +127,9 @@ class FileSetView:
     manifest_bytes: int
     created_at: datetime
     label: str | None
+    manifest_sha256: str | None = None
+    kept: bool | None = None
+    expires_at: datetime | None = None
 
     @classmethod
     def of(cls, found: FileSet, *, names: bool) -> FileSetView:
@@ -142,6 +145,9 @@ class FileSetView:
             found.manifest_bytes,
             found.created_at,
             found.label if names else None,
+            found.manifest_sha256,
+            found.kept,
+            found.expires_at,
         )
 
 

@@ -762,7 +762,7 @@ class GetProjectLimitsResponse(_message.Message):
     def __init__(self, platform: _Optional[str] = ..., admission_policy: _Optional[str] = ..., limits: _Optional[_Iterable[_Union[ProjectLimit, _Mapping]]] = ..., usage: _Optional[_Union[ResourceUsage, _Mapping]] = ..., platform_usage: _Optional[_Union[ResourceUsage, _Mapping]] = ...) -> None: ...
 
 class FileSet(_message.Message):
-    __slots__ = ("file_set_id", "project_id", "kind", "state", "files", "bytes", "pages", "manifest_bytes", "created_at", "label")
+    __slots__ = ("file_set_id", "project_id", "kind", "state", "files", "bytes", "pages", "manifest_bytes", "created_at", "label", "manifest_sha256", "kept", "expires_at")
     FILE_SET_ID_FIELD_NUMBER: _ClassVar[int]
     PROJECT_ID_FIELD_NUMBER: _ClassVar[int]
     KIND_FIELD_NUMBER: _ClassVar[int]
@@ -773,6 +773,9 @@ class FileSet(_message.Message):
     MANIFEST_BYTES_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     LABEL_FIELD_NUMBER: _ClassVar[int]
+    MANIFEST_SHA256_FIELD_NUMBER: _ClassVar[int]
+    KEPT_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     file_set_id: str
     project_id: str
     kind: str
@@ -783,7 +786,10 @@ class FileSet(_message.Message):
     manifest_bytes: int
     created_at: str
     label: str
-    def __init__(self, file_set_id: _Optional[str] = ..., project_id: _Optional[str] = ..., kind: _Optional[str] = ..., state: _Optional[str] = ..., files: _Optional[int] = ..., bytes: _Optional[int] = ..., pages: _Optional[int] = ..., manifest_bytes: _Optional[int] = ..., created_at: _Optional[str] = ..., label: _Optional[str] = ...) -> None: ...
+    manifest_sha256: str
+    kept: bool
+    expires_at: str
+    def __init__(self, file_set_id: _Optional[str] = ..., project_id: _Optional[str] = ..., kind: _Optional[str] = ..., state: _Optional[str] = ..., files: _Optional[int] = ..., bytes: _Optional[int] = ..., pages: _Optional[int] = ..., manifest_bytes: _Optional[int] = ..., created_at: _Optional[str] = ..., label: _Optional[str] = ..., manifest_sha256: _Optional[str] = ..., kept: _Optional[bool] = ..., expires_at: _Optional[str] = ...) -> None: ...
 
 class CreateFileSetRequest(_message.Message):
     __slots__ = ("kind", "label")

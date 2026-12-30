@@ -543,12 +543,15 @@ class ViewTests(_Base):
         "bytes",
         "pages",
         "manifest_bytes",
+        "manifest_sha256",
+        "kept",
+        "expires_at",
         "created_at",
     )
 
     def test_only_the_maker_the_owner_and_the_admins_see_the_label(self):
-        """Every member gets the same nine fields; the label comes with the right to
-        read the names."""
+        """Every member gets the same twelve fields; the label comes with the right
+        to read the names."""
         ident = self.prepared("seal", self.users["creator"])
         row = self.store.get(ident)
         for name in MEMBERS:
@@ -562,7 +565,7 @@ class ViewTests(_Base):
         own = self.prepared("seal", self.users["late_viewer"])
         self.assertEqual(self.service.get(self.caller("late_viewer"), own).label, LABEL)
 
-    def test_a_view_holds_no_hash_and_no_maker(self):
+    def test_a_view_holds_no_maker(self):
         """The maker is known to the Policy only; no view tells who made the set."""
         made = self.service.create(self.caller("owner"), self.lab, "inputs", limits=self.limits)
         self.assertEqual(

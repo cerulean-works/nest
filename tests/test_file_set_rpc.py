@@ -8,6 +8,7 @@ in `tests/test_file_set_access.py`, in CI only.
 """
 
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
@@ -179,6 +180,17 @@ def test_create_hands_the_project_the_kind_the_label_and_the_limits_to_the_servi
         created_at="2026-12-01T00:00:00+00:00",
         label=MARKER,
     )
+
+
+def test_file_set_metadata_is_carried_without_losing_a_false_kept_mark():
+    expires = datetime(2026, 12, 31, tzinfo=UTC)
+    found = replace(view(), manifest_sha256="a" * 64, kept=False, expires_at=expires)
+
+    answer = file_set_rpc._answer(found)
+
+    assert answer.manifest_sha256 == "a" * 64
+    assert answer.HasField("kept") and not answer.kept
+    assert answer.expires_at == expires.isoformat()
 
 
 def test_a_file_set_is_answered_with_no_label_when_the_caller_may_not_read_it():

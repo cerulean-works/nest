@@ -16,6 +16,7 @@ its call, as `nest.usage.project_limits` opens a channel for one call.
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import dataclasses
 import os
@@ -222,6 +223,11 @@ class FileSet:
             Controller.
         label (`str | None`): The name the caller gave the set; `None` when the
             caller may not read the names of the file set.
+        manifest_sha256 (`str | None`): The hash of the manifest once sealed.
+        kept (`bool | None`): Whether the set is kept; `None` when the Controller
+            predates that field.
+        expires_at (`datetime | None`): When an unkept set expires, if it has
+            an expiry.
     """
 
     file_set_id: str
@@ -234,6 +240,9 @@ class FileSet:
     manifest_bytes: int
     created_at: datetime
     label: str | None
+    manifest_sha256: str | None = None
+    kept: bool | None = None
+    expires_at: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -252,6 +261,13 @@ class FileSet:
             manifest_bytes=answer.manifest_bytes,
             created_at=datetime.fromisoformat(answer.created_at),
             label=answer.label if answer.HasField("label") else None,
+            manifest_sha256=(
+                answer.manifest_sha256 if answer.HasField("manifest_sha256") else None
+            ),
+            kept=answer.kept if answer.HasField("kept") else None,
+            expires_at=(
+                datetime.fromisoformat(answer.expires_at) if answer.HasField("expires_at") else None
+            ),
         )
 
 
@@ -1140,8 +1156,8 @@ def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
     """Marks a file set that is ready kept, so that it does not expire, or not
     kept; the file set is answered as it stands after. Nothing is sent when a
     field is over its bound (`ValueError`). When the call ends and the SDK cannot
-    say whether the mark was set, `FileSetUnknownError` says that no read of the
-    SDK names the mark."""
+    say whether the mark was set, `FileSetUnknownError` names a read to look with
+    first."""
     asked = execution_pb2.SetFileSetKeptRequest(
         file_set_id=str(_id(file_set_id)), kept=_flag("kept", kept)
     )
@@ -1152,11 +1168,12 @@ def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
 
 KEPT_OR_NOT = (
     "Nest cannot say whether the file set {file_set_id} was marked kept or not kept: "
-    "the call that marks it ended without an answer that says. No read of the SDK "
-    "names that mark, and someone else may have changed it since."
+    "the call that marks it ended without an answer that says. Read the set with "
+    "`nest.file_set({file_set_id})`: its `kept` says whether it is marked kept. The "
+    "answer of that read is no proof of what this call did. Someone else may have "
+    "changed it since."
 )
-"""What the SDK says when it cannot say whether the mark `kept` was changed. No read
-of the SDK says what the mark is, so the text names none and asks for no call."""
+"""What the SDK says when it cannot say whether the mark `kept` was changed."""
 
 
 def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSet:
@@ -1389,6 +1406,10 @@ def _text(name: str, value: object) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{name} is text.")
     return value
+
+
+_COMMAND_ID = "__IDENT__"
+"""The placeholder the CLI puts in a continuation before the set's ID is known."""
 
 
 LOST_ANSWERS = 5
@@ -1734,7 +1755,13 @@ def _names(error: Exception, ident: str) -> None:
 
 
 def send_files(
-    directory, *, label: str = "", file_set_id: str | None = None, jobs: int = 4, exclude=()
+    directory,
+    *,
+    label: str = "",
+    file_set_id: str | None = None,
+    jobs: int = 4,
+    exclude=(),
+    _command: str | None = None,
 ) -> FileSet:
     """Sends the folder `directory` as a file set of inputs of your Project and
     answers the set, in the state `ready`. With `file_set_id`, the file set that
@@ -1835,7 +1862,8 @@ def send_files(
             if taken is None:
                 made = create(act, label=name)
                 known = made.file_set_id
-                file_transfer.tell(walked, known)
+                command = None if _command is None else _command.replace(_COMMAND_ID, known)
+                file_transfer.tell(walked, known, command=command)
                 return _finished(act, known, walked.pages, 0, root, count, walked.entries)
             found = get(act, taken)
             ready = found.state == "ready"
@@ -1850,7 +1878,8 @@ def send_files(
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
         if known is not None and not ready:
-            file_transfer.tell_stopped(known)
+            command = None if _command is None else _command.replace(_COMMAND_ID, known)
+            file_transfer.tell_stopped(known, command=command)
         raise
     except Exception as error:
         if known is not None:
@@ -1898,7 +1927,14 @@ def _missing(page: Sequence[manifest.Entry], first: int, kept: set[int]) -> tupl
     )
 
 
-def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
+def download_files(
+    file_set_id: str,
+    directory,
+    *,
+    jobs: int = 4,
+    _command: str | None = None,
+    _counts: builtins.list[int] | None = None,
+) -> FileSet:
     """Downloads the files of the file set `file_set_id`, which is `ready`,
     into the folder `directory` under their paths, and answers the file set
     as it was read. A file that is there already and is the same file is kept
@@ -1964,8 +2000,9 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
             name of a path has the form of a temporary file of this file set;
             the free room of the folder is less than the bytes still to
             download; a file of the set is in parts; the list of the files is
-            not the manifest the Controller accepted; the store answered
-            a status that neither gives the file nor says to ask again,
+            not the manifest the Controller accepted; a link is one that no
+            request can be made for; the store answered a status that neither
+            gives the file nor says to ask again,
             the answer is not the file, or each of the tries of a file
             could not be reached, ran out of time, broke off, came shorter
             than the size of the file or got a status that says to ask
@@ -2000,6 +2037,8 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
             file_transfer.held_names(opened, entries)
             file_transfer.case_apart(opened, ident, entries)
             kept = file_transfer.files_there(opened, entries)
+            if _counts is not None:
+                _counts.extend((len(entries) - len(kept), len(kept)))
             file_transfer.check_space(
                 opened, sum(entry.size for place, entry in enumerate(entries) if place not in kept)
             )
@@ -2018,7 +2057,8 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
                     )
         return found
     except KeyboardInterrupt:
-        file_transfer.tell_download_stopped(ident)
+        command = None if _command is None else _command.replace(_COMMAND_ID, ident)
+        file_transfer.tell_download_stopped(ident, command=command)
         raise
     except Exception as error:
         _names(error, ident)

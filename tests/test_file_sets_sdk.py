@@ -1267,10 +1267,29 @@ def test_a_file_set_is_read_from_the_answer_of_the_protocol_and_answers_a_dict()
         "manifest_bytes": 0,
         "created_at": MADE,
         "label": "faces of the test",
+        "manifest_sha256": None,
+        "kept": None,
+        "expires_at": None,
     }
     answer.ClearField("label")
 
     assert file_set_calls.FileSet._read(answer).label is None
+
+
+def test_file_set_metadata_is_read_and_an_old_controller_leaves_it_unknown():
+    expires = datetime(2026, 12, 31, tzinfo=UTC)
+    answer = execution_pb2.FileSet(
+        created_at=MADE.isoformat(),
+        manifest_sha256="a" * 64,
+        kept=False,
+        expires_at=expires.isoformat(),
+    )
+
+    found = file_set_calls.FileSet._read(answer)
+
+    assert (found.manifest_sha256, found.kept, found.expires_at) == ("a" * 64, False, expires)
+    answer.ClearField("kept")
+    assert file_set_calls.FileSet._read(answer).kept is None
 
 
 def test_a_link_holds_its_link_and_its_headers_out_of_the_text_that_dumps_it():
@@ -2362,7 +2381,7 @@ THE_TEXTS = [
     ),
     (
         file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET)),
-        ("No read of the SDK names that mark", "someone else may have changed it since"),
+        (f"`nest.file_set({SET})`", "its `kept` says", "Someone else may have changed it since"),
     ),
     (
         file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=""),
@@ -2386,12 +2405,12 @@ def test_a_text_for_an_outcome_that_is_not_known_names_a_read_and_says_it_is_no_
     assert NAMES_GONE_OR_NOT not in text
 
 
-def test_the_text_for_a_mark_whose_outcome_is_not_known_names_no_read():
-    """No read of the SDK shows the mark `kept`, so its text names none and says so."""
+def test_the_text_for_a_mark_whose_outcome_is_not_known_names_a_read():
+    """The read of a file set now shows `kept`, but is no proof of the call's outcome."""
     text = file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET))
 
-    assert "No read of the SDK names that mark" in text
-    assert NO_PROOF not in text and "`nest." not in text
+    assert f"`nest.file_set({SET})`" in text
+    assert NO_PROOF in text
 
 
 @pytest.mark.parametrize("names", [False, True])

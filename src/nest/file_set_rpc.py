@@ -232,6 +232,12 @@ def _fill(made: execution_pb2.FileSet, view: FileSetView) -> execution_pb2.FileS
     made.created_at = view.created_at.isoformat()
     if view.label is not None:
         made.label = view.label
+    if view.manifest_sha256 is not None:
+        made.manifest_sha256 = view.manifest_sha256
+    if view.kept is not None:
+        made.kept = view.kept
+    if view.expires_at is not None:
+        made.expires_at = view.expires_at.isoformat()
     return made
 
 
