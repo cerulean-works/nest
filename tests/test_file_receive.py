@@ -584,8 +584,9 @@ def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_l
     of the folder where the file is read a regular file with a temporary name
     of this file set that is more than a day old. A younger one, one of another
     file set, one of another form, a link and a folder with such a name are
-    left as they are. The age is read with the clock of the module, which the
-    test steps."""
+    left as they are, also a link that points to a file more than a day old:
+    the sweep reads the link itself, not its file. The age is read with the
+    clock of the module, which the test steps."""
     clock = file_transfer._now
     now = clock()
     monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
@@ -611,7 +612,7 @@ def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_l
         earlier(f"prefix.nest-{SET}-2-0123456789abcdef.part", old_time),
     ]
     link_named = held / f".nest-{SET}-3-aaaaaaaaaaaaaaaa.part"
-    link_named.symlink_to(young.name)
+    link_named.symlink_to(others[0].name)
     folder_named = held / f".nest-{SET}-3-bbbbbbbbbbbbbbbb.part"
     folder_named.mkdir()
     for named in (link_named, folder_named):
@@ -623,7 +624,7 @@ def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_l
     assert not old.exists()
     assert young.read_bytes() == b"of an earlier call"
     assert all(other.read_bytes() == b"of an earlier call" for other in others)
-    assert link_named.is_symlink() and os.readlink(link_named) == young.name
+    assert link_named.is_symlink() and os.readlink(link_named) == others[0].name
     assert folder_named.is_dir()
     assert held / written.name in held.iterdir()
 
@@ -1152,6 +1153,41 @@ def test_a_close_that_fails_after_a_write_that_failed_keeps_the_error_of_the_wri
     assert left(where) == []
 
 
+def test_a_file_is_not_closed_a_second_time_after_a_close_that_failed(store, tmp_path, monkeypatch):
+    """After a close of the file that failed, the file is not closed again:
+    not after a read that ended well, and not after a write that failed. The
+    handle was let go even where the close failed, and a second close could
+    take the handle of another file. A stand-in of `os.close` notes each call
+    on a file and answers an error at the first of them."""
+    link = link_for(store)
+    real, closed = os.close, []
+
+    def closing(fd: int) -> None:
+        """`os.close` of a system that closes the file and then tells of an
+        error; each call on a file is noted, also a second one on the same
+        handle; it is told for a file only, not for a folder."""
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return real(fd)
+        closed.append(fd)
+        real(fd)
+        raise OSError(errno.EIO, "Told at the close")
+
+    def failing(out: int, block: bytes) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "close", closing)
+    root = out_folder(tmp_path)[1]
+    with pytest.raises(OSError) as first:
+        file_transfer.receive_file(link, entries(), root, SET)
+    monkeypatch.setattr(file_transfer, "_write", failing)
+    root = out_folder(tmp_path / "second")[1]
+    with pytest.raises(OSError) as second:
+        file_transfer.receive_file(link, entries(), root, SET)
+
+    assert (first.value.errno, second.value.errno) == (errno.EIO, errno.EIO)
+    assert len(closed) == 2 and len(set(closed)) == 2
+
+
 class Answering(urllib.request.BaseHandler):
     """A part of an opener that answers each request with an error of HTTP
     as `urllib` raises one: it holds the link it was asked for and the
@@ -1280,18 +1316,21 @@ def test_a_file_that_is_there_is_read_no_further_than_its_size_and_one_byte(tmp_
     assert asked == [file_transfer.BLOCK, 6, 1]
 
 
-def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, monkeypatch):
-    """The system says that the process has too many open files when the
-    file that is there already is opened to compare it with the file of the
-    set. That error of the system ends the lookup as it is: it is not said
-    as if another file were in the place of the file of the set."""
+@pytest.mark.parametrize("said", [errno.EMFILE, errno.ENFILE], ids=["EMFILE", "ENFILE"])
+def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, monkeypatch, said):
+    """The system says that the process has too many open files (`EMFILE`), or
+    that the system has (`ENFILE`), when the file that is there already is
+    opened to compare it with the file of the set. That error of the system
+    ends the lookup as it is: it is not said as if another file were in the
+    place of the file of the set."""
     where, root = out_folder(tmp_path)
     (where / "a.txt").write_bytes(SMALL)
     real = os.open
 
     def opening(name, flags, *args, **named):
         if flags == manifest._FILE_FLAGS:
-            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), name)
+            raise OSError(said, os.strerror(said), name)
+
         return real(name, flags, *args, **named)
 
     monkeypatch.setattr(os, "open", opening)
@@ -1299,4 +1338,4 @@ def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, m
     with pytest.raises(OSError) as failed:
         file_transfer.files_there(root, one_file("a.txt"))
 
-    assert failed.value.errno == errno.EMFILE
+    assert failed.value.errno == said
