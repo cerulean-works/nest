@@ -1,4 +1,5 @@
-"""The sending of a folder to a file set, on the machine of the user (#527, PR 4b-2b).
+"""The sending of a folder to a file set, on the machine of the user (#527, PR 4b-2b),
+and the reading of the files of a set into a folder there (#527, PR 4b-2c).
 
 What is sent: every regular file under the folder given, under the path it has
 from that folder. A symbolic link inside the folder, a file that is not a
@@ -14,12 +15,14 @@ on the machine of the user.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fnmatch
 import functools
 import hashlib
 import http.client
 import os
+import secrets
 import selectors
 import socket
 import ssl
@@ -837,3 +840,277 @@ def compare_pages(pages: Sequence[bytes], accepted: Iterable[str], whole: bool =
                 f"{manifest.shown(first.path)} is the first file of that page in the "
                 f"folder as it is now. {again}"
             )
+
+
+TEMPORARY = ".nest-{ident}-{place}-{random}.part"
+"""The name under which the file of a download is written until it has its real
+name: the ID of its file set, its place in the set and 16 random hex letters.
+Two calls on one folder never write one file, and a file that is not whole is
+never named as the file."""
+
+TEMPORARY_TRIES = 3
+"""How many names of the form [`TEMPORARY`] are tried in a folder before the
+file is not made: a name is taken by another call only by chance."""
+
+NEW_FILE = 0o666
+"""The rights asked for a file that is made: those the umask of the user leaves
+of them, and no right to run it."""
+
+_NEW_FILE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+"""How a file is made in a folder: it must not be there, and a link in its place
+is not followed."""
+
+
+@dataclass(frozen=True)
+class _Written:
+    """What [`receive_file`] leaves in the folder of a file it read whole.
+
+    Attributes:
+        where (`str`): The folder of the path under the root, with `/` between
+            its names; empty for the root itself.
+        name (`str`): The name of the file in that folder, of the form
+
+            [`TEMPORARY`].
+        written (`tuple[int, int]`): The device and the inode of the file, as
+            `fstat` told of it when its last byte was written.
+    """
+
+    where: str
+    name: str
+    written: tuple[int, int]
+
+
+class _Unread(Exception):
+    """The answer of the file store could not be read to its end: the
+    connection broke, or the answer is not one of HTTP. Raised between the
+    bytes that came; the text of the store is not kept."""
+
+
+def _held(folder: int | str, name: str) -> Any:
+    """Where the file `name` is in the open folder `folder`: the name alone,
+    used with the handle of the folder, where handles can be used; else its
+    path in the folder."""
+    return name if isinstance(folder, int) else os.path.join(folder, name)
+
+
+def _through(folder: int | str) -> dict[str, int]:
+    """How a call on the file `name` of the open folder `folder` says where the
+    file is: through the handle of the folder where handles can be used; by
+    the path of the file elsewhere, and then with nothing."""
+    return {"dir_fd": folder} if isinstance(folder, int) else {}
+
+
+def _folder_of(root: manifest.Root, where: str) -> int | str:
+    """The folder at `where` under the folder `root`, open as
+    [`manifest.open_folder`] opens one: by handle where handles can be used,
+    else its path. The caller closes the handle.
+
+    Raises:
+        `NotADirectoryError`: A folder of the way is a link or is not a
+            folder; the text names it by its path under the root.
+    """
+    try:
+        return manifest.open_folder(root, where)
+    except manifest.ManifestRefused as refused:
+        raise NotADirectoryError(errno.ENOTDIR, str(refused)) from None
+
+
+def _removed(folder: int | str, name: str) -> None:
+    """Takes the file of `name` out of the folder `folder` after an error: the
+    error that is raised is the one of the download, and one that comes from
+    the system on the way out is not put over it."""
+    with contextlib.suppress(OSError):
+        os.unlink(_held(folder, name), **_through(folder))
+
+
+def _created(folder: int | str, ident: str, place: int) -> tuple[str, int]:
+    """A file made in the open folder `folder` under a name of the form
+    [`TEMPORARY`] that was free, and its open handle. The caller writes through
+    the handle, closes it and gives the file its real name.
+
+    Raises `FileExistsError` when every name tried is taken."""
+    for _ in range(TEMPORARY_TRIES):
+        name = TEMPORARY.format(ident=ident, place=place, random=secrets.token_hex(8))
+        try:
+            return name, os.open(_held(folder, name), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder))
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "Every temporary name tried is taken.", name)
+
+
+def _write(out: int, block: bytes) -> None:
+    """Writes all of `block` to the open file `out`."""
+    while block:
+        block = block[os.write(out, block) :]
+
+
+def _receive(
+    answer: IO[bytes], out: int, link: FileLink, ident: str, stop: Callable[[], bool] | None
+) -> None:
+    """Reads the answer of the store into the open file `out` and checks that
+    it is the file of `link`: as many bytes as its size, with its SHA-256. At
+
+    most the size of the file is written: one byte more is asked for than is
+    left, and when the store sends it, its file is longer than the one of the
+    link. When `stop` says so, the reading stops between two of its reads.
+
+    Raises:
+        [`errors.FileTransferError`]: The answer is shorter than the size of
+            the file, longer, or of another SHA-256.
+        `_Unread`: The answer could not be read to its end.
+        `_Stopped`: When `stop` says so.
+        `OSError`: The file could not be written.
+    """
+
+    def came() -> bytes:
+        """The next block of the answer, or `_Unread` when it cannot be read."""
+        try:
+            return answer.read(min(BLOCK, left + 1))
+        except http.client.HTTPException, OSError:
+            raise _Unread from None
+
+    whole = hashlib.sha256()
+    left = link.size
+    while True:
+        if stop is not None and stop():
+            raise _Stopped
+        block = came()
+        if not block:
+            break
+        if len(block) > left:
+            raise _received(
+                link, ident, "the file store sent more bytes than the size of the file."
+            )
+        whole.update(block)
+        _write(out, block)
+        left -= len(block)
+    if left:
+        raise _received(
+            link, ident, f"the file store sent {left} bytes fewer than the size of the file."
+        )
+    if whole.hexdigest() != link.sha256:
+        raise _received(
+            link, ident, "the bytes the file store sent have another SHA-256 than the file."
+        )
+
+
+def _received(
+    link: FileLink, ident: str, text: str, status: int | None = None
+) -> FileTransferError:
+    """The error of a file that could not be read from the store: it names the
+    file and its place, says what the store did, and never holds the link or a
+    text of the store. The ID of the file set is on it."""
+    error = FileTransferError(
+        f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
+        f"received: {text}",
+        link.path,
+        link.place,
+        status,
+    )
+    error.file_set_id = ident
+    return error
+
+
+def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
+    """Asks the store for the file of `link` and reads its answer into the open
+    file `out`, through [`_receive`]. The link is asked for as it is, with no
+    change of its bytes: the request says that no compression is wanted.
+
+    Raises:
+        [`errors.FileTransferError`]: The store answered another status than
+            one that takes the file, could not be reached, or its answer could
+            not be read to the end.
+    """
+    ask = opener if opener is not None else _opener()
+    request = urllib.request.Request(
+        link.url, headers={"Accept-Encoding": "identity"}, method="GET"
+    )
+    try:
+        answer = ask.open(request, timeout=SEND_SECONDS)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise _received(link, ident, f"the file store answered HTTP {error.code}.", error.code)
+    except http.client.HTTPException, ValueError, OSError:
+        raise _received(link, ident, "the file store could not be reached.") from None
+    with answer:
+        status = answer.status
+        if not 200 <= status < 300:
+            raise _received(link, ident, f"the file store answered HTTP {status}.", status)
+        try:
+            _receive(answer, out, link, ident, stop)
+        except _Unread:
+            raise _received(
+                link, ident, "the answer of the file store could not be read."
+            ) from None
+
+
+def receive_file(
+    link: FileLink,
+    entries: Sequence[manifest.Entry],
+    root: manifest.Root,
+    ident: str,
+    *,
+    opener: OpenerDirector | None = None,
+    stop: Callable[[], bool] | None = None,
+) -> _Written:
+    """Read the file of `link`, a download link of the file set `ident`, into a
+    file made in the folder of its path under the folder `root` ([`TEMPORARY`]),
+    and say where that file is and which file it is. Nothing is written under
+    the real name of the file: that is the work of the step after, which also
+    gives the file its name or takes it for one that is the same file.
+
+    The link is one of the list of the files first ([`checked`]): by its place,
+    its path, its size and its SHA-256. The answer of the store is read as it
+    is, with no compression asked for, in waits like those of a send. At most
+    the size of the file is written and its SHA-256 is made while they are.
+
+    Args:
+        link: The download link of the file.
+        entries: The files of the page as the store has them, by place.
+        root: The folder under which the files of the set are written.
+        ident: The ID of the file set, for the name of the file and its errors.
+        opener: The opener that asks for the link; the one of the SDK else.
+        stop: Says between two reads whether the reading should stop.
+
+    Returns:
+        What was left in the folder: where, under which name, and which file.
+
+    Raises:
+        [`errors.FileTransferError`]: The link is not one of the list, the
+            store answered another status than one that takes the file, could
+            not be reached, or its answer could not be read; or the answer is
+            shorter than the size of the file, longer, or of another SHA-256.
+        `_Stopped`: `stop` said so.
+        `OSError`: The folder of the path could not be opened, or the file
+            could not be made in it or written.
+        `KeyboardInterrupt`: The user ended the reading.
+
+    In each of these endings the file made in the folder is removed again.
+    """
+    checked(link, entries)
+    where = link.path.rpartition("/")[0]
+    folder = _folder_of(root, where)
+    try:
+        try:
+            name, out = _created(folder, ident, link.place)
+        except FileExistsError:
+            raise _received(link, ident, "no temporary name was free in the folder of its path.")
+        try:
+            _answered(link, ident, out, opener, stop)
+            after = os.fstat(out)
+        except BaseException:
+            os.close(out)
+            _removed(folder, name)
+            raise
+        os.close(out)
+        return _Written(where, name, (after.st_dev, after.st_ino))
+    finally:
+        if isinstance(folder, int):
+            os.close(folder)

@@ -877,7 +877,11 @@ def as_windows(monkeypatch) -> tuple[list[bool], list[str]]:
     real_open, real_scandir = os.open, os.scandir
 
     def opening(name, *args, **kwargs):
-        if stat.S_ISDIR(os.stat(name).st_mode):
+        try:
+            is_folder = stat.S_ISDIR(os.stat(name).st_mode)
+        except FileNotFoundError:
+            is_folder = False
+        if is_folder:
             raise PermissionError(errno.EACCES, "Opening a folder is not allowed")
         opened.append(kwargs.get("dir_fd") is not None)
         return real_open(name, *args, **kwargs)

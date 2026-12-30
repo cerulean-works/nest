@@ -1023,10 +1023,12 @@ class FileChangedError(ValueError):
 
 class FileTransferError(OSError):
     """
-    A file could not be sent to the file store through its link: the store
-    answered another status than the one that takes the file, it could not be
-    reached, its answer could not be read, the link is one that `urllib` refuses,
-    or the link is not the link of a file of the folder as it was walked.
+    A file could not be sent to the file store through its link or read from
+    it: the store answered another status than the one that takes the file or
+    gives it, it could not be reached, its answer could not be read, the link
+    is one that `urllib` refuses, or the link is not the link of a file of the
+    folder as it was walked or of the page as the store has it. A file that is
+    read may also come shorter than its size, longer, or with another SHA-256.
     Nothing was changed in the file set by the error.
 
     The message names the file and its place in the file set, and says what
@@ -1044,6 +1046,8 @@ class FileTransferError(OSError):
             Controller made its file set, or after the ID of one was given:
             the ID of that set.
     """
+
+    file_set_id: str | None
 
     def __init__(self, message: str, path: str, place: int, status: int | None = None):
         super().__init__(message)
