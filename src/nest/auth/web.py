@@ -205,6 +205,7 @@ from .cli import (
     CLI_LOGIN_TTL,
     CLISignIn,
     CLISignInError,
+    SignInCleaner,
     expires_in,
     format_user_code,
     normalize_user_code,
@@ -759,6 +760,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             started = sign_in.start()
         except SignInError as exc:
+            signals.emit("sign_in", outcome="failed", reason=exc.reason)
             self._page(exc.status, "Cannot sign in", str(exc))
             return
         self._set_cookies.append(
@@ -3032,6 +3034,7 @@ class AuthService:
 
     server: AuthHTTPServer | None = None
     thread: threading.Thread | None = None
+    cleaner: SignInCleaner | None = None
 
     @property
     def enabled(self) -> bool:
@@ -3047,7 +3050,9 @@ class AuthService:
         return f"{host}:{port}"
 
     def stop(self) -> None:
-        """Stops the listener and waits for its loop to exit."""
+        """Stops the listener and the clean-up of expired sign-ins, and waits for both."""
+        if self.cleaner is not None:
+            self.cleaner.stop()
         if self.server is not None:
             self.server.shutdown()
             self.server.server_close()
@@ -3146,7 +3151,7 @@ def start_auth_service(
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()
-    service = AuthService(server, thread)
+    service = AuthService(server, thread, SignInCleaner(database).start())
     policy = sign_in.sessions
     logger.info(
         "Google sign-in enabled listening=%s login_path=%s cli_approve_path=%s redirect_url=%s "

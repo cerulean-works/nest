@@ -17,10 +17,14 @@ one-time codes or keys, and are never sent to an HPC login node.
 from __future__ import annotations
 
 import secrets
+import threading
 import unicodedata
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
+from .. import signals
 from .._logging import get_logger
 from ..config import CLI_SCOPES, DEFAULT_CLI_SCOPE, SessionPolicy
 from ..db import (
@@ -32,6 +36,7 @@ from ..db import (
     TooManyPendingCLILoginsError,
     UserCodeCollisionError,
     UserNotActiveError,
+    delete_expired_login_flows,
     hash_token,
 )
 
@@ -44,7 +49,16 @@ CLI_POLL_INTERVAL = 5.0
 """Least seconds between two polls with one device code (RFC 8628 `interval`)."""
 
 MAX_PENDING_CLI_LOGINS = 10_000
-"""Most pending CLI sign-ins kept at once, bounding what unauthenticated requests store."""
+"""Most pending CLI sign-ins kept at once; above it the oldest one makes room."""
+
+MAX_WAITING_STARTS = 20
+"""Most starts that wait for their turn in one Controller process."""
+
+START_WAIT = 5.0
+"""Seconds a start waits for its turn."""
+
+CLEAN_UP_INTERVAL = 60.0
+"""Seconds between two deletions of expired sign-ins."""
 
 USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ"
 """Letters of a user code: no vowels, so codes spell no words, and none that are
@@ -160,6 +174,32 @@ def clean_client_name(raw: object) -> str:
     return name or "unnamed client"
 
 
+class _Turns:
+    """One holder at a time, with a bounded number of waiters and a bounded wait."""
+
+    def __init__(self, waiting: int, wait: float):
+        self.wait = wait
+        self._places = threading.BoundedSemaphore(waiting + 1)
+        self._turn = threading.Lock()
+
+    @contextmanager
+    def take(self) -> Generator[bool]:
+        """Yields whether the caller has its turn."""
+        if not self._places.acquire(blocking=False):
+            yield False
+            return
+        try:
+            if not self._turn.acquire(timeout=self.wait):
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                self._turn.release()
+        finally:
+            self._places.release()
+
+
 class CLISignIn:
     """
     Runs browser-approved CLI sign-ins for the auth listener.
@@ -169,6 +209,8 @@ class CLISignIn:
         sessions ([`config.SessionPolicy`]): Session lifetimes, shared with browser
             sessions.
         poll_interval (`float`): Seconds the CLI is told to wait between polls.
+        waiting_starts (`int`): Most starts that wait for their turn.
+        start_wait (`float`): Seconds a start waits for its turn.
     """
 
     def __init__(
@@ -177,21 +219,36 @@ class CLISignIn:
         sessions: SessionPolicy,
         *,
         poll_interval: float = CLI_POLL_INTERVAL,
+        waiting_starts: int = MAX_WAITING_STARTS,
+        start_wait: float = START_WAIT,
     ):
         self.store = CLILoginStore(database)
         self.sessions = sessions
         self.poll_interval = poll_interval
+        # Starts are serialized in the database anyway. Taking turns here first means
+        # that only one of them holds a database connection while the others wait.
+        self._turns = _Turns(waiting_starts, start_wait)
 
     def start(self, *, scope: object = None, client_name: object = None) -> CLISignInStart:
         """
-        Stores a pending CLI sign-in.
+        Stores a pending CLI sign-in. One start runs at a time in a process.
 
         Raises:
-            [`auth.CLISignInError`]: `invalid_scope`, or `busy` when too many are
-                pending.
+            [`auth.CLISignInError`]: `invalid_scope`, or `busy` when too many starts
+                are waiting or this one waited too long.
         """
         canonical = normalize_scope(scope)
         name = clean_client_name(client_name)
+        with self._turns.take() as mine:
+            started = self._store(canonical, name) if mine else None
+        if started is None:
+            logger.warning("CLI sign-in not started reason=busy")
+            signals.emit("cli_start", outcome="busy")
+            raise CLISignInError("busy", 503, "Too many sign-ins are in progress. Try again later.")
+        return started
+
+    def _store(self, scope: str, client_name: str) -> CLISignInStart | None:
+        """Stores the sign-in under fresh codes; `None` when it could not be stored."""
         device_code = secrets.token_urlsafe(32)
         for _ in range(5):
             user_code = new_user_code()
@@ -199,20 +256,17 @@ class CLISignIn:
                 request = self.store.create(
                     device_code_hash=hash_token(device_code),
                     user_code_hash=hash_token(normalize_user_code(user_code) or ""),
-                    scope=canonical,
-                    client_name=name,
+                    scope=scope,
+                    client_name=client_name,
                     ttl_seconds=CLI_LOGIN_TTL,
                     max_pending=MAX_PENDING_CLI_LOGINS,
                 )
             except UserCodeCollisionError:
                 continue
             except TooManyPendingCLILoginsError:
-                logger.warning("CLI sign-in refused: %s pending", MAX_PENDING_CLI_LOGINS)
-                raise CLISignInError(
-                    "busy", 503, "Too many sign-ins are in progress. Try again later."
-                ) from None
+                return None
             return CLISignInStart(device_code=device_code, user_code=user_code, request=request)
-        raise CLISignInError("busy", 503, "Too many sign-ins are in progress. Try again later.")
+        return None
 
     def find(self, user_code: str | None) -> CLILoginRequest | None:
         """Returns the pending request for a user code as typed, or `None`."""
@@ -252,6 +306,47 @@ class CLISignIn:
             max_lifetime=self.sessions.max_lifetime,
         )
         return CLITokens(poll=poll, access_token=access, refresh_token=refresh)
+
+
+class SignInCleaner:
+    """
+    Deletes expired sign-ins on a daemon thread, whether or not new ones start.
+
+    Args:
+        database ([`db.Database`]): Open database.
+        interval (`float`, *optional*): Seconds between two passes.
+    """
+
+    def __init__(self, database: Database, *, interval: float = CLEAN_UP_INTERVAL):
+        self.database = database
+        self.interval = interval
+        self.requests = CLILoginStore(database)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="nest-sign-in-cleanup", daemon=True)
+
+    def run_once(self) -> int:
+        """Deletes what has expired; returns how many rows."""
+        return self.requests.delete_expired() + delete_expired_login_flows(self.database)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                deleted = self.run_once()
+            except Exception:
+                # The thread must outlive a pass that failed; the next one tries again.
+                logger.exception("Sign-in clean-up failed")
+                continue
+            if deleted:
+                logger.info("Expired sign-ins deleted rows=%s", deleted)
+
+    def start(self) -> SignInCleaner:
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=10)
 
 
 def expires_in(moment: datetime, now: datetime) -> int:

@@ -13,7 +13,6 @@ import logging
 import os
 import socket
 import tempfile
-import threading
 import time
 import unittest
 import urllib.error
@@ -33,6 +32,7 @@ from nest.auth import (
     INSECURE_SESSION_COOKIE,
     LOGIN_PATH,
     SIGN_IN_COOKIE,
+    SIGN_IN_TTL,
     GoogleSignIn,
     IDTokenVerifier,
     SignInError,
@@ -40,14 +40,12 @@ from nest.auth import (
     pkce_challenge,
     start_auth_service,
 )
-from nest.config import ConfigError, load_controller_config, load_database_config
+from nest.config import ConfigError, Secret, load_controller_config, load_database_config
 from nest.db import (
     Database,
     IdentityStore,
-    LoginFlowStore,
     PlatformAdminBootstrap,
     SessionStore,
-    TooManyPendingSignInsError,
     bootstrap_state,
     hash_token,
 )
@@ -435,12 +433,12 @@ class GoogleSignInFlowTests(PostgresTestCase):
         self.assertEqual(path, "/")
         self.assertEqual(attrs["httponly"], "True")
         self.assertEqual(attrs["samesite"], "Lax")
-        self.assertEqual(attrs["max-age"], str(15 * 60))
+        self.assertIn(int(attrs["max-age"]), range(15 * 60 - 30, 15 * 60 + 1))
         refresh, path, attrs = browser.cookies[INSECURE_REFRESH_COOKIE]
         self.assertEqual(path, "/auth/session")
         self.assertEqual(attrs["httponly"], "True")
         self.assertEqual(attrs["samesite"], "Strict")
-        self.assertEqual(attrs["max-age"], str(30 * 24 * 3600))
+        self.assertIn(int(attrs["max-age"]), range(30 * 24 * 3600 - 30, 30 * 24 * 3600 + 1))
 
         user = self.identities.find_user(issuer=GOOGLE_ISSUER, subject=self.fake.account.sub)
         assert user is not None
@@ -455,7 +453,7 @@ class GoogleSignInFlowTests(PostgresTestCase):
         [identity] = self.identities.identities(user.id)
         self.assertTrue(identity.email_verified)
 
-        # Only the hashes of the session secrets are stored, and the pending sign-in is gone.
+        # Only the hashes of the session secrets are stored.
         with connect(self.url) as conn:
             [row] = conn.execute("SELECT token_hash FROM user_sessions").fetchall()
             [access] = conn.execute("SELECT token_hash FROM session_access_tokens").fetchall()
@@ -573,15 +571,11 @@ class GoogleSignInFlowTests(PostgresTestCase):
     def test_expired_sign_in_is_refused(self):
         browser = Browser()
         callback = self.start(browser)
-        with connect(self.url) as conn:
-            conn.execute(
-                "UPDATE oidc_login_flows SET created_at = now() - interval '1 hour', "
-                "expires_at = now() - interval '1 second'"
-            )
+        self.sign_in.states.clock = lambda: time.time() + SIGN_IN_TTL + 1
         status, _, body = browser.get(callback)
         self.assert_refused(status, body, 400, "took too long")
         self.assertEqual(self.count("users"), 0)
-        self.assertEqual(self.count("oidc_login_flows"), 0)
+        self.assertEqual(self.fake.token_requests, [])
 
     def test_provider_error_is_refused(self):
         self.fake.deny = True
@@ -684,57 +678,54 @@ class GoogleSignInFlowTests(PostgresTestCase):
         self.assertEqual(status, 405)
         self.assertEqual(self.count("oidc_login_flows"), 0)
 
-    def test_pending_sign_ins_are_bounded(self):
-        flows = LoginFlowStore(self.db)
+    def test_a_start_stores_nothing(self):
+        for _ in range(3):
+            self.assertEqual(Browser().get(self.base + LOGIN_PATH)[0], 302)
+        self.assertEqual(self.count("oidc_login_flows"), 0)
 
-        def create(state: str):
-            flows.create(
-                state_hash=hash_token(state),
-                binding_hash=hash_token(state + "-binding"),
-                provider="google",
-                ttl_seconds=600,
-                max_pending=1,
-            )
+    def test_a_sign_in_finishes_on_another_replica(self):
+        browser = Browser()
+        callback = self.start(browser)
+        cookie = browser.cookies[SIGN_IN_COOKIE][0]
+        query = parse_qs(urlsplit(callback).query)
+        arguments = {"state": query["state"][0], "code": query["code"][0], "binding": cookie}
+        assert self.config is not None
+        other = GoogleSignIn(self.config, self.db, endpoints=self.fake.endpoints, timeout=5)
+        self.assertEqual(other.finish(**arguments).identity.email, "researcher@example.org")
+        # This replica has not seen the `state`; Google accepts the code only once.
+        with self.assertRaises(SignInError) as caught:
+            self.sign_in.finish(**arguments)
+        self.assertEqual(caught.exception.reason, "exchange_failed")
+        self.assertEqual(self.count("user_sessions"), 1)
 
-        create("a")
-        with self.assertRaises(TooManyPendingSignInsError):
-            create("b")
+    def test_a_sign_in_starts_again_after_the_client_secret_changed(self):
+        browser = Browser()
+        callback = self.start(browser)
+        assert self.config is not None
+        self.sign_in.config = replace(self.config, client_secret=Secret("another-client-secret"))
+        status, _, body = browser.get(callback)
+        self.assert_refused(status, body, 400, "Start again.")
+        self.assertEqual(self.fake.token_requests, [])
 
-    def test_pending_sign_in_cap_holds_under_concurrent_starts(self):
-        flows = LoginFlowStore(self.db)
-        starts, cap = 8, 3
-        barrier = threading.Barrier(starts)
-        results: list[object] = [None] * starts
-
-        def create(index: int):
-            state = f"concurrent-{index}"
-            with self.db.connection() as conn:
-                barrier.wait()
-                try:
-                    flows.create(
-                        state_hash=hash_token(state),
-                        binding_hash=hash_token(state + "-binding"),
-                        provider="google",
-                        ttl_seconds=600,
-                        max_pending=cap,
-                        conn=conn,
+    def test_a_client_secret_that_cannot_be_read_is_reported(self):
+        assert self.config is not None
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "secret")
+            self.sign_in.config = replace(self.config, client_secret=None, client_secret_file=path)
+            for content in (None, "", "\n"):
+                with self.subTest(content=content):
+                    if content is not None:
+                        with open(path, "w") as file:
+                            file.write(content)
+                    with self.assertLogs("nest", "INFO") as logs:
+                        status, headers, _ = Browser().get(self.base + LOGIN_PATH)
+                    self.assertEqual((status, headers["Set-Cookie"]), (503, None))
+                    self.assertIn("client secret", logs.output[0])
+                    self.assertIn(
+                        "INFO:nest.signal:signal sign_in outcome=failed "
+                        "reason=provider_unavailable",
+                        logs.output,
                     )
-                    # Hold the transaction open so the starts overlap.
-                    time.sleep(0.2)
-                    results[index] = "created"
-                except TooManyPendingSignInsError as exc:
-                    results[index] = exc
-
-        threads = [threading.Thread(target=create, args=(i,)) for i in range(starts)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-        self.assertEqual(results.count("created"), cap, results)
-        self.assertEqual(
-            sum(isinstance(r, TooManyPendingSignInsError) for r in results), starts - cap
-        )
-        self.assertEqual(self.count("oidc_login_flows"), cap)
 
     def test_logs_contain_no_secrets(self):
         with self.assertLogs("nest", logging.DEBUG) as logs:
@@ -771,16 +762,14 @@ class GoogleSignInFlowTests(PostgresTestCase):
 
     def test_sign_in_cookie_is_scoped_to_the_callback(self):
         browser = Browser()
-        browser.get(self.base + LOGIN_PATH)
+        self.start(browser)
         _, path, attrs = browser.cookies[SIGN_IN_COOKIE]
         self.assertEqual(path, "/auth/google/callback")
         self.assertEqual(attrs["httponly"], "True")
         self.assertEqual(attrs["samesite"], "Lax")
-        # Only digests are stored for the pending sign-in.
-        binding = browser.cookies[SIGN_IN_COOKIE][0]
-        with connect(self.url) as conn:
-            [row] = conn.execute("SELECT binding_hash FROM oidc_login_flows").fetchall()
-        self.assertEqual(bytes(row[0]), hash_token(binding))
+        # The `state` in the URL does not show the cookie's secret.
+        [authorization] = self.fake.authorizations
+        self.assertNotIn(browser.cookies[SIGN_IN_COOKIE][0], str(authorization))
 
 
 if __name__ == "__main__":

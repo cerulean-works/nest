@@ -4,8 +4,8 @@ Nest Users sign in with their Google account. The Controller runs the OAuth 2.0
 authorization code flow with PKCE itself, verifies the OpenID Connect ID token
 Google returns, and links the sign-in to a Nest User by Google's stable subject ID
 (`sub`), never by email address. The ID token's signature is checked against
-Google's published keys, and the pending sign-in is stored in PostgreSQL rather
-than a signed cookie.
+Google's published keys. A sign-in that has started is not stored: the Controller
+signs the OAuth `state`, which carries it.
 
 This page is for operators: it covers setting up Google sign-in, how sign-in and
 browser sessions work, revoking sessions, and rotating or disabling the client.
@@ -60,8 +60,8 @@ authorization code.
 ```text
 Browser                    Nest auth listener                 Google
    |  GET /auth/google/login  |                                  |
-   |------------------------->| store pending sign-in            |
-   |  302 + sign-in cookie    |   (hash of state, hash of cookie)|
+   |------------------------->| sign state (time, hash of cookie)|
+   |  302 + sign-in cookie    |                                  |
    |<-------------------------|                                  |
    |  authorization request: client_id, redirect_uri, state,      |
    |  nonce, code_challenge (S256), scope=openid email profile    |
@@ -69,7 +69,7 @@ Browser                    Nest auth listener                 Google
    |  302 to redirect URL with code and state                    |
    |<------------------------------------------------------------|
    |  GET <redirect path>?code&state + sign-in cookie             |
-   |------------------------->| consume pending sign-in          |
+   |------------------------->| check and use up state           |
    |                          | POST token endpoint: code,       |
    |                          |   code_verifier, client secret   |
    |                          |--------------------------------->|
@@ -81,18 +81,27 @@ Browser                    Nest auth listener                 Google
    |<-------------------------|                                  |
 ```
 
-1. **Start.** `GET /auth/google/login` creates a random `state` and a random
-   sign-in cookie secret. The PKCE verifier and the OIDC nonce are derived from the
-   cookie secret with HMAC-SHA256 under separate labels, so the database stores
-   neither. A row in `oidc_login_flows` holds only the SHA-256 of `state` and of
-   the cookie secret, and expires after 10 minutes. The browser receives the
+1. **Start.** `GET /auth/google/login` creates a random sign-in cookie secret. The
+   PKCE verifier and the OIDC nonce are derived from it with HMAC-SHA256 under
+   separate labels. The `state` holds the start time, a SHA-256 digest of the
+   cookie secret and an HMAC-SHA256 signature over both. The signing key is derived
+   from the client secret under a label of its own, so every Controller with the
+   same client secret accepts the `state`, and there is no further setting. Nothing
+   is written to the database. The browser receives the
    `HttpOnly`, `SameSite=Lax` cookie `nest_google_signin`, scoped to the callback
    path (and `Secure` for an `https://` redirect URL), and is redirected to Google
    with the `S256` code challenge.
-2. **Callback.** Google redirects to `NEST_GOOGLE_REDIRECT_URL`. Nest deletes the
-   pending sign-in for that `state` first, so a `state` works at most once, even
-   when a later check fails. The callback is refused unless the browser presents
-   the cookie that started this sign-in, within its 10 minutes.
+2. **Callback.** Google redirects to `NEST_GOOGLE_REDIRECT_URL`. Nest checks the
+   signature of the `state` and marks it as used first, so it stays used even when
+   a later check fails. The callback is refused unless the browser presents the
+   cookie that started this sign-in, within its 10 minutes. A `state` from a time
+   to come is refused too, with 60 seconds of clock difference allowed.
+
+   **Single use holds per Controller process.** Each process remembers the states it
+   has seen until their 10 minutes are over, at most 50,000 of them; above that it
+   forgets the oldest. Another replica, or the same one after a restart, does not
+   know them. There, a second callback with the same `state` and cookie goes on to
+   the code exchange, which Google refuses because a code works only once.
 3. **Code exchange.** Nest posts the code, the PKCE verifier, the configured
    redirect URL and the client credentials to Google's token endpoint.
 4. **ID-token verification.** Nest verifies the ID token itself, rather than
@@ -276,7 +285,7 @@ claim value.
 | 403 | The User is disabled | Your Nest account is disabled. |
 | 403 | The User was deleted: the same Google issuer and subject still resolve to the deleted User, and no new account is created | Your Nest account was deleted. A Nest administrator can tell you more. |
 | 502 | Google refused the code exchange, such as a wrong client secret or redirect URI | Google did not confirm the sign-in. Start again. |
-| 503 | Google or the database is unreachable, or 10,000 sign-ins are pending | (varies) |
+| 503 | Google or the database is unreachable, or the client secret cannot be read | (varies) |
 
 The Controller logs each refusal with its `reason`, such as
 `Sign-in refused reason=invalid_state`, and an ID-token failure with the check
@@ -290,11 +299,12 @@ that failed, such as `check=ExpiredSignatureError`.
   URL in another browser.
 - **Code interception.** The PKCE verifier never appears in a URL; a stolen code is
   useless without the sign-in cookie, from which the verifier is derived.
-- **Replay.** Each `state` is consumed once; Google's codes are single-use, and the
-  nonce binds the ID token to this sign-in.
-- **Storage.** The database holds only SHA-256 digests of the `state`, the sign-in
-  cookie secret, the refresh secrets and the access tokens. Pending sign-ins are capped at 10,000 and
-  expired rows are deleted as new sign-ins start.
+- **Replay.** Each `state` works once per Controller process; Google's codes are
+  single-use everywhere, and the nonce binds the ID token to this sign-in.
+- **Storage.** The database holds only SHA-256 digests of the refresh secrets and
+  the access tokens. A started Google sign-in stores nothing.
+- **Client secret.** It also signs the `state`. After it changes, sign-ins that had
+  started with the old one are refused with "Start again".
 - **Logging.** The listener never logs request URLs' query strings, so codes and
   states stay out of logs, nor cookies or request headers, so session secrets stay
   out too; session log lines name session, family and User IDs only. The client secret is masked in every log line, and log
