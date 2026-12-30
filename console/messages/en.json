@@ -474,6 +474,7 @@
 	"usage_your_projects": "Your Projects",
 	"usage_by_project": "GPU-hours by Project",
 	"usage_projects_left_out": "In these Projects’ totals: {left}",
+	"usage_projects_left_out_cpu": "In these Projects’ CPU-hours totals: {left}",
 	"usage_export_csv": "Export CSV",
 	"usage_project_gpu_hours": "Project GPU-hours",
 	"usage_unit_yours": "yours",

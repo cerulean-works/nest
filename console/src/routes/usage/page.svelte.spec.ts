@@ -146,3 +146,44 @@ describe.each(Object.keys(PAGES))('the %s usage page, another range picked', (na
 		shows(222, { old: false, failed: false });
 	});
 });
+
+describe('what the totals of one’s Projects leave out', () => {
+	const pending = (n: number) => ({ ...none, pending: n, total: n });
+	const incomplete = { ...none, incomplete: 1, total: 1 };
+	const GPU = 'In these Projects’ totals: ';
+	const CPU = 'In these Projects’ CPU-hours totals: ';
+	const RECORD = '1 attempt isn’t counted: 1 without a complete Slurm record.';
+	const WAITING = '3 attempts aren’t counted: 3 waiting for Slurm accounting.';
+
+	it.each([
+		['nothing', [none, none], [none, none], []],
+		['attempts of the CPU-hours only', [none, none], [none, incomplete], [CPU + RECORD]],
+		[
+			'the same attempts of both, said once',
+			[pending(1), pending(2)],
+			[pending(1), pending(2)],
+			[GPU + WAITING]
+		],
+		[
+			'different attempts of each',
+			[pending(1), pending(2)],
+			[none, incomplete],
+			[GPU + WAITING, CPU + RECORD]
+		]
+	])('names %s', async (_, gpu, cpu, said) => {
+		const projects = gpu.map((uncounted, i) => ({
+			id: `p${i}`,
+			name: `Lab ${i}`,
+			role: 'member',
+			own: figures(0),
+			total: { ...figures(0), uncounted, cpu_uncounted: cpu[i] }
+		}));
+		const usage = { ...PAGES.own.answer(1), projects };
+		const view = render(OwnPage as unknown as Component<{ data: object }>, {
+			data: { shell: SHELL, ...PAGES.own.data(usage) }
+		});
+		await settled();
+		const lines = [...view.container.querySelectorAll('p')].map((p) => p.textContent!.trim());
+		expect(lines.filter((l) => l.startsWith('In these'))).toEqual(said);
+	});
+});
