@@ -587,6 +587,7 @@ esac
                             return doctor.capture_bytes(argv)
                     return doctor.capture_bytes(argv)
 
+                kwargs = {"capture": capture} if code == "hang" else {}
                 with (
                     mock.patch.dict("os.environ", fake),
                     redirect_stdout(out),
@@ -594,7 +595,7 @@ esac
                 ):
                     result = doctor.main(
                         ["secrets-runtime", "--env-file", f"{root}/.env", *extra],
-                        capture=capture,
+                        **kwargs,
                     )
                 self.assertEqual((result, err.getvalue()), (1, ""))
                 self.assertNotIn(canary[:6], out.getvalue())

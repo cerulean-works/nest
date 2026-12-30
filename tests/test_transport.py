@@ -274,7 +274,7 @@ class SSHReadyGuardTests(unittest.TestCase):
             root = Path(directory)
             hpc = FakeHpc(root / "hpc", nvidia_driver=False, project_checkout=False)
             script = hpc.bin / "ssh"
-            script.write_text("#!/bin/sh\nexec sleep 5\n")
+            script.write_text("#!/bin/sh\nexec sleep 60\n")
             script.chmod(0o755)
             with (
                 mock.patch.object(
