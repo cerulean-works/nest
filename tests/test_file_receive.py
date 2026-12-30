@@ -1347,3 +1347,38 @@ def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, m
 
     assert failed.value.errno == said
     assert failed.value.filename == str(where / "a.txt")
+
+
+@pytest.mark.parametrize("way", ["with handles", "without handles"])
+def test_where_no_link_can_be_made_a_file_under_the_temporary_name_after_the_rename_is_left(
+    store, tmp_path, monkeypatch, request, way
+):
+    """Where the system cannot make a link, the temporary file is renamed to
+    the real name. A file that another call puts under the temporary name
+    after that rename is left as it is: the name is no longer the name of
+    this call. Before, the way out of the call took that file away."""
+    opened = request.getfixturevalue("as_windows")[0] if way == "without handles" else None
+
+    def no_link(*given, **named):
+        del given, named
+        raise OSError(errno.EPERM, "A link cannot be made here")
+
+    monkeypatch.setattr(os, "link", no_link)
+    link, where, root, written = received(store, tmp_path)
+    real_rename = os.rename
+
+    def renaming(*given, **named):
+        real_rename(*given, **named)
+        (where / "b/c" / written.name).write_bytes(b"of another call")
+
+    monkeypatch.setattr(os, "rename", renaming)
+
+    assert file_transfer.keep_file(link, written, root, SET) is True
+
+    kept = real(where)
+    assert (kept.read_bytes(), of_file(kept)) == (BODY, written.written)
+    assert (where / "b/c" / written.name).read_bytes() == b"of another call"
+    assert sorted(found.name for found in (where / "b/c").iterdir()) == sorted(
+        [NAMED.rpartition("/")[2], written.name]
+    )
+    assert opened is None or not any(opened)

@@ -1754,6 +1754,8 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
     file was put under its name, and `False` when the same file was there
     already and is kept. The temporary file is removed in both cases, and in
     each ending with an error, when it is still the file that was written.
+    After a rename that worked, the temporary name is no longer the name of
+    this call: a file that appears under it is left as it is.
 
     The temporary file is opened again first, through the handle of its folder
     and without following a link, and `fstat` shows that it is still the file
@@ -1773,6 +1775,7 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
     entry = manifest.Entry(link.path, link.size, link.sha256)
     name = link.path.rpartition("/")[2]
     folder = _folder_of(root, written.where)
+    renamed = False
     try:
         _still_written(link, written, folder, ident)
         try:
@@ -1794,11 +1797,13 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
                     src_dir_fd=giving.get("dir_fd"),
                     dst_dir_fd=giving.get("dir_fd"),
                 )
+                renamed = True
             return True
         except OSError as error:
             raise _placed(error, os.path.join(root.given, written.where)) from None
         finally:
-            _removed(folder, written.name)
+            if not renamed:
+                _removed(folder, written.name)
     finally:
         if isinstance(folder, int):
             os.close(folder)
