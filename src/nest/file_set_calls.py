@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import threading
 import time
 from collections import deque
@@ -996,17 +997,19 @@ def listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
         The errors of the calls: a file set that is not there or is not ready.
     """
     try:
-        return _listed(act, file_set_id)
+        return sum(_listed(act, file_set_id), ())
     except FileTransferError as error:
         _names(error, file_set_id)
         raise
 
 
-def _listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
+def _listed(act: _Act, file_set_id: str) -> tuple[tuple[manifest.Entry, ...], ...]:
     """The work of [`listed`], for the file set whose ID [`listed`] puts on
-    each of its errors."""
+    each of its errors: the files of each page, by page, as a download asks
+    for its links page by page."""
     hashes = pages(act, file_set_id)
     whole = []  # the pages, as bytes
+    found = []  # the files of each page
     number = 0
     while True:
         records, after = files(act, file_set_id, number)
@@ -1018,13 +1021,12 @@ def _listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
                     record.path,
                     record.place,
                 )
-        data = manifest.page(
-            [manifest.Entry(record.path, record.size, record.sha256) for record in records],
-            number,
-        )
+        page = [manifest.Entry(record.path, record.size, record.sha256) for record in records]
+        data = manifest.page(page, number)
         if number >= len(hashes) or manifest.page_hash(data) != hashes[number]:
             raise _not_listed(f"page {number} is not the page whose hash it accepted.")
         whole.append(data)
+        found.append(tuple(page))
         if after is None:
             break
         if after != number + 1:
@@ -1036,9 +1038,10 @@ def _listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
             f"the files of {len(whole)}."
         )
     try:
-        return tuple(manifest.check_manifest(whole))
+        manifest.check_manifest(whole)
     except manifest.InvalidManifest as refused:
         raise _not_listed(f"{refused} This is not a manifest.") from None
+    return tuple(found)
 
 
 def _flag(name: str, value: object) -> bool:
@@ -1766,3 +1769,142 @@ def send_files(
         raise
     finally:
         opened.close()
+
+
+def _made(directory) -> None:
+    """Makes the folder `directory`, and the folders above it, where it is not
+    there, with the usual rights of the user as the umask leaves them. What is
+    there already is left as it is. The errors that name the folder as it was
+    given are made when it is opened after ([`file_transfer.open_root`])."""
+    with contextlib.suppress(OSError, TypeError):
+        os.makedirs(directory, exist_ok=True)
+
+
+def _taking(root: manifest.Root, entries: Sequence[manifest.Entry], ident: str) -> OnFile:
+    """What is done on one file in a download: it is read through its link into
+    the folder `root` ([`file_transfer.receive_file`]) and put under its real
+    name ([`file_transfer.keep_file`]). `entries` is the list of every file of
+    the set, by place in the set, as every link names its file by that place."""
+
+    def take(link: FileLink, stop: Callable[[], bool]) -> None:
+        from . import file_transfer
+
+        written = file_transfer.receive_file(link, entries, root, ident, stop=stop)
+        file_transfer.keep_file(link, written, root, ident)
+
+    return take
+
+
+def _missing(page: Sequence[manifest.Entry], first: int, kept: set[int]) -> tuple[FileRecord, ...]:
+    """The records of the files of `page` that are not kept as those there
+    already, with their place in the set. `first` is the place of the first
+    file of the page in the file set."""
+    return tuple(
+        FileRecord(first + place, entry.path, entry.size, entry.sha256)
+        for place, entry in enumerate(page)
+        if first + place not in kept
+    )
+
+
+def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
+    """Downloads the files of the file set `file_set_id`, which is `ready`,
+    into the folder `directory` under their paths, and answers the file set
+    as it was read. A file that is there already and is the same file is kept
+    and counts as done; anything else in its place ends the download with
+    `FileExistsError`, and nothing of the user is replaced.
+
+    The arguments are checked first; then the file set is read and the list of
+    its files is read and checked before anything is written. The folder is
+    made where it is not there, with the folders above it. The folders of the
+    paths are made, every name is looked at, and two paths that differ by
+    case only are refused where the folder cannot tell them apart. The room
+    free in the folder is compared with the bytes still to download where the
+    system says how much is free; a quota is not seen by that. Then each page
+    is asked for its links and its files are read, at most `jobs` at a time,
+    each into a temporary file that is given its real name when it is whole.
+    A new file has no right to be run and the rights the umask of the user
+    leaves.
+
+    An error after the arguments were checked carries the ID of the file set
+    as `file_set_id` and names it in its last sentence. No link and no text
+    of the store is in any error.
+
+    Args:
+        file_set_id (`str`): The file set to download, by its ID.
+        directory: The folder the files are written into, as text, as bytes
+            or as a path object. It is made where it is not there.
+        jobs (`int`, *optional*): How many files are read at once, from 1 to
+            [`LARGEST_JOBS`].
+
+    Returns:
+        `FileSet`: The file set, as it was read before the download.
+
+    Raises:
+        `TypeError`: If `file_set_id`, `directory` or `jobs` is of a wrong type;
+            nothing was asked then.
+        `ValueError`: If `file_set_id` is no UUID or `jobs` is out of its
+            bounds; nothing was asked then. Also when `directory` is not a
+            folder and cannot be made.
+        `KeyboardInterrupt`: When Ctrl+C ends the download. The files that are
+            whole are kept, and one line on stderr says how to take the
+            download up again: call this again with the same ID and folder.
+        `FileExistsError`: A file that is not the same is in the place of a
+            file of the set, or the place of a folder of a path is taken by a
+            file; the path in the folder is on it.
+        [`errors.FileTransferError`]: The system cannot hold a name of a path;
+            the free room of the folder is less than the bytes still to
+            download; a file of the set is in parts; the list of the files is
+            not the manifest the Controller accepted; the store answered
+            another status than the one that gives the file, could not be
+            reached, or the answer is not the file.
+        [`errors.FileSetError`]: If the Controller refused a call; the class
+            says which. [`errors.FileSetBusyError`] also ends the download
+            when the file store refused the link of a file three times.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+    from . import file_transfer  # here: that module takes `FileLink` from this one
+
+    ident = _id(_text("file_set_id", file_set_id))
+    count = _whole("jobs", jobs)
+    if not 1 <= count <= LARGEST_JOBS:
+        raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
+    # The root is opened once the list was read, and its handle is kept for
+    # the download: it is closed when the download ends, however it ends.
+    opened = None
+    try:
+        with _Act() as act:
+            found = get(act, ident)
+            pages = _listed(act, ident)
+            entries = sum(pages, ())
+            _made(directory)
+            opened = file_transfer.open_root(directory)
+            file_transfer.make_folders(opened, entries)
+            file_transfer.held_names(opened, entries)
+            file_transfer.case_apart(opened, ident, entries)
+            kept = file_transfer.files_there(opened, entries)
+            file_transfer.check_space(
+                opened, sum(entry.size for place, entry in enumerate(entries) if place not in kept)
+            )
+            for number, page in enumerate(pages):
+                absent = _missing(page, sum(len(before) for before in pages[:number]), kept)
+                if absent:
+                    _files_sent(
+                        act,
+                        ident,
+                        number,
+                        absent,
+                        _taking(opened, entries, ident),
+                        count,
+                        entries,
+                        ask=download_links,
+                    )
+        return found
+    except KeyboardInterrupt:
+        file_transfer.tell_download_stopped(ident)
+        raise
+    except Exception as error:
+        _names(error, ident)
+        raise
+    finally:
+        if opened is not None:
+            opened.close()

@@ -1031,6 +1031,21 @@ def _received(
     return error
 
 
+def _no_room(link: FileLink, ident: str, root: manifest.Root) -> FileTransferError:
+    """The error of a file whose bytes could not be written for want of room in
+    the folder: it names the file and the folder as it was given, and the ID
+    of the file set is on it. The temporary file is taken away before it is
+    raised."""
+    error = FileTransferError(
+        f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
+        f"received: the folder {manifest.shown(root.given)} has no space left.",
+        link.path,
+        link.place,
+    )
+    error.file_set_id = ident
+    return error
+
+
 def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     """Asks the store for the file of `link` and reads its answer into the open
     file `out`, through [`_receive`]. The link is asked for as it is, with no
@@ -1115,6 +1130,8 @@ def receive_file(
             not be reached, or its answer could not be read; or the answer is
             shorter than the size of the file, longer, or of another SHA-256.
         `_Stopped`: `stop` said so.
+        [`errors.FileTransferError`]: The folder of the path has no space
+            left for the file: the folder is named with the file.
         `OSError`: The folder of the path could not be opened, or the file
             could not be made in it or written.
         `KeyboardInterrupt`: The user ended the reading.
@@ -1133,9 +1150,11 @@ def receive_file(
         try:
             _answered(link, ident, out, opener, stop)
             after = os.fstat(out)
-        except BaseException:
+        except BaseException as error:
             os.close(out)
             _removed(folder, name)
+            if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+                raise _no_room(link, ident, root) from None
             raise
         os.close(out)
         return _Written(where, name, (after.st_dev, after.st_ino))
@@ -1491,3 +1510,43 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
         _removed(folder, small)
         if isinstance(folder, int):
             os.close(folder)
+
+
+def free_bytes(root: manifest.Root) -> int | None:
+    """How many bytes the system says may still be written in the folder
+    `root`, through its handle where one is open, else by its path. `None`
+    when the system says nothing, as where it has no such number: the
+    download then goes on. A quota that gives less room than this number is
+    not seen here."""
+    try:
+        found = os.fstatvfs(root.handle) if root.handle is not None else os.statvfs(root.path)
+    except AttributeError, OSError, TypeError:
+        return None
+    return found.f_bavail * found.f_frsize
+
+
+def check_space(root: manifest.Root, wanted: int) -> None:
+    """Ends a download before its first byte when the folder `root` has less
+    room free than the `wanted` bytes of the files still to download, where
+    the system says how much is free ([`free_bytes`]).
+
+    Raises [`errors.FileTransferError`]: It names the folder as it was given
+        and both numbers; no file is named. Nothing was written."""
+    free = free_bytes(root)
+    if free is not None and free < wanted:
+        raise FileTransferError(
+            f"The folder {manifest.shown(root.given)} has {_size_text(free)} free, and the "
+            f"files still to download are {_size_text(wanted)}. Nothing was written.",
+            None,
+            None,
+        )
+
+
+def tell_download_stopped(ident: str) -> None:
+    """Write one line to `sys.stderr` when Ctrl+C ends the download of the
+    file set `ident`: how the download is taken up again."""
+    _tell(
+        f"nest: the download of the file set {ident} stopped before it ended. Take it "
+        f'up again with nest.download_files("{ident}", the same folder): the files that '
+        "are whole are kept."
+    )

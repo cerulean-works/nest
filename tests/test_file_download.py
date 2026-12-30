@@ -1,0 +1,513 @@
+"""`nest.download_files` (#527, PR 4b-2c): every file of a set that is ready is
+read into a folder under its path, over the stand-in of the service and of the
+store and with the real opener. The files that are whole are kept when the
+download is taken up again, two downloads of one set may write one folder at
+the same time, and the room free in the folder, the rights of new files, Ctrl+C
+and the errors name what they should."""
+
+import errno
+import os
+import stat
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
+
+import nest
+from nest import file_set_calls, file_transfer, manifest
+from nest.errors import FileSetBusyError, FileSetNotFoundError, FileTransferError
+from nest.file_set_calls import FileSet
+
+FILES = (("a.bin", b"faces"), ("b/c.txt", b"of the test"), ("d/e/f.bin", bytes(range(256))))
+"""The files of the set sent, by path and bytes; their places are in this order."""
+SORTED = sorted(FILES)
+BYTES = sum(len(body) for _, body in FILES)
+
+
+def sent(tmp_path) -> FileSet:
+    """A file set on the stand-in of the service with the files of `FILES`."""
+    return nest.send_files(folder(tmp_path, *FILES))
+
+
+def files_in(where) -> list[tuple[str, bytes]]:
+    """The files under the folder `where`, by path and bytes."""
+    return sorted(
+        (str(found.relative_to(where)), found.read_bytes())
+        for found in where.rglob("*")
+        if found.is_file()
+    )
+
+
+def nothing(where) -> list[str]:
+    """The paths under `where` of every file in it: the files of the set are
+    the only ones a download leaves, and no temporary file."""
+    return sorted(str(found.relative_to(where)) for found in where.rglob("*") if found.is_file())
+
+
+def told(monkeypatch) -> tuple[dict[str, int], None]:
+    """Make the SDK send each request with a new opener that counts what it is
+    asked for, by method: what the store was asked for. The opener of the SDK
+    is one object for the whole process, so the counting part is never added
+    to it."""
+    asked: dict[str, int] = {"GET": 0}
+    real = file_transfer._opener
+
+    class Counting(urllib.request.BaseHandler):
+        def http_request(self, request):
+            asked[request.get_method()] = asked.get(request.get_method(), 0) + 1
+            return request
+
+    def opener():
+        ask = real.__wrapped__()
+        ask.add_handler(Counting())
+        return ask
+
+    monkeypatch.setattr(file_transfer, "_opener", opener)
+    return asked, None
+
+
+def test_the_whole_of_a_set_is_read_into_a_folder_that_is_not_there(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The folder is not there and is made with the folders above it. Each file
+    is under its path with the bytes of the set, no temporary file is left, the
+    store is asked with GET and for no compression, and the file set is
+    answered as it was read."""
+    made = sent(tmp_path)
+    out = tmp_path / "new" / "deeper"
+    asking_for, _ = told(monkeypatch)
+
+    got = nest.download_files(made.file_set_id, out)
+
+    assert (got.file_set_id, got.state, got.files) == (made.file_set_id, "ready", 3)
+    assert files_in(out) == SORTED
+    assert asking_for == {"GET": 3}
+    names = [name for name, _ in served.requests]
+    names = names[names.index("SealFileSet") + 1 :]
+    assert (names[0], names[-1], names.count("GetFileSetDownloadLinks")) == (
+        "GetFileSet",
+        "GetFileSetDownloadLinks",
+        1,
+    )
+    assert "SealFileSet" not in names and "PutFileSetPage" not in names
+
+
+def test_a_second_call_into_the_same_folder_writes_nothing(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Every file is there already and is the same file: it is kept, the store
+    is asked for nothing, the files are not touched, and the answer is the
+    same."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    nest.download_files(made.file_set_id, out)
+    before = {path: os.stat(out / path, follow_symlinks=False) for path, _ in files_in(out)}
+    asking_for, _ = told(monkeypatch)
+
+    again = nest.download_files(made.file_set_id, out)
+
+    assert (again.file_set_id, again.state) == (made.file_set_id, "ready")
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == SORTED
+    for path, _ in files_in(out):
+        after = os.stat(out / path, follow_symlinks=False)
+        assert (after.st_ino, after.st_mtime_ns) == (before[path].st_ino, before[path].st_mtime_ns)
+
+
+def test_two_downloads_of_one_set_into_one_folder_at_the_same_time(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+):
+    """Two calls, each in its own thread, write one folder at the same time.
+    Both end well, the folder holds the files of the set and no temporary file.
+    The test holds no order of the two and waits for no time: it only reads
+    the folder once both calls ended."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+
+    def download(_):
+        return nest.download_files(made.file_set_id, out)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        got = list(pool.map(download, range(2)))
+
+    assert [got_one.state for got_one in got] == ["ready", "ready"]
+    assert {got_one.file_set_id for got_one in got} == {made.file_set_id}
+    assert nothing(out) == [path for path, _ in SORTED]
+    assert files_in(out) == SORTED
+
+
+def test_a_full_disk_ends_with_an_error_that_names_the_folder(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A write that fails for want of space ends the download with
+    `FileTransferError`: it names the file and the folder as it was given and
+    carries the ID of the set. The temporary file is taken away, and no file
+    is under its name. The files are read one at a time here, so the first is
+    the one whose write fails."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    real = os.write
+
+    def full(fd, block):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as held:
+        held.setattr(os, "write", full)
+        with pytest.raises(FileTransferError) as filled:
+            nest.download_files(made.file_set_id, out, jobs=1)
+
+    error = filled.value
+    assert str(error).startswith("The file a.bin (at place 0) could not be received: the folder ")
+    assert str(error).endswith(
+        "has no space left. The ID of the file set is " + made.file_set_id + "."
+    )
+    assert (error.path, error.place, error.file_set_id) == ("a.bin", 0, made.file_set_id)
+    assert os.fsdecode(os.fspath(out)) in str(error)
+    assert nothing(out) == []
+    assert real is os.write
+
+
+class Room:
+    """What the system says of the room in a folder, as `statvfs` tells it."""
+
+    def __init__(self, free: int) -> None:
+        self.f_bavail, self.f_frsize = free, 1
+
+
+def saying(monkeypatch, answer) -> None:
+    """A stand-in of what reads the room free in a folder: it answers `answer`
+    when that is a number, and nothing when it is an error."""
+
+    def read(given):
+        if isinstance(answer, BaseException):
+            raise answer
+        return Room(answer)
+
+    if manifest.BY_HANDLE:
+        monkeypatch.setattr(os, "fstatvfs", read)
+    else:
+        monkeypatch.setattr(os, "statvfs", read)
+
+
+def test_too_little_room_known_before_the_first_byte_ends_before_anything_is_written(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The system says that less is free in the folder than the files still to
+    download need: the download ends with `FileTransferError` that names the
+    folder as it was given and both numbers, names no file and carries the ID
+    of the set. No file is written."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    saying(monkeypatch, BYTES - 1)
+
+    with pytest.raises(FileTransferError) as filled:
+        nest.download_files(made.file_set_id, out)
+
+    error = filled.value
+    assert str(error) == (
+        f"The folder {manifest.shown(os.fsdecode(out))} has {BYTES - 1} bytes free, and "
+        f"the files still to download are {BYTES} bytes. Nothing was written. The ID of the "
+        f"file set is {made.file_set_id}."
+    )
+    assert (error.path, error.place, error.file_set_id) == (None, None, made.file_set_id)
+    assert nothing(out) == []
+
+
+def test_a_file_that_is_there_already_is_not_counted_and_no_number_lets_it_go_on(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A file that is there already and is the same is left out of the count of
+    the bytes still to download: the room free is enough for the others then.
+    Where the system says nothing of the room, the download goes on."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    nest.download_files(made.file_set_id, out)
+    (out / "b/c.txt").unlink()
+    (out / "d/e/f.bin").unlink()
+    saying(monkeypatch, BYTES - len(b"faces"))
+
+    got = nest.download_files(made.file_set_id, out)
+
+    assert files_in(out) == SORTED
+    (out / "b/c.txt").unlink()
+    saying(monkeypatch, OSError(errno.ENOSYS, "the system has no such number"))
+
+    again = nest.download_files(made.file_set_id, out)
+
+    assert (got.state, again.state) == ("ready", "ready")
+    assert files_in(out) == SORTED
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["the same file", "another file"])
+def test_a_file_that_is_there_is_kept_or_refused(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    kept,
+):
+    """A file that is there already is kept when it is the same file and is not
+    asked for again. When it is another file, the download ends with
+    `FileExistsError` that names the path in the folder and carries the ID of
+    the set as `file_set_id`, as an error of the system keeps its own text.
+    It ends the download before any file is written, and nothing of the user
+    is replaced."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    (out / "b").mkdir(parents=True)
+    there = out / "b/c.txt"
+    there.write_bytes(b"of the test" if kept else b"of another test")
+    asking_for, _ = told(monkeypatch)
+
+    if kept:
+        assert nest.download_files(made.file_set_id, out).state == "ready"
+    else:
+        with pytest.raises(FileExistsError) as there_already:
+            nest.download_files(made.file_set_id, out)
+        assert there_already.value.filename == str(there)
+        assert vars(there_already.value)["file_set_id"] == made.file_set_id
+        assert "The ID of the file set" not in str(there_already.value)
+        assert asking_for == {"GET": 0}
+
+    assert asking_for == {"GET": 2 if kept else 0}
+    if kept:
+        assert files_in(out) == SORTED
+    else:
+        assert files_in(out) == [("b/c.txt", b"of another test")]
+
+
+def interrupting(monkeypatch) -> list[str]:
+    """Make the reading of a file stop at once and raise `KeyboardInterrupt`
+    from the thread that reads, as Ctrl+C in it: the file is not read and its
+    temporary file is taken away. The paths of the files the reading began are
+    noted."""
+    real = file_transfer.receive_file
+    began: list[str] = []
+
+    def interrupted(link, entries, root, ident, *, opener=None, stop=None):
+        began.append(link.path)
+        try:
+            real(link, entries, root, ident, opener=opener, stop=lambda: True)
+        except file_transfer._Stopped:
+            pass
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_transfer, "receive_file", interrupted)
+    return began
+
+
+def test_ctrl_c_while_a_file_is_read_drops_the_others_and_leaves_no_temporary_file(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    """Ctrl+C ends the download with `KeyboardInterrupt`: the file being read
+    stops, its temporary file is removed, and the files not started are not
+    written. One line on stderr names the file set and says how to take the
+    download up again."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    began = interrupting(monkeypatch)
+    capsys.readouterr()
+
+    with pytest.raises(KeyboardInterrupt):
+        nest.download_files(made.file_set_id, out, jobs=1)
+
+    assert began == ["a.bin"]
+    assert nothing(out) == []
+    told_on = capsys.readouterr().err
+    assert told_on == (
+        f"nest: the download of the file set {made.file_set_id} stopped before it ended. Take it "
+        f'up again with nest.download_files("{made.file_set_id}", the same folder): the files '
+        "that are whole are kept.\n"
+    )
+
+
+def test_ctrl_c_before_the_first_byte_prints_the_line_and_writes_nothing(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    """Ctrl+C in the thread of the caller before any file is asked for: the
+    download ends with `KeyboardInterrupt`, nothing is written and the line
+    on stderr names the file set."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    real = file_transfer.check_space
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_transfer, "check_space", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        nest.download_files(made.file_set_id, out)
+
+    assert nothing(out) == []
+    assert made.file_set_id in capsys.readouterr().err
+    monkeypatch.setattr(file_transfer, "check_space", real)
+    assert real is file_transfer.check_space
+
+
+def test_a_new_file_has_no_right_to_be_run_and_the_rights_the_umask_leaves(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A new file is made with no right to be run and with the rights the umask
+    leaves of those the user may have; the same holds for a folder made. The
+    umask of the test is set for this and put back."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    before = os.umask(0o077)
+    try:
+        nest.download_files(made.file_set_id, out)
+        found = os.stat(out / "a.bin", follow_symlinks=False)
+        made_folder = os.stat(out / "b", follow_symlinks=False)
+    finally:
+        os.umask(before)
+
+    assert stat.S_ISREG(found.st_mode) and not found.st_mode & 0o111
+    assert stat.S_IMODE(found.st_mode) == 0o600
+    assert stat.S_IMODE(made_folder.st_mode) == 0o700
+
+
+def test_the_errors_after_the_check_of_the_id_carry_it_and_name_it(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+):
+    """An error after the ID was checked carries it as `file_set_id` and names
+    it at the end of its text: a set that is not there, and a folder that is a
+    file. Nothing is written."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    missing = "00000000-0000-4000-8000-000000000042"
+
+    with pytest.raises(FileSetNotFoundError) as gone:
+        nest.download_files(missing, out)
+
+    assert vars(gone.value)["file_set_id"] == missing
+    assert str(gone.value).endswith(f"The ID of the file set is {missing}.")
+    (tmp_path / "file").write_bytes(b"")
+    with pytest.raises(ValueError) as no_folder:
+        nest.download_files(made.file_set_id, tmp_path / "file")
+
+    assert vars(no_folder.value)["file_set_id"] == made.file_set_id
+    assert str(no_folder.value).endswith(f"The ID of the file set is {made.file_set_id}.")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("given", "wrong", "said"),
+    [
+        ({"file_set_id": "not an ID"}, ValueError, "file_set_id is not a valid UUID"),
+        ({"jobs": 0}, ValueError, "jobs is from 1 to"),
+        ({"jobs": True}, TypeError, "jobs is a whole number"),
+        ({"jobs": "4"}, TypeError, "jobs is a whole number"),
+    ],
+    ids=["no UUID", "no job", "a boolean", "text for jobs"],
+)
+def test_an_argument_that_is_wrong_ends_the_download_before_any_call(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    given,
+    wrong,
+    said,
+):
+    """A wrong `file_set_id` or `jobs` ends the download before any call is
+    made, with an error that names no file set."""
+    made = sent(tmp_path)
+    asked = len(served.requests)
+    arguments = {"file_set_id": made.file_set_id, "jobs": 4} | given
+
+    with pytest.raises(wrong, match=said) as ended:
+        nest.download_files(arguments["file_set_id"], tmp_path / "out", jobs=arguments["jobs"])
+
+    assert not hasattr(ended.value, "file_set_id")
+    assert len(served.requests) == asked
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("refused", [1, 3], ids=["once", "three times"])
+def test_a_link_the_store_refused_is_asked_for_again_and_the_third_ends_the_download(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    refused,
+):
+    """The store refuses the first link of each round. One refusal: a new
+    round asks for its links again and the download ends well. Three: the
+    download ends with `FileSetBusyError` that names the file, and the ID of
+    the set is on it."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    store.refuse_links = refused * len(FILES)
+
+    if refused == 1:
+        assert nest.download_files(made.file_set_id, out).state == "ready"
+        assert store.refuse_links == 0
+        assert files_in(out) == SORTED
+    else:
+        with pytest.raises(FileSetBusyError) as busy:
+            nest.download_files(made.file_set_id, out, jobs=1)
+        assert str(busy.value).startswith(
+            "The link of the file a.bin (place 0) was refused 3 times by the file store; "
+        )
+        assert busy.value.file_set_id == made.file_set_id
+        assert nothing(out) == []
+    rounds = [name for name, _ in served.requests].count("GetFileSetDownloadLinks")
+    assert rounds == 2 if refused == 1 else 3
+
+
+def test_each_page_is_asked_for_its_links_in_the_order_of_the_pages(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A set whose manifest has two pages: the links of each page are asked
+    for in the order of the pages, and the files of both pages are under their
+    paths."""
+    made = nest.send_files(
+        folder(tmp_path, *((f"many/{number:05}.txt", b"x") for number in range(1001))), jobs=16
+    )
+    out = tmp_path / "out"
+    asked = []
+    real = file_set_calls.download_links
+
+    def noting(act, ident, number, *, after=0):
+        asked.append(number)
+        return real(act, ident, number, after=after)
+
+    monkeypatch.setattr(file_set_calls, "download_links", noting)
+
+    nest.download_files(made.file_set_id, out, jobs=16)
+
+    assert asked == [0, 1]
+    assert len(files_in(out)) == 1001
+    assert nothing(out) == sorted(f"many/{number:05}.txt" for number in range(1001))

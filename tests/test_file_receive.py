@@ -331,12 +331,14 @@ def test_ctrl_c_while_the_link_is_read_ends_with_it_and_no_file(store, tmp_path)
     assert left(where) == []
 
 
-def test_a_file_that_cannot_be_written_ends_with_the_error_of_the_system(
+def test_a_file_that_cannot_be_written_for_want_of_room_ends_with_the_error_of_the_sdk(
     store, tmp_path, monkeypatch
 ):
-    """When the bytes cannot be written to the file, as when the folder has no
-    space left, the error of the system is raised as it is, and the file made
-    in the folder is removed."""
+    """When the bytes cannot be written to the file for want of room in the
+    folder, the ending is `FileTransferError`: it names the file and the
+    folder as it was given, carries the ID of the set and no status, and the
+    file made in the folder is removed. Any other error of a write, as a
+    folder that cannot be written, is raised as it is."""
     link = link_for(store)
     where, root = out_folder(tmp_path)
 
@@ -345,10 +347,24 @@ def test_a_file_that_cannot_be_written_ends_with_the_error_of_the_system(
 
     monkeypatch.setattr(file_transfer, "_write", failing)
 
+    error = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+
+    assert str(error) == (
+        f"The file {NAMED} (at place 2) could not be received: the folder "
+        f"{manifest.shown(root.given)} has no space left."
+    )
+    assert (error.path, error.place, error.status, error.file_set_id) == (NAMED, 2, None, SET)
+    assert left(where) == []
+
+    def read_only(out: int, block: bytes) -> None:
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(file_transfer, "_write", read_only)
+
     with pytest.raises(OSError) as caught:
         file_transfer.receive_file(link, entries(), root, SET)
 
-    assert caught.value.errno == errno.ENOSPC
+    assert caught.value.errno == errno.EROFS
     assert left(where) == []
 
 
