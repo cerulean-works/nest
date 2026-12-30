@@ -7,6 +7,7 @@ opening a new one on the same database, so only what was committed survives.
 
 import json
 import logging
+import re
 import threading
 import uuid
 from dataclasses import replace
@@ -43,6 +44,11 @@ from nest.db import (
     load_migrations,
     upgrade,
     verify,
+)
+from nest.db.executions import (
+    ATTEMPT_STATUSES,
+    ENVIRONMENT_BUILD_STATES,
+    EXECUTION_STATUSES,
 )
 from nest.db.platforms import endpoint_for
 
@@ -874,6 +880,30 @@ class TenantScopeTests(_Base):
             self.registry.attempts_for_account(self.alpha.id, "shared", project_id=stranger), []
         )
         self.assertEqual(self.registry.get(mine.execution_id, project_id=self.other_project), None)
+
+
+class StatusListTests(PostgresTestCase):
+    def test_the_status_lists_equal_the_checks_in_the_database(self):
+        """Read from the catalog of a migrated database, so a later migration counts."""
+        with connect(self.migrated_database()) as conn:
+            for table, column, listed in (
+                ("executions", "status", EXECUTION_STATUSES),
+                ("execution_attempts", "status", ATTEMPT_STATUSES),
+                ("attempt_environment_builds", "state", ENVIRONMENT_BUILD_STATES),
+            ):
+                with self.subTest(table=table):
+                    # The checks on this column alone; the others tie it to a second one.
+                    checks = conn.execute(
+                        """
+                        SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c
+                        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = %s
+                        WHERE c.contype = 'c' AND c.conrelid = %s::regclass
+                            AND c.conkey = ARRAY[a.attnum]
+                        """,
+                        (column, table),
+                    ).fetchall()
+                    self.assertEqual(len(checks), 1, checks)
+                    self.assertCountEqual(re.findall(r"'([^']*)'", checks[0][0]), listed)
 
 
 class UpgradePathTests(PostgresTestCase):

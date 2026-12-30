@@ -524,12 +524,6 @@ def _session(config: ClientConfig, *, interactive: bool) -> NestSession | Servic
         return None
 
 
-def _access_token(config: ClientConfig, *, interactive: bool) -> str | None:
-    """The access token of [`client._session`], or `None`."""
-    session = _session(config, interactive=interactive)
-    return session.access_token if session is not None else None
-
-
 def poll_metadata(
     config: ClientConfig,
     metadata: tuple[tuple[str, str], ...],
