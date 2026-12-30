@@ -768,6 +768,71 @@ def test_a_file_or_a_link_where_a_folder_is_wanted_ends_before_anything_is_made(
     assert os.listdir(target) == []
 
 
+def test_a_folder_that_another_download_made_first_is_kept_where_no_handle_can_be_used(
+    tmp_path, request, monkeypatch
+):
+    """Where no folder can be opened, as on Windows: another download makes a
+    folder of the way between the look that found nothing and the making of
+    it. The download that comes second does not end with the error of the
+    system for a file that is there: the folder is looked at again and kept,
+    and the folders under it are made. No handle is used."""
+    opened = request.getfixturevalue("as_windows")[0]
+    where = tmp_path / "out"
+    where.mkdir()
+    root = file_transfer.open_root(where)
+    real = os.mkdir
+    made = []
+
+    def making(name, *args, **named):
+        real(name, *args, **named)
+        made.append(name)
+        # Another call made the folder first: the making by the download
+        # then ends with the error of the system.
+        return real(name, *args, **named)
+
+    monkeypatch.setattr(os, "mkdir", making)
+
+    file_transfer.make_folders(root, files_under("x/y/z"))
+
+    assert made == [os.path.join(where, part) for part in ("x", "x/y", "x/y/z")]
+    found = sorted(str(found.relative_to(where)) for found in where.rglob("*"))
+    assert found == ["x", "x/y", "x/y/z"]
+    assert not any(opened)
+
+
+def test_a_link_put_where_a_folder_is_wanted_between_a_look_and_the_making_is_not_followed(
+    tmp_path, request, monkeypatch
+):
+    """Where no folder can be opened: between the look that found nothing and
+    the making of a folder of the way, a link to a folder is put where the
+    folder is wanted, as another call could do. The download does not follow
+    the link: it ends with `NotADirectoryError`, which names the path, and
+    nothing is made in the folder the link points to."""
+    opened = request.getfixturevalue("as_windows")[0]
+    where = tmp_path / "out"
+    where.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    root = file_transfer.open_root(where)
+    made = []
+
+    def making(name, *args, **named):
+        os.symlink(target, name)
+        made.append(name)
+
+    monkeypatch.setattr(os, "mkdir", making)
+
+    with pytest.raises(NotADirectoryError) as failed:
+        file_transfer.make_folders(root, files_under("x/y/z"))
+
+    told = os.path.join(root.given, "x")
+    assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
+    assert manifest.shown(told) in str(failed.value)
+    assert made == [os.path.join(where, "x")]
+    assert (os.listdir(where), os.listdir(target)) == (["x"], [])
+    assert not any(opened)
+
+
 def Record(place: int) -> FileRecord:
     """The record of the file of the page, at its place in the page."""
     return FileRecord(place, NAMED, len(BODY), hashlib.sha256(BODY).hexdigest())

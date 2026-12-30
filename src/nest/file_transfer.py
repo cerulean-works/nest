@@ -1417,7 +1417,9 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
 
     Raises:
         `NotADirectoryError`: A file or a link is in the place of the folder;
-            the path in the folder is on the error and in its text.
+            the path in the folder is on the error and in its text. Where no
+            folder can be opened and another call made the folder first, it
+            is looked at again the same way, without following a link.
     """
     folder = _folder_of(root, above)
     told = os.path.join(root.given, relative)
@@ -1430,8 +1432,14 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
             try:
                 found = os.stat(placed, follow_symlinks=False)
             except FileNotFoundError:
-                os.mkdir(placed, 0o777)
-                found = os.stat(placed)
+                try:
+                    os.mkdir(placed, 0o777)
+                except FileExistsError:
+                    # Another download was first to make the folder.
+                    pass
+                # Looked at again without following a link: what the other
+                # call put there is not known.
+                found = os.stat(placed, follow_symlinks=False)
             if not stat.S_ISDIR(found.st_mode):
                 raise NotADirectoryError(errno.ENOTDIR, said, told)
             return
