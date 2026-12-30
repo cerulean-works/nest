@@ -13,7 +13,8 @@ answered by the server.
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
+| `GET /console/favicon.svg`, `/console/favicon.ico` | Nest's mark (tab icon, listener's pages) |
+| `GET /console/cerulean-mark.png` | Cerulean's mark |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
 Its Content Security Policy admits only the listener's own scripts, stylesheets, fonts and
