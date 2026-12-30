@@ -395,6 +395,105 @@ The errors of the arguments end a send before any call. A `label`, a
 field over its bound, a folder that holds no file and a pattern that matches
 no file are `ValueError`.
 
+### Download a file set
+
+`nest.download_files(file_set_id, directory)` reads every file of a file set
+that is `ready` into the folder `directory` of your machine, each one under
+its path in the set, and answers the `FileSet` as it was read before the
+download. The maker of the file set, an Owner or an Admin of the Project may
+download it, and a Member who did not make it and a Viewer may not ([File
+sets](../projects#file-sets)). The call needs a session of a User and names
+the Project in its call as the calls above do; it opens one connection for
+the whole download and closes it at its end.
+
+```python
+import nest
+
+got = nest.download_files(file_set_id, "data", jobs=4)
+```
+
+[[autodoc]] file_set_calls.download_files
+
+A call does this, in this order:
+
+1. `file_set_id` and `jobs` are checked. Nothing is asked before that.
+2. The file set is read, then the list of its files is read and checked before
+   anything is written. Every page of the list is built again from its
+   records, and its hash is compared with the one the Controller accepted;
+   the pages are then checked as one manifest. A list that is not that
+   manifest ends the download with `FileTransferError` and nothing is
+   written.
+
+   A file in parts cannot be downloaded yet. The download ends with
+   `FileTransferError` before anything is written:
+
+   > The files of the file set, as the Controller lists them, are not those of
+   > the manifest that it accepted: the file big.bin is in parts, and a file
+   > in parts cannot be downloaded yet. Nothing was written.
+
+3. The folder is opened. Where it is not there, it is made, with the folders
+   above it.
+4. The folders of the paths of the set are made. Every name is looked at: a
+   name the system cannot hold ends the download with `FileTransferError`,
+   which names the first such path. Two paths of the set that differ by case
+   only are refused with `FileTransferError` only where the folder cannot
+   tell them apart.
+5. The files that are there already are found. A file that is there and is
+   the same file, with the size and the SHA-256 of the set, is kept and
+   counts as done. A link, a folder or another file in its place, or a file
+   where the set has a folder, ends the download with `FileExistsError` or
+   `NotADirectoryError`; the path in the folder is on the error. Nothing of
+   yours is replaced or deleted.
+6. The room free in the folder is compared with the bytes of the files still
+   to download, where the system says how much is free. When less is free
+   than they need, the download ends with `FileTransferError`, which names
+   the folder and both numbers. A quota that gives you less room than that
+   number says is not seen by this check; a write that then fails for want
+   of space ends the download with `FileTransferError` in the same way.
+7. Each page of the set is asked for its links to download, in the order of
+   the pages, and each file is read through its link, at most `jobs` at a
+   time. Each link is compared with the list of the files by its place,
+   before it is used. The file store is asked to send the file as it is,
+   with no compression. At most the size of the file is written, and its
+   SHA-256 is made while it is.
+
+   A file is written under a temporary name in the folder of its path, of
+   the form `.nest-<ID of the set>-<place>-<random>.part`, and given its
+   real name only when it is whole. Where the system cannot make a second
+   name for a file, the real name is looked at first and the temporary file
+   is renamed: a file that appears under the real name between the two is
+   replaced there.
+
+   A call removes only the temporary files of its own file set that are more
+   than one day old. A temporary file of another set, of another form, or a
+   link or a folder with such a name is left as it is.
+
+**A download taken up again.** A download that ends before its end, by an
+error, by a lost connection or by Ctrl+C, leaves the files that are whole in
+the folder. Call `nest.download_files()` again with the same ID and the same
+folder: each file that is there and is the same is kept, and only the others
+are read. After Ctrl+C one line on stderr says so:
+
+```text
+nest: the download of the file set <ID> stopped before it ended. Take it up again with nest.download_files("<ID>", the same folder): the files that are whole are kept.
+```
+
+**Rights.** A new file is made with no right to be run and with the rights
+that the umask of your user leaves of those you may have; a folder that is
+made gets the same. Nothing is changed on a file that is kept.
+
+**The errors of a download.** The errors of the arguments end a download
+before any call: a `file_set_id`, a `directory` or a `jobs` of a wrong type
+is `TypeError`; a `file_set_id` that is no UUID, a `jobs` out of its bounds
+and a folder that is not one and cannot be made are `ValueError`. Every
+error after that carries the ID of the file set as `file_set_id`. The
+errors of the Controller are those of [the next section](#the-rate-of-the-calls).
+`FileSetBusyError` also ends a download when the file store refused the link
+of a file three times, as it ends a send. `FileTransferError` ends one when
+the file store answered another status than the one that gives the file,
+could not be reached, sent a file that is shorter than its size, longer or
+of another SHA-256, or when the folder has no space left for a file.
+
 ## Errors, the rate of calls and the seal on file sets
 
 A call on a file set that the Controller refuses raises one of the classes
@@ -482,9 +581,10 @@ the audit log when it is allowed, as its answer holds no name of a file.
 
 ### What is not there yet
 
-A folder is sent from end to end by `nest.send_files()`. No command of
-`nest` sends one, and a file of a set that is `ready` cannot be read
-back through the SDK: both come with later parts of file transfer.
+A folder is sent from end to end by `nest.send_files()`, and a file set
+that is `ready` is read back by `nest.download_files()`. No command of
+`nest` sends one or reads one back: both come with later parts of file
+transfer.
 [File sets](../projects#file-sets) on the page of Projects says who may do
 what with one.
 
