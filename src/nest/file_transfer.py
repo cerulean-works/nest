@@ -1051,34 +1051,6 @@ def _send_file(
     return link.size, link.sha256
 
 
-def send_file(
-    link: FileLink,
-    root,
-    *,
-    opener: OpenerDirector | None = None,
-    stop: Callable[[], bool] | None = None,
-) -> tuple[int, str]:
-    """One try to send the file at `link.path` under the folder `root` through
-    `link`, as [`_send_file`] makes it, ending with the error of that try where
-    a next try could mend it. A send of a folder makes the tries itself, with
-    the same link and from the start of the file, and raises the error after
-    its last ([`file_set_calls._sent`]).
-
-    The arguments and the other errors are those of [`_send_file`].
-
-    Raises:
-        [`errors.FileTransferError`]: What ended the try, as it ends the file
-            when it is the last.
-    """
-    try:
-        return _send_file(link, root, opener=opener, stop=stop)
-    except _Again as again:
-        error = again.error
-    # Raised outside the block that handles the try: the error then keeps no
-    # other error as its context, and so no link.
-    raise error
-
-
 def compare_pages(pages: Sequence[bytes], accepted: Iterable[str], whole: bool = False) -> None:
     """Say whether the first pages of a folder, as it is now, are the pages the
     Controller accepted for a file set. A page agrees when the SHA-256 of its
@@ -1142,7 +1114,7 @@ is not followed."""
 
 @dataclass(frozen=True)
 class _Written:
-    """What [`receive_file`] leaves in the folder of a file it read whole.
+    """What [`_receive_file`] leaves in the folder of a file it read whole.
 
     Attributes:
         where (`str`): The folder of the path under the root, with `/` between
@@ -1476,8 +1448,6 @@ def _receive_file(
         `KeyboardInterrupt`: The user ended the reading.
 
     In each of these endings the file made in the folder is removed again.
-
-    [`receive_file`] makes one try of this for a caller that makes one.
     """
     checked(link, entries)
     where = link.path.rpartition("/")[0]
@@ -1517,36 +1487,6 @@ def _receive_file(
     finally:
         if isinstance(folder, int):
             os.close(folder)
-
-
-def receive_file(
-    link: FileLink,
-    entries: Sequence[manifest.Entry],
-    root: manifest.Root,
-    ident: str,
-    *,
-    opener: OpenerDirector | None = None,
-    stop: Callable[[], bool] | None = None,
-) -> _Written:
-    """One try to read the file of `link` into the folder `root`, as
-    [`_receive_file`] makes it, ending with the error of that try where a next
-    try could mend it. A download makes the tries itself, with the same link
-    and a new temporary file for each, and raises the error after its last
-    ([`file_set_calls._sent`]).
-
-    The arguments and the other errors are those of [`_receive_file`].
-
-    Raises:
-        [`errors.FileTransferError`]: What ended the try, as it ends the file
-            when it is the last.
-    """
-    try:
-        return _receive_file(link, entries, root, ident, opener=opener, stop=stop)
-    except _Again as again:
-        error = again.error
-    # Raised outside the block that handles the try: the error then keeps no
-    # other error as its context, and so no link.
-    raise error
 
 
 DAY = 24 * 60 * 60
@@ -1842,7 +1782,7 @@ def _linked(folder: int | str, source: str, target: str) -> None:
 
 
 def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str) -> bool:
-    """Gives the file that [`receive_file`] left as `written` the real name of
+    """Gives the file that [`_receive_file`] left as `written` the real name of
     the file of `link`, in the folder of its path under `root`: `True` when the
     file was put under its name, and `False` when the same file was there
     already and is kept. The temporary file is removed in both cases, and in

@@ -165,7 +165,7 @@ def test_a_link_whose_place_is_outside_the_list_is_never_asked(store, tmp_path):
     where, root = out_folder(tmp_path)
 
     with pytest.raises(FileTransferError, match="is not the link of the file"):
-        file_transfer.receive_file(link, entries(), root, SET)
+        file_transfer._receive_file(link, entries(), root, SET)
 
     assert not list(where.rglob("*.part"))
 
@@ -262,7 +262,7 @@ def test_a_set_is_read_whole_and_a_second_time_each_file_is_kept(served, store, 
             links, after = file_set_calls.download_links(act, sent.file_set_id, 0)
             assert (after, [link.place for link in links]) == (None, [0, 1])
             for link in links:
-                written = file_transfer.receive_file(link, listed, root, sent.file_set_id)
+                written = file_transfer._receive_file(link, listed, root, sent.file_set_id)
                 answers.append(file_transfer.keep_file(link, written, root, sent.file_set_id))
 
     assert answers == [set(), True, True, {0, 1}, False, False]
