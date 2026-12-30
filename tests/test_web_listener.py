@@ -60,6 +60,13 @@ class _Server(LimitedHTTPServer):
         self.max_connections = limit
         self.entered = threading.Semaphore(0)
         self.leave = threading.Event()
+        self.accepted = 0
+
+    def _admit(self, request):
+        try:
+            return super()._admit(request)
+        finally:
+            self.accepted += 1
 
     def open_connections(self) -> int:
         with self._lock:
@@ -219,7 +226,7 @@ def test_a_connection_that_is_answered_is_never_closed(serve):
     server.request_seconds = 30
     answered = connect(server, b"GET /held HTTP/1.0\r\n\r\n")
     assert server.entered.acquire(timeout=10)
-    waiting = connect(server, b"GET /")
+    waiting = connect(server)
     until(lambda: server.open_connections() == 2)
     assert get(server).endswith(b"ok")
     assert read(waiting) == b""
@@ -306,7 +313,7 @@ def test_a_finished_connection_costs_no_waiting_one_its_place(serve, path):
         assert closing.wait(10)
         # The new one takes the place of the connection that is being closed.
         new = connect(server, b"POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n")
-        until(lambda: server.open_connections() == 2)
+        until(lambda: server.accepted == 3)
         go.set()
     waiting.sendall(b" HTTP/1.0\r\n\r\n")
     assert read(waiting).endswith(b"ok")
@@ -338,23 +345,23 @@ def test_closing_and_refusing_are_each_logged_once_a_minute(serve, caplog):
     server = serve(limit=1)
     server.request_seconds = 30
     with caplog.at_level(logging.WARNING, logger="nest"):
-        waiting = connect(server, b"GET /")
-        until(lambda: server.open_connections() == 1)
-        for _ in range(2):  # Each closes the one before.
-            with connect(server, b"GET /"):
-                until(lambda: len(caplog.records) == 1)
-        assert read(waiting) == b""
-        until(lambda: server.open_connections() == 0)
+        silent = []
+        for number in range(3):  # Each closes the one before.
+            silent.append(connect(server))
+            until(lambda n=number: server.accepted == n + 1)
         held = connect(server, b"GET /held HTTP/1.0\r\n\r\n")
         assert server.entered.acquire(timeout=10)
+        for client in silent:
+            assert read(client) == b""
         for _ in range(3):
             assert get(server).startswith(b"HTTP/1.0 503 ")
         server.leave.set()
         assert read(held).endswith(b"ok")
+        until(lambda: server.open_connections() == 0)
         lines = [record.getMessage() for record in caplog.records]
         assert ["closing" in lines[0], "refusing" in lines[1], len(lines)] == [True, True, 2]
         server._logged_at = {key: at - 60 for key, at in server._logged_at.items()}
-        first = connect(server, b"GET /")
+        first = connect(server)
         until(lambda: server.open_connections() == 1)
         assert get(server).endswith(b"ok")
         assert read(first) == b""
