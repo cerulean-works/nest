@@ -1,8 +1,9 @@
 """One file read through its download link (#527, PR 4b-2c): the file is made
 in the folder of its path under a name of the temporary form, no byte more
 than its size is written, and it is taken away again when the reading does not
-end well. The stand-in of the store answers over a real socket, and the link
-is made as the Controller makes one."""
+end well. It is then put under its real name, which nothing else may hold
+unless it is the same file. The stand-in of the store answers over a real
+socket, and the link is made as the Controller makes one."""
 
 import dataclasses
 import datetime
@@ -72,7 +73,7 @@ def out_folder(tmp_path: Path) -> tuple[Path, manifest.Root]:
     """An empty folder for the files of the set, with the folder of the path of
     the file made in it, and its root."""
     where = tmp_path / "out"
-    (where / "b/c").mkdir(parents=True)
+    (where / "b/c").mkdir(parents=True, exist_ok=True)
     return where, file_transfer.open_root(where)
 
 
@@ -358,3 +359,366 @@ def test_no_free_temporary_name_ends_with_an_error_and_the_file_there_stays(
     assert "no temporary name was free in the folder of its path" in str(error)
     assert taken.read_bytes() == b"of another call"
     assert (noting.asked, left(where)) == ([], [f"b/c/{taken.name}"])
+
+
+def received(store, tmp_path):
+    """The file of `BODY` read through its link into the folder made for it:
+    the link, the folder of the files, its root and what the reading left."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    return link, where, root, file_transfer.receive_file(link, entries(), root, SET)
+
+
+def real(where: Path, named: str = NAMED) -> Path:
+    """The path under the folder `where` at which the file of the set is kept."""
+    return where / named
+
+
+def of_file(path: Path) -> tuple[int, int]:
+    """The device and the inode of what is at `path`: they say which file it is."""
+    found = os.lstat(path)
+    return found.st_dev, found.st_ino
+
+
+@pytest.mark.parametrize("way", ["with handles", "without handles"])
+def test_the_file_is_put_under_its_real_name_and_the_temporary_name_is_taken_away(
+    store, tmp_path, request, way
+):
+    """The file that was read is put under its real name: it is the same file
+    (the same device and inode), and the temporary name is taken away. Nothing
+    else is in the folder. The same holds where no folder can be opened, as
+    on Windows."""
+    opened = request.getfixturevalue("as_windows")[0] if way == "without handles" else None
+    link, where, root, written = received(store, tmp_path)
+
+    assert file_transfer.keep_file(link, written, root, SET) is True
+
+    kept = real(where)
+    assert left(where) == [NAMED]
+    assert kept.read_bytes() == BODY
+    assert of_file(kept) == written.written
+    assert opened is None or (opened and not any(opened))
+
+
+def test_the_same_file_that_is_there_already_is_kept(store, tmp_path):
+    """The same file is in the place of the real name before the name is
+    given: it is kept and not replaced by the file just read, and `False`
+    says so. The temporary file is taken away."""
+    link, where, root, written = received(store, tmp_path)
+    there = real(where)
+    there.write_bytes(BODY)
+    before = of_file(there)
+
+    assert file_transfer.keep_file(link, written, root, SET) is False
+
+    assert before != written.written
+    assert left(where) == [NAMED]
+    assert (there.read_bytes(), of_file(there)) == (BODY, before)
+
+
+@pytest.mark.parametrize(
+    "there", ["a file of the same size and another SHA-256", "a shorter file", "a link", "a folder"]
+)
+def test_anything_else_in_the_place_of_the_file_is_not_replaced(store, tmp_path, there):
+    """A file of another SHA-256, a shorter file, a link or a folder that is in
+    the place of the real name when it is given ends with `FileExistsError`,
+    which names the path in the folder. What is there stays as it was, the
+    temporary file is taken away, and nothing is written under the real name."""
+    link, where, root, written = received(store, tmp_path)
+    kept = real(where)
+    other = where / "other.txt"
+    if there == "a link":
+        other.write_bytes(b"of another file")
+        kept.symlink_to(other.name)
+    elif there == "a folder":
+        kept.mkdir()
+        (kept / "inner.txt").write_bytes(b"in the folder")
+    else:
+        kept.write_bytes(b"face" if there == "a shorter file" else b"facex")
+    if kept.is_symlink():
+        before = os.readlink(kept)
+    elif kept.is_dir():
+        before = "a folder"
+    else:
+        before = (kept.read_bytes(), of_file(kept))
+
+    with pytest.raises(FileExistsError) as failed:
+        file_transfer.keep_file(link, written, root, SET)
+
+    told = os.path.join(root.given, NAMED)
+    assert (failed.value.errno, failed.value.filename) == (errno.EEXIST, told)
+    assert manifest.shown(told) in str(failed.value)
+    assert os.listdir(where / "b/c") == ["a.bin"]
+    if before == "a folder":
+        assert kept.is_dir() and (kept / "inner.txt").read_bytes() == b"in the folder"
+    elif isinstance(before, str):
+        assert kept.is_symlink() and os.readlink(kept) == before == "other.txt"
+    else:
+        assert (kept.read_bytes(), of_file(kept)) == before
+
+
+SMALL = b"faces"
+
+
+def one_file(path: str = "a.txt", body: bytes = SMALL) -> tuple[manifest.Entry, ...]:
+    """The files of a page with one file, `body` under its path."""
+    return (manifest.Entry(path, len(body), hashlib.sha256(body).hexdigest()),)
+
+
+@pytest.mark.parametrize(
+    "there, answer",
+    [
+        ("the same file", {0}),
+        ("no file", set()),
+        ("a file of another size", FileExistsError),
+        ("a file of another SHA-256", FileExistsError),
+        ("a link", FileExistsError),
+        ("a folder", FileExistsError),
+    ],
+)
+def test_the_files_there_already_are_found_or_refused_before_anything_is_written(
+    tmp_path, there, answer
+):
+    """Before the first byte is written, each file of the list is looked for
+    under the root: the same file is found by its place; no file is found too;
+    a file of another size or of another SHA-256, a link or a folder in its
+    place ends with `FileExistsError`, which names the path in the folder, and
+    nothing there is changed."""
+    where = tmp_path / "out"
+    where.mkdir()
+    kept = where / "a.txt"
+    if there == "a link":
+        (tmp_path / "target.txt").write_bytes(SMALL)
+        kept.symlink_to("../target.txt")
+    elif there == "a folder":
+        kept.mkdir()
+    elif there == "a file of another size":
+        kept.write_bytes(b"face")
+    elif there == "a file of another SHA-256":
+        kept.write_bytes(b"facex")
+    elif there == "the same file":
+        kept.write_bytes(SMALL)
+    was = sorted(os.listdir(where))
+    root = file_transfer.open_root(where)
+
+    if answer is FileExistsError:
+        with pytest.raises(FileExistsError) as failed:
+            file_transfer.files_there(root, one_file())
+        told = os.path.join(root.given, "a.txt")
+        assert (failed.value.errno, failed.value.filename) == (errno.EEXIST, told)
+        assert manifest.shown(told) in str(failed.value)
+    else:
+        assert file_transfer.files_there(root, one_file()) == answer
+
+    assert sorted(os.listdir(where)) == was
+
+
+def test_a_folder_of_the_size_of_the_file_in_the_place_of_the_file_is_not_the_file(
+    tmp_path,
+):
+    """A folder whose size is the size of the file of the list, in the place of
+    that file, is not taken for a file that could be the same: it ends with
+    `FileExistsError`, which names the path in the folder, and is not read."""
+    where = tmp_path / "out"
+    where.mkdir()
+    kept = where / "a.txt"
+    kept.mkdir()
+    size = os.stat(kept).st_size
+    root = file_transfer.open_root(where)
+
+    with pytest.raises(FileExistsError) as failed:
+        file_transfer.files_there(root, one_file("a.txt", b"x" * size))
+
+    assert failed.value.filename == os.path.join(root.given, "a.txt")
+
+
+OTHER_SET = "00000000-0000-4000-8000-000000000009"
+
+
+def test_an_old_temporary_file_of_the_same_set_is_taken_out_and_all_others_are_left(
+    store, tmp_path, monkeypatch
+):
+    """In the folder where a file is read, a regular file with a temporary
+    name of this file set that is more than a day old is taken out before the
+    file is made. A younger one, one of another file set, one of another form,
+    a link and a folder with such a name are left as they are. The age is read
+    with the clock of the module, which the test steps."""
+    clock = file_transfer._now
+    now = clock()
+    monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    held = where / "b/c"
+
+    def earlier(name: str, changed: float) -> Path:
+        """A file an earlier call left, last changed at `changed`."""
+        left_behind = held / name
+        left_behind.write_bytes(b"of an earlier call")
+        os.utime(left_behind, (changed, changed))
+        return left_behind
+
+    old_time = now - 23 * 3600
+    old = earlier(f".nest-{SET}-2-0123456789abcdef.part", old_time)
+    young = earlier(f".nest-{SET}-2-fedcba9876543210.part", now)
+    others = [
+        earlier(f".nest-{OTHER_SET}-2-0123456789abcdef.part", old_time),
+        earlier(f".nest-{SET}-2-01.part", old_time),
+        earlier(f".nest-{SET}-2-0123456789abcdef.part.bak", old_time),
+        earlier(f".nest-{SET}-2-ABCDEF0123456789.part", old_time),
+        earlier(f"prefix.nest-{SET}-2-0123456789abcdef.part", old_time),
+    ]
+    link_named = held / f".nest-{SET}-3-aaaaaaaaaaaaaaaa.part"
+    link_named.symlink_to(young.name)
+    folder_named = held / f".nest-{SET}-3-bbbbbbbbbbbbbbbb.part"
+    folder_named.mkdir()
+    for named in (link_named, folder_named):
+        os.utime(named, (old_time, old_time), follow_symlinks=False)
+
+    written = file_transfer.receive_file(link, entries(), root, SET)
+
+    assert not old.exists()
+    assert young.read_bytes() == b"of an earlier call"
+    assert all(other.read_bytes() == b"of an earlier call" for other in others)
+    assert link_named.is_symlink() and os.readlink(link_named) == young.name
+    assert folder_named.is_dir()
+    assert held / written.name in held.iterdir()
+
+
+def test_where_no_link_can_be_made_the_real_name_is_looked_at_and_the_file_renamed(
+    store, tmp_path, monkeypatch
+):
+    """Where the system cannot make a link, the real name is looked at and the
+    temporary file is renamed to it when nothing is there. The same file there
+    already is kept, and another file there ends with `FileExistsError` that
+    names the path and leaves the file as it is."""
+    asked = []
+
+    def no_link(*given, **named):
+        del given, named
+        asked.append(1)
+        raise OSError(errno.EPERM, "A link cannot be made here")
+
+    monkeypatch.setattr(os, "link", no_link)
+    link, where, root, written = received(store, tmp_path)
+
+    assert file_transfer.keep_file(link, written, root, SET) is True
+
+    kept = real(where)
+    assert (kept.read_bytes(), of_file(kept)) == (BODY, written.written)
+    assert left(where) == [NAMED]
+    link, where, root, written = received(store, tmp_path)
+    real(where).write_bytes(BODY)
+
+    assert file_transfer.keep_file(link, written, root, SET) is False
+
+    link, where, root, written = received(store, tmp_path)
+    real(where).write_bytes(b"other")
+    with pytest.raises(FileExistsError) as failed:
+        file_transfer.keep_file(link, written, root, SET)
+    assert failed.value.filename == os.path.join(root.given, NAMED)
+    assert real(where).read_bytes() == b"other"
+    assert left(where) == [NAMED]
+    assert len(asked) == 3
+
+
+@pytest.mark.parametrize("change", ["replaced by another file", "taken away"])
+def test_a_temporary_file_that_is_no_longer_the_one_written_gets_no_real_name(
+    store, tmp_path, change
+):
+    """Before the real name is given, the temporary file is opened again and
+    shown to be the file that was written. When another file is put under its
+    name, or the file is taken away, the call ends with `FileTransferError`:
+    the file that is there now stays as it is, and nothing is written under
+    the real name."""
+    link, where, root, written = received(store, tmp_path)
+    temporary = where / "b/c" / written.name
+    if change == "replaced by another file":
+        other = where / "other.txt"
+        other.write_bytes(b"of someone else")
+        other.rename(temporary)
+        words = "is no longer the file that was written"
+    else:
+        temporary.unlink()
+        words = "could not be opened again"
+
+    with pytest.raises(FileTransferError, match=words):
+        file_transfer.keep_file(link, written, root, SET)
+
+    assert not real(where).exists()
+    assert temporary.exists() == (change == "replaced by another file")
+    if temporary.exists():
+        assert temporary.read_bytes() == b"of someone else"
+
+
+def test_a_folder_where_a_file_is_wanted_ends_with_file_exists_error(tmp_path):
+    """A folder in the place of a file of the set ends with `FileExistsError`
+    before anything is written: the error names the path in the folder, and
+    the folder is left as it is."""
+    where, root = out_folder(tmp_path)
+    real(where).mkdir()
+    (real(where) / "inner.txt").write_bytes(b"in the folder")
+
+    with pytest.raises(FileExistsError) as failed:
+        file_transfer.files_there(root, entries())
+
+    told = os.path.join(root.given, NAMED)
+    assert (failed.value.errno, failed.value.filename) == (errno.EEXIST, told)
+    assert manifest.shown(told) in str(failed.value)
+    assert (real(where) / "inner.txt").read_bytes() == b"in the folder"
+
+
+def files_under(path: str, body: bytes = SMALL) -> tuple[manifest.Entry, ...]:
+    """The files of a page with one file under the folder `path`."""
+    return one_file(f"{path}/a.txt", body)
+
+
+@pytest.mark.parametrize("way", ["with handles", "without handles"])
+def test_the_folders_of_the_paths_are_made_and_the_folders_there_are_kept(tmp_path, request, way):
+    """The folders that the paths of the files need and that are not there are
+    made under the root, each one in the folder above it; a folder that is
+    there already is kept as it is. The same holds where no folder can be
+    opened, as on Windows."""
+    opened = request.getfixturevalue("as_windows")[0] if way == "without handles" else None
+    where = tmp_path / "out"
+    where.mkdir()
+    (where / "there").mkdir()
+    before = of_file(where / "there")
+    root = file_transfer.open_root(where)
+
+    file_transfer.make_folders(root, files_under("there") + files_under("x/y/z"))
+
+    found = sorted(str(found.relative_to(where)) for found in where.rglob("*"))
+    assert found == ["there", "x", "x/y", "x/y/z"]
+    assert of_file(where / "there") == before
+    assert opened is None or not any(opened)
+
+
+@pytest.mark.parametrize("way", ["with handles", "without handles"])
+@pytest.mark.parametrize("what", ["a file", "a link"])
+def test_a_file_or_a_link_where_a_folder_is_wanted_ends_before_anything_is_made(
+    tmp_path, request, what, way
+):
+    """A file, or a link to a folder, in the place of a folder of a path ends
+    before anything is made with `NotADirectoryError`, which names the path in
+    the folder. The link is not followed: nothing is made where it points. The
+    same holds where no folder can be opened, as on Windows."""
+    if way == "without handles":
+        request.getfixturevalue("as_windows")
+    where = tmp_path / "out"
+    where.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    if what == "a link":
+        (where / "a.txt").symlink_to(target)
+    else:
+        (where / "a.txt").write_bytes(b"a file")
+    root = file_transfer.open_root(where)
+
+    with pytest.raises(NotADirectoryError) as failed:
+        file_transfer.make_folders(root, files_under("a.txt") + files_under("c"))
+
+    told = os.path.join(root.given, "a.txt")
+    assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
+    assert manifest.shown(told) in str(failed.value)
+    assert sorted(os.listdir(where)) == ["a.txt"]
+    assert os.listdir(target) == []

@@ -22,12 +22,14 @@ import functools
 import hashlib
 import http.client
 import os
+import re
 import secrets
 import selectors
 import socket
 import ssl
 import stat
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -1066,8 +1068,10 @@ def receive_file(
     the real name of the file: that is the work of the step after, which also
     gives the file its name or takes it for one that is the same file.
 
-    The link is one of the list of the files first ([`checked`]): by its place,
-    its path, its size and its SHA-256. The answer of the store is read as it
+    Temporary files that an earlier call of the same file set left in the
+    folder, more than a day old, are taken out first ([`_swept`]). The link is
+    one of the list of the files then ([`checked`]): by its place, its path,
+    its size and its SHA-256. The answer of the store is read as it
     is, with no compression asked for, in waits like those of a send. At most
     the size of the file is written and its SHA-256 is made while they are.
 
@@ -1098,6 +1102,7 @@ def receive_file(
     where = link.path.rpartition("/")[0]
     folder = _folder_of(root, where)
     try:
+        _swept(folder, ident)
         try:
             name, out = _created(folder, ident, link.place)
         except FileExistsError:
@@ -1114,3 +1119,262 @@ def receive_file(
     finally:
         if isinstance(folder, int):
             os.close(folder)
+
+
+DAY = 24 * 60 * 60
+"""How old the temporary file of an earlier call must be before a call on the
+folder of it, for the same file set, takes it out: no call keeps one so long."""
+
+_NO_LINK = frozenset({errno.EPERM, errno.EACCES, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP})
+"""What the system says where it cannot make a link between two names of one
+folder: there the real name is looked at and the temporary file is renamed."""
+
+_OLD = re.compile(r"\.nest-(?P<ident>[0-9a-f-]{36})-(?P<place>[0-9]+)-[0-9a-f]{16}\.part")
+"""The form of the name of a temporary file ([`TEMPORARY`]), with the ID of the
+file set and the place of the file in it."""
+
+
+def _now() -> float:
+    """The clock that reads how old a temporary file of an earlier call is. A
+    test steps it."""
+    return time.time()
+
+
+def _swept(folder: int | str, ident: str) -> None:
+    """Takes out of the open folder `folder` the temporary files of the file set
+    `ident` that an earlier call left there, when they are more than a day old.
+    A temporary file of another file set, a file of another form, a link or a
+    folder with such a name is left as it is, and so is one that cannot be
+    taken out."""
+    try:
+        with os.scandir(folder) as listing:
+            for entry in listing:
+                found = _OLD.fullmatch(entry.name)
+                if found is None or found["ident"] != ident:
+                    continue
+                try:
+                    said = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(said.st_mode) and _now() - said.st_mtime > DAY:
+                    with contextlib.suppress(OSError):
+                        os.unlink(entry.name, **_through(folder))
+    except OSError:
+        pass
+
+
+def _exists(root: manifest.Root, relative: str, what: str) -> FileExistsError:
+    """The error that ends the download before anything of the user is written
+    over: something is at `relative` under the folder `root` that is not the
+    file of the file set. The path in the folder is on it and in its text."""
+    told = os.path.join(root.given, relative)
+    return FileExistsError(
+        errno.EEXIST,
+        f"The path {manifest.shown(told)} is there already: {what}",
+        told,
+    )
+
+
+def _same(folder: int | str, name: str, entry: manifest.Entry) -> bool | None:
+    """Whether the file `name` of the open folder `folder` is a regular file
+    with the size and the SHA-256 of `entry`: then it is the same file, and
+    `True` is the answer. A link or a folder in its place, or a file of another
+    size or of another SHA-256, answers `None`; no file there answers `False`.
+    The file is opened without following a link and without waiting for one."""
+    try:
+        handle = os.open(_held(folder, name), manifest._FILE_FLAGS, **_through(folder))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    before = os.fstat(handle)
+    if not stat.S_ISREG(before.st_mode) or before.st_size != entry.size:
+        os.close(handle)
+        return None
+    with os.fdopen(handle, "rb") as held:
+        whole = hashlib.sha256()
+        for chunk in iter(lambda: held.read(BLOCK), b""):
+            whole.update(chunk)
+    return True if whole.hexdigest() == entry.sha256 else None
+
+
+def _kept_if_same(root: manifest.Root, folder: int | str, relative: str, entry) -> bool:
+    """[`_same`] for the file at `relative` under the folder `root`, with the
+    name `entry` says; `None` ends with [`_exists`]."""
+    same = _same(folder, relative.rpartition("/")[2], entry)
+    if same is None:
+        raise _exists(root, relative, "it is not the same file as the one of the file set.")
+    return same
+
+
+def files_there(root: manifest.Root, entries: Sequence[manifest.Entry]) -> set[int]:
+    """The places of the files of `entries` that are under the folder `root`
+    already, as the same files: regular files of their size and their
+    SHA-256. They are kept and are to be counted as done.
+
+    A link or a folder in the place of a file, or a file of another size or of
+    another SHA-256, raises `FileExistsError` with the path of the file in the
+    folder: nothing of the user is written over or taken out. Call it before
+    the first byte of a download is written, after [`make_folders`] made the
+    folders of the paths.
+    """
+    same: set[int] = set()
+    for place, entry in enumerate(entries):
+        folder = _folder_of(root, entry.path.rpartition("/")[0])
+        try:
+            if _kept_if_same(root, folder, entry.path, entry):
+                same.add(place)
+        finally:
+            if isinstance(folder, int):
+                os.close(folder)
+    return same
+
+
+def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> None:
+    """Makes the folder `part` in the open folder at `above` under `root` when
+    it is not there, through the handle of the folder above it, and opens it
+    without following a link to see that it is a folder.
+
+    Raises:
+        `NotADirectoryError`: A file or a link is in the place of the folder;
+            the path in the folder is on the error and in its text.
+    """
+    folder = _folder_of(root, above)
+    told = os.path.join(root.given, relative)
+    said = f"The path {manifest.shown(told)} is there already and is not a folder."
+    try:
+        if not isinstance(folder, int):
+            # By path, as where no folder can be opened: what is at the path
+            # is asked of the system without following a link.
+            placed = os.path.join(folder, part)
+            try:
+                found = os.stat(placed, follow_symlinks=False)
+            except FileNotFoundError:
+                os.mkdir(placed, 0o777)
+                found = os.stat(placed)
+            if not stat.S_ISDIR(found.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, said, told)
+            return
+        try:
+            below = os.open(part, manifest._DIR_FLAGS, dir_fd=folder)
+        except FileNotFoundError:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o777, dir_fd=folder)
+            below = os.open(part, manifest._DIR_FLAGS, dir_fd=folder)
+        os.close(below)
+    except OSError as error:
+        if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        raise NotADirectoryError(errno.ENOTDIR, said, told) from None
+    finally:
+        if isinstance(folder, int):
+            os.close(folder)
+
+
+def make_folders(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
+    """Makes the folders under the folder `root` that the paths of `entries`
+    need and that are not there yet. Each is made through the handle of the
+    folder above it, where handles can be used, and no link is followed: a
+    link is never taken for the folder it points to. A folder that is there
+    is kept.
+
+    Raises:
+        `NotADirectoryError`: A file or a link is in the place of a folder
+            of a path; the path in the folder is named.
+        `OSError`: The folder `root` cannot be opened, or a folder cannot be
+            made in it.
+    """
+    made: set[str] = set()
+    for entry in entries:
+        parts = entry.path.split("/")[:-1]
+        for depth, part in enumerate(parts, start=1):
+            relative = "/".join(parts[:depth])
+            if relative not in made:
+                _folder_made(root, "/".join(parts[: depth - 1]), part, relative)
+                made.add(relative)
+
+
+def _linked(folder: int | str, source: str, target: str) -> None:
+    """Makes `target` a second name of the file `source` in the open folder
+    `folder`: the file that `source` names is not replaced."""
+    giving = _through(folder)
+    os.link(
+        _held(folder, source),
+        _held(folder, target),
+        src_dir_fd=giving.get("dir_fd"),
+        dst_dir_fd=giving.get("dir_fd"),
+    )
+
+
+def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str) -> bool:
+    """Gives the file that [`receive_file`] left as `written` the real name of
+    the file of `link`, in the folder of its path under `root`: `True` when the
+    file was put under its name, and `False` when the same file was there
+    already and is kept. The temporary file is removed in both cases, and in
+    each ending with an error, when it is still the file that was written.
+
+    The temporary file is opened again first, through the handle of its folder
+    and without following a link, and `fstat` shows that it is still the file
+    that was written. Then it is given its real name with a link. Where the
+    system cannot make a link, the real name is looked at first and the
+    temporary file is renamed when nothing is there: a file that appears there
+    between the two is replaced.
+
+    Raises:
+        `FileExistsError`: A file that is not the same, a link or a folder is
+            in the place of the file; the path in the folder is on it.
+        [`errors.FileTransferError`]: The temporary file is no longer the file
+            that was written.
+        `OSError`: The folder of the path cannot be opened, or the system
+            refuses the name.
+    """
+    entry = manifest.Entry(link.path, link.size, link.sha256)
+    name = link.path.rpartition("/")[2]
+    folder = _folder_of(root, written.where)
+    try:
+        _still_written(link, written, folder, ident)
+        try:
+            try:
+                _linked(folder, written.name, name)
+            except OSError as error:
+                if error.errno in (errno.EEXIST, errno.EISDIR):
+                    if not _kept_if_same(root, folder, link.path, entry):
+                        raise _exists(root, link.path, "another file is there already.") from None
+                    return False
+                if error.errno not in _NO_LINK:
+                    raise
+                if _kept_if_same(root, folder, link.path, entry):
+                    return False
+                giving = _through(folder)
+                os.rename(
+                    _held(folder, written.name),
+                    _held(folder, name),
+                    src_dir_fd=giving.get("dir_fd"),
+                    dst_dir_fd=giving.get("dir_fd"),
+                )
+            return True
+        finally:
+            _removed(folder, written.name)
+    finally:
+        if isinstance(folder, int):
+            os.close(folder)
+
+
+def _still_written(link: FileLink, written: _Written, folder: int | str, ident: str) -> None:
+    """Shows, before the file `written` is given its real name, that the file
+    of its temporary name is still the one that was written: it is opened
+    again through the handle of its folder, without following a link, and
+    `fstat` gives the same device and the same inode. The file is not removed
+    when it is not, as it is then not the file of this call."""
+    try:
+        again = os.open(_held(folder, written.name), manifest._FILE_FLAGS, **_through(folder))
+    except OSError as error:
+        raise _received(
+            link, ident, "the temporary file made for it could not be opened again."
+        ) from error
+    with os.fdopen(again, "rb") as held:
+        found = os.fstat(held.fileno())
+    if (found.st_dev, found.st_ino) != written.written:
+        raise _received(
+            link, ident, "the temporary file made for it is no longer the file that was written."
+        )
