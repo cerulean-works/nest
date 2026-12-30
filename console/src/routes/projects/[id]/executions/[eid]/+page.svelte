@@ -74,6 +74,12 @@
 	// Fixed for this page: the layout gives each run its own page, and leaving it drops every read
 	// still on its way, so a late answer never shows in, or acts on, another run.
 	const path = untrack(() => `/api/projects/${q(data.id)}/executions/${q(data.eid)}`);
+	/**
+	 * How long a read of the run or of a log may take. While one is on its way the run isn't
+	 * polled, so one that never ends must not stop the polling for good. Longer than Nest itself
+	 * waits for the HPC system (`NEST_SSH_TIMEOUT`, 60 seconds unless set).
+	 */
+	const READ_TIMEOUT_MS = 120_000;
 	/** The reads of the run and of each of its logs: only the newest of each may change the page. */
 	const newest = {
 		run: new Newest(),
@@ -127,7 +133,11 @@
 		const current = newest[which].start();
 		logLoading[which] = true;
 		try {
-			const read = await get<ExecutionLog>(`${path}/logs?stream=${which}`);
+			const read = await get<ExecutionLog>(
+				`${path}/logs?stream=${which}`,
+				undefined,
+				READ_TIMEOUT_MS
+			);
 			if (!current()) return;
 			logs[which] = read;
 			logErrors[which] = null;
@@ -176,7 +186,7 @@
 		const current = newest.build.start();
 		buildLogLoading = true;
 		try {
-			const read = await get<ExecutionLog>(`${path}/build-log`);
+			const read = await get<ExecutionLog>(`${path}/build-log`, undefined, READ_TIMEOUT_MS);
 			if (!current()) return;
 			buildLog = read;
 			buildLogError = null;
@@ -231,7 +241,7 @@
 		refreshing = true;
 		try {
 			try {
-				const read = withInterconnectShape(await readExecution(path));
+				const read = withInterconnectShape(await readExecution(path, undefined, READ_TIMEOUT_MS));
 				if (!current()) return;
 				fresh = read;
 				refreshError = null;

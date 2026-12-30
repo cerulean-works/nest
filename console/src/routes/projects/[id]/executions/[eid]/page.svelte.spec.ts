@@ -434,3 +434,46 @@ describe('a log not on show when the run is cancelled', () => {
 		}
 	);
 });
+
+describe('a read that never ends', () => {
+	beforeEach(() => {
+		vi.useFakeTimers({
+			toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date']
+		});
+	});
+	afterEach(() => void vi.useRealTimers());
+
+	/** Lets `ms` pass on the test's own clock. */
+	async function pass(ms: number) {
+		vi.advanceTimersByTime(ms);
+		await settled();
+	}
+
+	it.each(['run', 'output', 'build'] as const)(
+		'of the %s gives up, and the run is polled again',
+		async (which) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('printed'));
+			if (which === 'build') {
+				await page.tab('build');
+				await of('build')[0].answer(log('built'));
+			}
+			await page.press('Refresh');
+			if (which !== 'run') await runs()[0].answer(detail(FIRST, 'RUNNING'));
+			if (which === 'build') await of('output').at(-1)!.answer(log('printed'));
+			await pass(119_999);
+			expect(page.refreshing()).toBe(true);
+			expect(runs()).toHaveLength(1);
+			await pass(1);
+			expect(page.text()).toContain('Nest couldn’t be reached');
+			// After a run that couldn't be read, the log is still read.
+			if (which === 'run') await of('output').at(-1)!.answer(log('printed'));
+			expect(page.refreshing()).toBe(false);
+			await pass(10_000);
+			expect(runs()).toHaveLength(2);
+			// Another client cancelled it meanwhile: the poll sees that.
+			await runs()[1].answer(detail(FIRST, 'CANCELLED'));
+			expect(page.text()).toContain('Cancelled');
+		}
+	);
+});

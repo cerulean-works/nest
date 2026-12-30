@@ -124,6 +124,8 @@
 	// Watching: while a message is on its way, read the history every few seconds, for a while.
 	const POLL_MS = 3000;
 	const WATCH_MS = 5 * 60_000;
+	/** How long one read may take: one that never ends must not stop the watching. */
+	const READ_TIMEOUT_MS = 30_000;
 	let watchUntil = $state(Date.now() + WATCH_MS);
 	let refreshing = $state(false);
 	let refreshError = $state<string | null>(null);
@@ -135,7 +137,11 @@
 		const current = newest.start();
 		refreshing = true;
 		try {
-			const read = await get<{ tests: TestEmail[] }>('/api/admin/email/tests');
+			const read = await get<{ tests: TestEmail[] }>(
+				'/api/admin/email/tests',
+				undefined,
+				READ_TIMEOUT_MS
+			);
 			if (!current()) return;
 			fresh = read.tests;
 			refreshError = null;

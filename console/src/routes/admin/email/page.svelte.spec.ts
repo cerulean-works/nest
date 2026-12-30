@@ -181,6 +181,29 @@ describe('test e-mails: watching', () => {
 		expect(reads()).toHaveLength(1);
 	});
 
+	it('goes on after a read that never ends, which changes nothing if it answers later', async () => {
+		const page = await open();
+		await page.refresh();
+		await page.send();
+		await sends()[0].answer(queued(1));
+		// The read that took the first one's place gets no answer.
+		vi.advanceTimersByTime(29_999);
+		await settled();
+		expect(page.refreshing()).toBe(true);
+		vi.advanceTimersByTime(1);
+		await settled();
+		expect(page.refreshing()).toBe(false);
+		expect(page.text()).toContain('Nest couldn’t be reached');
+		expect(page.listed()).toEqual([1]);
+		await pause();
+		expect(reads()).toHaveLength(3);
+		await reads()[1].answer(history());
+		expect(page.listed()).toEqual([1]);
+		await reads()[2].answer(history(mail(1, 'sent')));
+		expect(page.text()).toContain('Accepted by SMTP');
+		expect(page.text()).not.toContain('Nest couldn’t be reached');
+	});
+
 	it('stops when the page is left, also with a read on its way', async () => {
 		const page = await open(mail(1, 'pending'));
 		await pause();
