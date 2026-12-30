@@ -237,6 +237,25 @@ describe('UsageView: a load made again', () => {
 	});
 });
 
+describe('UsageView: a range picked and taken back at once', () => {
+	it('is read again: the read that was on its way no longer counts', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		// Both changes come before the view's effects run.
+		view.range = { ...CUSTOM };
+		view.range = { ...MONTH };
+		flushSync();
+		await reads[0].answer('older read');
+		expect(view.value).toBe('load');
+		expect(reads).toHaveLength(2);
+		expect(view.failed).toBe(false);
+		await reads[1].answer('month');
+		expect(view.value).toBe('month');
+		expect(view.stale).toBe(false);
+		stop();
+	});
+});
+
 describe('UsageView: a month that ends while it is read', () => {
 	afterEach(() => void vi.useRealTimers());
 
