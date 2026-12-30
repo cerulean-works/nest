@@ -1326,8 +1326,9 @@ def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, m
     """The system says that the process has too many open files (`EMFILE`), or
     that the system has (`ENFILE`), when the file that is there already is
     opened to compare it with the file of the set. That error of the system
-    ends the lookup as it is: it is not said as if another file were in the
-    place of the file of the set."""
+    ends the lookup as it is, with the path of the file in the folder on
+    it: it is not said as if another file were in the place of the file
+    of the set."""
     where, root = out_folder(tmp_path)
     (where / "a.txt").write_bytes(SMALL)
     real = os.open
@@ -1344,3 +1345,4 @@ def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, m
         file_transfer.files_there(root, one_file("a.txt"))
 
     assert failed.value.errno == said
+    assert failed.value.filename == str(where / "a.txt")

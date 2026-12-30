@@ -1474,6 +1474,11 @@ def files_there(root: manifest.Root, entries: Sequence[manifest.Entry]) -> set[i
     folder: nothing of the user is written over or taken out. Call it before
     the first byte of a download is written, after [`make_folders`] made the
     folders of the paths.
+
+    Raises:
+        `OSError`: The file that is there cannot be opened, as where the
+            process has no handle left ([`NO_MORE_FILES`]); the path in
+            the folder is on it.
     """
     same: set[int] = set()
     for place, entry in enumerate(entries):
@@ -1481,6 +1486,8 @@ def files_there(root: manifest.Root, entries: Sequence[manifest.Entry]) -> set[i
         try:
             if _kept_if_same(root, folder, entry.path, entry):
                 same.add(place)
+        except OSError as error:
+            raise _placed(error, os.path.join(root.given, entry.path.rpartition("/")[0])) from None
         finally:
             if isinstance(folder, int):
                 os.close(folder)
