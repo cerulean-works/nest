@@ -934,3 +934,41 @@ def test_a_path_in_the_form_of_a_temporary_file_of_its_own_set_ends_the_download
         (manifest.Entry(f"b/{other}", 3, "0" * 64), manifest.Entry("b/c.txt", 3, "0" * 64)),
         made.file_set_id,
     )
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["{%s}".__mod__, "urn:uuid:%s".__mod__],
+    ids=["in braces", "as a URN"],
+)
+def test_the_id_of_a_set_given_in_another_way_names_its_temporary_files_in_the_small_form(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    written,
+):
+    """The ID of a file set is accepted as it is written in braces or as a URN,
+    and it is used in one form: the small letters
+    and the short form that `str` gives of a UUID. Each temporary file made by the
+    download has a name of the temporary form with the ID in that form, so
+    a later download of the set, which asks for it in any way of writing,
+    tells its leftover files from those of other sets. The set is
+    downloaded whole."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    created, names = file_transfer._created, []
+
+    def making(*given, **named):
+        name, held = created(*given, **named)
+        names.append(name)
+        return name, held
+
+    monkeypatch.setattr(file_transfer, "_created", making)
+
+    assert nest.download_files(written(made.file_set_id), out).state == "ready"
+
+    assert files_in(out) == SORTED
+    assert names and all(
+        file_transfer.own_temporary(name, made.file_set_id) == name for name in names
+    )

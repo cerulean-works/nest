@@ -365,14 +365,16 @@ class FileSetPage:
 
 
 def _id(text: str) -> str:
-    """`text` as the ID of a file set. `ValueError` when it is no UUID; nothing
-    was sent then."""
+    """`text` as the ID of a file set, in the small letters and the short form
+    that `str` gives of a UUID however it was written: the names of the
+    temporary files of a download are made from it. `ValueError` when it is no
+    UUID; nothing was sent then."""
     try:
-        UUID(text)
+        found = UUID(text)
     except TypeError, ValueError, AttributeError:
         pass
     else:
-        return text
+        return str(found)
     # Raised outside the block of the `except`, so that the error handled there is
     # not the context of this one.
     raise ValueError("file_set_id is not a valid UUID")
