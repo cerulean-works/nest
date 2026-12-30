@@ -66,9 +66,10 @@ how many were already present. After Ctrl+C or a transient failure, the
 command says how to take the download up again; whole files are kept and only
 files still missing are read. This includes an unreachable store, a broken or
 short answer, a read/Controller timeout, a refused link, an unavailable file
-store, and a full local disk or quota (after room is made). A permanent
-refusal, a certificate that does not verify, or another permanent error gets
-no retry command.
+store, and a full local disk or quota (after room is made), whether space runs
+out while the temporary file is created, written or closed, or while it is
+given its final name. A permanent refusal, a certificate that does not verify,
+or another permanent error gets no retry command.
 
 ## List and inspect file sets
 
@@ -119,18 +120,25 @@ nest files days
 ```
 
 `keep` marks a ready set so that it does not expire; `--off` lets it expire
-under the retention that applies then. `days` reports the days an unkept set
-stays and whether the Project set that number or the deployment default
-applies. Every member may read it.
+under the retention that applies then. That period counts from when the set
+was sealed, not from `--off`, so an old set can expire immediately. `days`
+reports the days an unkept set stays and whether the Project set that number
+or the deployment default applies. Every member may read it.
 
-Deletion is irreversible. Without `--yes`, both standard input and standard
-error must be terminals. The prompt is written to standard error, and only a
-trimmed, case-insensitive `y` or `yes` proceeds. Any other answer, an empty
-answer, or EOF cancels with status 1 and makes no Controller request. On a
-nonterminal, omitting `--yes` is wrong use (status 2), again with no request;
-`--yes` skips the prompt. Ctrl+C exits 130. The ID is checked locally before a
-prompt or request. `--remove-names` asks for the label and file names to go
-with the deletion. Neither `keep` nor `delete` has a `--json` option.
+Deletion is irreversible. Inspect the set's state and metadata with
+`nest files show ID` before deleting it. Without `--yes`, both standard input
+and standard error must be terminals. The prompt is written to standard error.
+Where supported, input already waiting is discarded before the question; only
+a trimmed, case-insensitive `y` or `yes` on a line ended with Enter proceeds.
+Any other answer, an empty answer, or EOF (including `y` without Enter)
+cancels with status 1 and makes no Controller request. On a nonterminal or
+closed standard input, omitting `--yes` is wrong use (status 2), again with no
+request; `--yes` skips the prompt. Ctrl+C at the prompt exits 130 with no
+request. Once the `keep` or `delete` call has begun, Ctrl+C still exits 130,
+but warns that the mark or deletion may have been carried out and names
+`nest files show ID` for inspection. The ID is checked locally before a prompt
+or request. `--remove-names` asks for the label and file names to go with the
+deletion. Neither `keep` nor `delete` has a `--json` option.
 
 ## JSON, errors and links
 

@@ -27,6 +27,10 @@ Usage:
     nest files download ID DIR [--jobs N]
     nest files list [--page CURSOR] [--json]
     nest files show ID [--json]
+    nest files files ID [--page N] [--json]
+    nest files keep ID [--off]
+    nest files delete ID [--remove-names] [--yes]
+    nest files days [--json]
     nest execution list [--limit N] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE]
                          [--since TIME] [--until TIME] [--partition NAME] [--submitter ID|me]
                          [--page CURSOR] [--json]
@@ -110,6 +114,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
+try:
+    import termios
+except ImportError:  # A terminal without POSIX termios still takes a typed answer.
+    termios = None
+
 import grpc
 
 from .compute_network import DOCS_URL, NOTICE
@@ -157,6 +166,7 @@ from .platforms import (
     list_platforms,
     project_platforms,
 )
+from .project_selection import is_interactive
 
 
 def _version_line() -> str:
@@ -354,7 +364,9 @@ def _parser() -> argparse.ArgumentParser:
     keep_file = file_actions.add_parser("keep", help="keep a file set, or let it expire")
     keep_file.add_argument("file_set_id", metavar="ID", help="the file set to mark")
     keep_file.add_argument("--off", action="store_true", help="take the kept mark away")
-    delete_file = file_actions.add_parser("delete", help="ask for a file set's deletion")
+    delete_file = file_actions.add_parser(
+        "delete", help="ask for a file set's deletion", allow_abbrev=False
+    )
     delete_file.add_argument("file_set_id", metavar="ID", help="the file set to delete")
     delete_file.add_argument(
         "--remove-names", action="store_true", help="remove its label and file names too"
@@ -1634,8 +1646,14 @@ def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
     """Whether an irreversible deletion was explicitly confirmed on a terminal."""
     if yes:
         return True
-    if not sys.stdin.isatty() or not sys.stderr.isatty():
+    if not is_interactive() or getattr(sys.stdin, "closed", False):
         raise ValueError("delete needs a terminal answer, or --yes without a terminal.")
+    if termios is not None:
+        try:
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except AttributeError, OSError, ValueError:
+            # An in-memory terminal, or one without a descriptor, cannot be flushed.
+            pass
     names = " Its label and file names go too." if remove_names else ""
     print(
         f"Delete file set {ident}?{names} This cannot be undone. [y/N] ",
@@ -1643,7 +1661,8 @@ def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
         file=sys.stderr,
         flush=True,
     )
-    return sys.stdin.readline().strip().lower() in ("y", "yes")
+    answer = sys.stdin.readline()
+    return answer.endswith("\n") and answer.strip().lower() in ("y", "yes")
 
 
 def _files(args) -> int:
@@ -1723,10 +1742,20 @@ def _files(args) -> int:
             print("nest: deletion cancelled.", file=sys.stderr)
             return 1
         with file_set_calls._Act() as act:
-            if args.action == "keep":
-                found = file_set_calls.set_kept(act, ident, not args.off)
-            else:
-                found = file_set_calls.delete(act, ident, remove_names=args.remove_names)
+            try:
+                if args.action == "keep":
+                    found = file_set_calls.set_kept(act, ident, not args.off)
+                else:
+                    found = file_set_calls.delete(act, ident, remove_names=args.remove_names)
+            except KeyboardInterrupt:
+                if args.action == "keep":
+                    warning = f"the kept mark of file set {ident} may have been changed"
+                else:
+                    warning = f"deletion of file set {ident} may have been carried out"
+                print(
+                    f"nest: {warning}. Inspect it with `nest files show {ident}`.", file=sys.stderr
+                )
+                return 130
         _print_file_set(found)
         return 0
 
@@ -1929,21 +1958,61 @@ def _download_again(error: BaseException) -> bool:
 
 
 def _upload_failure_text(text: str) -> str:
-    """CLI option names in fixed SDK sentences, never inside a user's pattern."""
-    text = text.replace(
-        "label names a new file set, so it is not given with file_set_id.",
-        "--label names a new file set, so it is not given with --resume.",
+    """Translate fixed SDK envelopes, leaving every user-supplied part byte-for-byte."""
+    tail = r"(?P<tail> The ID of the file set is [0-9a-fA-F-]{36}\.)?"
+    matched = re.fullmatch(
+        r'The pattern "(?P<pattern>.*)" of exclude matches no file in the folder\.' + tail,
+        text,
+        flags=re.DOTALL,
     )
-    text = text.replace("Every pattern of exclude is text.", "Every pattern of --exclude is text.")
-    text = text.replace("`nest.file_sets()`", "`nest files list`")
-    prefix = 'The pattern "'
-    suffix = '" of exclude matches no file in the folder.'
-    if text.startswith(prefix) and text.endswith(suffix):
-        pattern = text[len(prefix) : -len(suffix)]
-        text = f'{prefix}{pattern}" of --exclude matches no file in the folder.'
-    if text.startswith("exclude took every file of the folder "):
-        text = f"--exclude{text[len('exclude') :]}"
+    if matched is not None:
+        return f'The pattern "{matched["pattern"]}" of --exclude matches no file in the folder.' + (
+            matched["tail"] or ""
+        )
+    matched = re.fullmatch(
+        r"exclude took every file of the folder (?P<folder>.*), so there is no file to send\."
+        + tail,
+        text,
+        flags=re.DOTALL,
+    )
+    if matched is not None:
+        return (
+            f"--exclude took every file of the folder {matched['folder']}, "
+            "so there is no file to send." + (matched["tail"] or "")
+        )
+    sentences = (
+        (
+            "label names a new file set, so it is not given with file_set_id.",
+            "--label names a new file set, so it is not given with --resume.",
+        ),
+        ("Every pattern of exclude is text.", "Every pattern of --exclude is text."),
+    )
+    for old, new in sentences:
+        matched = re.fullmatch(re.escape(old) + tail, text)
+        if matched is not None:
+            return new + (matched["tail"] or "")
+    created = (
+        "Nest cannot say whether the file set was made: the call that makes it ended "
+        "without an answer that says. Read the file sets of the Project with `nest.file_sets()`"
+    )
+    if text.startswith(created):
+        return text.replace("`nest.file_sets()`", "`nest files list`", 1)
     return text
+
+
+def _file_set_read(text: str, ident: str) -> str:
+    """Translate an SDK read instruction, not the same text inside a user's name."""
+    old, new = f"`nest.file_set({ident!r})`", f"`nest files show {ident}`"
+    for lead in ("Read the set with ", "Read it with "):
+        text = text.replace(lead + old, lead + new)
+    return text
+
+
+def _continuation_ending(text: str, old: str, new: str) -> tuple[str, bool]:
+    """Translate one complete final SDK sentence, never text inside a pattern."""
+    if not text.endswith(old):
+        return text, False
+    return text[: -len(old)] + new, True
 
 
 def _print_failure(args, error: BaseException) -> None:
@@ -1955,17 +2024,20 @@ def _print_failure(args, error: BaseException) -> None:
     if args.command == "files" and args.action == "upload":
         text = _upload_failure_text(text)
         if ident is not None:
-            text = text.replace(f"`nest.file_set({ident!r})`", f"`nest files show {ident}`")
+            text = _file_set_read(text, ident)
             old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
-            continued = old in text
-            text = text.replace(old, "Take the send up again as follows")
+            text, continued = _continuation_ending(text, old, "Take the send up again as follows")
             old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
-            continued = continued or old in text
-            text = text.replace(old, "To go on from what was sent, take it up again as follows")
+            text, second = _continuation_ending(
+                text, old, "To go on from what was sent, take it up again as follows"
+            )
+            continued = continued or second
     elif args.command == "files" and args.action in ("keep", "delete"):
-        text = text.replace(
-            f"`nest.file_set({args.file_set_id!r})`", f"`nest files show {args.file_set_id}`"
-        )
+        try:
+            normalized = _file_id(args.file_set_id)
+        except ValueError:
+            normalized = args.file_set_id
+        text = _file_set_read(text, normalized)
     elif args.command == "files" and args.action == "list":
         text = text.replace(
             "after is the file_set_id of the last file set of the page before.",

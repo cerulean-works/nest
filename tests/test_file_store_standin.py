@@ -171,6 +171,10 @@ class LockCheckedVersions(list):
         self._check()
         super().__setitem__(key, value)
 
+    def append(self, value):
+        self._check()
+        super().append(value)
+
 
 def test_store_read_modify_write_uses_the_owning_lock(store):
     # On the base this adds an unused lock: the unchecked snapshot then fails.
@@ -185,6 +189,8 @@ def test_store_read_modify_write_uses_the_owning_lock(store):
         list(store.versions)
     with pytest.raises(AssertionError, match="versions touched without the store lock"):
         store.versions[:] = []
+    with pytest.raises(AssertionError, match="versions touched without the store lock"):
+        store.versions.append({})
 
 
 class Meeting:
@@ -264,26 +270,36 @@ class MeetingLock:
 
 
 class MeetingVersions(list):
-    """The read/replacement points of a store operation under `Meeting`."""
+    """Checked read/replacement points of a store operation under `Meeting`."""
 
-    def __init__(self, versions, meeting):
+    def __init__(self, versions, meeting, lock):
         super().__init__(versions)
         self.meeting = meeting
+        self.lock = lock
+
+    def _check(self):
+        assert self.lock._is_owned(), "versions touched without the store lock"
 
     def __iter__(self):
+        self._check()
         self.meeting.arm()
         return super().__iter__()
 
     def __setitem__(self, key, value):
+        self._check()
         self.meeting.disarm()
         super().__setitem__(key, value)
+
+    def append(self, value):
+        self._check()
+        super().append(value)
 
 
 def forced_meeting(store, operation, competitor):
     """Runs `operation` and `competitor` at the one deterministic meeting."""
     meeting = Meeting()
     store._lock = MeetingLock(store._lock, meeting)
-    store.versions = MeetingVersions(store.versions, meeting)
+    store.versions = MeetingVersions(store.versions, meeting, store._lock)
     errors = []
     thread = threading.Thread(target=meeting.compete, args=(competitor, errors))
     thread.start()
@@ -296,6 +312,12 @@ def forced_meeting(store, operation, competitor):
     assert errors == []
 
 
+def held_versions(store):
+    """A consistent snapshot, also when `versions` checks lock ownership."""
+    with store._lock:
+        return list(store.versions)
+
+
 def test_two_uploads_cannot_lose_an_update_at_a_forced_meeting(store):
     forced_meeting(
         store,
@@ -303,7 +325,7 @@ def test_two_uploads_cannot_lose_an_update_at_a_forced_meeting(store):
         lambda: store.put("dir/other", b"other"),
     )
 
-    assert {version["key"]: version["body"] for version in store.versions} == {
+    assert {version["key"]: version["body"] for version in held_versions(store)} == {
         "dir/main": b"main",
         "dir/other": b"other",
     }
@@ -318,7 +340,7 @@ def test_versioned_delete_and_upload_cannot_lose_the_upload_at_a_meeting(store):
         lambda: store.put("dir/file", b"new"),
     )
 
-    assert [(version["key"], version["body"]) for version in store.versions] == [
+    assert [(version["key"], version["body"]) for version in held_versions(store)] == [
         ("dir/file", b"new")
     ]
 
@@ -352,7 +374,7 @@ def test_conditional_check_and_put_are_atomic_at_a_forced_meeting(store):
     forced_meeting(store, main, other)
 
     assert statuses == {"main": [200], "other": [412]}
-    assert [(version["key"], version["body"]) for version in store.versions] == [
+    assert [(version["key"], version["body"]) for version in held_versions(store)] == [
         ("dir/file", b"main")
     ]
 

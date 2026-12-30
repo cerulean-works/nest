@@ -85,13 +85,25 @@ class Terminal(io.StringIO):
         return True
 
 
-def run(monkeypatch, *argv, terminal=False, answer=""):
+def run(
+    monkeypatch,
+    *argv,
+    terminal=False,
+    answer="",
+    stdin_terminal=None,
+    stderr_terminal=None,
+    stdin=None,
+):
     """Runs the CLI with separate result and diagnostic streams."""
-    out, err = io.StringIO(), Terminal() if terminal else io.StringIO()
+    stdin_tty = terminal if stdin_terminal is None else stdin_terminal
+    stderr_tty = terminal if stderr_terminal is None else stderr_terminal
+    out, err = io.StringIO(), Terminal() if stderr_tty else io.StringIO()
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", err)
-    if terminal:
-        monkeypatch.setattr(sys, "stdin", Terminal(answer))
+    if stdin is not None:
+        monkeypatch.setattr(sys, "stdin", stdin)
+    elif terminal or stdin_terminal is not None:
+        monkeypatch.setattr(sys, "stdin", Terminal(answer) if stdin_tty else io.StringIO(answer))
     code = cli.main(["files", *argv])
     return code, out.getvalue(), err.getvalue()
 
@@ -131,6 +143,18 @@ def uploaded_one(served, store, tmp_path, monkeypatch):
     store.link_requests.clear()
     store.answers.clear()
     return tmp_path / "out"
+
+
+def changing_answer(served, action):
+    """Lets the stand-in complete a keep/delete before its answer is interrupted."""
+    if action == "keep":
+        served.service.answers["set_kept"] = replace(
+            served.service._view(), kept=True, expires_at=None
+        )
+    else:
+        served.service.answers["request_deletion"] = replace(
+            served.service._view(), state="deleting"
+        )
 
 
 @pytest.mark.parametrize("action", ["upload", "download"])
@@ -758,6 +782,7 @@ def test_lost_keep_and_delete_answers_name_the_cli_show_command(
 ):
     root = folder(tmp_path)
     assert run(monkeypatch, "upload", str(root))[0] == 0
+    changing_answer(served, action)
     served.requests.clear()
     served.late[rpc] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "answer lost")]
     argv = (action, IDENT, "--yes") if action == "delete" else (action, IDENT)
@@ -768,6 +793,66 @@ def test_lost_keep_and_delete_answers_name_the_cli_show_command(
     assert f"`nest files show {IDENT}`" in err
     assert "nest.file_set(" not in err
     assert [name for name, _ in served.requests] == [rpc]
+
+
+@pytest.mark.parametrize(
+    ("action", "rpc"), [("keep", "SetFileSetKept"), ("delete", "DeleteFileSet")]
+)
+@pytest.mark.parametrize("spelling", ["upper-case", "hyphenless"])
+def test_lost_keep_and_delete_answers_normalize_every_valid_uuid_spelling(
+    served, tmp_path, monkeypatch, action, rpc, spelling
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    normalized = str(UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+    view = replace(served.service._view(), id=UUID(normalized))
+    monkeypatch.setattr(served.service, "_view", lambda: view)
+    changing_answer(served, action)
+    served.requests.clear()
+    served.late[rpc] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "answer lost")]
+    ident = normalized.upper() if spelling == "upper-case" else UUID(normalized).hex
+    argv = (action, ident, "--yes", "--remove-names") if action == "delete" else (action, ident)
+
+    code, out, err = run(monkeypatch, *argv)
+
+    assert (code, out) == (1, "")
+    assert f"`nest files show {normalized}`" in err
+    assert f"nest files show {ident}" not in err
+    assert "nest.file_set(" not in err
+    [(name, request)] = served.requests
+    assert (name, request.file_set_id) == (rpc, normalized)
+    if action == "delete":
+        assert request.remove_names is True
+
+
+@pytest.mark.parametrize(
+    ("action", "rpc"), [("keep", "SetFileSetKept"), ("delete", "DeleteFileSet")]
+)
+def test_ctrl_c_after_a_real_keep_or_delete_call_names_the_show_command(
+    served, tmp_path, monkeypatch, action, rpc
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    changing_answer(served, action)
+    served.requests.clear()
+
+    def interrupt_after_the_call(answer):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls.FileSet, "_read", interrupt_after_the_call)
+    argv = (action, IDENT, "--yes", "--remove-names") if action == "delete" else (action, IDENT)
+
+    code, out, err = run(monkeypatch, *argv)
+
+    assert code == 130, err
+    assert out == ""
+    assert "may have been" in err
+    assert f"`nest files show {IDENT}`" in err
+    assert "nest: cancelled" not in err
+    [(name, request)] = served.requests
+    assert name == rpc
+    if action == "delete":
+        assert request.remove_names is True
 
 
 @pytest.mark.parametrize("answer", [" YES \n", "y\n"])
@@ -805,6 +890,121 @@ def test_delete_negative_empty_or_eof_cancels_without_any_request(served, monkey
     assert (code, out) == (1, "")
     assert err.endswith("[y/N] nest: deletion cancelled.\n")
     assert served.requests == []
+
+
+def test_delete_yes_please_is_not_an_affirmative_answer(served, monkeypatch):
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer="yes please\n")
+
+    assert (code, out) == (1, "")
+    assert err.endswith("[y/N] nest: deletion cancelled.\n")
+    assert served.requests == []
+
+
+def test_delete_unterminated_y_at_eof_cancels_without_a_request(served, monkeypatch):
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer="y")
+
+    assert (code, out) == (1, "")
+    assert err.endswith("[y/N] nest: deletion cancelled.\n")
+    assert served.requests == []
+
+
+@pytest.mark.parametrize(
+    ("stdin_terminal", "stderr_terminal"),
+    [(False, True), (True, False)],
+    ids=["only stdin redirected", "only stderr redirected"],
+)
+def test_delete_refuses_when_only_one_terminal_stream_is_redirected(
+    served, monkeypatch, stdin_terminal, stderr_terminal
+):
+    code, out, err = run(
+        monkeypatch,
+        "delete",
+        IDENT,
+        answer="yes\n",
+        stdin_terminal=stdin_terminal,
+        stderr_terminal=stderr_terminal,
+    )
+
+    assert (code, out) == (2, "")
+    assert "delete needs a terminal answer, or --yes" in err
+    assert "[y/N]" not in err
+    assert served.requests == []
+
+
+def test_delete_with_closed_standard_input_is_wrong_use_without_a_traceback(served, monkeypatch):
+    closed = Terminal()
+    closed.close()
+
+    code, out, err = run(monkeypatch, "delete", IDENT, stdin=closed, stderr_terminal=True)
+
+    assert (code, out) == (2, "")
+    assert "delete needs a terminal answer, or --yes" in err
+    assert "Traceback" not in err and "[y/N]" not in err
+    assert served.requests == []
+
+
+def test_delete_drops_typed_ahead_input_before_printing_the_question(served, monkeypatch):
+    class FlushingTermios:
+        TCIFLUSH = 0
+        calls = 0
+
+        @classmethod
+        def tcflush(cls, descriptor, queue):
+            assert (descriptor, queue) == (37, cls.TCIFLUSH)
+            assert cast(Terminal, sys.stderr).getvalue() == "", (
+                "the question must not be printed yet"
+            )
+            cls.calls += 1
+            sys.stdin.seek(0)
+            sys.stdin.truncate(0)
+            sys.stdin.write("no\n")
+            sys.stdin.seek(0)
+
+    monkeypatch.setattr(cli, "termios", FlushingTermios, raising=False)
+    monkeypatch.setattr(Terminal, "fileno", lambda self: 37)
+
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer="y\n")
+
+    assert (code, out) == (1, "")
+    assert FlushingTermios.calls == 1
+    assert err.endswith("[y/N] nest: deletion cancelled.\n")
+    assert served.requests == []
+
+
+def test_delete_terminal_answer_works_without_termios(served, monkeypatch):
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+    monkeypatch.setattr(cli, "termios", None, raising=False)
+
+    code, out, _ = run(monkeypatch, "delete", IDENT, terminal=True, answer=" YES \n")
+
+    assert code == 0 and "  state:                  deleting\n" in out
+    assert [name for name, _ in served.requests] == ["DeleteFileSet"]
+
+
+def test_delete_does_not_sign_in_before_a_terminal_yes(served, monkeypatch):
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+    answered = False
+    sessions = []
+    real_session = file_set_calls.client._session
+
+    def answering(self):
+        nonlocal answered
+        answered = True
+        return "yes\n"
+
+    def session(*args, **kwargs):
+        assert answered, "sign-in started before the terminal answer"
+        sessions.append(True)
+        return real_session(*args, **kwargs)
+
+    monkeypatch.setattr(Terminal, "readline", answering)
+    monkeypatch.setattr(file_set_calls.client, "_session", session)
+
+    code, out, _ = run(monkeypatch, "delete", IDENT, terminal=True)
+
+    assert code == 0 and "  state:                  deleting\n" in out
+    assert sessions == [True]
+    assert [name for name, _ in served.requests] == ["DeleteFileSet"]
 
 
 def test_delete_yes_skips_the_prompt_and_nonterminal_never_asks(served, monkeypatch):
@@ -876,6 +1076,17 @@ def test_keep_and_delete_have_no_json_option(action):
     assert refused.value.code == 2
 
 
+@pytest.mark.parametrize("option", ["--y", "--remove-n"])
+def test_delete_rejects_abbreviated_options_as_wrong_use_without_a_request(
+    served, monkeypatch, option
+):
+    with pytest.raises(SystemExit) as refused:
+        run(monkeypatch, "delete", IDENT, option)
+
+    assert refused.value.code == 2
+    assert served.requests == []
+
+
 def test_refusal_wrong_use_and_connection_errors_keep_their_exit_codes(
     served, tmp_path, monkeypatch
 ):
@@ -938,6 +1149,44 @@ def test_validation_errors_name_actual_cli_options(served, tmp_path, monkeypatch
 
     assert (code, out) == (2, "")
     assert wanted in err and unwanted not in err
+
+
+def test_upload_diagnostic_preserves_literal_replacement_tokens_in_a_folder(
+    served, tmp_path, monkeypatch
+):
+    root = tmp_path / "folder `nest.file_sets()` file_set_id"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"faces")
+
+    code, out, err = run(monkeypatch, "upload", str(root), "--exclude", "*")
+
+    assert (code, out) == (2, "")
+    assert err == (
+        f"nest: --exclude took every file of the folder {root}, so there is no file to send.\n"
+    )
+
+
+def test_resume_unmatched_pattern_names_exclude_and_preserves_literal_tokens(
+    served, tmp_path, monkeypatch
+):
+    root = folder(tmp_path)
+    real_seal = file_set_calls.seal
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls, "seal", interrupted)
+    assert run(monkeypatch, "upload", str(root))[0] == 130
+    monkeypatch.setattr(file_set_calls, "seal", real_seal)
+    pattern = "absent `nest.file_sets()` file_set_id"
+
+    code, out, err = run(monkeypatch, "upload", str(root), "--resume", IDENT, "--exclude", pattern)
+
+    assert (code, out) == (2, "")
+    assert err == (
+        f'nest: The pattern "{pattern}" of --exclude matches no file in the folder. '
+        f"The ID of the file set is {IDENT}.\n"
+    )
 
 
 def test_a_file_in_the_way_has_no_take_up_again_advice(served, tmp_path, monkeypatch):
@@ -1128,6 +1377,55 @@ def test_real_preflight_no_room_gets_retry_advice_without_a_store_request(
 
     assert (code, out) == (1, "") and store.link_requests == []
     assert "Nothing was written" in err and "Take the download up again" in err
+
+
+def fail_at_file_stage(monkeypatch, stage, number):
+    """Makes temporary-file creation or the final rename fail with `number`."""
+
+    def full(*args, **kwargs):
+        raise OSError(number, os.strerror(number), "temporary.part")
+
+    if stage == "create":
+        monkeypatch.setattr(file_transfer, "_created", full)
+        return
+
+    def no_link(*args, **kwargs):
+        raise OSError(errno.EPERM, "A link cannot be made here")
+
+    monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(os, "rename", full)
+
+
+@pytest.mark.parametrize("stage", ["create", "final rename"])
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT], ids=["ENOSPC", "EDQUOT"])
+def test_real_no_room_at_creation_or_final_rename_gets_retry_advice(
+    served, store, tmp_path, monkeypatch, stage, number
+):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    fail_at_file_stage(monkeypatch, stage, number)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert "has no space left" in err and "Take the download up again" in err
+    assert store.link_requests == ([] if stage == "create" else ["GET"])
+    assert [path for path in outdir.rglob("*") if not path.is_dir()] == []
+
+
+@pytest.mark.parametrize("stage", ["create", "final rename"])
+def test_permanent_creation_and_final_rename_errors_keep_errno_and_get_no_advice(
+    served, store, tmp_path, monkeypatch, stage
+):
+    outdir = uploaded_one(served, store, tmp_path, monkeypatch)
+    fail_at_file_stage(monkeypatch, stage, errno.EROFS)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert os.strerror(errno.EROFS) in err
+    assert "Take the download up again" not in err and "nest files download" not in err
+    assert store.link_requests == ([] if stage == "create" else ["GET"])
+    assert [path for path in outdir.rglob("*") if not path.is_dir()] == []
 
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl makes no certificate")

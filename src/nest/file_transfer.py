@@ -1477,11 +1477,11 @@ def _receive_file(
         `_Stopped`: `stop` said so.
         [`errors.FileTransferError`]: The folder of the path has no room
             left for the file, as the system says with `ENOSPC` or `EDQUOT`
-            at a write or at the close of the file: the folder is named with
-            the file.
+            when its temporary file is made, written or closed: the folder is
+            named with the file.
         `OSError`: The folder of the path could not be opened, or the file
-            could not be made in it or written; where the system named only
-            the temporary name, the path in the folder is on it.
+            could not be made in it or written for another reason; where the
+            system named only the temporary name, the path in the folder is on it.
         `KeyboardInterrupt`: The user ended the reading.
 
     In each of these endings the file made in the folder is removed again.
@@ -1495,6 +1495,8 @@ def _receive_file(
         except FileExistsError:
             raise _received(link, ident, "no temporary name was free in the folder of its path.")
         except OSError as error:
+            if error.errno in NO_ROOM:
+                raise _no_room(link, ident, root) from None
             raise _placed(error, os.path.join(root.given, where)) from None
         try:
             _answered(link, ident, out, opener, stop)
@@ -1845,9 +1847,10 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
         `FileExistsError`: A file that is not the same, a link or a folder is
             in the place of the file; the path in the folder is on it.
         [`errors.FileTransferError`]: The temporary file is no longer the file
-            that was written.
+            that was written, or the folder has no room left to give it its
+            final name (`ENOSPC` or `EDQUOT`).
         `OSError`: The folder of the path cannot be opened, or the system
-            refuses the name; the path in the folder is on it.
+            refuses the name for another reason; the path in the folder is on it.
     """
     entry = manifest.Entry(link.path, link.size, link.sha256)
     name = link.path.rpartition("/")[2]
@@ -1877,6 +1880,8 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
                 renamed = True
             return True
         except OSError as error:
+            if error.errno in NO_ROOM:
+                raise _no_room(link, ident, root) from None
             raise _placed(error, os.path.join(root.given, written.where)) from None
         finally:
             if not renamed:
