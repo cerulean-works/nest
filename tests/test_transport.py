@@ -173,6 +173,7 @@ class _FakeHpcContract(_ContractBase):
             backend.status(1)
 
     def test_sbatch_timeout_is_unknown_and_never_resubmitted(self):
+        self.enterContext(self.hpc.timeout_from_hung_command())
         backend = self.make_backend(ssh_timeout=1)
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         with self.assertRaises(SubmissionUnknownError):

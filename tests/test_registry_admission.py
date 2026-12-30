@@ -1247,6 +1247,10 @@ class DatabaseFailureTests(_Base):
 class UnknownOutcomeTests(_Base):
     ssh_timeout = 1.0
 
+    def setUp(self):
+        super().setUp()
+        self.enterContext(self.hpc.timeout_from_hung_command())
+
     def test_lost_sbatch_acknowledgement_is_unknown_and_never_resubmitted(self):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(lambda: self.submit(x_nest_idempotency_key="run-1"))
