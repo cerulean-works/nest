@@ -2,7 +2,7 @@
 	import { Button } from '@cerulean-works/ui';
 	import Notice from '#lib/components/Notice.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import { leftOutDifferently, uncountedText, type Uncounted } from '#lib/usage.ts';
+	import { cpuUncountedText, uncountedText, type Uncounted } from '#lib/usage.ts';
 
 	let {
 		uncounted,
@@ -23,9 +23,7 @@
 	// Both figures leave out the same running, pending and unavailable attempts. Each
 	// judges the incomplete ones by its own rule, and this page knows only their
 	// counts, so the second notice appears wherever either leaves any out.
-	const cpuLeft = $derived(
-		cpuUncounted && leftOutDifferently(cpuUncounted, uncounted) ? uncountedText(cpuUncounted) : null
-	);
+	const cpuLeft = $derived(cpuUncounted ? cpuUncountedText(cpuUncounted, uncounted) : null);
 </script>
 
 <!-- What the figures leave out, so a total is never read as complete when it isn't. -->
