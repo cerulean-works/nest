@@ -59,9 +59,10 @@ The CPU-hours are left out by the same `running`, `pending` and `unavailable`
 attempts. For `incomplete` each figure has its own rule: an attempt is incomplete
 for the CPU-hours when its record has no `cpu=` or no start and end. The Console
 knows only the counts, not which attempts they are, so when either figure leaves
-an attempt out as incomplete it shows a second notice as well, *For the
-CPU-hours: …*, with the counts of the CPU-hours. An attempt without `cpu=` is
-never counted as zero.
+an attempt out as incomplete it shows a notice for each that leaves any out, *For
+the GPU-hours: …* and *For the CPU-hours: …*, with the counts of that figure.
+Where both leave out the same attempts, one notice says so for both. An attempt
+without `cpu=` is never counted as zero.
 
 ### Time ranges
 
@@ -86,8 +87,8 @@ read made after the range changes ends after the same 30 seconds, and their firs
 read has no limit. They do not check the shape of an answer.
 
 *This month* is the UTC month in which it was picked or tried again. An answer
-that comes just after that month has ended still shows it, until the range is
-picked again.
+that comes just after that month has ended still shows it, until another range
+is picked and *This month* again.
 
 ### CPU-hours
 

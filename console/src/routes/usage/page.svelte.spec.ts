@@ -5,6 +5,7 @@ import { holdRequests, settled, type Asked } from '../../test-stubs/requests.ts'
 import AdminPage from '../admin/usage/+page.svelte';
 import ProjectPage from '../projects/[id]/usage/+page.svelte';
 import OwnPage from './+page.svelte';
+import { sumUncounted } from '#lib/usage.ts';
 
 const none = { running: 0, pending: 0, unavailable: 0, incomplete: 0, total: 0 };
 const figures = (gpu_hours: number) => ({
@@ -147,43 +148,119 @@ describe.each(Object.keys(PAGES))('the %s usage page, another range picked', (na
 	});
 });
 
-describe('what the totals of one’s Projects leave out', () => {
+describe('what the figures leave out', () => {
 	const pending = (n: number) => ({ ...none, pending: n, total: n });
 	const incomplete = { ...none, incomplete: 1, total: 1 };
-	const GPU = 'In these Projects’ totals: ';
-	const CPU = 'In these Projects’ CPU-hours totals: ';
-	const RECORD = '1 attempt isn’t counted: 1 without a complete Slurm record.';
-	const WAITING = '3 attempts aren’t counted: 3 waiting for Slurm accounting.';
-
-	it.each([
+	const RECORD = {
+		en: '1 attempt isn’t counted: 1 without a complete Slurm record.',
+		'zh-TW': '有 1 次嘗試未計入，其中 1 次沒有完整的 Slurm 紀錄。'
+	};
+	const WAITING = {
+		en: '3 attempts aren’t counted: 3 waiting for Slurm accounting.',
+		'zh-TW': '有 3 次嘗試未計入，其中 3 次在等待 Slurm 資源使用紀錄。'
+	};
+	/** How a notice names the figure it is about: the page's own figures, and the Projects' totals. */
+	const FACTS = {
+		en: { both: '', gpu: 'For the GPU-hours: ', cpu: 'For the CPU-hours: ' },
+		'zh-TW': { both: '', gpu: '就 GPU 小時而言：', cpu: '就 CPU 小時而言：' }
+	};
+	const TOTALS = {
+		en: {
+			both: 'In these Projects’ totals: ',
+			gpu: 'In these Projects’ GPU-hours totals: ',
+			cpu: 'In these Projects’ CPU-hours totals: '
+		},
+		'zh-TW': {
+			both: '在這些專案的總計中，',
+			gpu: '在這些專案的 GPU 小時總計中，',
+			cpu: '在這些專案的 CPU 小時總計中，'
+		}
+	};
+	type Said = ['both' | 'gpu' | 'cpu', typeof RECORD][];
+	/** What two figures leave out of the GPU-hours and of the CPU-hours, and what is said of it. */
+	const CASES: [string, (typeof none)[], (typeof none)[], Said][] = [
 		['nothing', [none, none], [none, none], []],
-		['attempts of the CPU-hours only', [none, none], [none, incomplete], [CPU + RECORD]],
+		['attempts of the GPU-hours only', [none, incomplete], [none, none], [['gpu', RECORD]]],
+		['attempts of the CPU-hours only', [none, none], [none, incomplete], [['cpu', RECORD]]],
 		[
 			'the same attempts of both, said once',
 			[pending(1), pending(2)],
 			[pending(1), pending(2)],
-			[GPU + WAITING]
+			[['both', WAITING]]
 		],
 		[
 			'different attempts of each',
 			[pending(1), pending(2)],
 			[none, incomplete],
-			[GPU + WAITING, CPU + RECORD]
+			[
+				['gpu', WAITING],
+				['cpu', RECORD]
+			]
+		],
+		[
+			'incomplete attempts of each, which may not be the same',
+			[none, incomplete],
+			[incomplete, none],
+			[
+				['gpu', RECORD],
+				['cpu', RECORD]
+			]
 		]
-	])('names %s', async (_, gpu, cpu, said) => {
-		const projects = gpu.map((uncounted, i) => ({
-			id: `p${i}`,
-			name: `Lab ${i}`,
-			role: 'member',
-			own: figures(0),
-			total: { ...figures(0), uncounted, cpu_uncounted: cpu[i] }
-		}));
-		const usage = { ...PAGES.own.answer(1), projects };
-		const view = render(OwnPage as unknown as Component<{ data: object }>, {
-			data: { shell: SHELL, ...PAGES.own.data(usage) }
+	];
+	afterEach(() => {
+		document.documentElement.lang = 'en';
+		delete document.documentElement.dataset.locales;
+	});
+
+	/** The page's sentences that say something is left out, in `lang`. */
+	async function left(lang: 'en' | 'zh-TW', page: unknown, data: object) {
+		document.documentElement.dataset.locales = 'en zh-TW';
+		document.documentElement.lang = lang;
+		const { container } = await render(page as Component<{ data: object }>, {
+			data: { shell: SHELL, ...data }
 		});
 		await settled();
-		const lines = [...view.container.querySelectorAll('p')].map((p) => p.textContent!.trim());
-		expect(lines.filter((l) => l.startsWith('In these'))).toEqual(said);
+		// The innermost elements only: a notice and the box around it have the same text.
+		return [...container.querySelectorAll('*')]
+			.filter(
+				(e) => !e.children.length && /(isn|aren)’t counted: |次嘗試未計入/.test(e.textContent!)
+			)
+			.map((e) => e.textContent!.trim());
+	}
+	const expected = (
+		said: Said,
+		names: Record<'both' | 'gpu' | 'cpu', string>,
+		lang: 'en' | 'zh-TW'
+	) => said.map(([which, text]) => names[which] + text[lang]);
+
+	describe.each(['en', 'zh-TW'] as const)('in %s', (lang) => {
+		describe.each(Object.keys(PAGES))('on the %s usage page', (name) => {
+			it.each(CASES)('is %s', async (_, gpu, cpu, said) => {
+				const usage = PAGES[name].answer(1) as Record<string, object>;
+				const whole = {
+					...figures(1),
+					uncounted: sumUncounted(gpu),
+					cpu_uncounted: sumUncounted(cpu)
+				};
+				usage[name === 'own' ? 'own' : 'total'] = whole;
+				expect(await left(lang, PAGES[name].page, PAGES[name].data(usage))).toEqual(
+					expected(said, FACTS[lang], lang)
+				);
+			});
+		});
+
+		it.each(CASES)('is, in the totals of one’s Projects, %s', async (_, gpu, cpu, said) => {
+			const projects = gpu.map((uncounted, i) => ({
+				id: `p${i}`,
+				name: `Lab ${i}`,
+				role: 'member',
+				own: figures(0),
+				total: { ...figures(0), uncounted, cpu_uncounted: cpu[i] }
+			}));
+			const usage = { ...PAGES.own.answer(1), projects };
+			expect(await left(lang, OwnPage, PAGES.own.data(usage))).toEqual(
+				expected(said, TOTALS[lang], lang)
+			);
+		});
 	});
 });
