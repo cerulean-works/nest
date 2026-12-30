@@ -1412,7 +1412,8 @@ def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Gener
     Each thread's transport clock is shifted by that thread's waits, because a bounded
     command (`run_bounded`) sets its deadline before it starts the process. Only a
     command that a hang fault intercepts keeps the transport's own timeout; a normal
-    command uses at least the product default SSH timeout.
+    command with no explicit timeout uses at least the product default SSH timeout.
+    An explicit timeout is kept as passed.
     """
     from nest.backends import transport as transport_module
     from nest.config import DEFAULT_SSH_TIMEOUT
@@ -1449,8 +1450,8 @@ def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Gener
     def process_with_default_timeout(
         self, command: str, input: bytes | None = None, *, timeout: float | None = None
     ) -> subprocess.CompletedProcess[bytes]:
-        if not _matches_hang_fault(state, command):
-            timeout = max(timeout or self.timeout, DEFAULT_SSH_TIMEOUT)
+        if timeout is None and not _matches_hang_fault(state, command):
+            timeout = max(self.timeout, DEFAULT_SSH_TIMEOUT)
         return process(self, command, input, timeout=timeout)
 
     def bounded_with_default_timeout(self, command: str, limit: int) -> bytes:

@@ -296,6 +296,29 @@ class SSHReadyGuardTests(unittest.TestCase):
             self.assertTrue(process.stdout.closed)
             self.assertTrue(process.stderr.closed)
 
+    def test_a_short_transport_limit_keeps_explicit_and_hung_timeouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hpc = FakeHpc(Path(directory) / "hpc", nvidia_driver=False, project_checkout=False)
+            settings = hpc.controller_settings()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {k: v for k, v in settings.items() if k.startswith(("PATH", "FAKE_"))},
+                ),
+                hpc.timeout_from_hung_command(),
+            ):
+                transport = ControllerSSHTransport(_config(ssh_host=hpc.host, ssh_timeout=1.0))
+                result = transport.run("sleep 2; echo ok")
+                self.assertEqual((result.returncode, result.stdout), (0, b"ok\n"))
+                self.assertEqual(transport.run_bounded("sleep 2; echo ok", 100), b"ok\n")
+                with self.assertRaisesRegex(SSHTimeoutError, "after 0.5 seconds"):
+                    transport.run("exec sleep 2", timeout=0.5)
+                hpc.hang_ssh("sleep 60")
+                with self.assertRaisesRegex(SSHTimeoutError, "after 1 seconds"):
+                    transport.run("sleep 60")
+                with self.assertRaisesRegex(SSHTimeoutError, "after 1 seconds"):
+                    transport.run_bounded("sleep 60", 100)
+
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):
     """The Controller's own SSH, as the Controller builds it today (Mode A)."""
