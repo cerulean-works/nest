@@ -350,8 +350,9 @@ def test_an_answer_of_the_store_that_is_no_http_answer_names_the_file_and_nothin
 
 
 def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_path):
-    """A link with no scheme is refused by `urllib` before any byte is sent. Its
-    error holds the link itself."""
+    """A link with no scheme is refused before any byte is sent, as a link that
+    no request can be made for. Its error names the file, says that no request
+    was made and holds no part of the link."""
     body = body_of(10)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
@@ -362,7 +363,8 @@ def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_p
 
     error = failed.value
     assert str(error) == (
-        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+        "The file a.bin (place 0) could not be sent: its link is one that no request can be "
+        "made for, so no request was made."
     )
     assert (error.path, error.place, error.status) == ("a.bin", 0, None)
     shown = everything_of(error)
@@ -373,7 +375,8 @@ def test_a_link_that_urllib_refuses_names_the_file_and_nothing_else(store, tmp_p
 
 def test_a_header_with_a_line_break_names_the_file_and_nothing_else(store, tmp_path):
     """A header of the link that holds a line break is refused when the request
-    is built, before any byte is sent. Its error holds the value of the header."""
+    is built, before any byte is sent, as a link that no request can be made
+    for. Its error holds the value of the header."""
     body = body_of(10)
     where = tmp_path / "a.bin"
     where.write_bytes(body)
@@ -385,7 +388,8 @@ def test_a_header_with_a_line_break_names_the_file_and_nothing_else(store, tmp_p
 
     error = failed.value
     assert str(error) == (
-        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+        "The file a.bin (place 0) could not be sent: its link is one that no request can be "
+        "made for, so no request was made."
     )
     assert (error.path, error.place, error.status) == ("a.bin", 0, None)
     assert "canary" not in everything_of(error)

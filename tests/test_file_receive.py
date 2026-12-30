@@ -1247,7 +1247,8 @@ def test_no_error_of_a_read_keeps_the_link_behind_it(store, tmp_path):
 
 def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, tmp_path):
     """A link whose scheme is not `http` or `https`, as `file:`, `data:` or
-    one with no scheme, ends the read before any request is made with
+    one with no scheme, and a link with no host or a port that is no
+    number, ends the read before any request is made with
     `FileTransferError` that names the file and holds neither the link nor
     its text: before, the link was in the `ValueError` of `urllib`. No file
     is left in the folder."""
@@ -1265,7 +1266,14 @@ def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, t
 
     ask = file_transfer._opener.__wrapped__()
     ask.add_handler(Refusing())
-    for url in ("file:///etc/hosts", "data:text/plain,faces", "of/the/test", "http://[::1"):
+    for url in (
+        "file:///etc/hosts",
+        "data:text/plain,faces",
+        "of/the/test",
+        "http://[::1",
+        "http:///of/the/test",
+        "http://of.the.test:port/of/the/link",
+    ):
         link_now = dataclasses.replace(link, url=url)
 
         def reading(given=link_now):
@@ -1274,7 +1282,8 @@ def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, t
         error = take_error(reading)
 
         assert str(error).endswith(
-            "could not be received: its link is not one of HTTP or HTTPS, so no request was made."
+            "could not be received: its link is one that no request can be made for, "
+            "so no request was made."
         )
         assert (error.path, error.status, error.file_set_id) == (NAMED, None, SET)
         assert url not in str(error) + repr(vars(error))

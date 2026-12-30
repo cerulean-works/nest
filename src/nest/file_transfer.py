@@ -708,6 +708,7 @@ class _Body:
 
     Raises [`errors.FileChangedError`]: from `read`, when the file is not the
         one the link was made for. The store then gets no last block.
+
     """
 
     def __init__(
@@ -779,6 +780,32 @@ class _Body:
         return take
 
 
+def _no_request(url: str) -> bool:
+    """Whether no request can be made for `url`, so that none is to be made
+    or tried again: the link has no scheme that is HTTP or HTTPS, no host, a
+    port that is no number or out of its range, or it cannot be cut into its
+    parts. It is looked at before any request: `urllib` refuses such a link
+    or asks for it wrongly, and the next try would end the same way."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme, host = parts.scheme, parts.hostname
+        _ = parts.port
+    except ValueError:
+        return True
+    return scheme not in ("http", "https") or not host
+
+
+def _no_request_error(link: FileLink, place: str) -> FileTransferError:
+    """The error of a file whose link no request can be made for: it names
+    the file and says that no request was made, and holds no part of the
+    link."""
+    return FileTransferError(
+        f"{place}: its link is one that no request can be made for, so no request was made.",
+        link.path,
+        link.place,
+    )
+
+
 REFUSED = (401, 403)
 """The statuses with which the store refuses a link, as it answers 401 or 403
 to a link that ran out or was not signed right. A send and a download read them
@@ -846,9 +873,10 @@ def _send_file(
     A try the next may mend raises [`_Again`] with the error that ends the file
     when the tries are over: the store could not be reached or timed out, the
     connection broke, or it answered with one of [`AGAIN`]. Every other ending
-    raises its error as it is, also a refusal of the link ([`REFUSED`]), a
-    certificate of the store that does not check out and a link that `urllib`
-    refuses before any request.
+    raises its error as it is, also a refusal of the link ([`REFUSED`]) and
+    a certificate of the store that does not check out. A link that no request
+    can be made for ([`_no_request`]) ends the try before the file is opened,
+    with no request made.
 
     Args:
         link (`FileLink`): The link of the file and what it was made for.
@@ -872,19 +900,21 @@ def _send_file(
         [`errors.FileChangedError`]: The file is not the one the link was made
             for. The store got no last block of it.
         [`errors.FileSetBusyError`]: The store refused the link.
-        [`errors.FileTransferError`]: The store answered another status, or
-            could not be reached; or its answer could not be read, or the link
-            is one that `urllib` refuses. Also when the store answered that
-            the file was taken and the whole file was not sent; that answer
-            names its status.
+        [`errors.FileTransferError`]: No request was made for the link, as
+            it is one that no request can be made for; the store answered
+            another status or could not be reached; or its answer could not
+            be read. Also when the store answered that the file was taken
+            and the whole file was not sent; that answer names its status.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
+    if _no_request(link.url):
+        raise _no_request_error(link, place)
     source, before = _opened(root, link.path)
     with source:
         if before.st_size != link.size:
             raise _changed(link.path)
         body = _Body(source, before, link, stop)
-        status, failed, again, stopped = None, False, False, False
+        status, refused, failed, again, stopped = None, False, False, False, False
         try:
             # Made here: a link that urllib refuses raises ValueError, with the link
             # in the text of that error.
@@ -905,19 +935,27 @@ def _send_file(
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
+        except http.client.InvalidURL:
+            # `http.client` refuses the link before it sends anything, as one
+            # with a control character in its path: no request was made.
+            refused = True
         except http.client.HTTPException:
             # An answer of the store with a bad status line raises HTTPException,
             # and its text holds the line the store wrote: the connection broke.
             again = True
-        except ValueError:
-            # A link that `urllib` refuses, before any request was made.
-            failed = True
+        except ValueError as error:
+            # A link that `urllib` refuses, before any request was made. An
+            # error of `ssl` is a `ValueError` too: it is one of the store,
+            # which could not be reached, as before.
+            failed, refused = isinstance(error, OSError), not isinstance(error, OSError)
         except OSError as error:
             failed, again = _certificate(error), not _certificate(error)
         # The errors are made here and not in the blocks above: an error of
         # `urllib` holds the link, and no error of the SDK may keep it.
         if stopped:
             raise _Stopped
+        if refused:
+            raise _no_request_error(link, place)
         if failed:
             raise FileTransferError(
                 f"{place}: the file store could not be reached.", link.path, link.place
@@ -1261,8 +1299,9 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     Raises:
         [`errors.FileSetBusyError`]: The store refused the link, as it answers
             [`REFUSED`]. The file waits for a new round with a new link.
-        [`errors.FileTransferError`]: The link is not one of HTTP or HTTPS,
-            and no request was made for it; the store answered another status
+        [`errors.FileTransferError`]: No request was made for the link, as
+            it is not one of HTTP or HTTPS, has no host or a port that is no
+            number; the store answered another status
             than one that takes the file or one of [`AGAIN`], could not be
             reached, or its answer could not be read to the end. No error
             keeps the link: the errors are made outside the blocks that handle
@@ -1274,13 +1313,9 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
             it.
     """
     ask = opener if opener is not None else _opener()
-    try:
-        scheme = urllib.parse.urlsplit(link.url).scheme
-    except ValueError:
-        scheme = ""
-    if scheme not in ("http", "https"):
+    if _no_request(link.url):
         raise _received(
-            link, ident, "its link is not one of HTTP or HTTPS, so no request was made."
+            link, ident, "its link is one that no request can be made for, so no request was made."
         )
     # Made here: a link that urllib refuses raises ValueError, with the link
     # in the text of that error.

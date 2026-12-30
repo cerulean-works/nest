@@ -11,6 +11,7 @@ request.
 
 import errno
 import http.client
+import socket
 import ssl
 import urllib.error
 import urllib.request
@@ -652,3 +653,127 @@ def test_a_pause_is_about_its_length_with_a_random_part_of_at_most_its_half():
 
         assert all(about / 2 <= length < about * 3 / 2 for length in lengths)
         assert len(set(lengths)) > 1
+
+
+def unrequestable(monkeypatch) -> list[str]:
+    """An opener that notes each request it is asked to make and makes none:
+    a link that comes this far was not refused before the request."""
+    asked: list[str] = []
+    real = file_transfer._opener
+
+    class Refusing(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_open(self, request):
+            asked.append(request.get_method())
+            raise AssertionError("a request was made")
+
+    def noting():
+        # A new opener each time: the one of the module is kept and shared.
+        opener = real.__wrapped__()
+        opener.add_handler(Refusing())
+        return opener
+
+    monkeypatch.setattr(file_transfer, "_opener", noting)
+    return asked
+
+
+REFUSED_LINK = "its link is one that no request can be made for, so no request was made."
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "of/the/test",
+        "ftp://of.the.test/of/the/link",
+        "http:///of/the/link",
+        "http://of.the.test:port/of/the/link",
+        "http://[::1",
+    ],
+    ids=[
+        "no scheme",
+        "another scheme",
+        "no host",
+        "a port that is no number",
+        "not cut",
+    ],
+)
+def test_a_link_of_a_send_that_no_request_can_be_made_for_ends_the_file(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    url,
+):
+    """A link of a send that `urllib` refuses, or would ask for with another
+    scheme or no host, ends the file before any request is made: the link
+    is looked at first. `FileTransferError` names the file and says that no
+    request was made. Nothing of the link is on the error, the file is not
+    tried again, and neither the opener nor the store is asked for
+    anything. Before,
+    some of these links were tried again three times, as one the store
+    could not be reached, and another was asked for."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, url, {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+    asked = unrequestable(monkeypatch)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls._files_sent(
+            OnTheWire([link]),
+            SET,
+            0,
+            absent,
+            where,
+            1,
+            walked.entries,
+            ask=file_set_calls.upload_links,
+        )
+
+    assert str(refused.value) == f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
+    assert (refused.value.path, refused.value.place) == ("a.bin", 0)
+    assert url not in str(refused.value) + repr(vars(refused.value))
+    assert asked == [] and store.link_requests == []
+    assert pauses.lengths == []
+
+
+def test_a_link_that_http_client_refuses_before_it_sends_anything_ends_the_file(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+):
+    """A link of a send whose path holds a control character is one that
+    `http.client` refuses before it sends anything. The send ends with the
+    error of a link refused before any request; nothing is looked up on the
+    network, the store is asked for nothing and the file is not tried
+    again. Before, the link was tried again three times."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, "http://of.the.test/of\x00the/link", {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+
+    def looking(*given, **named):
+        del given, named
+        raise AssertionError("a request was made")
+
+    monkeypatch.setattr(socket, "getaddrinfo", looking)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls._files_sent(
+            OnTheWire([link]),
+            SET,
+            0,
+            absent,
+            where,
+            1,
+            walked.entries,
+            ask=file_set_calls.upload_links,
+        )
+
+    assert str(refused.value) == f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
+    assert "the/link" not in str(refused.value) + repr(vars(refused.value))
+    assert store.link_requests == [] and pauses.lengths == []
