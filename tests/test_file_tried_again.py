@@ -1005,3 +1005,68 @@ def test_a_tls_handshake_that_times_out_is_tried_again(
     assert len(taken) == 3
     assert store.link_requests == []
     assert pauses.lengths == ABOUT
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+def test_no_other_file_starts_while_the_caller_does_not_have_the_error_yet(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    way,
+    pauses,
+):
+    """Two files and one worker. The store answers 503 to each of the three
+    tries of the first file. The thread of the caller is held from the
+    moment the worker raised the error of that file until every other file
+    of the round is done or five seconds passed: no other file starts
+    meanwhile, as the worker stopped the round before it raised. Three
+    requests are made in all, and the store keeps nothing. Before, the next
+    file started while the thread of the caller did not have the error
+    yet."""
+    where = folder(tmp_path, ("a.bin", BODY), ("b.bin", b"of the second file"))
+    out = tmp_path / "out"
+    name = "_send_file" if way == "send" else "_receive_file"
+    real, started = getattr(file_transfer, name), []
+
+    def counting(link, *given, **named):
+        started.append(link.path)
+        return real(link, *given, **named)
+
+    monkeypatch.setattr(file_transfer, name, counting)
+    completed, waited = file_set_calls.as_completed, Event()
+
+    def holding(futures, *given, **named):
+        for future in completed(futures, *given, **named):
+            if future.exception() is not None and not waited.is_set():
+                waited.set()
+                until = time.monotonic() + 5.0
+                others = [other for other in futures if other is not future]
+                while not all(other.done() for other in others) and time.monotonic() < until:
+                    time.sleep(0.01)
+            yield future
+
+    monkeypatch.setattr(file_set_calls, "as_completed", holding)
+    store.then(status=503, times=3)
+    if way == "download":
+        nest.send_files(where)
+        store.link_requests.clear()
+        store.answers.clear()
+        store.then(status=503, times=3)
+
+    with pytest.raises(FileTransferError, match=" HTTP 503. It was tried 3 times.") as failed:
+        if way == "send":
+            nest.send_files(where, jobs=1)
+        else:
+            nest.download_files(IDENT, out, jobs=1)
+
+    assert waited.is_set() and failed.value.path == "a.bin"
+    assert started == ["a.bin"] * 3
+    assert store.link_requests == [METHOD[way]] * 3
+    assert pauses.lengths == ABOUT
+    if way == "download":
+        # The files of the set are those of the send that made it.
+        assert held(store) == [BODY, b"of the second file"]
+        nothing_left(tmp_path)
+    else:
+        assert held(store) == []
