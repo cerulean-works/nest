@@ -549,25 +549,29 @@ class ViewTests(_Base):
         "created_at",
     )
 
-    def test_only_the_maker_the_owner_and_the_admins_see_the_label(self):
-        """Every member gets the same twelve fields; the label comes with the right
-        to read the names."""
-        ident = self.prepared("seal", self.users["creator"])
+    def test_only_a_reader_sees_the_label_and_manifest_hash(self):
+        """Names and the manifest hash need FILE_SET_READ; kept and expiry do not."""
+        ident = self.prepared("keep", self.users["creator"])
         row = self.store.get(ident)
+        self.assertEqual(row.manifest_sha256, SEALED)
         for name in MEMBERS:
             with self.subTest(caller=name):
                 seen = self.service.get(self.caller(name), ident)
-                self.assertEqual(
-                    seen.label, LABEL if name in {"creator", "owner", "admin"} else None
-                )
+                reader = name in {"creator", "owner", "admin"}
+                self.assertEqual(seen.label, LABEL if reader else None)
                 for field in self.PUBLIC:
-                    self.assertEqual(getattr(seen, field), getattr(row, field))
-        own = self.prepared("seal", self.users["late_viewer"])
-        self.assertEqual(self.service.get(self.caller("late_viewer"), own).label, LABEL)
+                    expected = getattr(row, field)
+                    if field == "manifest_sha256" and not reader:
+                        expected = None
+                    self.assertEqual(getattr(seen, field), expected, field)
+        own = self.prepared("keep", self.users["late_viewer"])
+        seen = self.service.get(self.caller("late_viewer"), own)
+        self.assertEqual((seen.label, seen.manifest_sha256), (LABEL, SEALED))
 
-    def test_a_view_holds_no_maker(self):
-        """The maker is known to the Policy only; no view tells who made the set."""
+    def test_a_view_holds_no_hash_and_no_maker(self):
+        """No file/page hash or maker is exposed; an unsealed manifest hash is null."""
         made = self.service.create(self.caller("owner"), self.lab, "inputs", limits=self.limits)
+        self.assertIsNone(made.manifest_sha256)
         self.assertEqual(
             sorted(field.name for field in dataclasses.fields(made)),
             sorted([*self.PUBLIC, "label"]),
@@ -1458,8 +1462,8 @@ class DaysTests(_Waiting):
 
 class ListTests(_Base):
     def test_every_member_lists_the_sets_of_a_project_and_only_a_reader_sees_the_label(self):
-        own = self.prepared("see", self.users["creator"])
-        late = self.prepared("see", self.users["late_viewer"])
+        own = self.prepared("keep", self.users["creator"])
+        late = self.prepared("keep", self.users["late_viewer"])
         for name in MEMBERS:
             with self.subTest(caller=name):
                 listed = self.service.list(self.caller(name), self.lab)
@@ -1473,7 +1477,10 @@ class ListTests(_Base):
                     self.assertEqual(view.label, LABEL if reader else None)
                     row = self.store.get(view.id)
                     for field in ViewTests.PUBLIC:
-                        self.assertEqual(getattr(view, field), getattr(row, field))
+                        expected = getattr(row, field)
+                        if field == "manifest_sha256" and not reader:
+                            expected = None
+                        self.assertEqual(getattr(view, field), expected, field)
                 self.assertEqual(
                     self.service.list(self.caller(name), self.lab, after=late)[0].id, own
                 )

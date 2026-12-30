@@ -2,9 +2,11 @@
 
 import io
 import json
+import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import cast
 from uuid import UUID
 
 import grpc
@@ -40,6 +42,22 @@ def run(monkeypatch, *argv):
     return code, out.getvalue(), err.getvalue()
 
 
+def continuation(err):
+    """The last continuation command, which occupies one diagnostic line."""
+    lines = [line for line in err.splitlines() if line.startswith("nest files ")]
+    assert lines
+    return lines[-1]
+
+
+def parsed_continuation(command):
+    """Replay a command through the supported shell and the real CLI parser."""
+    script = f"set -- {command}\nprintf '%s\\0' \"$@\""
+    answered = subprocess.run(["bash", "-c", script], check=True, capture_output=True)
+    words = [word.decode() for word in answered.stdout.split(b"\0")[:-1]]
+    assert words[0] == "nest"
+    return cli._parser().parse_args(words[1:])
+
+
 def folder(tmp_path):
     root = tmp_path / "input"
     root.mkdir()
@@ -47,6 +65,52 @@ def folder(tmp_path):
     (root / "also.tmp").write_bytes(b"left out")
     (root / ".env").write_bytes(b"not sent")
     return root
+
+
+@pytest.mark.parametrize("action", ["upload", "download"])
+def test_continuation_round_trips_raw_arguments_through_shell_and_parser(action):
+    directory = "-dir __IDENT__ space *?[x]'\"$();\\"
+    patterns = ["-secret", "glob __IDENT__ space *?'\"$();\\"]
+    argv = ["files", action, "--jobs", "7", "--json"]
+    if action == "upload":
+        argv += ["--exclude=-secret", f"--exclude={patterns[1]}", "--", directory]
+    else:
+        argv += [IDENT, "--", directory]
+    args = cli._parser().parse_args(argv)
+
+    command = cli._file_command(args, IDENT)
+    replayed = parsed_continuation(command)
+
+    assert replayed.directory == directory
+    assert getattr(replayed, "exclude", []) == (patterns if action == "upload" else [])
+    assert (replayed.jobs, replayed.json) == (7, True)
+    if action == "download":
+        assert replayed.file_set_id == IDENT
+    else:
+        assert replayed.resume == IDENT
+
+
+@pytest.mark.parametrize(
+    ("action", "in_pattern"), [("upload", False), ("upload", True), ("download", False)]
+)
+def test_control_names_have_repeat_words_and_no_printed_command(action, in_pattern):
+    directory = "folder" if in_pattern else "bad\nfolder\x1b"
+    pattern = "bad\npattern\x1b" if in_pattern else "*.tmp"
+    argv = ["files", action, "--jobs", "7", "--json"]
+    if action == "upload":
+        argv += [f"--exclude={pattern}", "--", directory]
+    else:
+        argv += [IDENT, "--", directory]
+    args = cli._parser().parse_args(argv)
+
+    repeated = cli._file_command(args, IDENT)
+
+    assert repeated.startswith("Repeat the ")
+    assert not repeated.startswith("nest files ")
+    assert not any(letter in repeated for letter in "\n\x1b")
+    assert IDENT in repeated and "--jobs 7" in repeated and "--json" in repeated
+    if action == "upload":
+        assert "--exclude" in repeated
 
 
 @pytest.mark.parametrize("as_json", [False, True])
@@ -73,8 +137,10 @@ def test_upload_sends_only_unexcluded_files_and_separates_output(
     assert code == 0
     assert IDENT in early[0], "the SDK names the ID before the first file is sent"
     assert "file_set_id=" not in err
-    assert f"nest files upload {root} --resume {IDENT} --jobs 1" in err
-    assert "--exclude .env --exclude '*.tmp'" in err
+    continued = parsed_continuation(continuation(err))
+    assert (continued.directory, continued.resume, continued.jobs) == (str(root), IDENT, 1)
+    assert continued.exclude == [".env", "*.tmp"]
+    assert continued.json is as_json
     assert [entry.path for entry in served.service.entries] == ["keep.txt"]
     assert store.link_requests == ["PUT"]
     assert "X-Amz-Signature" not in out + err
@@ -90,16 +156,31 @@ def test_upload_sends_only_unexcluded_files_and_separates_output(
 
 
 def test_upload_error_and_resume_repeat_identical_excludes(served, store, tmp_path, monkeypatch):
-    root = folder(tmp_path)
-    argv = ("upload", str(root), "--jobs", "1", "--exclude", ".env", "--exclude", "*.tmp")
+    root = folder(tmp_path).rename(tmp_path / "input__IDENT__")
+    (root / "__IDENT__").write_bytes(b"left out")
+    argv = (
+        "upload",
+        str(root),
+        "--jobs",
+        "1",
+        "--exclude",
+        ".env",
+        "--exclude",
+        "*.tmp",
+        "--exclude",
+        "__IDENT__",
+        "--json",
+    )
     store.then(status=400)
 
     code, out, err = run(monkeypatch, *argv)
 
     assert (code, out) == (1, "")
     assert served.service.state == "uploading"
-    assert f"nest files upload {root} --resume {IDENT} --jobs 1" in err
-    assert "--exclude .env --exclude '*.tmp'" in err
+    continued = parsed_continuation(continuation(err))
+    assert (continued.directory, continued.resume, continued.jobs) == (str(root), IDENT, 1)
+    assert continued.exclude == [".env", "*.tmp", "__IDENT__"]
+    assert continued.json
     assert "file_set_id=" not in err
     early = []
     real = file_transfer._send_file
@@ -114,11 +195,95 @@ def test_upload_error_and_resume_repeat_identical_excludes(served, store, tmp_pa
     code, out, err = run(monkeypatch, *argv, "--resume", IDENT)
 
     assert code == 0
-    assert err.startswith(f"nest: resuming file set {IDENT}.")
-    assert IDENT in early[0]
-    assert "--exclude .env --exclude '*.tmp'" in err
-    assert out.startswith(f"File set {IDENT}\n")
+    assert "resuming" not in err
+    assert early == [""], "nothing is printed before the set was read"
+    assert json.loads(out)["file_set_id"] == IDENT
     assert [entry.path for entry in served.service.entries] == ["keep.txt"]
+
+
+def test_resume_before_the_first_accepted_page_repeats_the_early_counts(
+    served, tmp_path, monkeypatch
+):
+    root = folder(tmp_path)
+    argv = ("upload", str(root), "--jobs", "2", "--exclude", "*.tmp", "--json")
+    real = file_set_calls._put_pages
+    first = True
+    before_pages = []
+
+    def interrupt_once(*args):
+        nonlocal first
+        if first:
+            first = False
+            raise KeyboardInterrupt
+        before_pages.append(cast(io.StringIO, sys.stderr).getvalue())
+        return real(*args)
+
+    monkeypatch.setattr(file_set_calls, "_put_pages", interrupt_once)
+    code, _, err = run(monkeypatch, *argv)
+
+    assert code == 130
+    assert served.service.hashes == []
+    early = err.splitlines()[0]
+    assert "--exclude leaves them out" in early
+
+    code, out, err = run(monkeypatch, *argv, "--resume", IDENT)
+
+    assert code == 0
+    assert json.loads(out)["file_set_id"] == IDENT
+    assert "resuming" not in err
+    assert before_pages[0].splitlines()[0] == early
+    continued = parsed_continuation(continuation(err))
+    assert continued.exclude == ["*.tmp"]
+    assert (continued.jobs, continued.json) == (2, True)
+
+
+def test_create_without_an_answer_names_the_cli_list_command(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+    served.endings["CreateFileSet"] = [(grpc.StatusCode.UNAVAILABLE, "overloaded")]
+
+    code, out, err = run(monkeypatch, "upload", str(root))
+
+    assert (code, out) == (1, "")
+    assert "nest files list" in err
+    assert "nest.file_sets" not in err
+    assert not any(line.startswith("nest files upload") for line in err.splitlines())
+
+
+def test_five_lost_page_answers_use_the_full_cli_resume_command(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+    monkeypatch.setattr(file_set_calls._Act, "_pause", lambda self, wait: None)
+    served.endings["PutFileSetPage"] = [(grpc.StatusCode.UNAVAILABLE, "overloaded")] * 5
+
+    code, out, err = run(
+        monkeypatch, "upload", str(root), "--exclude", ".env", "--exclude", "*.tmp"
+    )
+
+    assert (code, out) == (1, "")
+    assert sum(name == "PutFileSetPage" for name, _ in served.requests) == 5
+    assert "file_set_id=" not in err
+    continued = parsed_continuation(continuation(err))
+    assert (continued.directory, continued.resume) == (str(root), IDENT)
+    assert continued.exclude == [".env", "*.tmp"]
+
+
+def test_seal_without_an_answer_names_show_and_the_full_cli_resume_command(
+    served, tmp_path, monkeypatch
+):
+    root = folder(tmp_path)
+
+    def unsure(*args, **kwargs):
+        raise file_set_calls.FileSetStateError(file_set_calls.SEAL_UNSURE.format(file_set_id=IDENT))
+
+    monkeypatch.setattr(file_set_calls, "seal", unsure)
+    code, out, err = run(
+        monkeypatch, "upload", str(root), "--exclude", ".env", "--exclude", "*.tmp"
+    )
+
+    assert (code, out) == (1, "")
+    assert f"nest files show {IDENT}" in err
+    assert "nest.file_set" not in err and "file_set_id=" not in err
+    continued = parsed_continuation(continuation(err))
+    assert continued.exclude == [".env", "*.tmp"]
 
 
 def test_download_reports_new_and_already_present_files_in_json_and_text(
@@ -149,6 +314,38 @@ def test_download_reports_new_and_already_present_files_in_json_and_text(
     assert store.link_requests.count("GET") == 3
 
 
+def test_download_counts_late_identical_files_by_publication_result(
+    served, store, tmp_path, monkeypatch
+):
+    root = tmp_path / "input"
+    root.mkdir()
+    bodies = {"a.txt": b"faces", "b.txt": b"other"}
+    for name, body in bodies.items():
+        (root / name).write_bytes(body)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    published = []
+    real = file_transfer.keep_file
+
+    def another_downloader_first(link, written, opened, ident):
+        # This is after files_there: the identical destination appears late.
+        (opened.path / link.path).write_bytes(bodies[link.path])
+        answer = real(link, written, opened, ident)
+        published.append((link.place, answer))
+        return answer
+
+    monkeypatch.setattr(file_transfer, "keep_file", another_downloader_first)
+    monkeypatch.setattr(file_set_calls, "_halt", lambda stopped, seconds: False)
+    store.then(status=503)  # One retry must not count a completed file twice.
+    outdir = tmp_path / "output"
+
+    code, out, _ = run(monkeypatch, "download", IDENT, str(outdir), "--jobs", "2", "--json")
+
+    assert code == 0
+    payload = json.loads(out)
+    assert (payload["files_written"], payload["files_already_present"]) == (0, 2)
+    assert sorted(published) == [(0, False), (1, False)]
+
+
 def test_show_reports_metadata_and_escapes_hostile_labels(served, tmp_path, monkeypatch):
     root = folder(tmp_path)
     assert run(monkeypatch, "upload", str(root))[0] == 0
@@ -175,6 +372,73 @@ def test_show_reports_metadata_and_escapes_hostile_labels(served, tmp_path, monk
     code, out, _ = run(monkeypatch, "show", IDENT, "--json")
     assert code == 0
     assert (json.loads(out)["kept"], json.loads(out)["expires_at"]) == (True, None)
+
+
+def test_show_and_list_render_an_unauthorized_hash_as_absent(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    hidden = replace(served.service._view(), label=None, manifest_sha256=None)
+    monkeypatch.setattr(served.service, "get", lambda *args: hidden)
+    monkeypatch.setattr(served.service, "list", lambda *args, **kwargs: [hidden])
+
+    code, out, _ = run(monkeypatch, "show", IDENT)
+
+    assert code == 0
+    assert "not allowed to read names" in out
+    assert "  kept:                   no\n" in out
+    assert "2026-12-31T00:00:00+00:00" in out
+    code, out, _ = run(monkeypatch, "show", IDENT, "--json")
+    payload = json.loads(out)
+    assert payload["manifest_sha256"] is None
+    assert payload["kept"] is False and payload["expires_at"] is not None
+
+    code, out, _ = run(monkeypatch, "list")
+
+    assert code == 0
+    assert "not-allowed-to-read-names" in out and "label=" not in out
+    code, out, _ = run(monkeypatch, "list", "--json")
+    payload = json.loads(out)["file_sets"][0]
+    assert payload["manifest_sha256"] is None
+    assert payload["kept"] is False and payload["expires_at"] is not None
+
+    older = replace(hidden, label="from an older Controller")
+    monkeypatch.setattr(served.service, "get", lambda *args: older)
+    monkeypatch.setattr(served.service, "list", lambda *args, **kwargs: [older])
+
+    code, out, _ = run(monkeypatch, "show", IDENT)
+
+    assert code == 0
+    assert "not reported" in out
+    assert "  label:                  from an older Controller\n" in out
+    code, out, _ = run(monkeypatch, "list")
+    assert code == 0 and "manifest=not-reported-or-not-allowed-to-read-names" in out
+
+
+def test_authorized_unlabeled_unsealed_set_says_not_sealed_yet(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls, "seal", interrupted)
+    code, _, _ = run(monkeypatch, "upload", str(root))
+
+    assert code == 130
+    assert served.service.state == "uploading" and served.service.hashes
+    served.service.label = None  # An authorized response may omit the optional label.
+
+    code, out, err = run(monkeypatch, "show", IDENT)
+
+    assert (code, err) == (0, "")
+    assert "  state:                  uploading\n" in out
+    assert "  manifest sha256:        not sealed yet\n" in out
+    assert "not allowed to read names" not in out and "label:" not in out
+
+    code, out, err = run(monkeypatch, "list")
+
+    assert (code, err) == (0, "")
+    assert "  uploading  " in out and "manifest=not-sealed-yet" in out
+    assert "not-allowed-to-read-names" not in out and "label=" not in out
 
 
 def test_list_pages_once_exposes_the_cursor_and_escapes_labels(served, monkeypatch):
@@ -229,24 +493,46 @@ def test_refusal_wrong_use_and_connection_errors_keep_their_exit_codes(
     assert (code, out) == (1, "")
     assert "NOT_FOUND" in err
 
-    served.endings["GetFileSet"] = [(grpc.StatusCode.NOT_FOUND, "No file set with that ID")]
+    served.endings["GetFileSet"] = [
+        None,
+        (grpc.StatusCode.NOT_FOUND, "No file set with that ID", "not_found"),
+    ]
     code, out, err = run(monkeypatch, "download", IDENT, str(tmp_path / "out"))
     assert code == 1
-    assert f"nest files download {IDENT} {tmp_path / 'out'}" in err
+    assert "take it up again" not in err
+    assert "nest files download" not in err
     assert "nest.download_files" not in err
 
     code, out, err = run(monkeypatch, "download", "not-a-uuid", str(tmp_path / "out"))
     assert (code, out) == (2, "")
     assert "file_set_id is not a valid UUID" in err
-    code, out, err = run(monkeypatch, "upload", str(folder(tmp_path)), "--jobs", "0")
+    root = folder(tmp_path)
+    code, out, err = run(monkeypatch, "upload", str(root), "--jobs", "0")
     assert (code, out) == (2, "")
     assert "jobs is from 1 to 16" in err
+    code, out, err = run(monkeypatch, "upload", str(root), "--resume", "not-a-uuid")
+    assert (code, out) == (2, "")
+    assert "--resume is not a valid UUID" in err
     assert not served.service.entries
 
     monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", "127.0.0.1:1")
     code, out, err = run(monkeypatch, "show", IDENT)
     assert (code, out) == (3, "")
     assert "nest:" in err
+
+
+def test_a_file_in_the_way_has_no_take_up_again_advice(served, tmp_path, monkeypatch):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    (outdir / "keep.txt").write_bytes(b"different")
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert "take it up again" not in err
+    assert "nest files download" not in err
 
 
 def test_parser_refuses_missing_exclude_and_unknown_options():
@@ -276,18 +562,21 @@ def test_ctrl_c_gives_a_cli_continuation_with_original_excludes(
     code, out, err = run(monkeypatch, *argv)
 
     assert (code, out) == (130, "")
+    continued = parsed_continuation(continuation(err))
     if action == "upload":
-        assert f"nest files upload {root} --resume {IDENT}" in err
-        assert "--exclude .env --exclude '*.tmp'" in err
+        assert (continued.directory, continued.resume) == (str(root), IDENT)
+        assert continued.exclude == [".env", "*.tmp"]
         assert "file_set_id=" not in err
     else:
-        assert f"nest files download {IDENT} {tmp_path / 'out'}" in err
+        assert (continued.file_set_id, continued.directory) == (IDENT, str(tmp_path / "out"))
         assert "nest.download_files" not in err
     assert "nest: cancelled" in err
     assert "X-Amz-Signature" not in err
 
 
-def test_continuation_escapes_control_characters_in_the_folder(served, tmp_path, monkeypatch):
+def test_control_characters_in_the_upload_folder_have_no_printed_command(
+    served, tmp_path, monkeypatch
+):
     root = tmp_path / "bad\nfolder\x1b"
     root.mkdir()
     (root / "a.txt").write_bytes(b"faces")
@@ -296,6 +585,25 @@ def test_continuation_escapes_control_characters_in_the_folder(served, tmp_path,
 
     assert code == 0
     assert out.startswith(f"File set {IDENT}\n")
-    assert "bad\\x0afolder\\x1b" in err
-    assert "bad\nfolder" not in err
-    assert "\x1b" not in err
+    assert "Repeat the upload" in err
+    assert not any(line.startswith("nest files ") for line in err.splitlines())
+    assert "bad\nfolder" not in err and "\x1b" not in err
+
+
+def test_control_characters_in_the_download_folder_have_no_printed_command(
+    served, tmp_path, monkeypatch
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls, "as_completed", interrupted)
+    outdir = tmp_path / "bad\nfolder\x1b"
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (130, "")
+    assert "Repeat the download" in err
+    assert not any(line.startswith("nest files ") for line in err.splitlines())
+    assert "bad\nfolder" not in err and "\x1b" not in err

@@ -125,7 +125,7 @@ from .config import (
     load_client_profiles,
     save_client_profile,
 )
-from .errors import AuthenticationRequiredError, ProjectSelectionError
+from .errors import AuthenticationRequiredError, FileSetNotFoundError, ProjectSelectionError
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
     AuthError,
@@ -141,7 +141,7 @@ from .login import (
     status,
 )
 from .login_notice import remaining_text, show_login_warning, write_line
-from .manifest import shown
+from .manifest import has_control, shown
 from .package_status import EnvironmentRebuildWarning, download_text, notice_text
 from .platforms import (
     PlatformInfo,
@@ -1542,18 +1542,39 @@ def _file_set_json(found) -> dict[str, object]:
 
 
 def _file_command(args, ident: str) -> str:
-    """The command that takes a transfer up again, safe to show on a terminal."""
+    """A replayable command for printable names, else safe repeat instructions."""
+    patterns = tuple(getattr(args, "exclude", []))
+    if has_control(args.directory) or any(has_control(pattern) for pattern in patterns):
+        excluded = "the same --exclude options in their original order, " if patterns else ""
+        as_json = ", and --json" if args.json else ""
+        if args.action == "upload":
+            return (
+                f"Repeat the upload with --resume {ident}, the same folder, {excluded}"
+                f"--jobs {args.jobs}{as_json}."
+            )
+        return (
+            f"Repeat the download of file set {ident} with the same folder, "
+            f"--jobs {args.jobs}{as_json}."
+        )
     words = ["nest", "files", args.action]
-    if args.action == "upload":
-        words.append(shown(args.directory))
-        words.extend(("--resume", ident))
-    else:
-        words.extend((ident, shown(args.directory)))
-    if args.jobs != 4:
-        words.extend(("--jobs", str(args.jobs)))
-    for pattern in getattr(args, "exclude", []):
-        words.extend(("--exclude", shown(pattern)))
+    words.extend(("--resume", ident) if args.action == "upload" else (ident,))
+    words.extend(("--jobs", str(args.jobs)))
+    words.extend(f"--exclude={pattern}" for pattern in patterns)
+    if args.json:
+        words.append("--json")
+    words.extend(("--", args.directory))
     return shlex.join(words)
+
+
+def _manifest_text(found, *, compact: bool = False) -> str:
+    """The hash, or a truthful state/metadata reason it is absent."""
+    if found.manifest_sha256 is not None:
+        return found.manifest_sha256
+    if found.state != "ready":
+        text = "not sealed yet"
+    else:
+        text = "not reported or not allowed to read names"
+    return text.replace(" ", "-") if compact else text
 
 
 def _print_file_set(found, counts: list[int] | None = None) -> None:
@@ -1565,7 +1586,7 @@ def _print_file_set(found, counts: list[int] | None = None) -> None:
     print(f"  state:                  {found.state}")
     print(f"  files:                  {found.files}")
     print(f"  bytes:                  {found.bytes}")
-    print(f"  manifest sha256:        {found.manifest_sha256 or '-'}")
+    print(f"  manifest sha256:        {_manifest_text(found)}")
     kept = "unknown" if found.kept is None else ("yes" if found.kept else "no")
     print(f"  kept:                   {kept}")
     print(f"  expires:                {found.expires_at.isoformat() if found.expires_at else '-'}")
@@ -1599,7 +1620,7 @@ def _files(args) -> int:
             label = f"  label={shown(found.label)}" if found.label is not None else ""
             print(
                 f"{found.file_set_id}  {found.state}  files={found.files} bytes={found.bytes} "
-                f"manifest={found.manifest_sha256 or '-'} kept={kept} expires={expires}{label}"
+                f"manifest={_manifest_text(found, compact=True)} kept={kept} expires={expires}{label}"
             )
         if page.next_after:
             print(
@@ -1614,16 +1635,16 @@ def _files(args) -> int:
         else:
             _print_file_set(found)
         return 0
-    command = _file_command(args, file_set_calls._COMMAND_ID)
+
+    def command(ident: str) -> str:
+        return _file_command(args, ident)
+
     if args.action == "upload":
         if args.resume is not None:
-            args.resume = str(UUID(args.resume))
-            continuation = command.replace(file_set_calls._COMMAND_ID, args.resume)
-            print(
-                f"nest: resuming file set {args.resume}. A send that ends before the seal "
-                f"is taken up again with {continuation}.",
-                file=sys.stderr,
-            )
+            try:
+                args.resume = str(UUID(args.resume))
+            except ValueError:
+                raise ValueError("--resume is not a valid UUID.") from None
         found = file_set_calls.send_files(
             args.directory,
             label=args.label,
@@ -1805,20 +1826,34 @@ def _warn_login_ends(args, code: int) -> None:
 
 
 def _print_failure(args, error: BaseException) -> None:
-    """Prints an error, adding the CLI continuation a file transfer can use."""
+    """Prints an error, adding useful CLI-specific file-transfer advice."""
     plain = isinstance(error, grpc.RpcError) and not isinstance(error, RuntimeError)
     text = _rpc_text(error) if plain else str(error)
     ident = getattr(error, "file_set_id", None) if args.command == "files" else None
-    if ident is not None:
-        old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
-        text = text.replace(old, f"Take the send up again with {_file_command(args, ident)}.")
+    continued = False
+    if args.command == "files" and args.action == "upload":
+        text = text.replace("`nest.file_sets()`", "`nest files list`")
+        if ident is not None:
+            text = text.replace(f"`nest.file_set({ident!r})`", f"`nest files show {ident}`")
+            old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
+            continued = old in text
+            text = text.replace(old, "Take the send up again as follows")
+            old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
+            continued = continued or old in text
+            text = text.replace(old, "To go on from what was sent, take it up again as follows")
     print(f"nest: {text}", file=sys.stderr)
-    if ident is not None and args.action == "download":
+    if (
+        ident is not None
+        and args.action == "download"
+        and not isinstance(error, (FileSetNotFoundError, FileExistsError))
+    ):
         print(
-            f"nest: take it up again with {_file_command(args, ident)}: "
-            "the files that are whole are kept.",
+            "nest: the files that are whole are kept. Take the download up again as follows",
             file=sys.stderr,
         )
+        continued = True
+    if continued and ident is not None:
+        print(_file_command(args, ident), file=sys.stderr)
 
 
 def _run(args) -> int:

@@ -637,7 +637,7 @@ When the 20 minutes are over and the seal still got no answer, the call raises
 `FileSetStateError` with this text, where `{file_set_id}` is the ID of the set:
 
 > The seal of the file set {file_set_id} got no answer in 20 minutes, so the
-> set may still be sealed. Read it with `nest.file_set({file_set_id})`: its
+> set may still be sealed. Read it with `nest.file_set('{file_set_id}')`: its
 > state is `ready` when it is sealed. To go on from what was sent, run
 > `nest files upload DIR --resume {file_set_id}`.
 

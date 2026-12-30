@@ -223,7 +223,8 @@ class FileSet:
             Controller.
         label (`str | None`): The name the caller gave the set; `None` when the
             caller may not read the names of the file set.
-        manifest_sha256 (`str | None`): The hash of the manifest once sealed.
+        manifest_sha256 (`str | None`): The hash of the manifest once sealed;
+            `None` when it is not sealed or the caller may not read names.
         kept (`bool | None`): Whether the set is kept; `None` when the Controller
             predates that field.
         expires_at (`datetime | None`): When an unkept set expires, if it has
@@ -1113,7 +1114,7 @@ def put_page(act: _Act, file_set_id: str, data: bytes) -> FileSet:
 PAGE_OR_NOT = (
     "Nest cannot say whether the page was added to the manifest of the file set "
     "{file_set_id}: the call that sends it ended without an answer that says. Read "
-    "the set with `nest.file_set({file_set_id})`: its `pages` says how many pages of "
+    "the set with `nest.file_set({file_set_id!r})`: its `pages` says how many pages of "
     "its manifest were accepted. The answer of that read is no proof of what this "
     "call did."
 )
@@ -1169,7 +1170,7 @@ def set_kept(act: _Act, file_set_id: str, kept: bool) -> FileSet:
 KEPT_OR_NOT = (
     "Nest cannot say whether the file set {file_set_id} was marked kept or not kept: "
     "the call that marks it ended without an answer that says. Read the set with "
-    "`nest.file_set({file_set_id})`: its `kept` says whether it is marked kept. The "
+    "`nest.file_set({file_set_id!r})`: its `kept` says whether it is marked kept. The "
     "answer of that read is no proof of what this call did. Someone else may have "
     "changed it since."
 )
@@ -1193,7 +1194,7 @@ def delete(act: _Act, file_set_id: str, *, remove_names: bool = False) -> FileSe
 GONE_OR_NOT = (
     "Nest cannot say whether the deletion of the file set {file_set_id} was asked for: "
     "the call that asks for it ended without an answer that says. Read the set with "
-    "`nest.file_set({file_set_id})`: its state says whether the deletion was asked "
+    "`nest.file_set({file_set_id!r})`: its state says whether the deletion was asked "
     "for. The answer of that read is no proof of what this call did.{names}"
 )
 """What the SDK says when it cannot say whether a deletion was asked for."""
@@ -1204,7 +1205,7 @@ NAMES_OR_NOT = " The state of a file set does not say whether its names are gone
 
 SEAL_UNSURE = (
     "The seal of the file set {file_set_id} got no answer in 20 minutes, so the set may "
-    "still be sealed. Read it with `nest.file_set({file_set_id})`: its state is `ready` "
+    "still be sealed. Read it with `nest.file_set({file_set_id!r})`: its state is `ready` "
     "when it is sealed. To go on from what was sent, run `nest files upload DIR --resume "
     "{file_set_id}`."
 )
@@ -1406,10 +1407,6 @@ def _text(name: str, value: object) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{name} is text.")
     return value
-
-
-_COMMAND_ID = "__IDENT__"
-"""The placeholder the CLI puts in a continuation before the set's ID is known."""
 
 
 LOST_ANSWERS = 5
@@ -1761,7 +1758,7 @@ def send_files(
     file_set_id: str | None = None,
     jobs: int = 4,
     exclude=(),
-    _command: str | None = None,
+    _command: Callable[[str], str] | None = None,
 ) -> FileSet:
     """Sends the folder `directory` as a file set of inputs of your Project and
     answers the set, in the state `ready`. With `file_set_id`, the file set that
@@ -1862,7 +1859,7 @@ def send_files(
             if taken is None:
                 made = create(act, label=name)
                 known = made.file_set_id
-                command = None if _command is None else _command.replace(_COMMAND_ID, known)
+                command = None if _command is None else _command(known)
                 file_transfer.tell(walked, known, command=command)
                 return _finished(act, known, walked.pages, 0, root, count, walked.entries)
             found = get(act, taken)
@@ -1874,11 +1871,14 @@ def send_files(
                 # is one the set accepted, and it has them all. No page is put,
                 # no file is sent and the seal is not asked.
                 return found
+            if not accepted:
+                command = None if _command is None else _command(taken)
+                file_transfer.tell(walked, taken, command=command)
             return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
         if known is not None and not ready:
-            command = None if _command is None else _command.replace(_COMMAND_ID, known)
+            command = None if _command is None else _command(known)
             file_transfer.tell_stopped(known, command=command)
         raise
     except Exception as error:
@@ -1898,20 +1898,27 @@ def _made(directory) -> None:
         os.makedirs(directory, exist_ok=True)
 
 
-def _taking(root: manifest.Root, entries: Sequence[manifest.Entry], ident: str) -> OnFile:
+def _taking(
+    root: manifest.Root,
+    entries: Sequence[manifest.Entry],
+    ident: str,
+    published: Callable[[bool], None] | None = None,
+) -> OnFile:
     """What is done on one file in a download: it is read through its link into
     the folder `root` ([`file_transfer._receive_file`]) and put under its real
     name ([`file_transfer.keep_file`]). `entries` is the list of every file of
     the set, by place in the set, as every link names its file by that place.
     A try that the next may mend raises [`file_transfer._Again`], which the
     loop of the tries in [`_sent`] handles; a download makes a new temporary
-    file for each try."""
+    file for each try. `published` receives the one publication result."""
 
     def take(link: FileLink, stop: Callable[[], bool]) -> None:
         from . import file_transfer
 
         written = file_transfer._receive_file(link, entries, root, ident, stop=stop)
-        file_transfer.keep_file(link, written, root, ident)
+        made = file_transfer.keep_file(link, written, root, ident)
+        if published is not None:
+            published(made)
 
     return take
 
@@ -1932,7 +1939,7 @@ def download_files(
     directory,
     *,
     jobs: int = 4,
-    _command: str | None = None,
+    _command: Callable[[str], str] | None = None,
     _counts: builtins.list[int] | None = None,
 ) -> FileSet:
     """Downloads the files of the file set `file_set_id`, which is `ready`,
@@ -2038,7 +2045,14 @@ def download_files(
             file_transfer.case_apart(opened, ident, entries)
             kept = file_transfer.files_there(opened, entries)
             if _counts is not None:
-                _counts.extend((len(entries) - len(kept), len(kept)))
+                _counts.extend((0, len(kept)))
+            counting = Lock()
+
+            def published(made: bool) -> None:
+                if _counts is not None:
+                    with counting:
+                        _counts[0 if made else 1] += 1
+
             file_transfer.check_space(
                 opened, sum(entry.size for place, entry in enumerate(entries) if place not in kept)
             )
@@ -2050,14 +2064,14 @@ def download_files(
                         ident,
                         number,
                         absent,
-                        _taking(opened, entries, ident),
+                        _taking(opened, entries, ident, published),
                         count,
                         entries,
                         ask=download_links,
                     )
         return found
     except KeyboardInterrupt:
-        command = None if _command is None else _command.replace(_COMMAND_ID, ident)
+        command = None if _command is None else _command(ident)
         file_transfer.tell_download_stopped(ident, command=command)
         raise
     except Exception as error:

@@ -192,6 +192,13 @@ def test_file_set_metadata_is_carried_without_losing_a_false_kept_mark():
     assert answer.HasField("kept") and not answer.kept
     assert answer.expires_at == expires.isoformat()
 
+    hidden = file_set_rpc._answer(replace(found, label=None, manifest_sha256=None))
+
+    assert hidden.HasField("label") is False
+    assert hidden.HasField("manifest_sha256") is False
+    assert hidden.HasField("kept") and not hidden.kept
+    assert hidden.expires_at == expires.isoformat()
+
 
 def test_a_file_set_is_answered_with_no_label_when_the_caller_may_not_read_it():
     service = FileSetServiceStandIn()

@@ -479,18 +479,23 @@ def tell(walked: Walked, ident: str, *, command: str | None = None) -> None:
     sentence on the files left out is left out. `command` is the CLI's form of
     that continuation; by default the SDK names its own keyword."""
     count = len(walked.entries)
+    leaving = "--exclude" if command is not None else "exclude="
     dotted = (
         f" {walked.dotted} of them have a name, or are in a folder, that starts"
-        " with a dot; exclude= leaves them out."
+        f" with a dot; {leaving} leaves them out."
         if walked.dotted
         else ""
     )
-    _tell(
+    message = (
         f"nest: sending {count:,} file{'s' if count != 1 else ''} "
         f"({_size_text(walked.size)}) as the file set {ident}.{dotted} "
-        f"A send that ends before the seal is taken up again with "
-        f"{command or TAKE_UP.format(ident=ident)}."
+        "A send that ends before the seal is taken up again"
     )
+    if command is None:
+        _tell(f"{message} with {TAKE_UP.format(ident=ident)}.")
+    else:
+        _tell(f"{message} as follows")
+        _tell(command)
 
 
 TAKE_UP = 'file_set_id="{ident}"'
@@ -500,10 +505,17 @@ TAKE_UP = 'file_set_id="{ident}"'
 def tell_stopped(ident: str, *, command: str | None = None) -> None:
     """Write one line to `sys.stderr` when Ctrl+C ends the send of the file set
     `ident` before its seal: how the send is taken up again."""
-    _tell(
-        f"nest: the send of the file set {ident} stopped before the seal. Take it "
-        f"up again with {command or TAKE_UP.format(ident=ident)}."
-    )
+    if command is None:
+        _tell(
+            f"nest: the send of the file set {ident} stopped before the seal. Take it "
+            f"up again with {TAKE_UP.format(ident=ident)}."
+        )
+    else:
+        _tell(
+            f"nest: the send of the file set {ident} stopped before the seal. "
+            "Take it up again as follows"
+        )
+        _tell(command)
 
 
 SEND_SECONDS = 30.0
@@ -2056,8 +2068,15 @@ def check_space(root: manifest.Root, wanted: int) -> None:
 def tell_download_stopped(ident: str, *, command: str | None = None) -> None:
     """Write one line to `sys.stderr` when Ctrl+C ends the download of the
     file set `ident`: how the download is taken up again."""
-    continuation = command or f'nest.download_files("{ident}", the same folder)'
-    _tell(
-        f"nest: the download of the file set {ident} stopped before it ended. Take it "
-        f"up again with {continuation}: the files that are whole are kept."
-    )
+    if command is None:
+        _tell(
+            f"nest: the download of the file set {ident} stopped before it ended. Take it "
+            f'up again with nest.download_files("{ident}", the same folder): '
+            "the files that are whole are kept."
+        )
+    else:
+        _tell(
+            f"nest: the download of the file set {ident} stopped before it ended. "
+            "The files that are whole are kept. Take it up again as follows"
+        )
+        _tell(command)

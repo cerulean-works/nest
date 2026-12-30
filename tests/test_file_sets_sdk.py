@@ -2377,15 +2377,19 @@ THE_TEXTS = [
     ),
     (
         file_set_calls.PAGE_OR_NOT.format(file_set_id=str(SET)),
-        (f"`nest.file_set({SET})`", "its `pages` says"),
+        (f"`nest.file_set({str(SET)!r})`", "its `pages` says"),
     ),
     (
         file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET)),
-        (f"`nest.file_set({SET})`", "its `kept` says", "Someone else may have changed it since"),
+        (
+            f"`nest.file_set({str(SET)!r})`",
+            "its `kept` says",
+            "Someone else may have changed it since",
+        ),
     ),
     (
         file_set_calls.GONE_OR_NOT.format(file_set_id=str(SET), names=""),
-        (f"`nest.file_set({SET})`", "its state says whether the deletion was asked for"),
+        (f"`nest.file_set({str(SET)!r})`", "its state says whether the deletion was asked for"),
     ),
 ]
 
@@ -2409,7 +2413,7 @@ def test_the_text_for_a_mark_whose_outcome_is_not_known_names_a_read():
     """The read of a file set now shows `kept`, but is no proof of the call's outcome."""
     text = file_set_calls.KEPT_OR_NOT.format(file_set_id=str(SET))
 
-    assert f"`nest.file_set({SET})`" in text
+    assert f"`nest.file_set({str(SET)!r})`" in text
     assert NO_PROOF in text
 
 
@@ -3060,7 +3064,7 @@ def test_the_error_after_20_minutes_says_what_may_be_and_how_to_look_and_to_go_o
     text = file_set_calls.SEAL_UNSURE.format(file_set_id=str(SET))
 
     assert "may still be sealed" in text
-    assert f"`nest.file_set({SET})`" in text
+    assert f"`nest.file_set({str(SET)!r})`" in text
     assert f"`nest files upload DIR --resume {SET}`" in text
     assert text == text.format(file_set_id=str(SET))
     for word in ("grpc", "http", "nest-", "s3", "bucket", "arn:", "://"):
