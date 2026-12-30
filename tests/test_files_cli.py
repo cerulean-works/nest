@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -825,8 +826,11 @@ def test_new_id_commands_validate_locally_and_refuse_bad_pages(served, monkeypat
         code, out, err = run(monkeypatch, *argv)
         assert (code, out) == (2, "")
         assert "ID is not a valid UUID" in err and "file_set_id" not in err
-    code, out, err = run(monkeypatch, "files", IDENT, "--page", "-1")
-    assert (code, out) == (2, "") and "--page is a whole number from 0" in err
+    for page in (manifest.SET_PAGES, -1):
+        code, out, err = run(monkeypatch, "files", IDENT, "--page", str(page))
+        assert (code, out) == (2, "")
+        assert f"--page is a whole number from 0 to {manifest.SET_PAGES - 1}." in err
+        assert "The number of a page" not in err
     assert served.requests == before
 
 
@@ -1091,6 +1095,7 @@ def test_real_preflight_no_room_gets_retry_advice_without_a_store_request(
     assert "Nothing was written" in err and "Take the download up again" in err
 
 
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl makes no certificate")
 def test_real_tls_certificate_failure_never_gets_retry_advice(tls_served, tmp_path, monkeypatch):
     served, store, _certificate = tls_served
     entries = [manifest.Entry("keep.txt", 5, hashlib.sha256(b"faces").hexdigest())]

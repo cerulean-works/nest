@@ -1688,9 +1688,11 @@ def _files(args) -> int:
             print(f"  set by Project: {'yes' if found.own else 'no (deployment default)'}")
         return 0
     if args.action == "files":
+        from .manifest import SET_PAGES
+
         ident = _file_id(args.file_set_id)
-        if args.page < 0:
-            raise ValueError("--page is a whole number from 0.")
+        if not 0 <= args.page < SET_PAGES:
+            raise ValueError(f"--page is a whole number from 0 to {SET_PAGES - 1}.")
         with file_set_calls._Act() as act:
             records, after = file_set_calls.files(act, ident, args.page)
         if args.json:
