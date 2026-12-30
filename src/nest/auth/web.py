@@ -351,7 +351,7 @@ def _frame(title: str, body: str, *, root: str = "") -> str:
         '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
         f'<link rel="icon" href="{CONSOLE_PATH}/favicon.svg" type="image/svg+xml">'
-        f'<link rel="icon" href="{CONSOLE_PATH}/favicon.ico" sizes="any">'
+        f'<link rel="icon" href="{CONSOLE_PATH}/favicon.ico" sizes="32x32">'
         f'<link rel="stylesheet" href="{CONSOLE_STYLESHEET}"></head>'
         '<body class="listener-page"><main class="page-main"><div class="page-card">'
         f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'

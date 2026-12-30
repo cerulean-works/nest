@@ -276,10 +276,14 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The mark, byte for byte (a PNG). The listener's pages link the Console's own
+        # The marks, byte for byte. The listener's pages link the Console's own
         # stylesheet; there is no second one.
         self.assertEqual(self.request("GET", "/console/console.css")[0], 404)
-        for name, kind in (("cerulean-mark.png", "image/png"),):
+        for name, kind in (
+            ("cerulean-mark.png", "image/png"),
+            ("favicon.svg", "image/svg+xml"),
+            ("favicon.ico", "image/x-icon"),
+        ):
             with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
                 self.assertEqual(raw.status, 200, name)
                 self.assertEqual(raw.headers["Content-Type"], kind)
