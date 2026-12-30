@@ -854,3 +854,48 @@ def test_a_refusal_that_an_opener_gives_as_an_answer_ends_with_busy(store, tmp_p
         f"The link of the file {NAMED} (place 2) was refused once by the file store"
     )
     assert left(where) == []
+
+
+def test_without_a_handle_the_sweep_stays_in_the_folder_of_the_download(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used, as on Windows, the sweep of a folder takes
+    out of that folder, by the path of a file in it, the temporary files of the
+    file set that are more than a day old. A file of the same name and age in
+    another folder, where the process has its current folder, is left as it is.
+    The age is read with the clock of the module, which the test steps."""
+    opened, _ = as_windows
+    clock = file_transfer._now
+    monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
+    now = clock()
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    where = tmp_path / "out"
+    held = where / "b/c"
+    held.mkdir(parents=True)
+    name = f".nest-{SET}-2-0123456789abcdef.part"
+
+    def earlier(folder: Path, named: str, changed: float) -> Path:
+        """A file an earlier call left in `folder`, last changed at `changed`."""
+        left_behind = folder / named
+        left_behind.write_bytes(b"of an earlier call")
+        os.utime(left_behind, (changed, changed))
+        return left_behind
+
+    old = earlier(held, name, now - 23 * 3600)
+    young = earlier(held, f".nest-{SET}-2-fedcba9876543210.part", now)
+    elsewhere = earlier(other, name, now - 23 * 3600)
+    before = os.getcwd()
+    try:
+        os.chdir(other)
+        file_transfer._swept(held, SET)
+    finally:
+        os.chdir(before)
+
+    assert not old.exists()
+    assert young.read_bytes() == b"of an earlier call"
+    assert elsewhere.read_bytes() == b"of an earlier call"
+    assert os.listdir(held) == [young.name]
+    assert opened == []

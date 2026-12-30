@@ -1200,7 +1200,7 @@ def _swept(folder: int | str, ident: str) -> None:
                     continue
                 if stat.S_ISREG(said.st_mode) and _now() - said.st_mtime > DAY:
                     with contextlib.suppress(OSError):
-                        os.unlink(entry.name, **_through(folder))
+                        os.unlink(_held(folder, entry.name), **_through(folder))
     except OSError:
         pass
 
@@ -1439,7 +1439,7 @@ def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
         above, _, name = entry.path.rpartition("/")
         folder = _folder_of(root, above)
         try:
-            os.stat(name, follow_symlinks=False, **_through(folder))
+            os.stat(_held(folder, name), follow_symlinks=False, **_through(folder))
         except FileNotFoundError:
             continue
         except OSError as error:

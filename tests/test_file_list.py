@@ -12,6 +12,7 @@ import re
 
 import pytest
 from test_file_receive import SET, out_folder
+from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
 
 import nest
@@ -270,3 +271,77 @@ def test_a_set_is_read_whole_and_a_second_time_each_file_is_kept(served, store, 
         if found.is_file()
     )
     assert found == sent_files
+
+
+def test_without_a_handle_a_name_is_looked_at_in_the_folder_of_the_download(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used, as on Windows, the name of a file is looked
+    at by its path in the folder of the download, never as a bare name in the
+    current folder of the process. A stand-in of `os.stat` tells of a link in
+    the place of the file under that path only: the download ends before
+    anything is written with `FileExistsError` that names the path."""
+    opened, _ = as_windows
+    where, root = out_folder(tmp_path)
+    asked: list[str] = []
+    real = os.stat
+
+    def stating(name, *more, **named):
+        """`os.stat` that tells of a link in its place for the one path under
+        the folder of the download, and answers the system otherwise."""
+        asked.append(os.fsdecode(os.fspath(name)))
+        if asked[-1] == str(where / "b/c/a.bin"):
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links", asked[-1])
+        return real(name, *more, **named)
+
+    monkeypatch.setattr(os, "stat", stating)
+    with pytest.raises(FileExistsError) as failed:
+        file_transfer.held_names(root, (kept("a.bin"), kept("b/c/a.bin")))
+
+    asked = [name for name in asked if name not in (str(where), str(where / "b/c"))]
+    assert asked == [str(where / "a.bin"), str(where / "b/c/a.bin")]
+    assert (failed.value.errno, failed.value.filename) == (
+        errno.EEXIST,
+        str(where / "b/c/a.bin"),
+    )
+    assert "a link is in its place." in str(failed.value)
+    assert opened == []
+
+
+def test_without_a_handle_the_names_are_looked_at_whatever_the_current_folder_is(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used: with the current folder of the process in
+    another folder, which holds a file under the name of a file of the set,
+    that file is not taken for one in the folder of the download. The names
+    asked of the system are the paths under the folder of the download. The
+    current folder of the process is put back after the look."""
+    opened, _ = as_windows
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "a.bin").write_bytes(b"of the user")
+    where, root = out_folder(tmp_path)
+    asked: list[str] = []
+    real = os.stat
+
+    def stating(name, *more, **named):
+        asked.append(os.fsdecode(os.fspath(name)))
+        return real(name, *more, **named)
+
+    monkeypatch.setattr(os, "stat", stating)
+    before = os.getcwd()
+    try:
+        os.chdir(other)
+        file_transfer.held_names(root, (kept("a.bin"), kept("b/c/a.bin")))
+    finally:
+        os.chdir(before)
+
+    asked = [name for name in asked if name not in (str(where), str(where / "b/c"))]
+    assert asked == [str(where / "a.bin"), str(where / "b/c/a.bin")]
+    assert (other / "a.bin").read_bytes() == b"of the user"
+    assert os.getcwd() == before
+    assert opened == []
