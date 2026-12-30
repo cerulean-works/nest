@@ -198,14 +198,21 @@
   sentences**, for example an invalid account, partition or QoS, a time limit, a node,
   memory, CPU or GPU request, or a submit limit. That is the same on every Platform. For
   any other line of `sbatch` the message is "The submission failed", and the Controller log
-  has the line under the request ID. That includes CPU-only Platforms, whose messages listed
-  such lines.
+  has the line under the request ID. CPU-only Platforms are included.
 - **`SubmitJob` names what you can correct:** a directory or script that could not be opened,
   an empty script, one without a first line such as `#!/bin/sh`, or an option in the script
   that `sbatch` doesn't accept.
 - **A job state or pending reason that doesn't have Slurm's usual form** is shown as
   `UNKNOWN` or `unknown`, also in the answer of `GetJobStatus`. When a run ends stays the
-  same.
+  same. A recorded message about a job that failed, timed out or stayed in the queue has a
+  fixed text if it doesn't have the form Nest writes.
+- **A submission whose SSH command is ended by a signal or loses its connection** raises
+  `SubmissionUnknownError`, and its run is `unknown`: Slurm may have the job. The same applies
+  to a login that is cut off, which mostly concerns `SubmitJob`, because `sbatch` can be its
+  first command. Only when SSH itself says that it could not connect or log in is the error
+  `SSHError`. An `unknown` run keeps its reservation; if the Controller finds no job for it, an
+  operator has to settle it. See
+  [Ambiguous submissions](../source/remote-errors.md#ambiguous-submissions).
 - **`SubmitJob` refuses with `INVALID_ARGUMENT`** a directory, script or option with a NUL
   byte, and a directory, script, options and arguments that are together longer than
   100 KiB as they are sent. Nothing is recorded or counted for such a call.

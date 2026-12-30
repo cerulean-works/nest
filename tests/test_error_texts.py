@@ -8,7 +8,10 @@ caller got.
 
 import json
 import logging
+import os
 import re
+import shutil
+import signal
 import subprocess
 import uuid
 from ipaddress import ip_network
@@ -26,16 +29,19 @@ from test_public_api_security import serve
 from test_registry_admission import browser
 from test_service_execution import _ServiceBase
 
-from nest import error_texts, errors
+from nest import compute_network, error_texts, errors
+from nest.backends import slurm as slurm_module
 from nest.backends.slurm import (
     BATCH_COMMAND_LIMIT,
     SlurmBackend,
     SlurmJobInfo,
     batch_command_bytes,
+    is_wait_message,
     shown_reason,
     shown_state,
     submission_tag,
 )
+from nest.backends.transport import ControllerSSHTransport, LocalOpenSSHTransport
 from nest.config import JobShapePolicy, RpcPolicy
 from nest.controller import ExecutionService
 from nest.db.connection import DatabaseError
@@ -249,7 +255,7 @@ def test_the_text_of_a_stored_failure(fields, text):
 
 
 def test_nests_own_texts_are_shown_and_nothing_after_them():
-    blocked = "Slurm job 5 stopped waiting. Cancelling it failed, so it may still be queued"
+    blocked = f"{BLOCKED} Cancelling it failed, so it may still be queued"
     shown = stored_text(
         attempt(error_kind="job_blocked", error_message=f"{blocked}: {RAW}"), "execution"
     )
@@ -367,12 +373,11 @@ DIRECTIVE = (
         (f"sbatch: unrecognized option '--{SHORT}'\nTry \"sbatch --help\"", DIRECTIVE),
         ("sbatch: option '--time' requires an argument", DIRECTIVE),
         ("sbatch: invalid option -- 'y'", DIRECTIVE),
-        (f"sbatch: error: Invalid directive found in batch script: {SHORT}", DIRECTIVE),
         # Slurm's own sentence says more.
         (
             (
                 "sbatch: error: Invalid --time specification\n"
-                "sbatch: error: Invalid directive found in batch script: x"
+                "sbatch: option '--time' requires an argument"
             ),
             "Slurm refused the job: Invalid --time specification. The run was not submitted.",
         ),
@@ -390,6 +395,8 @@ DIRECTIVE = (
 )
 def test_what_a_caller_can_correct_in_a_batch_job(output, text):
     message = f"Remote command failed:\n{output}"
+    if text == DIRECTORY:
+        message = f"{error_texts.BEFORE_SBATCH}{message}"
     row = attempt(error_kind="remote_command_error", error_message=message)
     assert stored_text(row, "batch") == f"{text} Execution ID: {ID}."
     # Nest chooses the directory and script of a function's run.
@@ -402,6 +409,151 @@ def test_what_a_caller_can_correct_in_a_batch_job(output, text):
     error.before_sbatch = True
     said = call_text(error, ID, state=Submitted.UNCERTAIN, batch=True)
     assert ("Nothing was submitted." in said) == (text in (DIRECTORY, FAILED))
+
+
+def _ended(result) -> errors.InfrastructureError:
+    """What a batch job's submission raises after this result of SSH."""
+    slurm = _backend()
+    with (
+        mock.patch.object(slurm.transport, "_process", return_value=result),
+        pytest.raises(errors.InfrastructureError) as caught,
+    ):
+        slurm.submit("/w", "job.sbatch")
+    return caught.value
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_a_directory_is_only_named_when_sbatch_was_not_reached(started):
+    # A login script's own `cd` prints the same line.
+    line = f"bash: line 1: cd: {PATH}: No such file or directory\n".encode()
+    error = _ended(_completed(1, stdout=b"nest-sbatch-started\n" * started, stderr=line))
+    row = attempt(error_kind=error.kind, error_message=str(error))
+    said = call_text(error, ID, state=Submitted.UNCERTAIN, batch=True)
+    for text in (said, stored_text(row, "batch")):
+        no_canary(text)
+        assert (DIRECTORY in text) is not started
+
+
+def test_a_script_option_that_sbatch_ends_with_255_for_leaves_the_outcome_open():
+    line = f"sbatch: error: Invalid directive found in batch script: {SHORT}\n".encode()
+    error = _ended(_completed(255, stdout=b"nest-sbatch-started\n", stderr=line))
+    assert error.kind == "submission_unknown"
+    said = call_text(error, ID, state=Submitted.UNCERTAIN, batch=True)
+    assert said == f"{error_texts._SUBMISSION_UNKNOWN} Request ID: {ID}."
+
+
+def _signalled(argv, number, printed):
+    """Runs a child in place of `ssh`, ends it with a signal and returns its result."""
+    with subprocess.Popen(
+        ["/bin/sh", "-c", "echo ready; exec sleep 60"], stdout=subprocess.PIPE
+    ) as child:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        child.send_signal(number)
+        child.wait(timeout=30)
+    assert child.returncode == -number
+    return subprocess.CompletedProcess(argv, child.returncode, printed, b"")
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("printed", [b"", b"nest-sbatch-started\n"])
+def test_a_signal_that_ends_ssh_leaves_the_outcome_open(number, printed):
+    error = _ended(_signalled(["ssh"], number, printed))
+    assert error.kind == "submission_unknown"
+    assert f"Signal {int(number)} ended SSH" in str(error)
+
+
+PEER = "10.0.0.7 port 22"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        f"ssh: connect to host {HOST} port 22: Connection refused",
+        f"ssh: Could not resolve hostname {HOST}: Name or service not known",
+        "kex_exchange_identification: read: Connection reset by peer",
+        f"kex_exchange_identification: Connection closed by remote host\r\nConnection closed by {PEER}",
+        f"kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by {PEER}",
+        f"banner exchange: Connection to {PEER}: Broken pipe",
+        "Connection timed out during banner exchange",
+        f"Connection timed out during banner exchange\r\nConnection to {PEER} timed out",
+        f"Unable to negotiate with {PEER}: no matching host key type found. Their offer: ssh-dss",
+        "Host key verification failed.",
+        f"Welcome\n{USER}@{HOST}: Permission denied (publickey,gssapi-with-mic).",
+        f"Received disconnect from {PEER}:2: Too many authentication failures",
+        (
+            f"Received disconnect from {PEER}:2: Too many authentication failures\r\n"
+            f"Disconnected from {PEER}"
+        ),
+        (
+            "/etc/ssh/ssh_config: line 3: Bad configuration option: x\r\n"
+            "/etc/ssh/ssh_config: terminating, 1 bad configuration options"
+        ),
+        # Without its control socket, or with a server that isn't SSH.
+        "Connection closed by UNKNOWN port 65535",
+        (
+            "kex_exchange_identification: No SSH version received in first 1024 lines from "
+            f"server\r\nbanner exchange: Connection to {PEER}: invalid format"
+        ),
+    ],
+)
+def test_ssh_that_never_had_a_session_is_a_failed_connection(lines):
+    for before in ("", "" if lines.endswith("65535") else "Welcome\r\n"):
+        stderr = f"{before}{lines}\r\n".encode()
+        assert _ended(_completed(255, stdout=b"", stderr=stderr)).kind == "ssh_error"
+        reached = _completed(255, stdout=b"nest-sbatch-started\n", stderr=stderr)
+        assert _ended(reached).kind == "submission_unknown"
+
+
+def test_the_real_ssh_without_its_control_socket_is_a_failed_connection(tmp_path):
+    if shutil.which("ssh") is None:
+        pytest.skip("needs ssh")
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.touch()
+    transport = LocalOpenSSHTransport(
+        "127.0.0.1", "nobody", str(known_hosts), has_terminal=lambda: True
+    )
+    try:
+        slurm = SlurmBackend(_backend().config, transport)
+        with pytest.raises(errors.SSHError):
+            slurm.submit("/w", "job.sbatch")
+    finally:
+        os.rmdir(transport.control_dir)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "",  # A control socket whose master ended.
+        "mux_client_request_session: read from master failed: Broken pipe",
+        f"Connection to {HOST} closed by remote host.",
+        f"Timeout, server {HOST} not responding.",
+        f"Read from remote host {HOST}: Connection reset by peer",
+        "client_loop: send disconnect: Broken pipe",
+        f"client_loop: ssh_packet_write_poll: Connection to {PEER}: Broken pipe",
+        # A login can end with these too.
+        f"Connection reset by {PEER}",
+        f"Connection closed by {PEER}",
+        f"Connection to {PEER} timed out",
+        f"Disconnected from {PEER}",
+        f"Received disconnect from {PEER}:11: shutting down\r\nDisconnected from {PEER}",
+        f"ssh_dispatch_run_fatal: Connection to {PEER}: message authentication code incorrect",
+        # What a login script printed before the session was lost.
+        f"{USER}@{SHORT}: Permission denied (publickey).\nConnection reset by {PEER}",
+        f"ssh: connect to host {SHORT} port 22: No route to host\nTimeout, server {HOST} not responding.",
+        f"tool: ssh: connect to host {SHORT} port 22: No route to host",
+        "Welcome\nConnection closed by UNKNOWN port 65535",
+        f"ssh: connect to host {HOST} port 22: Connection refused\r\nConnection closed by {PEER}",
+        f"ssh: connect to host {HOST} port 22: Connection refused\r\nWelcome",
+        # The master ended while it opened the session, and a connection of its own failed.
+        (
+            "mux_client_request_session: read from master failed: Broken pipe\r\n"
+            f"ssh: connect to host {HOST} port 22: Connection refused"
+        ),
+    ],
+)
+def test_ssh_that_may_have_had_a_session_leaves_the_outcome_open(lines):
+    error = _ended(_completed(255, stdout=b"", stderr=f"{lines}\r\n".encode()))
+    assert error.kind == "submission_unknown"
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -512,6 +664,125 @@ def test_a_limit_ends_a_wait_whatever_its_reason_looks_like():
     error, _ = _wait(*[info] * 9, blocked_timeout=10.0)
     assert isinstance(error, errors.JobBlockedError) and error.pending_reason == "unknown"
     no_canary(error)
+
+
+OPERATOR_ENDS = (
+    slurm_module.OPERATOR_SIDE_BUILD_REASON,
+    slurm_module.BUILD_NODE_FAILED_REASON,
+    f": {compute_network.OFFLINE_BUILD_MESSAGE}{compute_network.OFFLINE_BUILD_REASON}",
+)
+
+
+def _wait_messages():
+    """Every message a wait ends with, as `(kind, message)`."""
+    infos = [
+        SlurmJobInfo(job_id=5, state="PENDING", reason=reason, **fields)
+        for reason in (
+            *REASONS,
+            *slurm_module._BLOCKED_REASONS,
+            "AssocGrpGRES",
+            f"held by {USER}",
+            f"ReqNodeNotAvail, UnavailableNodes:{SHORT}",
+        )
+        for fields in (
+            {},
+            {"partition": "cpu", "qos": "normal", "account": "a", "requested": "cpu=1,mem=1G"},
+            {"partition": "cpu", "account": f"x {USER}"},
+            {"qos": "normal"},
+        )
+    ]
+    infos.append(SlurmJobInfo(job_id=5, state="PENDING"))
+    infos.append(SlurmJobInfo(job_id=5, state=RAW))
+    for info in infos:
+        yield _wait(*[info] * 9, timeout=20.0)[0]
+        for state in (*STATES[2:], "CANCELLED by 1234"):
+            yield _wait(info, SlurmJobInfo(job_id=5, state=state))[0]
+        if info.pending_category in ("limit", "blocked"):
+            limits = {"blocked_timeout": 10.0, "limit_timeout": 10.0}
+            for cancel, failure in ((False, None), (True, None), (True, errors.SSHError(RAW))):
+                with mock.patch.object(SlurmBackend, "cancel", side_effect=failure):
+                    yield _wait(*[info] * 9, cancel_blocked=cancel, **limits)[0]
+    running = SlurmJobInfo(job_id=5, state="RUNNING")
+    for timeout in (0.0, 7.5):
+        yield _wait(*[running] * 9, timeout=timeout)[0]
+
+
+def test_every_message_of_a_wait_is_shown_as_it_was_recorded():
+    seen = set()
+    for error in _wait_messages():
+        assert error is not None
+        kind, message = error.kind, str(error)
+        seen.add(kind)
+        row = attempt(error_kind=kind, error_message=message, slurm_job_id=5)
+        assert is_wait_message(kind, message), message
+        assert stored_text(row, "execution") == message
+    assert seen == set(error_texts._WAIT_ENDED)
+    assert is_wait_message("queue_timeout", f"{QUEUED} {KEPT}".replace("20", "1e+06"))
+    for end in OPERATOR_ENDS:
+        assert is_wait_message("slurm_job_failed", f"Environment build 7 failed: FAILED{end}")
+
+
+HINT = "The job is waiting in the queue (Priority); this is normal congestion."
+QUEUED = "Slurm job 5 did not start within 20 seconds. Last state: PENDING."
+KEPT = "The job was not cancelled."
+BLOCKED = (
+    "Slurm job 5 stopped waiting after 10 seconds pending for a reason it cannot outwait: "
+    "JobHeldUser. Pending reason: JobHeldUser. The job is held; release it with "
+    "`scontrol release 5` or cancel it."
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("slurm_job_failed", f"Slurm job 5 failed: FAILED {SHORT}"),
+        ("slurm_job_failed", f"{SHORT}: Slurm job 5 failed: FAILED"),
+        ("slurm_job_failed", f"Slurm job 5 failed: FAILED Pending reasons seen: {RAW}."),
+        ("slurm_job_failed", f"Slurm job 5 failed: FAILED\n{RAW}"),
+        ("slurm_job_failed", "Slurm job 5 failed: FAILED\n"),
+        ("execution_timeout", f"Slurm job 5 exceeded its Slurm time limit: TIMEOUT {SHORT}"),
+        (
+            "execution_timeout",
+            f"Slurm job 5 did not finish within 9 seconds. Last state: {RAW}. {KEPT}",
+        ),
+        ("queue_timeout", f"{QUEUED} Pending reason: {RAW}. {HINT} {KEPT}"),
+        ("queue_timeout", f"{QUEUED} Pending reason: Priority (partition={USER} x). {HINT} {KEPT}"),
+        # The advice has to be the one for the reason and the partition.
+        ("queue_timeout", f"{QUEUED} Pending reason: Priority. Ask {USER}. {KEPT}"),
+        ("queue_timeout", f"{QUEUED} Pending reason: unknown. Ask {USER}. {KEPT}"),
+        (
+            "queue_timeout",
+            f"{QUEUED} Pending reason: ReqNodeNotAvail, UnavailableNodes:{SHORT}. {HINT} {KEPT}",
+        ),
+        ("queue_timeout", f"{QUEUED} {KEPT} {RAW}"),
+        ("job_blocked", f"{BLOCKED} {RAW}"),
+        (
+            "job_blocked",
+            f"{BLOCKED} The job was not cancelled; cancel it with `scancel 6` or fix the cause.",
+        ),
+        (
+            "job_blocked",
+            f"{BLOCKED.replace('JobHeldUser. P', f'{RAW}. P')} {error_texts.CANCEL_FAILED}: {RAW}",
+        ),
+    ],
+)
+def test_another_form_of_a_waits_message_gets_the_fixed_text(kind, message):
+    cause = error_texts._WAIT_ENDED[kind][0]
+    row = attempt(error_kind=kind, error_message=message, slurm_job_id=5)
+    check = "Slurm job 5 was submitted: check it before you run the call again."
+    assert stored_text(row, "execution") == f"{cause} {check} Execution ID: {ID}."
+    row = attempt(error_kind=kind, error_message=message, sbatch_fence="passed")
+    assert stored_text(row, "execution") == (
+        f"{cause} The run was not submitted. Execution ID: {ID}."
+    )
+
+
+def test_the_reason_of_a_failed_build():
+    for end in ("", *OPERATOR_ENDS):
+        reason = f"Environment build 7 failed: FAILED{end}"
+        assert error_texts.build_reason(reason) == reason
+        assert error_texts.build_reason(f"{reason} {RAW}") == "The environment build failed."
+    assert error_texts.build_reason("") == "" and error_texts.build_reason(None) is None
 
 
 def test_a_sentence_is_either_a_refusal_or_no_answer():
@@ -894,6 +1165,21 @@ class SenderTests(_ConsoleExecutionsBase):
         self.assertEqual(self.attempts()[0]["status"], "cancelled")
         self.assertIsNotNone(execution_id)
 
+    def test_a_job_state_is_recorded_as_slurm_gave_it(self):
+        self.submit_detached()
+        self.idle()
+        [row] = self.attempts()
+        self.sql("UPDATE execution_attempts SET status = 'submitted' WHERE id = %s", row["id"])
+        request = execution_pb2.JobStatusRequest(job_id=row["slurm_job_id"])
+        with (
+            mock.patch.object(SlurmBackend, "status", return_value=f"FAILED {SHORT}"),
+            self.assertLogs("nest", "WARNING"),
+        ):
+            reply = self.stub.GetJobStatus(request, timeout=30, metadata=self.metadata())
+        self.assertEqual(reply.state, "UNKNOWN")
+        [row] = self.attempts()
+        self.assertEqual((row["status"], row["slurm_state"]), ("failed", "FAILED"))
+
     def test_a_batch_job_the_caller_can_correct(self):
         missing = f"{PATH}/missing"
         answer = self.answer(lambda: self.submit_with(workdir=missing), full=missing)
@@ -903,6 +1189,35 @@ class SenderTests(_ConsoleExecutionsBase):
         self.assertEqual(self.sbatch_calls(), [])
         [row] = self.attempts()
         self.assertIn(f"{DIRECTORY} Exec", self.get(row["execution_id"]).error_message)
+
+    def test_a_script_the_caller_can_correct(self):
+        full = f"sbatch: error: Unable to open file {PATH}/hello.sbatch"
+        self.failing("submit", errors.RemoteCommandError(f"Remote command failed:\n{full}"))
+        answer = self.answer(lambda: self.submit(), full=full)
+        self.assertEqual(answer.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn(f"{NOT_OPENED} Request ID", answer.details() or "")
+
+    def test_a_signal_that_ends_ssh_leaves_every_submission_open(self):
+        real = ControllerSSHTransport._process
+        reached = []
+
+        def process(transport, command, *args, **kwargs):
+            if "nest-sbatch-started" not in command:
+                return real(transport, command, *args, **kwargs)
+            reached.append(command)
+            return _signalled(["ssh"], signal.SIGKILL, b"")
+
+        calls = {"worker": self.execute, "batch": self.submit, "build": self.with_environment}
+        with mock.patch.object(ControllerSSHTransport, "_process", process):
+            for name, call in calls.items():
+                with self.subTest(name):
+                    reached.clear()
+                    answer = self.answer(call, full="Signal 9 ended SSH")
+                    self.assertEqual(answer.code(), grpc.StatusCode.UNKNOWN)
+                    self.assertEqual(self.kind(answer), "submission_unknown")
+                    self.assertEqual(len(reached), 1)
+                    row = self.sql("SELECT * FROM execution_attempts ORDER BY id DESC LIMIT 1")[0]
+                    self.assertEqual(row["status"], "unknown")
 
     def test_a_database_that_cannot_be_asked_before_a_submission(self):
         with mock.patch.object(self.admission, "admit", side_effect=DatabaseError(RAW)):
@@ -1209,6 +1524,26 @@ def test_the_local_executor_names_a_missing_module(refused_by, name, shown):
 
 class _Aborted(Exception):
     pass
+
+
+def test_a_batch_script_without_the_registry():
+    slurm = _backend()
+    refused = errors.RemoteCommandError(
+        f"Remote command failed:\nsbatch: error: Unable to open file {PATH}/job.sbatch"
+    )
+    context = mock.Mock()
+    context.invocation_metadata.return_value = ()
+    context.abort.side_effect = _Aborted
+    request = execution_pb2.SubmitJobRequest(workdir="/w", script="job.sbatch")
+    with (
+        mock.patch.object(slurm, "read_batch_script", return_value=b"#!/bin/sh\n"),
+        mock.patch.object(slurm, "submit", side_effect=refused),
+        pytest.raises(_Aborted),
+    ):
+        ExecutionService(slurm, executor="slurm").SubmitJob(request, context)
+    status, details = context.abort.call_args_list[0].args
+    assert status == grpc.StatusCode.FAILED_PRECONDITION
+    assert details.startswith(f"{NOT_OPENED} Request ID: ")
 
 
 def test_the_controllers_wrapper_answers_an_error_nobody_caught(caplog):

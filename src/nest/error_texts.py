@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from .db.executions import Attempt
 
 __all__ = [
+    "BEFORE_SBATCH",
     "BUILD_NOT_READY",
     "CANCEL_FAILED",
     "CONTAINER_TEXT",
@@ -89,6 +90,10 @@ CANCEL_FAILED = "Cancelling it failed, so it may still be queued"
 """How [`backends.slurm.SlurmBackend._blocked`] ends when `scancel` failed. A recorded
 message may go on after it; that part isn't shown."""
 
+BEFORE_SBATCH = "sbatch was not reached. "
+"""How the message of a failed command starts that was to run `sbatch` and ended before it
+([`backends.slurm.SlurmBackend.submit`]). The command's own output only comes after it."""
+
 _CONTAINER_PROGRAM = "The Platform runs containers with "
 """How a recorded message starts that names the container program. The text below is shown."""
 
@@ -122,6 +127,15 @@ _FIXED = {
     "infrastructure_error": ("Nest could not complete a step on the Platform.", _OPERATOR),
     "database_unavailable": ("Nest's database did not answer.", _LATER),
 }
+_WAIT_ENDED = {
+    "execution_timeout": ("The Slurm job did not finish in time.", ""),
+    "job_blocked": ("The Slurm job did not start, and Nest stopped waiting for it.", ""),
+    "queue_timeout": ("The Slurm job did not start in time.", ""),
+    "slurm_job_failed": ("The Slurm job failed.", ""),
+}
+"""The kinds a wait for a job ends with, and what is shown for a recorded message without
+the form [`backends.slurm.is_wait_message`] knows."""
+
 _INTERNAL = (
     "Nest could not complete the request because of an internal error.",
     _OPERATOR,
@@ -265,10 +279,7 @@ _SCRIPT_FAULTS = (
         "must start with a line such as #!/bin/sh",
     ),
     (
-        re.compile(
-            r"sbatch: (?:unrecognized option|invalid option|option|ambiguous option)\b.*"
-            r"|sbatch: error: Invalid directive found in batch script: .*"
-        ),
+        re.compile(r"sbatch: (?:unrecognized option|invalid option|option|ambiguous option)\b.*"),
         "has an option that sbatch does not accept; check its #SBATCH lines",
     ),
 )
@@ -354,9 +365,11 @@ def _refusal(message: str, *, batch: bool) -> str | None:
 
 
 def _directory_fault(message: str, state: Submitted) -> str | None:
-    """The text for a batch job whose directory can't be entered, or `None`."""
-    lines = [line.rstrip() for line in message.splitlines()]
-    if any("sbatch: " in line for line in lines) or not any(map(_DIRECTORY.fullmatch, lines)):
+    """The text for a batch job whose directory can't be entered, or `None`. A login script
+    can print the same line, so it only counts when `sbatch` was not reached."""
+    if not message.startswith(BEFORE_SBATCH):
+        return None
+    if not any(_DIRECTORY.fullmatch(line.rstrip()) for line in message.splitlines()):
         return None
     return f"The batch job's directory could not be opened. {state.value}".rstrip()
 
@@ -381,7 +394,7 @@ def _fixed(
             refusal = _directory_fault(message, state)
         if refusal is not None:
             return refusal
-    cause, advice = _FIXED.get(kind, _INTERNAL)
+    cause, advice = _FIXED.get(kind) or _WAIT_ENDED.get(kind, _INTERNAL)
     if job_id is not None:
         check = f"Slurm job {job_id} was submitted: check it before you run the call again."
         return " ".join(filter(None, (cause, "" if advice == _LATER else advice, check)))
@@ -392,8 +405,15 @@ def _fixed(
     return " ".join(filter(None, (cause, state.value if state is not None else "", advice)))
 
 
+def _wait_message(kind: str, message: str) -> bool:
+    """[`backends.slurm.is_wait_message`]; that module imports this one."""
+    from .backends.slurm import is_wait_message
+
+    return is_wait_message(kind, message)
+
+
 def _own(kind: str, message: str) -> str:
-    """A recorded message Nest wrote, without the parts that aren't Nest's."""
+    """A message Nest wrote, without the parts that aren't Nest's."""
     if kind == "job_blocked":
         head, found, _ = message.partition(CANCEL_FAILED)
         return f"{head}{found}." if found else message
@@ -467,7 +487,7 @@ def stored_text(attempt: Attempt, execution_kind: str) -> str:
             "The submission was unconfirmed at first; the run was matched to Slurm job "
             f"{attempt.slurm_job_id}."
         )
-    elif kind in OWN_TEXT:
+    elif kind in OWN_TEXT and (kind not in _WAIT_ENDED or _wait_message(kind, _own(kind, message))):
         return _own(kind, message)
     elif kind == "reconciled_not_submitted":
         text = "An operator confirmed that the job was never submitted."
@@ -489,4 +509,6 @@ def build_reason(reason: str | None) -> str | None:
     """A failed environment build's recorded reason, without the Platform's settings."""
     if reason is not None and reason.startswith(BUILD_NOT_READY):
         return _BUILD_NOT_READY_TEXT
+    if reason and not _wait_message("slurm_job_failed", reason):
+        return "The environment build failed."
     return reason

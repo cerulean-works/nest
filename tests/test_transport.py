@@ -441,7 +441,9 @@ class ErrorClassificationTests(unittest.TestCase):
 
     def test_disconnect_before_sbatch_is_an_ssh_error(self):
         with self.assertRaises(SSHError):
-            self.backend(lambda c: CommandResult(255, stderr=b"no route")).submit("/n", "j")
+            self.backend(
+                lambda c: CommandResult(255, stderr=b"Host key verification failed.")
+            ).submit("/n", "j")
 
     def test_submission_returns_the_parsed_job_id(self):
         backend = self.backend(lambda c: CommandResult(0, b"nest-sbatch-started\n42;cluster\n"))

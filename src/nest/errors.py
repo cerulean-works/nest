@@ -380,8 +380,8 @@ class SubmissionUnknownError(InfrastructureError):
     """
     `sbatch` may or may not have submitted a job; Nest did not receive a job ID.
 
-    Raised when SSH times out during submission, SSH disconnects after the remote
-    command started, or `sbatch` succeeds without printing a job ID. Nest never
+    Raised when SSH times out during submission, is ended by a signal or loses its
+    connection, or `sbatch` succeeds without printing a job ID. Nest never
     resubmits automatically. Check the queue and the execution directory named
     in the message before submitting again.
     """

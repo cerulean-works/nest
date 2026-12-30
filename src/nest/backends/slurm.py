@@ -35,7 +35,7 @@ from ..config import (
     slurm_job_name,
 )
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
-from ..error_texts import BUILD_NOT_READY, CANCEL_FAILED, CONTAINER_TEXT
+from ..error_texts import BEFORE_SBATCH, BUILD_NOT_READY, CANCEL_FAILED, CONTAINER_TEXT
 from ..errors import (
     ExecutionTimeoutError,
     InfrastructureError,
@@ -158,7 +158,47 @@ _KEPT_SCHEDULER_VARIABLE = "SLURM_CONF"
 _SCHEDULER_NAME = "(" + "|".join(_SCHEDULER_VARIABLES) + ")_[A-Za-z0-9_]*"
 
 _SUBMIT_MARKER = "nest-sbatch-started"
-"""Printed before `sbatch` so an SSH failure can show whether submission began."""
+"""Printed before `sbatch`. In the output, it shows that the submission began. Missing, it
+only shows that it did not when the command itself ended, not when SSH did."""
+
+_NO_SESSION = re.compile(
+    r"(?:^|\n)(?:"
+    r"ssh: connect to host \S+ port \S+: [^\n]+"
+    r"|ssh: Could not resolve hostname [^\n]+"
+    r"|(?:kex_exchange_identification|banner exchange): [^\n]+"
+    r"(?:\nConnection (?:closed|reset) by [^\n]+)?"
+    r"|Connection timed out during banner exchange(?:\nConnection to [^\n]+ timed out)?"
+    r"|Unable to negotiate with [^\n]+"
+    r"|Host key verification failed\."
+    r"|\S+@\S+: Permission denied \([a-z,-]+\)\."
+    r"|Received disconnect from [^\n]+: Too many authentication failures"
+    r"(?:\nDisconnected from [^\n]+)?"
+    r"|\S+: terminating, [0-9]+ bad configuration options"
+    r")\n*\Z"
+)
+"""How the errors of `ssh` end when it never had a session, so no remote command started
+(OpenSSH 9.6: `ssh.c`, `sshconnect.c`, `sshconnect2.c`, `kex.c` and `readconf.c`). A session
+that is lost can end with `Connection reset by ...`, which a login can too, or with nothing,
+when it is that of a control socket (`packet.c`, `clientloop.c`, `mux.c`). If the last thing a
+login script prints is one of these lines, a session lost without a line of its own looks
+the same."""
+
+_NO_CONTROL_SOCKET = "Connection closed by UNKNOWN port 65535"
+"""All that `ssh` prints when the control socket of
+[`backends.transport.LocalOpenSSHTransport`] is gone: its `ProxyCommand` ended."""
+
+_MASTER_LOST = "read from master failed: "
+"""`ssh` asked the master of a control socket for a session and got no answer (`mux.c`). It
+then connects by itself, so its last line says nothing about the first session."""
+
+
+def _never_connected(stderr: str) -> bool:
+    """Whether the errors of `ssh`, after exit status 255, show that it had no session."""
+    text = stderr.replace("\r", "")
+    if text.strip() == _NO_CONTROL_SOCKET:
+        return True
+    return _MASTER_LOST not in text and _NO_SESSION.search(text) is not None
+
 
 _SQUEUE_FORMAT = "%T|%r|%P|%q|%a|%N"
 """`squeue` fields: state, reason, partition, QoS, account, and allocated nodes
@@ -999,6 +1039,77 @@ def operator_side_build_failure(reason: str | None) -> bool:
     [`backends.slurm.operator_side_build_message`].
     """
     return bool(reason) and reason.endswith((OPERATOR_SIDE_BUILD_REASON, BUILD_NODE_FAILED_REASON))
+
+
+def _wait_forms() -> dict[str, re.Pattern[str]]:
+    """The messages of [`backends.slurm.SlurmBackend._wait_job`] by their kind."""
+    job = r"(?:Slurm job|Environment build) (?P<job>[0-9]{1,19})"
+    seconds = r"[0-9][0-9.e+-]{0,30} seconds"
+    state = rf"(?:{_STATE.pattern})"
+    reason = f"(?:{'|'.join([_REASON.pattern, *map(re.escape, sorted(_REASON_SENTENCES))])})"
+    seen = rf"(?: Pending reasons seen: {reason}(?:, {reason})*\.)?"
+    context = " ?".join(
+        rf"(?:{key}=(?P<{key}>{_DETAIL.pattern}))?"
+        for key in ("partition", "qos", "account", "requested")
+    )
+    # `is_wait_message` compares the spaces and the advice.
+    pending = (
+        rf"(?P<pending> Pending reason: (?P<reason>{reason})(?: \({context}\))?\."
+        r"(?: [^\n]{1,900}?)??)?"
+    )
+    kept = r" The job was not cancelled\."
+    ends = "|".join(
+        (
+            r"Nest requested its cancellation and will not resubmit it\.",
+            re.escape(f"{CANCEL_FAILED}."),
+            r"The job was not cancelled; cancel it with `scancel (?P=job)` or fix the cause\.",
+        )
+    )
+    why = "on a QoS or association limit|for a reason it cannot outwait"
+    operator = "|".join(re.escape(end[2]) for end in _OPERATOR_SIDE_BUILDS)
+    offline = re.escape(f": {OFFLINE_BUILD_MESSAGE}{OFFLINE_BUILD_REASON}")
+    return {
+        "slurm_job_failed": re.compile(
+            rf"{job} failed: {state}{seen}(?:{operator})?(?:{offline})?"
+        ),
+        "execution_timeout": re.compile(
+            rf"{job} (?:exceeded its Slurm time limit: {state}{seen}"
+            rf"|did not finish within {seconds}\. Last state: {state}\.{seen}{kept})"
+        ),
+        "queue_timeout": re.compile(
+            rf"{job} did not start within {seconds}\. Last state: {state}\.{pending}{seen}{kept}"
+        ),
+        "job_blocked": re.compile(
+            rf"{job} stopped waiting after {seconds} pending (?:{why}): {reason}\."
+            rf"{pending} (?:{ends})"
+        ),
+    }
+
+
+_WAIT_FORMS = _wait_forms()
+
+
+def is_wait_message(kind: str, message: str) -> bool:
+    """
+    Whether `message` has exactly the form in which a wait for a job writes the messages of
+    `kind`: `slurm_job_failed`, `execution_timeout`, `queue_timeout` or `job_blocked`.
+    """
+    found = _WAIT_FORMS[kind].fullmatch(message)
+    if found is None:
+        return False
+    fields = found.groupdict()
+    if not fields.get("pending"):
+        return True
+    info = SlurmJobInfo(
+        job_id=int(fields["job"]),
+        state="PENDING",
+        reason=fields["reason"],
+        partition=fields["partition"],
+        qos=fields["qos"],
+        account=fields["account"],
+        requested=fields["requested"],
+    )
+    return fields["pending"] == _pending_detail(info)
 
 
 def member_build_log(log_tail: str | None) -> str | None:
@@ -2523,10 +2634,10 @@ class SlurmBackend:
             `ValueError`: If the GPU or CPU count is negative, `job_name` is not a
                 valid job name, or a Platform without GPUs is asked for GPUs or a
                 GPU type.
-            [`errors.SubmissionUnknownError`]: If SSH times out during submission,
-                disconnects after `sbatch` started, or `sbatch` succeeds without a
+            [`errors.SubmissionUnknownError`]: If SSH times out during submission, is
+                ended by a signal or loses its connection, or `sbatch` succeeds without a
                 decimal job ID. A job may exist.
-            [`errors.SSHError`]: If SSH fails before the remote command starts.
+            [`errors.SSHError`]: If SSH reports that it could not connect or log in.
             [`errors.RemoteCommandError`]: If `cd` or `sbatch` exits unsuccessfully.
                 Slurm did not accept the job.
         """
@@ -2691,9 +2802,18 @@ class SlurmBackend:
 
         stdout = result.stdout.decode(errors="replace")
 
+        if result.returncode < 0:
+            # A signal ended the local `ssh`. The remote command may go on, and what it
+            # printed may be lost, so a missing marker shows nothing.
+            raise SubmissionUnknownError(
+                f"Signal {-result.returncode} ended SSH during the submission. {unknown}"
+            )
         if result.returncode != 0:
             error = self.transport.error(result)
-            if isinstance(error, SSHError) and _SUBMIT_MARKER in stdout:
+            if isinstance(error, SSHError) and (
+                _SUBMIT_MARKER in stdout
+                or not _never_connected(result.stderr.decode(errors="replace"))
+            ):
                 raise SubmissionUnknownError(f"SSH disconnected during sbatch: {error}. {unknown}")
             if (
                 self.config.shape.no_gpus
@@ -2701,8 +2821,10 @@ class SlurmBackend:
                 and _SUBMIT_MARKER in stdout
             ):
                 raise SlurmSubmissionRefusedError(str(error), returncode=result.returncode)
-            if isinstance(error, RemoteCommandError):
-                error.before_sbatch = _SUBMIT_MARKER not in stdout
+            if isinstance(error, RemoteCommandError) and _SUBMIT_MARKER not in stdout:
+                message = f"{BEFORE_SBATCH}{error}"
+                error = RemoteCommandError(message, returncode=result.returncode)
+                error.before_sbatch = True
             raise error
 
         lines = [line.strip() for line in stdout.splitlines()]

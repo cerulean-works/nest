@@ -1142,7 +1142,9 @@ delay.
 `ssh -o BatchMode=yes [-p port] [-l user] <host>`, so the host is resolved through
 the Controller user's SSH configuration: aliases, `ProxyCommand`, and the optional
 Tailscale sidecar ([Deploy with Docker Compose](docker-compose)) all work. That
-configuration must keep `StrictHostKeyChecking yes`.
+configuration must keep `StrictHostKeyChecking yes`. Leave out `LogLevel QUIET`: SSH then
+doesn't say why it failed, so every failed connection leaves a submission
+[`unknown`](remote-errors#ambiguous-submissions) until an operator settles it.
 
 **Mode B, managed SSH**, builds the whole command line from the environment:
 
