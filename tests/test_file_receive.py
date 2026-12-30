@@ -1155,20 +1155,25 @@ def test_a_close_that_fails_after_a_write_that_failed_keeps_the_error_of_the_wri
 
 def test_a_file_is_not_closed_a_second_time_after_a_close_that_failed(store, tmp_path, monkeypatch):
     """After a close of the file that failed, the file is not closed again:
-    not after a read that ended well, and not after a write that failed. The
-    handle was let go even where the close failed, and a second close could
-    take the handle of another file. A stand-in of `os.close` notes each call
-    on a file and answers an error at the first of them."""
+    not after a read that ended well, and not after a write that failed: the
+    handle was let go even where the close failed. A stand-in of `os.close`
+    notes each call first, also a second one on a handle that is closed
+    already. Each of the two reads is counted alone."""
     link = link_for(store)
-    real, closed = os.close, []
+    real, calls = os.close, []
 
     def closing(fd: int) -> None:
         """`os.close` of a system that closes the file and then tells of an
-        error; each call on a file is noted, also a second one on the same
-        handle; it is told for a file only, not for a folder."""
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        error, for a file only. A call on a handle that is closed already is
+        noted and answers `EBADF`, as the system does."""
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            calls[-1].append(fd)
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF)) from None
+        if not regular:
             return real(fd)
-        closed.append(fd)
+        calls[-1].append(fd)
         real(fd)
         raise OSError(errno.EIO, "Told at the close")
 
@@ -1176,16 +1181,16 @@ def test_a_file_is_not_closed_a_second_time_after_a_close_that_failed(store, tmp
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setattr(os, "close", closing)
-    root = out_folder(tmp_path)[1]
-    with pytest.raises(OSError) as first:
-        file_transfer.receive_file(link, entries(), root, SET)
-    monkeypatch.setattr(file_transfer, "_write", failing)
-    root = out_folder(tmp_path / "second")[1]
-    with pytest.raises(OSError) as second:
-        file_transfer.receive_file(link, entries(), root, SET)
+    for reading in range(2):
+        calls.append([])
+        if reading:
+            monkeypatch.setattr(file_transfer, "_write", failing)
+        root = out_folder(tmp_path / str(reading))[1]
+        with pytest.raises(OSError) as caught:
+            file_transfer.receive_file(link, entries(), root, SET)
 
-    assert (first.value.errno, second.value.errno) == (errno.EIO, errno.EIO)
-    assert len(closed) == 2 and len(set(closed)) == 2
+        assert caught.value.errno == errno.EIO
+        assert len(calls[reading]) == 1
 
 
 class Answering(urllib.request.BaseHandler):
