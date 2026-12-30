@@ -1764,8 +1764,10 @@ def send_files(
     answers the set, in the state `ready`. With `file_set_id`, the file set that
     was not sealed is taken up again: only the pages it did not accept and the
     files it has not got are sent. Once the file set was made, one line on
-    stderr says how many files and how many bytes are sent, the ID of the file
-    set, and how a send that ends before the seal is taken up again. An error
+    stderr says its ID and how a send that ends before the seal is taken up
+    again. For a new set it says how many files and bytes are sent; for a
+    non-ready resume those counts describe the whole folder, not necessarily
+    the files sent again. An error
     that ends the send after the file set was made, or was given, has its ID
     as `file_set_id` and names it in its last sentence. A file set that is
     `ready` already is answered as it was read: no page is put, no file is
@@ -1872,7 +1874,7 @@ def send_files(
                 # no file is sent and the seal is not asked.
                 return found
             command = None if _command is None else _command(taken)
-            file_transfer.tell(walked, taken, command=command)
+            file_transfer.tell(walked, taken, command=command, resume=True)
             return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
@@ -2004,6 +2006,7 @@ def download_files(
         [`errors.FileTransferError`]: The system cannot hold a name of a path,
             or, on Windows, a name of a path is one Windows does not allow; a
             name of a path has the form of a temporary file of this file set;
+            a subfolder cannot be made for want of room (`ENOSPC` or `EDQUOT`);
             the free room of the folder is less than the bytes still to
             download; a file of the set is in parts; the list of the files is
             not the manifest the Controller accepted; a link is one that no
@@ -2038,7 +2041,7 @@ def download_files(
             file_transfer.refuse_own_temporary(entries, ident)
             _made(directory)
             opened = file_transfer.open_root(directory)
-            file_transfer.make_folders(opened, entries)
+            file_transfer.make_folders(opened, entries, _ident=ident)
             file_transfer.sweep_folders(opened, entries, ident)
             file_transfer.held_names(opened, entries)
             file_transfer.case_apart(opened, ident, entries)

@@ -1113,6 +1113,22 @@ def test_the_error_of_a_file_that_could_not_be_sent_keeps_its_fields_through_a_c
     assert vars(copy) == vars(error)
 
 
+def test_a_real_failed_send_receiving_503_has_structured_retryability(
+    store, served, tmp_path, monkeypatch
+):
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    monkeypatch.setattr(file_set_calls, "_halt", lambda stopped, seconds: stopped.is_set())
+    store.then(status=503, times=3)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls.send_files(where)
+
+    error = refused.value
+    assert (error.again, error.status, error.path, error.place) == (True, 503, "a.bin", 0)
+    assert store.link_requests == ["PUT"] * 3
+    assert "It was tried 3 times." in str(error)
+
+
 @pytest.mark.parametrize("wrong", ["a link in the folder", "no folder"])
 def test_an_error_of_the_walk_names_the_file_set_given(store, served, tmp_path, wrong):
     """With `file_set_id` given, an error of the walk, and one of the folder

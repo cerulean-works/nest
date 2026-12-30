@@ -1058,6 +1058,8 @@ class FileTransferError(OSError):
             `None` when the error names no one file.
         status (`int | None`): The HTTP status the store answered, or `None`
             when the store answered none.
+        again (`bool`): Whether another call may mend this error: a transient
+            store/transfer failure or a full local disk, not a permanent refusal.
         file_set_id (`str`): On an error of `nest.send_files` after the
             Controller made its file set, or after the ID of one was given:
             the ID of that set.
@@ -1071,11 +1073,14 @@ class FileTransferError(OSError):
         path: str | None,
         place: int | None,
         status: int | None = None,
+        *,
+        again: bool = False,
     ):
         super().__init__(message)
         self.path = path
         self.place = place
         self.status = status
+        self.again = again
 
     def __reduce__(self):
         """A copy of the error through `pickle` keeps its text and its

@@ -469,10 +469,11 @@ def _tell(line: str) -> None:
         pass
 
 
-def tell(walked: Walked, ident: str, *, command: str | None = None) -> None:
+def tell(walked: Walked, ident: str, *, command: str | None = None, resume: bool = False) -> None:
     """Write the line told once the Controller made the file set `ident` of a
     send, before any page of the folder is sent, to `sys.stderr`: how many
-    files are sent and their bytes together, the ID of the file set, then,
+    files are sent and their bytes together, or for a resume how many the whole
+    folder holds (not how many remain); the ID of the file set, then,
     when some files have a name, or are in a folder, that starts with a dot,
     how many, and that `exclude=` leaves them out, and at the end how a send
     that ends before the seal is taken up again. With no such file the
@@ -486,11 +487,12 @@ def tell(walked: Walked, ident: str, *, command: str | None = None) -> None:
         if walked.dotted
         else ""
     )
-    message = (
-        f"nest: sending {count:,} file{'s' if count != 1 else ''} "
-        f"({_size_text(walked.size)}) as the file set {ident}.{dotted} "
-        "A send that ends before the seal is taken up again"
-    )
+    count_text = f"{count:,} file{'s' if count != 1 else ''} ({_size_text(walked.size)})"
+    if resume:
+        message = f"nest: the whole folder has {count_text}; the file set is {ident}."
+    else:
+        message = f"nest: sending {count_text} as the file set {ident}."
+    message += f"{dotted} A send that ends before the seal is taken up again"
     if command is None:
         _tell(f"{message} with {TAKE_UP.format(ident=ident)}.")
     else:
@@ -1031,7 +1033,10 @@ def _send_file(
         if again:
             raise _Again(
                 FileTransferError(
-                    f"{place}: the file store could not be reached.", link.path, link.place
+                    f"{place}: the file store could not be reached.",
+                    link.path,
+                    link.place,
+                    again=True,
                 )
             )
         if status in REFUSED:
@@ -1043,7 +1048,11 @@ def _send_file(
             return link.size, link.sha256
         if status is None or not 200 <= status < 300:
             error = FileTransferError(
-                f"{place}: the file store answered HTTP {status}.", link.path, link.place, status
+                f"{place}: the file store answered HTTP {status}.",
+                link.path,
+                link.place,
+                status,
+                again=status in AGAIN,
             )
             if status in AGAIN:
                 raise _Again(error)
@@ -1290,7 +1299,10 @@ def _receive(
     if left:
         raise _Again(
             _received(
-                link, ident, f"the file store sent {left} bytes fewer than the size of the file."
+                link,
+                ident,
+                f"the file store sent {left} bytes fewer than the size of the file.",
+                again=True,
             )
         )
     if whole.hexdigest() != link.sha256:
@@ -1300,17 +1312,31 @@ def _receive(
 
 
 def _received(
-    link: FileLink, ident: str, text: str, status: int | None = None
+    link: FileLink, ident: str, text: str, status: int | None = None, *, again: bool = False
 ) -> FileTransferError:
     """The error of a file that could not be read from the store: it names the
     file and its place, says what the store did, and never holds the link or a
-    text of the store. The ID of the file set is on it."""
+    text of the store. The ID of the file set and structured retryability are on it."""
     error = FileTransferError(
         f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
         f"received: {text}",
         link.path,
         link.place,
         status,
+        again=again or status in AGAIN,
+    )
+    error.file_set_id = ident
+    return error
+
+
+def _no_room_at(path: str, place: int, ident: str, root: manifest.Root) -> FileTransferError:
+    """The structured error of a file or its folder that has no room left."""
+    error = FileTransferError(
+        f"The file {manifest.shown(path)} (at place {place}) could not be "
+        f"received: the folder {manifest.shown(root.given)} has no space left.",
+        path,
+        place,
+        again=True,
     )
     error.file_set_id = ident
     return error
@@ -1321,14 +1347,7 @@ def _no_room(link: FileLink, ident: str, root: manifest.Root) -> FileTransferErr
     the folder: it names the file and the folder as it was given, and the ID
     of the file set is on it. The temporary file is taken away before it is
     raised."""
-    error = FileTransferError(
-        f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
-        f"received: the folder {manifest.shown(root.given)} has no space left.",
-        link.path,
-        link.place,
-    )
-    error.file_set_id = ident
-    return error
+    return _no_room_at(link.path, link.place, ident, root)
 
 
 def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
@@ -1389,7 +1408,7 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     if failed:
         raise _received(link, ident, "the file store could not be reached.")
     if again:
-        raise _Again(_received(link, ident, "the file store could not be reached."))
+        raise _Again(_received(link, ident, "the file store could not be reached.", again=True))
     if answer is not None:
         with answer:
             status = answer.status
@@ -1399,7 +1418,9 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
                 except _Unread:
                     unread = True
     if unread:
-        raise _Again(_received(link, ident, "the answer of the file store could not be read."))
+        raise _Again(
+            _received(link, ident, "the answer of the file store could not be read.", again=True)
+        )
     if status is None or not 200 <= status < 300:
         if status in REFUSED:
             raise _refused(link, 1, ident)
@@ -1461,11 +1482,11 @@ def _receive_file(
         `_Stopped`: `stop` said so.
         [`errors.FileTransferError`]: The folder of the path has no room
             left for the file, as the system says with `ENOSPC` or `EDQUOT`
-            at a write or at the close of the file: the folder is named with
-            the file.
+            when its temporary file is made, written or closed: the folder is
+            named with the file.
         `OSError`: The folder of the path could not be opened, or the file
-            could not be made in it or written; where the system named only
-            the temporary name, the path in the folder is on it.
+            could not be made in it or written for another reason; where the
+            system named only the temporary name, the path in the folder is on it.
         `KeyboardInterrupt`: The user ended the reading.
 
     In each of these endings the file made in the folder is removed again.
@@ -1479,6 +1500,8 @@ def _receive_file(
         except FileExistsError:
             raise _received(link, ident, "no temporary name was free in the folder of its path.")
         except OSError as error:
+            if error.errno in NO_ROOM:
+                raise _no_room(link, ident, root) from None
             raise _placed(error, os.path.join(root.given, where)) from None
         try:
             _answered(link, ident, out, opener, stop)
@@ -1774,7 +1797,9 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
             os.close(folder)
 
 
-def make_folders(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
+def make_folders(
+    root: manifest.Root, entries: Sequence[manifest.Entry], *, _ident: str | None = None
+) -> None:
     """Makes the folders under the folder `root` that the paths of `entries`
     need and that are not there yet. Each is made through the handle of the
     folder above it, where handles can be used, and no link is followed: a
@@ -1784,16 +1809,23 @@ def make_folders(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None
     Raises:
         `NotADirectoryError`: A file or a link is in the place of a folder
             of a path; the path in the folder is named.
+        [`errors.FileTransferError`]: With `_ident`, `ENOSPC` or `EDQUOT`
+            says that a folder of the path has no room left.
         `OSError`: The folder `root` cannot be opened, or a folder cannot be
-            made in it.
+            made in it for another reason.
     """
     made: set[str] = set()
-    for entry in entries:
+    for place, entry in enumerate(entries):
         parts = entry.path.split("/")[:-1]
         for depth, part in enumerate(parts, start=1):
             relative = "/".join(parts[:depth])
             if relative not in made:
-                _folder_made(root, "/".join(parts[: depth - 1]), part, relative)
+                try:
+                    _folder_made(root, "/".join(parts[: depth - 1]), part, relative)
+                except OSError as error:
+                    if _ident is not None and error.errno in NO_ROOM:
+                        raise _no_room_at(entry.path, place, _ident, root) from None
+                    raise
                 made.add(relative)
 
 
@@ -1829,9 +1861,10 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
         `FileExistsError`: A file that is not the same, a link or a folder is
             in the place of the file; the path in the folder is on it.
         [`errors.FileTransferError`]: The temporary file is no longer the file
-            that was written.
+            that was written, or the folder has no room left to give it its
+            final name (`ENOSPC` or `EDQUOT`).
         `OSError`: The folder of the path cannot be opened, or the system
-            refuses the name; the path in the folder is on it.
+            refuses the name for another reason; the path in the folder is on it.
     """
     entry = manifest.Entry(link.path, link.size, link.sha256)
     name = link.path.rpartition("/")[2]
@@ -1861,6 +1894,8 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
                 renamed = True
             return True
         except OSError as error:
+            if error.errno in NO_ROOM:
+                raise _no_room(link, ident, root) from None
             raise _placed(error, os.path.join(root.given, written.where)) from None
         finally:
             if not renamed:
@@ -2062,6 +2097,7 @@ def check_space(root: manifest.Root, wanted: int) -> None:
             f"files still to download are {_size_text(wanted)}. Nothing was written.",
             None,
             None,
+            again=True,
         )
 
 
