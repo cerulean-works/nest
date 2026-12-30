@@ -277,6 +277,7 @@ claim value.
 | 403 | The User was deleted: the same Google issuer and subject still resolve to the deleted User, and no new account is created | Your Nest account was deleted. A Nest administrator can tell you more. |
 | 502 | Google refused the code exchange, such as a wrong client secret or redirect URI | Google did not confirm the sign-in. Start again. |
 | 503 | Google or the database is unreachable, or 10,000 sign-ins are pending | (varies) |
+| 503 | A fifth of the listener's connections are finishing a sign-in | Many people are signing in. Load this page again in a few seconds. |
 
 The Controller logs each refusal with its `reason`, such as
 `Sign-in refused reason=invalid_state`, and an ID-token failure with the check
@@ -313,6 +314,26 @@ that failed, such as `check=ExpiredSignatureError`.
   `Referrer-Policy: same-origin` instead: browsers send `Origin: null` on a form
   POST from a `no-referrer` page, and those routes refuse a missing or `null`
   `Origin`. `same-origin` still sends no referrer to any other site.
+
+### Connections of the listener
+
+- **30 seconds for a request.** The time a connection waits for its request line,
+  headers and body counts together. After 30 seconds it is closed without an answer.
+  Nest's own work on the request and sending the answer don't count.
+- **1,000 connections at once,** or half the files the Controller process may open
+  (`ulimit -n`) if that is lower. One more closes the connection that has waited longest
+  for its request, never one whose request is being answered. When every connection is
+  being answered, the new one gets `503` with `Retry-After: 5`.
+- **A fifth of them for finishing sign-ins.** The callback waits for Google, so one more
+  gets `503` with `Retry-After: 5`. Its sign-in is kept: loading the page again continues
+  it.
+
+The Controller logs `Web listener at its limit connections=1000` at `WARNING` when the
+limit is reached. It does so at most once a minute for closing waiting connections, and
+at most once a minute for refusing new ones.
+
+The limit counts all clients together. Set limits for each client address in the proxy.
+A reverse proxy in front of the listener may have limits of its own.
 
 ## Change the sign-in origin
 

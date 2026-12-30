@@ -93,7 +93,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
@@ -224,6 +223,12 @@ from .console import (
 )
 from .executions_api import ExecutionConsole, execution_lookup_api, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
+from .listener import (
+    RETRY_AFTER,
+    LimitedHTTPServer,
+    LimitedRequestHandler,
+    RequestNotReceivedError,
+)
 from .usage_api import own_usage_api, project_usage_api
 from .workload import WorkloadExchange, WorkloadExchangeError
 
@@ -460,8 +465,8 @@ def _cookie(
     return "; ".join(attributes)
 
 
-class _Handler(BaseHTTPRequestHandler):
-    # Bounds how long an idle or slow client holds a worker thread.
+class _Handler(LimitedRequestHandler):
+    # Bounds how long a client that doesn't read its answer holds a worker thread.
     timeout = 30
     server_version = "Nest"
     sys_version = ""
@@ -534,6 +539,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             with audit_interface("http"):
                 route()
+        except RequestNotReceivedError:
+            raise  # Its connection is closed without an answer.
         except DatabaseError:
             logger.error("Auth request failed: the database is unavailable")
             self._fail(
@@ -805,6 +812,29 @@ class _Handler(BaseHTTPRequestHandler):
         return values[0] if values and len(values) == 1 else None
 
     def _callback(self):
+        """
+        Finishes a sign-in. At most a fifth of the connections may do so at once, so that
+        a slow answer of Google leaves the others to every other page. One more gets a
+        `503` before its sign-in is touched, so loading the page again continues it.
+        """
+        if not self.app.callbacks.acquire(blocking=False):
+            signals.emit("sign_in", outcome="failed", reason="busy")
+            self._send(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                _PAGE.format(
+                    title="Nest is busy",
+                    message="Many people are signing in. Load this page again in a few seconds.",
+                    link="",
+                ),
+                {**_PAGE_HEADERS, "Retry-After": str(RETRY_AFTER)},
+            )
+            return
+        try:
+            self._finish_sign_in()
+        finally:
+            self.app.callbacks.release()
+
+    def _finish_sign_in(self):
         query = parse_qs(urlsplit(self.path).query, max_num_fields=20)
 
         def one(name: str) -> str | None:
@@ -2868,9 +2898,10 @@ def _acceptance_json(acceptance: Acceptance) -> dict[str, object]:
     }
 
 
-class AuthHTTPServer(ThreadingHTTPServer):
+class AuthHTTPServer(LimitedHTTPServer):
     """
-    HTTP server for the sign-in routes. Each request runs in its own daemon thread.
+    HTTP server for the sign-in routes. Each request runs in its own daemon thread. How
+    many there are and how long they wait for a request is in [`listener`].
 
     Args:
         sign_in ([`auth.GoogleSignIn`]): The sign-in service.
@@ -2918,7 +2949,6 @@ class AuthHTTPServer(ThreadingHTTPServer):
             Controller passes its `RpcGuard`'s User buckets.
     """
 
-    daemon_threads = True
     allow_reuse_address = False
 
     def __init__(
@@ -3002,6 +3032,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
             lookup=GitHubRepositoryLookup(),
         )
         super().__init__(address, _Handler)
+        self.callbacks = threading.BoundedSemaphore(max(1, self.max_connections // 5))
 
     def effective_connect(self) -> tuple[ConsoleConnectConfig | None, list[str]]:
         """
