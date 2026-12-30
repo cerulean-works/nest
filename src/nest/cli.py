@@ -1630,14 +1630,15 @@ def _file_id(text: str) -> str:
         raise ValueError("ID is not a valid UUID.") from None
 
 
-def _delete_confirmed(ident: str, yes: bool) -> bool:
+def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
     """Whether an irreversible deletion was explicitly confirmed on a terminal."""
     if yes:
         return True
     if not sys.stdin.isatty() or not sys.stderr.isatty():
         raise ValueError("delete needs a terminal answer, or --yes without a terminal.")
+    names = " Its label and file names go too." if remove_names else ""
     print(
-        f"Delete file set {ident}? This cannot be undone. [y/N] ",
+        f"Delete file set {ident}?{names} This cannot be undone. [y/N] ",
         end="",
         file=sys.stderr,
         flush=True,
@@ -1718,7 +1719,7 @@ def _files(args) -> int:
         return 0
     if args.action in ("keep", "delete"):
         ident = _file_id(args.file_set_id)
-        if args.action == "delete" and not _delete_confirmed(ident, args.yes):
+        if args.action == "delete" and not _delete_confirmed(ident, args.yes, args.remove_names):
             print("nest: deletion cancelled.", file=sys.stderr)
             return 1
         with file_set_calls._Act() as act:
@@ -1961,6 +1962,10 @@ def _print_failure(args, error: BaseException) -> None:
             old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
             continued = continued or old in text
             text = text.replace(old, "To go on from what was sent, take it up again as follows")
+    elif args.command == "files" and args.action in ("keep", "delete"):
+        text = text.replace(
+            f"`nest.file_set({args.file_set_id!r})`", f"`nest files show {args.file_set_id}`"
+        )
     elif args.command == "files" and args.action == "list":
         text = text.replace(
             "after is the file_set_id of the last file set of the page before.",

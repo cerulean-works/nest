@@ -750,6 +750,26 @@ def test_keep_and_delete_use_the_real_rpc_and_show_the_result(served, tmp_path, 
     )
 
 
+@pytest.mark.parametrize(
+    ("action", "rpc"), [("keep", "SetFileSetKept"), ("delete", "DeleteFileSet")]
+)
+def test_lost_keep_and_delete_answers_name_the_cli_show_command(
+    served, tmp_path, monkeypatch, action, rpc
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    served.requests.clear()
+    served.late[rpc] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "answer lost")]
+    argv = (action, IDENT, "--yes") if action == "delete" else (action, IDENT)
+
+    code, out, err = run(monkeypatch, *argv)
+
+    assert (code, out) == (1, "")
+    assert f"`nest files show {IDENT}`" in err
+    assert "nest.file_set(" not in err
+    assert [name for name, _ in served.requests] == [rpc]
+
+
 @pytest.mark.parametrize("answer", [" YES \n", "y\n"])
 def test_delete_terminal_affirmation_prompts_on_stderr_and_makes_one_request(
     served, monkeypatch, answer
@@ -761,6 +781,21 @@ def test_delete_terminal_affirmation_prompts_on_stderr_and_makes_one_request(
     assert code == 0 and "  state:                  deleting\n" in out
     assert err == f"Delete file set {IDENT}? This cannot be undone. [y/N] "
     assert [name for name, _ in served.requests] == ["DeleteFileSet"]
+
+
+def test_delete_remove_names_prompt_says_the_label_and_file_names_go_too(served, monkeypatch):
+    served.service.answers["request_deletion"] = replace(served.service._view(), state="deleting")
+
+    code, out, err = run(
+        monkeypatch, "delete", IDENT, "--remove-names", terminal=True, answer="yes\n"
+    )
+
+    assert code == 0 and "  state:                  deleting\n" in out
+    assert err == (
+        f"Delete file set {IDENT}? Its label and file names go too. This cannot be undone. [y/N] "
+    )
+    [(name, request)] = served.requests
+    assert (name, request.remove_names) == ("DeleteFileSet", True)
 
 
 @pytest.mark.parametrize("answer", ["no\n", "\n", ""])
