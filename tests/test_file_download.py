@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from test_file_list import telling_apart_or_not
+from test_file_list import telling_apart_or_not, telling_apart_or_not_by_folder
 from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
 
@@ -859,26 +859,33 @@ def test_two_paths_that_differ_by_case_only_end_the_download_where_they_cannot_b
         assert files_in(out) == []
 
 
+@pytest.mark.parametrize(
+    ("paths", "first", "second"),
+    [(("A/x.txt", "a/y.txt"), "A", "a"), (("sub/A.txt", "sub/a.txt"), "sub/A.txt", "sub/a.txt")],
+)
 def test_a_file_under_the_name_of_the_try_of_the_case_is_left_as_it_is(
     served,  # noqa: F811
     store,  # noqa: F811
     tmp_path,
     monkeypatch,
+    paths,
+    first,
+    second,
 ):
     """A file is there already under the name that the try of two paths which
     differ by case only would make, as a temporary file of another download
-    may be. The download ends with `FileTransferError` that names the two
-    paths and says that the try could not be made. No file was written and
-    none was asked for, and the file that was there is left with what it had
-    in it. Before, that file was taken out at the end of a try that had not
-    made it."""
-    sent = nest.send_files(folder(tmp_path, ("A/x.txt", b"faces"), ("a/y.txt", b"of the test")))
+    may be, in the folder of the two paths: the root, or a folder of the way.
+    The download ends with `FileTransferError` that names the two paths and
+    says that the try could not be made. No file was written and none was
+    asked for, and the file that was there is left as it was. Before, it was
+    taken out at the end of a try that had not made it."""
+    sent = nest.send_files(folder(tmp_path, (paths[0], b"faces"), (paths[1], b"of the test")))
     out = tmp_path / "out"
-    out.mkdir()
+    (out / os.path.dirname(first)).mkdir(parents=True)
     name = file_transfer.TEMPORARY.format(
         ident=sent.file_set_id, place=0, random="0123456789abcdef"
     )
-    (out / name).write_bytes(b"of another call")
+    (out / os.path.dirname(first) / name).write_bytes(b"of another call")
     monkeypatch.setattr(file_transfer.secrets, "token_hex", lambda width: "0123456789abcdef")
     asking_for, _ = told(monkeypatch)
 
@@ -886,13 +893,107 @@ def test_a_file_under_the_name_of_the_try_of_the_case_is_left_as_it_is(
         nest.download_files(sent.file_set_id, out)
 
     assert str(refused.value) == (
-        "The paths A and a differ by case only, and whether this folder tells them apart could "
-        "not be tried: a file is there already under a name of the try. Nothing was written. "
-        f"The ID of the file set is {sent.file_set_id}."
+        f"The paths {first} and {second} differ by case only, and whether this folder "
+        "tells them apart could not be tried: a file is there already under a name of the try. "
+        f"Nothing was written. The ID of the file set is {sent.file_set_id}."
     )
-    assert (refused.value.path, refused.value.place) == ("A", 0)
+    assert (refused.value.path, refused.value.place) == (first, 0)
     assert asking_for == {"GET": 0}
-    assert files_in(out) == [(name, b"of another call")]
+    assert files_in(out) == [(os.path.join(os.path.dirname(first), name), b"of another call")]
+
+
+def test_the_case_of_a_folder_of_the_way_is_tried_in_that_folder(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Two files, `sub/A` and `sub/a`, differ by case only in a folder of
+    their way which does not tell them apart, while the root of the download
+    does: a stand-in answers for each folder as such a system would, by
+    path. The try is made in the folder `sub` only. The download ends with
+    `FileTransferError` naming the two paths before any file is written, no
+    file is asked for, no file is left, and the root is not asked. Before,
+    the only try was made in the root, which tells them apart, and both
+    files were written into a folder that cannot tell them apart."""
+    sent = nest.send_files(folder(tmp_path, ("sub/A", b"faces"), ("sub/a", b"of the test")))
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    asked = telling_apart_or_not_by_folder(monkeypatch, lambda fold: fold == str(out))
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(sent.file_set_id, out)
+
+    assert str(refused.value) == (
+        "The paths sub/A and sub/a differ by case only, and this folder does not tell them "
+        f"apart. Nothing was written. The ID of the file set is {sent.file_set_id}."
+    )
+    assert (refused.value.path, refused.value.place) == ("sub/A", 0)
+    assert asking_for == {"GET": 0}
+    assert asked == [str(out / "sub")] * 2
+    assert files_in(out) == []
+
+
+@pytest.mark.parametrize(
+    ("telling", "pair", "asked_for"),
+    [
+        ({"": True, "d": True}, None, [".", ".", "d", "d"]),
+        ({"": False, "d": True}, ("A", "a"), [".", "."]),
+        ({"": True, "d": False}, ("d/E", "d/e"), [".", ".", "d", "d"]),
+    ],
+    ids=["both tell them apart", "the root does not", "the folder of the way does not"],
+)
+def test_two_pairs_in_two_folders_are_tried_once_each_in_their_folder(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+    telling,
+    pair,
+    asked_for,
+):
+    """Two pairs of paths that differ by case only are in two folders: `d/E`
+    and `d/e` in the folder `d` of their way, and `A/x` and `a/y` in the
+    root of the download. Each folder is tried once, in that folder only.
+    Where it does not tell the two apart, the download ends with
+    `FileTransferError` naming that pair before any file is written and no
+    file is left; where both folders tell them apart, the four files are
+    written. A stand-in answers for each folder as such a system would, by
+    path."""
+    sent = nest.send_files(
+        folder(
+            tmp_path,
+            ("d/E", b"faces"),
+            ("d/e", b"of the test"),
+            ("A/x", b"third"),
+            ("a/y", b"fourth"),
+        )
+    )
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    apart = {str(out / fold) if fold else str(out): yes for fold, yes in telling.items()}
+    # The folders of the files tell their names apart: they are not in question.
+    asked = telling_apart_or_not_by_folder(monkeypatch, lambda fold: apart.get(fold, True))
+
+    if pair is None:
+        assert nest.download_files(sent.file_set_id, out).state == "ready"
+        assert files_in(out) == [
+            ("A/x", b"third"),
+            ("a/y", b"fourth"),
+            ("d/E", b"faces"),
+            ("d/e", b"of the test"),
+        ]
+    else:
+        with pytest.raises(FileTransferError) as refused:
+            nest.download_files(sent.file_set_id, out)
+        assert refused.value.path == pair[0]
+        assert asking_for == {"GET": 0}
+        assert files_in(out) == []
+    # The list is sorted by path: the pair of the root is tried before the other.
+    asked_of = [os.path.relpath(fold, out) for fold in asked]
+    assert asked_of == asked_for or (pair is None and asked_of[: len(asked_for)] == asked_for)
 
 
 def refusing(monkeypatch, call: str, names: str, said: int) -> None:

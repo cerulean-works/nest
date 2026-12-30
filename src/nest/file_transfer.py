@@ -1692,24 +1692,29 @@ def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
                 os.close(folder)
 
 
-def _by_case(entries: Sequence[manifest.Entry]) -> tuple[int, str, str] | None:
-    """The place and the two paths of the first two of the paths of `entries`
-    that differ by case only, or `None` when no two do. Two paths differ by
-    case only when they are the same after case folding ([`str.casefold`]) and
-    are not the same text, as `A/x` and `a/y`, or `eins/ß` and `EINS/ss`. The
-    path of a file is compared with the path of every other file, and the path
-    of each folder of the way to it with every other such path: `A/x` and
-    `a/y` differ in the name of a folder. The place is that of the first file
-    whose path holds the first of the two."""
-    firsts: dict[str, tuple[int, str]] = {}
+def _by_cases(entries: Sequence[manifest.Entry]) -> dict[str, tuple[int, str, str]]:
+    """For each folder that holds two paths of `entries` which differ by case
+    only, the place of the first file and the two paths: the key is the path
+    of that folder in the folder of the download (an empty text for paths
+    that differ in their first part). Two paths differ by case only when they
+    are the same after case folding ([`str.casefold`]) and are not the same
+    text, as `A/x` and `a/y`, or `eins/ß` and `EINS/ss`. The path of a file
+    is compared with the path of every other file in its folder, and the path
+    of each folder of the way to it with every other such path in the same
+    folder: `A/x` and `a/y` differ in the root, `A/x` and `A/X` in the folder
+    `A`. The place is that of the first file whose path holds the first of
+    the two."""
+    pairs: dict[str, tuple[int, str, str]] = {}
+    firsts: dict[tuple[str, str], tuple[int, str]] = {}
     for place, entry in enumerate(entries):
         parts = entry.path.split("/")
         for depth in range(1, len(parts) + 1):
             path = "/".join(parts[:depth])
-            first = firsts.setdefault(path.casefold(), (place, path))
+            folder = "/".join(parts[: depth - 1])
+            first = firsts.setdefault((folder, path.casefold()), (place, path))
             if first[1] != path:
-                return first[0], first[1], path
-    return None
+                pairs.setdefault(folder, (first[0], first[1], path))
+    return pairs
 
 
 def _untried(first: str, second: str, place: int) -> FileTransferError:
@@ -1727,33 +1732,43 @@ def _untried(first: str, second: str, place: int) -> FileTransferError:
 
 
 def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry]) -> None:
-    """Shows that the folder `root` tells apart the paths of the files of
-    `entries`, and those of the folders of their ways, that differ by case
-    only, where nothing is written yet. Two such paths are refused only where
-    the folder really cannot tell them apart: it is tried once, with a file
-    made in the folder `root` under a name of the form
-    [`TEMPORARY`] written with small letters and asked for again with capital
-    letters. A file the try made is removed after it; a file that is there
-    under such a name already is left as it is, and the try is not made.
+    """Shows that each folder of the ways of the paths of the files of
+    `entries` tells apart the paths that differ by case only, where nothing is
+    written yet: those of the files and those of the folders of their ways.
+    Two such paths are refused only where the folder that holds them really
+    cannot tell them apart: it is tried once for each such folder, before any
+    file of the set is written, with a file made in that folder under a name
+    of the form [`TEMPORARY`] written with small letters and asked for again
+    with capital letters. A file the try made is removed after it; a file
+    that is there under such a name already is left as it is, and the try is
+    not made. The folders of the ways are made before, by [`make_folders`].
 
     Raises:
         [`errors.FileTransferError`]: Two paths of the set, of files or of
-            folders of their ways, differ by case only and the folder does
-            not tell them apart. The first of the two paths is named, and
-            nothing was written.
-        `OSError`: The folder `root` cannot be opened, or no file can be made
-            in it.
+            folders of their ways, differ by case only and the folder that
+            holds them does not tell them apart, or the try could not be made
+            there. The first of the two paths is named, and nothing was
+            written.
+        `OSError`: A folder cannot be opened, or no file can be made in it.
     """
-    alike = _by_case(entries)
-    if alike is None:
-        return
-    place, first, second = alike
+    for where, (place, first, second) in _by_cases(entries).items():
+        _tried(root, where, ident, place, first, second)
+
+
+def _tried(
+    root: manifest.Root, where: str, ident: str, place: int, first: str, second: str
+) -> None:
+    """Makes the try of two paths which differ by case only once, in the
+    folder at the path `where` in the folder of the download. Raises
+    [`errors.FileTransferError`] where that folder does not tell the two
+    names apart, and where a file is there already under a name of the try,
+    which is left as it is."""
     random = secrets.token_hex(8)
     while not set(random) & set("abcdef"):
         random = secrets.token_hex(8)
     small = TEMPORARY.format(ident=ident, place=0, random=random)
     capital = TEMPORARY.format(ident=ident, place=0, random=random).upper()
-    folder = _folder_of(root, "")
+    folder = _folder_of(root, where)
     # Only a file this call made is taken out at the end. One that was there
     # under such a name already is left as it is, and the download does not
     # go on with it.
@@ -1777,7 +1792,7 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
         made.append(capital)
         os.close(again)
     except OSError as error:
-        raise _placed(error, root.given) from None
+        raise _placed(error, root.given if not where else os.path.join(root.given, where)) from None
     finally:
         for name in made:
             _removed(folder, name)

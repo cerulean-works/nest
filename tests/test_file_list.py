@@ -9,6 +9,7 @@ import errno
 import hashlib
 import os
 import re
+from collections.abc import Callable
 
 import pytest
 from test_file_receive import SET, left, out_folder
@@ -365,6 +366,67 @@ def telling_apart_or_not(monkeypatch, told_apart: bool) -> list[str]:
 
     monkeypatch.setattr(os, "open", opening)
     return made
+
+
+def test_the_case_of_a_folder_of_the_way_is_tried_through_its_handle(tmp_path, monkeypatch):
+    """By handle, as where handles can be used: `sub/A` and `sub/a` differ by
+    case only in the folder `sub` of their way, which is made before the
+    try. The try is made through the handle of the folder `sub`, not through
+    that of the root of the download. Where that folder does not tell them
+    apart (a stand-in), `FileTransferError` names the two paths with the
+    place of the first file, and no file is left in either folder. The root
+    is not asked. Before, the only try was made in the root."""
+    made = telling_apart_or_not(monkeypatch, False)
+    inner = os.open
+    held: list[int] = []
+
+    def opening(name, flags, *more, **named):
+        if flags & os.O_CREAT and named.get("dir_fd") is not None:
+            held.append(os.fstat(named["dir_fd"]).st_ino)
+        return inner(name, flags, *more, **named)
+
+    monkeypatch.setattr(os, "open", opening)
+    where, root = out_folder(tmp_path)
+    files = (kept("sub/A", b"one"), kept("sub/a", b"two"))
+    file_transfer.make_folders(root, files)
+
+    with pytest.raises(FileTransferError, match="does not tell them apart") as failed:
+        file_transfer.case_apart(root, SET, files)
+
+    assert (failed.value.path, failed.value.place) == ("sub/A", 0)
+    assert len(made) == 1
+    # Both names of the try are asked in that folder, and nowhere else.
+    assert held == [os.stat(where / "sub").st_ino] * 2
+    # `out_folder` made the folder `b` already; `sub` holds no file of the try.
+    assert (sorted(os.listdir(where)), os.listdir(where / "sub")) == (["b", "sub"], [])
+
+
+def telling_apart_or_not_by_folder(monkeypatch, told_apart: Callable[[str], bool]) -> list[str]:
+    """Makes `os.open` answer, by path as where no handle can be used, as on
+    folders that tell two names apart by their case where `told_apart` says so
+    of the folder of the name, and as on ones that do not else: a name asked
+    for again in another case is there already. Answers the folder of every
+    name asked for with a new file, in order."""
+    made: set[tuple[str, str]] = set()
+    asked: list[str] = []
+    real = os.open
+
+    def opening(name, flags, *more, **named):
+        if not flags & os.O_CREAT:
+            return real(name, flags, *more, **named)
+        name = os.fspath(name)
+        # A folder given with a separator at its end is the same folder.
+        fold = os.path.normpath(os.path.dirname(name))
+        asked.append(fold)
+        key = (fold, os.path.basename(name).lower())
+        if not told_apart(fold) and key in made:
+            raise FileExistsError(errno.EEXIST, "File exists", name)
+        opened = real(name, flags, *more, **named)
+        made.add(key)
+        return opened
+
+    monkeypatch.setattr(os, "open", opening)
+    return asked
 
 
 @pytest.mark.parametrize("told_apart", [True, False])
