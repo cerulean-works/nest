@@ -433,6 +433,17 @@ A call does this, in this order:
    > the manifest that it accepted: the file big.bin is in parts, and a file
    > in parts cannot be downloaded yet. Nothing was written.
 
+   On Windows, before the first folder of the download is made, every path
+   is checked against the names Windows allows. A path with a part that has
+   a character Windows refuses (`<`, `>`, `:`, `"`, `\`, `|`, `?` or `*`), a
+   control character, a name Windows keeps for a device (`CON`, `NUL`,
+   `COM1`…), or a dot or a space at its end ends the download with
+   `FileTransferError`, which names the path and the part. On Linux and
+   macOS such names are allowed. On every system, a path with a name in the
+   form of a temporary file of the set itself ends the download the same
+   way, before anything is written: the sweep of a later call would take a
+   file under that name out.
+
 3. The folder is opened. Where it is not there, it is made, with the folders
    above it.
 4. The folders of the paths of the set are made, and each of them is swept
@@ -462,14 +473,18 @@ A call does this, in this order:
    time. Each link is compared with the list of the files by its place,
    before it is used. The file store is asked to send the file as it is,
    with no compression. At most the size of the file is written, and its
-   SHA-256 is made while it is.
+   SHA-256 is made while it is. Each link must be an `http` or `https` link:
+   any other ends the download with `FileTransferError` before a request is
+   made, and no error of a download keeps the link of a file or its text.
 
    A file is written under a temporary name in the folder of its path, of
    the form `.nest-<ID of the set>-<place>-<random>.part`, and given its
    real name only when it is whole. Where the system cannot make a second
    name for a file, the real name is looked at first and the temporary file
    is renamed: a file that appears under the real name between the two is
-   replaced there.
+   replaced there. A file is not forced to the disk before it is given its
+   real name: after a power cut a file may be shorter than its size, and the
+   next call then refuses it as another file.
 
    A call removes only the temporary files of its own file set that are more
    than one day old. A temporary file of another set, of another form, or a
