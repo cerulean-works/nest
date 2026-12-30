@@ -6,12 +6,19 @@ calls of the Controller (`nest.file_set_rpc.FileSetRpc`)."""
 import urllib.request
 
 import pytest
-from test_file_transfer_store import IDENT, folder, served, store  # noqa: F401 (fixtures)
+from test_file_transfer_store import (  # noqa: F401 (fixtures)
+    IDENT,
+    SET,
+    folder,
+    served,
+    store,
+)
 
 import nest
 from nest import file_set_calls, file_transfer
-from nest.errors import FileSetNotFoundError, FileSetStateError
-from nest.file_set_calls import _Act
+from nest.errors import FileSetBusyError, FileSetNotFoundError, FileSetStateError
+from nest.file_set_calls import FileLink, FileRecord, _Act
+from nest.proto import execution_pb2
 
 
 def test_the_stand_in_answers_the_files_and_the_download_links_of_a_ready_set(
@@ -87,3 +94,71 @@ def test_the_stand_in_refuses_the_files_and_the_links_as_the_service_does(
         for call in (file_set_calls.files, file_set_calls.download_links):
             with pytest.raises(refused, match=text):
                 call(act, ident, number)
+
+
+class OnTheWire(_Act):
+    """An `_Act` that answers a call that asks for links with the links of the test,
+    as the wire carries them. Nothing leaves the test."""
+
+    def __init__(self, links):
+        self.links = links
+
+    def send(self, name, request, **kwargs):
+        del name, kwargs
+        return execution_pb2.FileSetLinks(
+            links=[
+                execution_pb2.FileLink(
+                    place=link.place,
+                    path=link.path,
+                    size=link.size,
+                    sha256=link.sha256,
+                    url=link.url,
+                    headers=link.headers,
+                )
+                for link in self.links
+                if link.place >= request.after
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "call, words",
+    [
+        (file_set_calls.upload_links, "stored no file of page 0 in 3 rounds in a row"),
+        (file_set_calls.download_links, "gave no byte of a file of page 0 in 3 rounds in a row"),
+    ],
+)
+def test_the_error_after_three_empty_rounds_has_the_words_of_the_way(
+    tmp_path, monkeypatch, call, words
+):
+    """Three rounds in a row store no file, or give no byte, and count no refusal:
+    the pass over the page ends with `FileSetBusyError`. Its words follow the call
+    that asks for the links: a send says the store stored no file; a download
+    says it gave no byte. Both name the page and the count of rounds."""
+    where = folder(tmp_path, ("a.bin", b"faces"))
+    walked = file_transfer.walk(where)
+    link = FileLink(0, "a.bin", 5, walked.entries[0].sha256, "https://store.invalid/l", {})
+    absent = (FileRecord(0, "a.bin", 5, walked.entries[0].sha256),)
+    ticks = [0.0]
+
+    def later():
+        """A clock that steps past the time a refusal counts in: no refusal
+        counts then."""
+        ticks[0] += file_set_calls.LINK_COUNTED_SECONDS + 1.0
+        return ticks[0]
+
+    def refused(link, stopped):
+        del link, stopped
+        raise FileSetBusyError("The store is busy.")
+
+    monkeypatch.setattr(file_set_calls, "_now", later)
+    with pytest.raises(FileSetBusyError, match=words) as failed:
+        file_set_calls._files_sent(
+            OnTheWire([link]), SET, 0, absent, refused, 1, walked.entries, ask=call
+        )
+
+    said = str(failed.value)
+    assert "and no refusal of a link counted" in said
+    assert "the store refuses them. Ask again later." in said
+    assert ("stored no file" in said) is (call is file_set_calls.upload_links)
+    assert ("gave no byte" in said) is (call is file_set_calls.download_links)

@@ -1241,6 +1241,18 @@ def _no_store(number: int) -> FileSetBusyError:
     )
 
 
+def _no_bytes(number: int) -> FileSetBusyError:
+    """The error that ends the download of page `number` when [`EMPTY_ROUNDS`]
+    rounds in a row gave no byte of a file of it: each link of it ran out before
+    its file was read, or the store refused it, and no refusal counted. It is
+    [`_no_store`] with the words of a download."""
+    return FileSetBusyError(
+        f"The file store gave no byte of a file of page {number} in {EMPTY_ROUNDS} rounds in"
+        " a row, and no refusal of a link counted: the links run out before their files"
+        " are read, or the store refuses them. Ask again later."
+    )
+
+
 def _whole(name: str, value: object) -> int:
     """`value` as a whole number named `name`, or `TypeError`."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1526,7 +1538,8 @@ def _files_sent(
             return
         empty = empty + 1 if not kept and not counted else 0
         if empty == EMPTY_ROUNDS:
-            raise _no_store(number)
+            # The words of the error follow the way the links were asked for.
+            raise (_no_store if ask is upload_links else _no_bytes)(number)
 
 
 def _finished(
