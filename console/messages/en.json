@@ -475,6 +475,7 @@
 	"usage_your_projects": "Your Projects",
 	"usage_by_project": "GPU-hours by Project",
 	"usage_projects_left_out": "In these Projects’ totals: {left}",
+	"usage_projects_left_out_gpu": "In these Projects’ GPU-hours totals: {left}",
 	"usage_projects_left_out_cpu": "In these Projects’ CPU-hours totals: {left}",
 	"usage_export_csv": "Export CSV",
 	"usage_project_gpu_hours": "Project GPU-hours",
@@ -496,6 +497,7 @@
 	"usage_cpu_by_platform": "CPU-hours by Platform",
 	"usage_col_yours_cpu": "Yours, CPU-hours",
 	"usage_col_project_total_cpu": "Project total, CPU-hours",
+	"usage_gpu_left_out": "For the GPU-hours: {left}",
 	"usage_cpu_left_out": "For the CPU-hours: {left}",
 	"usage_facts_cpu": "The CPU-hours are CPUs allocated × the time the allocation ran, for jobs with or without GPUs, clipped to the range. They measure what was allocated, not how much of it a job used.",
 

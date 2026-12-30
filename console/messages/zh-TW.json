@@ -475,6 +475,7 @@
 	"usage_your_projects": "你的專案",
 	"usage_by_project": "各專案的 GPU 小時",
 	"usage_projects_left_out": "在這些專案的總計中，{left}",
+	"usage_projects_left_out_gpu": "在這些專案的 GPU 小時總計中，{left}",
 	"usage_projects_left_out_cpu": "在這些專案的 CPU 小時總計中，{left}",
 	"usage_export_csv": "匯出 CSV",
 	"usage_project_gpu_hours": "專案 GPU 小時",
@@ -496,6 +497,7 @@
 	"usage_cpu_by_platform": "依平台的 CPU 小時",
 	"usage_col_yours_cpu": "你的用量，CPU 小時",
 	"usage_col_project_total_cpu": "專案總計，CPU 小時",
+	"usage_gpu_left_out": "就 GPU 小時而言：{left}",
 	"usage_cpu_left_out": "就 CPU 小時而言：{left}",
 	"usage_facts_cpu": "CPU 小時是配置的 CPU 數 × 配置的執行時間，包含沒有使用 GPU 的作業，只計入所選期間內的部分。它表示配置的資源，而不是作業實際使用的量。",
 

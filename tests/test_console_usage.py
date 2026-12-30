@@ -685,7 +685,8 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
             "For the CPU-hours: 1 attempt isn’t counted: 1 without a complete Slurm record.",
             exact=True,
         ).wait_for()
-        # Nothing is left out of the GPU-hours: no notice without the prefix.
+        # Nothing is left out of the GPU-hours: no notice for them, with the prefix or without.
+        self.assertEqual(page.get_by_text("For the GPU-hours:", exact=False).count(), 0)
         self.assertEqual(
             page.get_by_text(
                 "1 attempt isn’t counted: 1 without a complete Slurm record.", exact=True

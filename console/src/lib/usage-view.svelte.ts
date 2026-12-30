@@ -71,6 +71,7 @@ export class UsageView<T> {
 		});
 		$effect(() => {
 			void this.#again;
+			void rangeQuery(this.range); // Follows the range itself, also when it asks for the same.
 			const query = this.#picked;
 			// A range with no query (custom dates that are incomplete or reversed) is not being
 			// read: nothing is asked and nothing failed, so no failure is shown.
