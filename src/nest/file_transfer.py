@@ -543,6 +543,14 @@ class _Answering(http.client.HTTPConnection):
     """The answer read after the body broke off, waiting for the call that
     asks for the answer."""
 
+    def _gone(self) -> bool:
+        """Whether no answer can be read on the connection: none was made,
+        or the socket was closed meanwhile. `ssl` closes the socket when it
+        cannot make it ready, as when a handshake times out: the socket is
+        still there then, without a handle. The error of the socket is the
+        one that ends the call."""
+        return self.sock is None or self.sock.fileno() == -1
+
     def request(self, *args: Any, **kwargs: Any) -> None:
         try:
             super().request(*args, **kwargs)
@@ -550,7 +558,7 @@ class _Answering(http.client.HTTPConnection):
             # The body could not be sent to its end in time. The store may have
             # answered while the body waited and read on no more: an answer
             # that is there already is read, and else the call ran out of time.
-            if self.sock is None or not _waiting(self.sock):
+            if self._gone() or not _waiting(self.sock):
                 raise
             try:
                 # Bytes may wait on the connection that are no answer, as the
@@ -566,9 +574,10 @@ class _Answering(http.client.HTTPConnection):
                 if self.sock is not None:
                     self.sock.settimeout(self.timeout)
         except OSError as error:
-            if self.sock is None:
-                # No connection was made, so there is no answer to read: the
-                # error of the socket is the one that ends the call.
+            if self._gone():
+                # No connection was made or none is left, so there is no
+                # answer to read: the error of the socket is the one that
+                # ends the call.
                 raise error from None
             try:
                 self._early = self._kept()

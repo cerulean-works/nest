@@ -14,6 +14,7 @@ import http.client
 import os
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -928,3 +929,79 @@ def test_no_other_file_starts_after_the_last_try_of_a_file_failed(
     assert held(store) == []
     assert pauses.lengths == ABOUT
     assert capsys.readouterr().err.count("\n") == 1
+
+
+@pytest.fixture
+def listener():
+    """A listener the test starts on `127.0.0.1`, on a port the system
+    gives: it takes every connection and says nothing on it, as a store does
+    that does not answer a TLS handshake. Answers the port and a list with
+    one entry for each connection taken. The connections and the listener
+    are closed at the end of the test."""
+    held: list[socket.socket] = []
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    server.settimeout(0.05)
+    done = Event()
+
+    def serving() -> None:
+        while not done.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            held.append(connection)
+
+    thread = threading.Thread(target=serving, daemon=True)
+    thread.start()
+    yield server.getsockname()[1], held
+    done.set()
+    server.close()
+    thread.join(10.0)
+    assert not thread.is_alive()
+    for connection in held:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "call", [file_set_calls.upload_links, file_set_calls.download_links], ids=["send", "download"]
+)
+def test_a_tls_handshake_that_times_out_is_tried_again(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    listener,
+    call,
+):
+    """The store takes the connection and says nothing, so the TLS
+    handshake times out, in a send and in a download. The time-out is tried
+    again, as the same time-out is over HTTP: three times in all, with
+    pauses of about a second and then about four, and the error of the last
+    try ends the file. Nothing is said of a link that no request can be
+    made for. Before, the socket was closed after the time-out of the
+    handshake, and the file was not tried again."""
+    port, taken = listener
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, f"https://127.0.0.1:{port}/of/the/link", {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+    done = where if call is file_set_calls.upload_links else _taking(where, walked.entries)
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 0.5)
+
+    with pytest.raises(FileTransferError, match="could not be (sent|received)") as failed:
+        file_set_calls._files_sent(
+            OnTheWire([link]), SET, 0, absent, done, 1, walked.entries, ask=call
+        )
+
+    assert str(failed.value).count(" It was tried 3 times.") == 1
+    assert "could not be reached" in str(failed.value)
+    assert (failed.value.path, failed.value.place) == ("a.bin", 0)
+    assert "127.0.0.1" not in str(failed.value) + repr(vars(failed.value))
+    assert len(taken) == 3
+    assert store.link_requests == []
+    assert pauses.lengths == ABOUT
