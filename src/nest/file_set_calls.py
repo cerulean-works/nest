@@ -1813,19 +1813,20 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     and counts as done; anything else in its place ends the download with
     `FileExistsError`, and nothing of the user is replaced.
 
-    The arguments are checked first; then the file set is read and the list of
-    its files is read and checked before anything is written. The folder is
-    made where it is not there, with the folders above it. The folders of the
-    paths are made, and each of them is swept once before the first file is
-    read: temporary files that an earlier call of this set left there, more
-    than a day old, are taken out. Every name is looked at, and two paths
-    that differ by case only are refused where the folder cannot tell them
-    apart. The room free in the folder is compared with the bytes still to
-    download where the system says how much is free; a quota is not seen by
-    that. Then each page is asked for its links and its files are read, at
-    most `jobs` at a time, each into a temporary file that is given its real
-    name when it is whole. A new file has no right to be run and the rights
-    the umask of the user leaves.
+    The arguments are checked first, before anything is asked: `file_set_id`,
+    `directory` (its type and that it is not an empty text) and `jobs`. Then
+    the file set is read and the list of its files is read and checked before
+    anything is written. The folder is made where it is not there, with the
+    folders above it. The folders of the paths are made, and each of them is
+    swept once before the first file is read: temporary files that an earlier
+    call of this set left there, more than a day old, are taken out. Every name
+    is looked at, and two paths that differ by case only are refused where the
+    folder cannot tell them apart. The room free in the folder is compared
+    with the bytes still to download where the system says how much is free; a
+    quota is not seen by that. Then each page is asked for its links and its
+    files are read, at most `jobs` at a time, each into a temporary file that
+    is given its real name when it is whole. A new file has no right to be run
+    and the rights the umask of the user leaves.
 
     An error after the arguments were checked carries the ID of the file set
     as `file_set_id` and names it in its last sentence. No link and no text
@@ -1844,9 +1845,9 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     Raises:
         `TypeError`: If `file_set_id`, `directory` or `jobs` is of a wrong type;
             nothing was asked then.
-        `ValueError`: If `file_set_id` is no UUID or `jobs` is out of its
-            bounds; nothing was asked then. Also when `directory` is not a
-            folder and cannot be made.
+        `ValueError`: If `file_set_id` is no UUID, `directory` is an empty
+            text or `jobs` is out of its bounds; nothing was asked then. Also
+            when `directory` is not a folder and cannot be made.
         `KeyboardInterrupt`: When Ctrl+C ends the download. The files that are
             whole are kept, and one line on stderr says how to take the
             download up again: call this again with the same ID and folder.
@@ -1870,6 +1871,8 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     count = _whole("jobs", jobs)
     if not 1 <= count <= LARGEST_JOBS:
         raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
+    # The folder is checked before anything is asked: its type and its name.
+    file_transfer.named_folder(directory)
     # The root is opened once the list was read, and its handle is kept for
     # the download: it is closed when the download ends, however it ends.
     opened = None

@@ -653,3 +653,36 @@ def test_no_room_told_at_the_close_of_a_file_ends_the_download_and_no_file_is_th
     )
     assert (error.path, error.place, error.file_set_id) == ("a.bin", 0, made.file_set_id)
     assert nothing(out) == []
+
+
+@pytest.mark.parametrize(
+    ("given", "wrong", "said"),
+    [
+        (17, TypeError, "The folder is given as text or as a path, not as int."),
+        (None, TypeError, "The folder is given as text or as a path, not as NoneType."),
+        ("", ValueError, "The folder is named by an empty text."),
+        (b"", ValueError, "The folder is named by an empty text."),
+    ],
+    ids=["a number", "nothing", "empty text", "empty bytes"],
+)
+def test_a_folder_that_is_no_path_or_an_empty_name_ends_the_download_before_any_call(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    given,
+    wrong,
+    said,
+):
+    """A `directory` that is no path or that is an empty text ends the
+    download before any call is made, as the other arguments do: the error
+    names no file set, and no folder is made. Before, the type and the name
+    of the folder were checked only after the list of the files was read."""
+    made = sent(tmp_path)
+    asked = len(served.requests)
+
+    with pytest.raises(wrong, match=said) as ended:
+        nest.download_files(made.file_set_id, given)
+
+    assert not hasattr(ended.value, "file_set_id")
+    assert len(served.requests) == asked
+    assert sorted(name.name for name in tmp_path.iterdir()) == ["folder"]

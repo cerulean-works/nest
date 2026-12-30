@@ -75,6 +75,26 @@ def _folder(directory) -> Path:
     return Path(os.fsdecode(real))
 
 
+def named_folder(directory) -> str:
+    """The folder `directory` names, as it was given, checked before anything
+    is asked of the system or of a service: text, bytes or a path object that
+    is not empty. It is the check a send and a download make of their folder
+    first, before anything is opened or asked for.
+
+    Raises:
+        `TypeError`: `directory` is no path.
+        `ValueError`: `directory` is empty text.
+    """
+    if not isinstance(directory, str | bytes | os.PathLike):
+        raise TypeError(
+            f"The folder is given as text or as a path, not as {type(directory).__name__}."
+        )
+    shown = _shown(directory)
+    if not shown:
+        raise ValueError("The folder is named by an empty text.")
+    return shown
+
+
 def open_root(directory) -> manifest.Root:
     """The folder `directory` names, opened once as the caller gave it, as the
     root a send keeps.
@@ -96,13 +116,7 @@ def open_root(directory) -> manifest.Root:
     `directory` may be text, bytes or any path object, as the functions of the
     system take a path: a folder whose name is not UTF-8 may be given as
     bytes."""
-    if not isinstance(directory, str | bytes | os.PathLike):
-        raise TypeError(
-            f"The folder is given as text or as a path, not as {type(directory).__name__}."
-        )
-    shown = _shown(directory)
-    if not shown:
-        raise ValueError("The folder to send is named by an empty text.")
+    shown = named_folder(directory)
     try:
         if manifest.BY_HANDLE:
             return manifest.Root(Path(shown), shown)

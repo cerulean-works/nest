@@ -1005,7 +1005,7 @@ def test_a_folder_given_as_an_empty_text_is_no_folder_before_anything_is_opened(
     with pytest.raises(ValueError) as refused:
         nest.send_files(empty)
 
-    assert str(refused.value) == "The folder to send is named by an empty text."
+    assert str(refused.value) == "The folder is named by an empty text."
     assert opened == []
 
 

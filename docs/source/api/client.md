@@ -416,7 +416,9 @@ got = nest.download_files(file_set_id, "data", jobs=4)
 
 A call does this, in this order:
 
-1. `file_set_id` and `jobs` are checked. Nothing is asked before that.
+1. `file_set_id`, `directory` and `jobs` are checked: the types, that the ID
+   is a UUID, that `jobs` is in its bounds and that `directory` is not an
+   empty text. Nothing is asked before that.
 2. The file set is read, then the list of its files is read and checked before
    anything is written. Every page of the list is built again from its
    records, and its hash is compared with the one the Controller accepted;
@@ -433,11 +435,13 @@ A call does this, in this order:
 
 3. The folder is opened. Where it is not there, it is made, with the folders
    above it.
-4. The folders of the paths of the set are made. Every name is looked at: a
-   name the system cannot hold ends the download with `FileTransferError`,
-   which names the first such path. Two paths of the set that differ by case
-   only are refused with `FileTransferError` only where the folder cannot
-   tell them apart.
+4. The folders of the paths of the set are made, and each of them is swept
+   once, before the first file is read: the temporary files of this file set
+   that an earlier call left there and that are more than one day old are
+   taken out. Every name is looked at: a name the system cannot hold ends
+   the download with `FileTransferError`, which names the first such path.
+   Two paths of the set that differ by case only are refused with
+   `FileTransferError` only where the folder cannot tell them apart.
 5. The files that are there already are found. A file that is there and is
    the same file, with the size and the SHA-256 of the set, is kept and
    counts as done. A link, a folder or another file in its place, or a file
@@ -448,8 +452,9 @@ A call does this, in this order:
    to download, where the system says how much is free. When less is free
    than they need, the download ends with `FileTransferError`, which names
    the folder and both numbers. A quota that gives you less room than that
-   number says is not seen by this check; a write that then fails for want
-   of space ends the download with `FileTransferError` in the same way.
+   number says is not seen by this check; a write or a close of a file that
+   then fails for want of space, on a full device or over a full quota, ends
+   the download with `FileTransferError` in the same way.
 7. Each page of the set is asked for its links to download, in the order of
    the pages, and each file is read through its link, at most `jobs` at a
    time. Each link is compared with the list of the files by its place,
@@ -484,10 +489,11 @@ made gets the same. Nothing is changed on a file that is kept.
 
 **The errors of a download.** The errors of the arguments end a download
 before any call: a `file_set_id`, a `directory` or a `jobs` of a wrong type
-is `TypeError`; a `file_set_id` that is no UUID, a `jobs` out of its bounds
-and a folder that is not one and cannot be made are `ValueError`. Every
-error after that carries the ID of the file set as `file_set_id`. The
-errors of the Controller are those of [the next section](#the-rate-of-the-calls).
+is `TypeError`; a `file_set_id` that is no UUID, a `directory` that is an
+empty text or a `jobs` out of its bounds is `ValueError`. Every
+error after that carries the ID of the file set as `file_set_id`, as does
+`ValueError` when the folder is not one and cannot be made. The errors of
+the Controller are those of [the next section](#the-rate-of-the-calls).
 `FileSetBusyError` also ends a download when the file store refused the link
 of a file three times, as it ends a send. `FileTransferError` ends one when
 the file store answered another status than the one that gives the file,
