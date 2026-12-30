@@ -512,6 +512,34 @@ def test_a_busy_error_without_an_id_of_a_file_set_has_none_and_one_of_a_download
     assert nothing(out) == []
 
 
+def test_the_path_on_an_error_is_the_one_in_a_folder_given_by_a_relative_path(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """A download into a folder given by a relative path, `out`, where
+    another file is in the place of a file of the set, ends with
+    `FileExistsError`. The path on the error is the path of that file in
+    the folder as it was given, once: `out/b/c.txt`, not the path resolved
+    by the SDK and not the folder given twice."""
+    made = sent(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    there = os.path.join("out", "b", "c.txt")
+    os.makedirs(os.path.dirname(there))
+    with open(there, "wb") as held:
+        held.write(b"of another test")
+
+    with pytest.raises(FileExistsError) as refused:
+        nest.download_files(made.file_set_id, "out")
+
+    assert refused.value.filename == there
+    assert str(refused.value) == (
+        "[Errno 17] It is not the same file as the one of the file set: " + repr(there)
+    )
+    assert refused.value.filename.count(os.path.join("out", "b")) == 1
+
+
 def test_each_page_is_asked_for_its_links_in_the_order_of_the_pages(
     served,  # noqa: F811
     store,  # noqa: F811
