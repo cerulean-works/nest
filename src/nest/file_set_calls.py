@@ -1820,13 +1820,14 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     folders above it. The folders of the paths are made, and each of them is
     swept once before the first file is read: temporary files that an earlier
     call of this set left there, more than a day old, are taken out. Every name
-    is looked at, and two paths that differ by case only are refused where the
-    folder cannot tell them apart. The room free in the folder is compared
-    with the bytes still to download where the system says how much is free; a
-    quota is not seen by that. Then each page is asked for its links and its
-    files are read, at most `jobs` at a time, each into a temporary file that
-    is given its real name when it is whole. A new file has no right to be run
-    and the rights the umask of the user leaves.
+    is looked at, and two paths that differ by case only, of files or of
+    folders of their ways, are refused where the folder cannot tell them
+    apart. The room free in the folder is compared with the bytes still to
+    download where the system says how much is free; a quota is not seen by
+    that. Then each page is asked for its links and its files are read, at
+    most `jobs` at a time, each into a temporary file that is given its real
+    name when it is whole. A new file has no right to be run and the rights
+    the umask of the user leaves.
 
     An error after the arguments were checked carries the ID of the file set
     as `file_set_id` and names it in its last sentence. No link and no text

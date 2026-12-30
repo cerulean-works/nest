@@ -440,8 +440,10 @@ A call does this, in this order:
    that an earlier call left there and that are more than one day old are
    taken out. Every name is looked at: a name the system cannot hold ends
    the download with `FileTransferError`, which names the first such path.
-   Two paths of the set that differ by case only are refused with
-   `FileTransferError` only where the folder cannot tell them apart.
+   Two paths of the set that differ by case only, in the name of a file or
+   in that of a folder of its way, are refused with `FileTransferError` only
+   where the folder cannot tell them apart; the error names the two paths
+   that differ.
 5. The files that are there already are found. A file that is there and is
    the same file, with the size and the SHA-256 of the set, is kept and
    counts as done. A link, a folder or another file in its place, or a file

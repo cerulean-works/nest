@@ -1507,28 +1507,37 @@ def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
 
 
 def _by_case(entries: Sequence[manifest.Entry]) -> tuple[int, str, str] | None:
-    """The place and the two paths of the first two files of `entries` whose
-    paths differ by case only, or `None` when no two do."""
+    """The place and the two paths of the first two of the paths of `entries`
+    that differ by case only, or `None` when no two do. The path of a file is
+    compared with the path of every other file, and the path of each folder
+    of the way to it with every other such path: `A/x` and `a/y` differ in the
+    name of a folder. The place is that of the first file whose path holds the
+    first of the two."""
     firsts: dict[str, tuple[int, str]] = {}
     for place, entry in enumerate(entries):
-        first = firsts.setdefault(entry.path.lower(), (place, entry.path))
-        if first[1] != entry.path:
-            return first[0], first[1], entry.path
+        parts = entry.path.split("/")
+        for depth in range(1, len(parts) + 1):
+            path = "/".join(parts[:depth])
+            first = firsts.setdefault(path.lower(), (place, path))
+            if first[1] != path:
+                return first[0], first[1], path
     return None
 
 
 def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry]) -> None:
-    """Shows that the folder `root` tells apart the names of the files of
-    `entries` that differ by case only, where nothing is written yet. Two
-    such files are refused only where the folder really cannot tell them
-    apart: it is tried once, with a file made under a name of the form
+    """Shows that the folder `root` tells apart the paths of the files of
+    `entries`, and those of the folders of their ways, that differ by case
+    only, where nothing is written yet. Two such paths are refused only where
+    the folder really cannot tell them apart: it is tried once, with a file
+    made in the folder `root` under a name of the form
     [`TEMPORARY`] written with small letters and asked for again with capital
     letters. The file is removed after the try.
 
     Raises:
-        [`errors.FileTransferError`]: Two files of the set have paths that
-            differ by case only and the folder does not tell them apart. The
-            first of the two paths is named, and nothing was written.
+        [`errors.FileTransferError`]: Two paths of the set, of files or of
+            folders of their ways, differ by case only and the folder does
+            not tell them apart. The first of the two paths is named, and
+            nothing was written.
         `OSError`: The folder `root` cannot be opened, or no file can be made
             in it.
     """

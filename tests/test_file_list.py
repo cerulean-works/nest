@@ -345,3 +345,56 @@ def test_without_a_handle_the_names_are_looked_at_whatever_the_current_folder_is
     assert (other / "a.bin").read_bytes() == b"of the user"
     assert os.getcwd() == before
     assert opened == []
+
+
+def telling_apart_or_not(monkeypatch, told_apart: bool) -> list[str]:
+    """Makes `os.open` answer as on a folder that tells two names apart by
+    their case when `told_apart` is true, and as one that does not else: a
+    name asked for again in another case is there already. Answers the names
+    made so far."""
+    made: list[str] = []
+    real = os.open
+
+    def opening(name, flags, *more, **named):
+        if not told_apart and flags & os.O_CREAT and str(name).lower() in made:
+            raise FileExistsError(errno.EEXIST, "File exists", name)
+        opened = real(name, flags, *more, **named)
+        if flags & os.O_CREAT:
+            made.append(str(name).lower())
+        return opened
+
+    monkeypatch.setattr(os, "open", opening)
+    return made
+
+
+@pytest.mark.parametrize("told_apart", [True, False])
+@pytest.mark.parametrize(
+    ("paths", "first", "second"),
+    [(("A/x", "a/y", "b/z"), "A", "a"), (("b/w", "B", "c.txt"), "b", "B")],
+    ids=["two folders", "a folder and a file"],
+)
+def test_the_paths_of_the_folders_of_a_way_are_told_apart_as_those_of_files(
+    tmp_path, monkeypatch, told_apart, paths, first, second
+):
+    """Two paths that differ by case only in the name of a folder, as `A/x`
+    and `a/y`, are found as two files whose names differ by case only are: a
+    system that ignores the case would put both in one folder. They are tried
+    once with a temporary file made in the folder of the download, which is
+    then removed: where the folder tells the names apart nothing is refused
+    and no file is left; where it does not, the download ends with
+    `FileTransferError` naming the two paths that differ, with the place of
+    the first file, and no file is left either. A file and a folder whose
+    names differ by case only are found the same way."""
+    made = telling_apart_or_not(monkeypatch, told_apart)
+    where, root = out_folder(tmp_path)
+    files = tuple(kept(path) for path in paths)
+
+    if told_apart:
+        file_transfer.case_apart(root, SET, files)
+    else:
+        with pytest.raises(FileTransferError, match="does not tell them apart") as failed:
+            file_transfer.case_apart(root, SET, files)
+        assert str(failed.value).startswith(f"The paths {first} and {second} differ by case only, ")
+        assert (failed.value.path, failed.value.place) == (first, 0)
+    assert len(made) == (2 if told_apart else 1)
+    assert (os.listdir(where), os.listdir(where / "b")) == (["b"], ["c"])
