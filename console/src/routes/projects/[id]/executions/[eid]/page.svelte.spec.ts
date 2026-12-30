@@ -797,6 +797,64 @@ describe('the text that Copy gives', () => {
 		}
 	);
 
+	it.each([
+		[
+			'build',
+			'a cache hit',
+			(d: ReturnType<typeof detail>) =>
+				Object.assign(d.attempts[0].environment_build, { source: 'cache_hit' }),
+			'(cache hit)'
+		],
+		[
+			'build',
+			'no build',
+			(d: ReturnType<typeof detail>) => Object.assign(d.attempts[0], { environment_build: null }),
+			'No environment build recorded'
+		],
+		[
+			'output',
+			'restricted output',
+			(d: ReturnType<typeof detail>) => {
+				d.permissions.read_output = false;
+				d.permissions.read_worker_log = false;
+			},
+			'Output is visible to the submitter'
+		]
+	] as const)(
+		'is not an older %s log where the page now says: %s',
+		async (which, _, turn, says) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('before'));
+			if (which === 'build') {
+				await page.tab(which);
+				await of(which)[0].answer(log('before'));
+			}
+			expect(await copied(page)).toBe('before');
+			await page.press('Refresh');
+			const next = detail(FIRST, 'RUNNING');
+			turn(next);
+			await runs()[0].answer(next);
+			expect(page.text()).toContain(says);
+			expect(await copied(page)).toBeNull();
+		}
+	);
+
+	it('is the worker log for a reader who may not read the output', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('printed'));
+		await page.tab('worker');
+		await of('worker')[0].answer(log('worked'));
+		await page.press('Refresh');
+		const next = detail(FIRST, 'RUNNING');
+		next.permissions.read_output = false;
+		await runs()[0].answer(next);
+		await of('worker')[1].answer(log('worked on'));
+		expect(await copied(page)).toBe('worked on');
+		await page.tab('output');
+		expect(page.text()).toContain('Output is visible to the submitter');
+		expect(await copied(page)).toBeNull();
+	});
+
 	it('is the build log on show, also when the output could not be read', async () => {
 		const page = await open(FIRST, 'RUNNING');
 		await of('output')[0].answer(failure, 503);

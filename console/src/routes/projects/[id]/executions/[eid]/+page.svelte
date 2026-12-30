@@ -170,10 +170,10 @@
 	let buildLog = $state<ExecutionLog | null>(null);
 	let buildLogError = $state<string | null>(null);
 	// The log on show, as read: what Copy gives (escape sequences included), like the download.
-	// Nothing while a failure is shown in its place.
+	// Nothing while the page shows a failure or another sentence in its place.
 	const logText = $derived.by(() => {
-		if (logTab === 'build') return (buildLogError ? null : buildLog)?.text ?? '';
-		return (logError || detail?.output.log === 'batch' ? null : log)?.text ?? '';
+		if (logTab === 'build') return (readsBuildLog && !buildLogError ? buildLog : null)?.text ?? '';
+		return (reads(shown) && !logError ? log : null)?.text ?? '';
 	});
 	let buildLogLoading = $state(false);
 	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
