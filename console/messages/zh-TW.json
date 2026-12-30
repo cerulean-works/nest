@@ -455,6 +455,7 @@
 	"usage_uncounted_other": "有 {count} 次嘗試未計入，其中 {parts}。",
 	"usage_elsewhere": "另有 {gpu} GPU 小時和 {cpu} CPU 小時來自你已不再隸屬的專案。",
 	"usage_elsewhere_there": "{used}其中{left}",
+	"usage_elsewhere_gpu": "{said}就 GPU 小時而言：{left}",
 	"usage_elsewhere_cpu": "{said}就 CPU 小時而言：{left}",
 	"usage_former_members": "前成員",
 	"usage_service_identities": "CI 服務身分",

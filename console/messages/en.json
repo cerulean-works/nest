@@ -455,6 +455,7 @@
 	"usage_uncounted_other": "{count} attempts aren’t counted: {parts}.",
 	"usage_elsewhere": "And {gpu} GPU-hours and {cpu} CPU-hours in Projects you no longer belong to.",
 	"usage_elsewhere_there": "{used} There: {left}",
+	"usage_elsewhere_gpu": "{said} For the GPU-hours: {left}",
 	"usage_elsewhere_cpu": "{said} For the CPU-hours: {left}",
 	"usage_former_members": "Former members",
 	"usage_service_identities": "CI service identities",

@@ -182,15 +182,22 @@ describe('left-out work', () => {
 			[
 				'work only the GPU-hours leave out',
 				used(2, 5, { uncounted: incomplete }),
-				`${both} There: 2 attempts aren’t counted: 2 without a complete Slurm record.`,
-				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。其中有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+				`${both} For the GPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record.`,
+				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。就 GPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
 			],
 			[
 				'work each leaves out by its own rule',
 				used(2, 5, { uncounted: pending, cpu_uncounted: incomplete }),
-				`${both} There: 1 attempt isn’t counted: 1 waiting for Slurm accounting. ` +
+				`${both} For the GPU-hours: 1 attempt isn’t counted: 1 waiting for Slurm accounting. ` +
 					'For the CPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record.',
-				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。其中有 1 次嘗試未計入，其中 1 次在等待 Slurm 資源使用紀錄。就 CPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。就 GPU 小時而言：有 1 次嘗試未計入，其中 1 次在等待 Slurm 資源使用紀錄。就 CPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+			],
+			[
+				'incomplete work of each, which may not be the same',
+				used(2, 5, { uncounted: incomplete, cpu_uncounted: incomplete }),
+				`${both} For the GPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record. ` +
+					'For the CPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record.',
+				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。就 GPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。就 CPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
 			]
 		])('names %s', (_, elsewhere, en, zh) => {
 			expect(elsewhereText(elsewhere)).toBe(en);

@@ -218,7 +218,10 @@ export function elsewhereText(elsewhere: Figures): string | null {
 		gpu: hours(elsewhere.gpu_hours),
 		cpu: hours(elsewhere.cpu_hours)
 	});
-	const said = left ? m.usage_elsewhere_there({ used, left }) : used;
+	// One sentence for both figures only where they leave out the same attempts.
+	if (left && !leftOutDifferently(cpu_uncounted, uncounted))
+		return m.usage_elsewhere_there({ used, left });
+	const said = left ? m.usage_elsewhere_gpu({ said: used, left }) : used;
 	return cpuLeft ? m.usage_elsewhere_cpu({ said, left: cpuLeft }) : said;
 }
 
