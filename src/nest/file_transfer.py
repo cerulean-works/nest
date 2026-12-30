@@ -1281,6 +1281,10 @@ DAY = 24 * 60 * 60
 """How old the temporary file of an earlier call must be before a call on the
 folder of it, for the same file set, takes it out: no call keeps one so long."""
 
+NO_MORE_FILES = frozenset({errno.EMFILE, errno.ENFILE})
+"""The errors of the system that say that the process, or the system, has no
+room for one more open file."""
+
 NO_ROOM = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", None)} - {None})
 """What the system says where a file cannot be written for want of room: the
 device is full, or the quota of the user is. It is said at a write, and by
@@ -1396,22 +1400,36 @@ def _same(folder: int | str, name: str, entry: manifest.Entry) -> bool | None:
     with the size and the SHA-256 of `entry`: then it is the same file, and
     `True` is the answer. A link or a folder in its place, or a file of another
     size or of another SHA-256, answers `None`; no file there answers `False`.
-    The file is opened without following a link and without waiting for one."""
+    The file is opened without following a link and without waiting for one,
+    and no more than the size of `entry` and one byte are read from it: the
+    byte more says that the file is longer than its size.
+
+    Raises:
+        `OSError`: The file cannot be opened because the process has too many
+            open files ([`NO_MORE_FILES`]); it is then not said to be another
+            file.
+    """
     try:
         handle = os.open(_held(folder, name), manifest._FILE_FLAGS, **_through(folder))
     except FileNotFoundError:
         return False
-    except OSError:
+    except OSError as error:
+        if error.errno in NO_MORE_FILES:
+            raise
         return None
     before = os.fstat(handle)
     if not stat.S_ISREG(before.st_mode) or before.st_size != entry.size:
         os.close(handle)
         return None
     with os.fdopen(handle, "rb") as held:
-        whole = hashlib.sha256()
-        for chunk in iter(lambda: held.read(BLOCK), b""):
+        whole, left = hashlib.sha256(), entry.size
+        while left >= 0:
+            chunk = held.read(min(BLOCK, left + 1))
+            if not chunk:
+                break
+            left -= len(chunk)
             whole.update(chunk)
-    return True if whole.hexdigest() == entry.sha256 else None
+    return True if left == 0 and whole.hexdigest() == entry.sha256 else None
 
 
 def _kept_if_same(root: manifest.Root, folder: int | str, relative: str, entry) -> bool:

@@ -1145,3 +1145,65 @@ def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, t
         assert url not in str(error) + repr(vars(error))
     assert asked == []
     assert left(where) == []
+
+
+def test_a_file_that_is_there_is_read_no_further_than_its_size_and_one_byte(tmp_path, monkeypatch):
+    """A file that is there already is compared with the file of the set by
+    reading no more than its size and one byte more: the byte more says that
+    the file is longer than its size, and none is read beyond it. A file of
+    one block and a few bytes is read in one block, then in the bytes that
+    are left and one more, then in one byte that says that the file is at
+    its end. The file is the same file."""
+    where, root = out_folder(tmp_path)
+    body = b"x" * (file_transfer.BLOCK + 5)
+    (where / "a.txt").write_bytes(body)
+    asked = []
+    real = os.fdopen
+
+    class Reading:
+        """The file opened through its handle, which notes how many bytes
+        each reading asks for."""
+
+        def __init__(self, held):
+            self.held = held
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *given):
+            return self.held.__exit__(*given)
+
+        def read(self, limit=-1):
+            asked.append(limit)
+            return self.held.read(limit)
+
+    def opening(handle, *args, **named):
+        return Reading(real(handle, *args, **named))
+
+    monkeypatch.setattr(os, "fdopen", opening)
+
+    assert file_transfer.files_there(root, one_file("a.txt", body)) == {0}
+
+    assert asked == [file_transfer.BLOCK, 6, 1]
+
+
+def test_that_no_more_file_can_be_opened_is_not_said_as_another_file(tmp_path, monkeypatch):
+    """The system says that the process has too many open files when the
+    file that is there already is opened to compare it with the file of the
+    set. That error of the system ends the lookup as it is: it is not said
+    as if another file were in the place of the file of the set."""
+    where, root = out_folder(tmp_path)
+    (where / "a.txt").write_bytes(SMALL)
+    real = os.open
+
+    def opening(name, flags, *args, **named):
+        if flags == manifest._FILE_FLAGS:
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), name)
+        return real(name, flags, *args, **named)
+
+    monkeypatch.setattr(os, "open", opening)
+
+    with pytest.raises(OSError) as failed:
+        file_transfer.files_there(root, one_file("a.txt"))
+
+    assert failed.value.errno == errno.EMFILE
