@@ -996,6 +996,146 @@ def test_two_pairs_in_two_folders_are_tried_once_each_in_their_folder(
     assert asked_of == asked_for or (pair is None and asked_of[: len(asked_for)] == asked_for)
 
 
+def without_no_follow(monkeypatch) -> None:
+    """Takes `O_NOFOLLOW` out of the flags of an open of a file, as on
+    Windows, where the system has no such flag: an open by path follows a
+    link."""
+    monkeypatch.setattr(
+        manifest, "_FILE_FLAGS", manifest._FILE_FLAGS & ~getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+@pytest.mark.parametrize("standing", ["the same bytes", "other bytes", "nowhere", "a junction"])
+def test_a_link_or_a_junction_in_the_place_of_a_file_is_refused_by_path(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+    standing,
+):
+    """Where no handle can be used and an open by path follows a link, as on
+    Windows: a link in the place of a file of the set, to a file with the
+    same bytes, to one with other bytes or to nothing, is refused before it
+    is read, and so is a junction in its place (a stand-in answers for
+    `os.path.isjunction`, as Linux has none). The download ends with
+    `FileExistsError` which names the path in the folder once, before any
+    file is written and before any file is asked for. The link and what it
+    points to are left as they were. Before, a link to a file with the same
+    bytes was read and counted as the file of the set."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    asking_for, _ = told(monkeypatch)
+    without_no_follow(monkeypatch)
+    place = out / "a.bin"
+    target = tmp_path / "target"
+    if standing == "a junction":
+        place.write_bytes(FILES[0][1])
+        real = os.path.isjunction
+        monkeypatch.setattr(
+            os.path,
+            "isjunction",
+            lambda path: os.fspath(path) == str(place) or real(path),
+        )
+    else:
+        if standing != "nowhere":
+            target.write_bytes(FILES[0][1] if standing == "the same bytes" else b"of another")
+        place.symlink_to(target)
+
+    with pytest.raises(FileExistsError) as refused:
+        nest.download_files(made.file_set_id, out)
+
+    assert refused.value.filename == str(place)
+    assert str(refused.value) == "[Errno 17] A link or a junction is in its place: " + repr(
+        str(place)
+    )
+    assert asking_for == {"GET": 0}
+    # No byte was written and no file was taken out: the link, or the file
+    # the stand-in speaks of as a junction, is the only thing there.
+    assert [found.name for found in out.iterdir() if found.is_symlink() or found.is_file()] == (
+        ["a.bin"]
+    )
+    if standing in ("the same bytes", "other bytes"):
+        assert (os.readlink(place), target.read_bytes()) == (
+            str(target),
+            FILES[0][1] if standing == "the same bytes" else b"of another",
+        )
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("way", ["d", "d/e"])
+@pytest.mark.parametrize("over", ["a folder", "nothing"])
+def test_a_junction_in_the_place_of_a_folder_of_the_way_is_refused_by_path(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+    way,
+    over,
+):
+    """Where no handle can be used, as on Windows: a junction in the place of a
+    folder of the way of a file of the set, over a folder or over nothing, is
+    refused (a stand-in answers for `os.path.isjunction`, as Linux has none).
+    The download ends with `NotADirectoryError` which names the path in the
+    folder once, before the folder is made or swept and before any file is
+    written or asked for; nothing is left in the folder of the download.
+    Before, the junction was taken for the folder of the way."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    asking_for, _ = told(monkeypatch)
+    named = out / way
+    if over == "a folder":
+        named.mkdir(parents=True)
+    real = os.path.isjunction
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda path: os.fspath(path) == str(named) or real(path)
+    )
+
+    with pytest.raises(NotADirectoryError) as refused:
+        nest.download_files(made.file_set_id, out)
+
+    assert (refused.value.errno, refused.value.filename) == (errno.ENOTDIR, str(named))
+    assert str(refused.value) == (
+        f"[Errno 20] The folder {way} is a junction, which is not followed.: " + repr(str(named))
+    )
+    assert asking_for == {"GET": 0}
+    assert [found for found in out.rglob("*") if found.is_file()] == []
+    assert os.listdir(named) == [] if over == "a folder" else not named.exists()
+
+
+def test_a_link_with_the_temporary_name_of_a_file_is_refused_by_path(
+    tmp_path,
+    monkeypatch,
+    as_windows,  # noqa: F811
+):
+    """Where no handle can be used: before a file that was read whole gets its
+    real name, a link or a junction with the name of its temporary file is
+    refused. The file ends with `FileTransferError` which says so; the link
+    is not opened, and it and what it points to are left as they were."""
+    where = tmp_path / "out"
+    (where / "b").mkdir(parents=True)
+    target = tmp_path / "target"
+    target.write_bytes(b"of the user")
+    name = file_transfer.TEMPORARY.format(
+        ident="00000000-0000-4000-8000-000000000009", place=0, random="0123456789abcdef"
+    )
+    (where / "b" / name).symlink_to(target)
+    written = file_transfer._Written("b", name, (1, 2))
+    link = file_set_calls.FileLink(0, "b/c.txt", 5, "0" * 64, "https://x.invalid", {})
+
+    with pytest.raises(FileTransferError) as refused:
+        file_transfer._still_written(
+            link, written, str(where / "b"), "00000000-0000-4000-8000-000000000009"
+        )
+
+    assert "the temporary file made for it is a link or a junction" in str(refused.value)
+    assert (os.readlink(where / "b" / name), target.read_bytes()) == (str(target), b"of the user")
+
+
 def refusing(monkeypatch, call: str, names: str, said: int) -> None:
     """Stands in the call `call` of the system, one of `os.open`, `os.link`
     and `os.rename`, by one that answers the error `said` for what `names`

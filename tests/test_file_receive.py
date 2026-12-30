@@ -829,7 +829,8 @@ def test_a_link_put_where_a_folder_is_wanted_between_a_look_and_the_making_is_no
     told = os.path.join(root.given, "x")
     assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
     assert str(failed.value) == (
-        "[Errno 20] A file or a link is there where a folder of a path is wanted: " + repr(told)
+        "[Errno 20] A file, a link or a junction is there where a folder of a path is wanted: "
+        + repr(told)
     )
     assert made == [os.path.join(where, "x")]
     assert (os.listdir(where), os.listdir(target)) == (["x"], [])

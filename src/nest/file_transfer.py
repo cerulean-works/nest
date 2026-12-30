@@ -1006,15 +1006,34 @@ def _through(folder: int | str) -> dict[str, int]:
     return {"dir_fd": folder} if isinstance(folder, int) else {}
 
 
+def _is_link(path: str) -> bool:
+    """Whether a link or a junction is at `path`. A junction is a folder that
+    leads to another folder, as on Windows, where the system does not count it
+    as a link ([`os.path.isjunction`]). Asked by its path only, where no
+    handle can be used: an open or a look by path may follow a link."""
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
 def _folder_of(root: manifest.Root, where: str) -> int | str:
     """The folder at `where` under the folder `root`, open as
     [`manifest.open_folder`] opens one: by handle where handles can be used,
     else its path. The caller closes the handle.
 
     Raises:
-        `NotADirectoryError`: A folder of the way is a link or is not a
-            folder; the text names it by its path under the root.
+        `NotADirectoryError`: A folder of the way is a link, a junction or is
+            not a folder; the text names it by its path under the root.
     """
+    # A junction is a folder to the system, so it is refused here, before the
+    # folder of the way is opened, made, swept or written in by path.
+    parts = where.split("/") if where else []
+    for depth in range(1, len(parts) + 1):
+        told = "/".join(parts[:depth])
+        if os.path.isjunction(os.path.join(os.fspath(root), *parts[:depth])):
+            raise NotADirectoryError(
+                errno.ENOTDIR,
+                f"The folder {manifest.shown(told)} is a junction, which is not followed.",
+                os.path.join(root.given, told),
+            )
     try:
         return manifest.open_folder(root, where)
     except manifest.ManifestRefused as refused:
@@ -1458,6 +1477,11 @@ def _same(folder: int | str, name: str, entry: manifest.Entry) -> bool | None:
 def _kept_if_same(root: manifest.Root, folder: int | str, relative: str, entry) -> bool:
     """[`_same`] for the file at `relative` under the folder `root`, with the
     name `entry` says; `None` ends with [`_exists`]."""
+    name = relative.rpartition("/")[2]
+    if not isinstance(folder, int) and _is_link(os.path.join(folder, name)):
+        # By path an open may follow a link, as where the system has no flag
+        # to refuse one: the link is refused before the file is read.
+        raise _exists(root, relative, "A link or a junction is in its place")
     same = _same(folder, relative.rpartition("/")[2], entry)
     if same is None:
         raise _exists(root, relative, "It is not the same file as the one of the file set")
@@ -1500,7 +1524,8 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
     without following a link to see that it is a folder.
 
     Raises:
-        `NotADirectoryError`: A file or a link is in the place of the folder;
+        `NotADirectoryError`: A file, a link or a junction is in the place of
+            the folder;
             the path in the folder is on the error, once, as the name of the
             file. Where no folder can be opened and another call made the
             folder first, it is looked at again the same way, without
@@ -1510,12 +1535,17 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
     """
     folder = _folder_of(root, above)
     told = os.path.join(root.given, relative)
-    said = "A file or a link is there where a folder of a path is wanted"
+    said = "A file, a link or a junction is there where a folder of a path is wanted"
     try:
         if not isinstance(folder, int):
             # By path, as where no folder can be opened: what is at the path
             # is asked of the system without following a link.
             placed = os.path.join(folder, part)
+            if os.path.isjunction(placed):
+                said = (
+                    f"The folder {manifest.shown(relative)} is a junction, which is not followed."
+                )
+                raise NotADirectoryError(errno.ENOTDIR, said, told)
             try:
                 found = os.stat(placed, follow_symlinks=False)
             except FileNotFoundError:
@@ -1643,6 +1673,8 @@ def _still_written(link: FileLink, written: _Written, folder: int | str, ident: 
     again through the handle of its folder, without following a link, and
     `fstat` gives the same device and the same inode. The file is not removed
     when it is not, as it is then not the file of this call."""
+    if not isinstance(folder, int) and _is_link(os.path.join(folder, written.name)):
+        raise _received(link, ident, "the temporary file made for it is a link or a junction.")
     try:
         again = os.open(_held(folder, written.name), manifest._FILE_FLAGS, **_through(folder))
     except OSError as error:
