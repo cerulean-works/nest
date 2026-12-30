@@ -7,6 +7,7 @@ socket, and the link is made as the Controller makes one."""
 
 import dataclasses
 import datetime
+import email.message
 import errno
 import hashlib
 import os
@@ -14,6 +15,7 @@ import re
 import socket
 import stat
 import threading
+import urllib.error
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -960,4 +962,92 @@ def test_what_the_system_tells_at_the_close_of_the_file_ends_the_read(store, tmp
     with pytest.raises(OSError) as caught:
         file_transfer.receive_file(link, entries(), root, SET)
     assert caught.value.errno == errno.EIO
+    assert left(where) == []
+
+
+class Answering(urllib.request.BaseHandler):
+    """A part of an opener that answers each request with an error of HTTP
+    as `urllib` raises one: it holds the link it was asked for and the
+    headers of the answer."""
+
+    handler_order = 100
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def http_open(self, request):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            self.code,
+            "Answered",
+            email.message.Message(),
+            None,
+        )
+
+
+def test_no_error_of_a_read_keeps_the_link_behind_it(store, tmp_path):
+    """An error of `urllib` holds the link of the file, in `url` and in its
+    text. No error of the SDK that ends a read keeps it: each is made outside
+    the block that handles the error of `urllib`, so neither `__context__`
+    nor `__cause__` is another error, and the link is in no error. This holds
+    for a link the store refused with 403, for a status of 500, for a
+    redirect to another address and for a store that cannot be reached.
+    No file is left in the folder."""
+    where, root = out_folder(tmp_path)
+    link = link_for(store)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    found = []
+    for code in (403, 500, 302):
+        ask = file_transfer._opener.__wrapped__()
+        ask.add_handler(Answering(code))
+        with pytest.raises(FileSetBusyError if code == 403 else FileTransferError) as caught:
+            file_transfer.receive_file(link, entries(), root, SET, opener=ask)
+        found.append(caught.value)
+    elsewhere = dataclasses.replace(link, url=f"http://127.0.0.1:{port}/of/the/test")
+    found.append(take_error(lambda: file_transfer.receive_file(elsewhere, entries(), root, SET)))
+
+    for error in found:
+        assert (error.__cause__, error.__context__) == (None, None)
+        assert link.url not in str(error) + repr(vars(error))
+        assert not hasattr(error, "url")
+    assert [getattr(error, "status", None) for error in found] == [None, 500, 302, None]
+    assert left(where) == []
+
+
+def test_a_link_that_is_not_http_or_https_is_refused_before_any_request(store, tmp_path):
+    """A link whose scheme is not `http` or `https`, as `file:`, `data:` or
+    one with no scheme, ends the read before any request is made with
+    `FileTransferError` that names the file and holds neither the link nor
+    its text: before, the link was in the `ValueError` of `urllib`. No file
+    is left in the folder."""
+    where, root = out_folder(tmp_path)
+    link = link_for(store)
+    asked = []
+
+    class Refusing(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_open(self, request):
+            del request
+            asked.append(1)
+            raise AssertionError("a request was made")
+
+    ask = file_transfer._opener.__wrapped__()
+    ask.add_handler(Refusing())
+    for url in ("file:///etc/hosts", "data:text/plain,faces", "of/the/test", "http://[::1"):
+        link_now = dataclasses.replace(link, url=url)
+
+        def reading(given=link_now):
+            return file_transfer.receive_file(given, entries(), root, SET, opener=ask)
+
+        error = take_error(reading)
+
+        assert str(error).endswith(
+            "could not be received: its link is not one of HTTP or HTTPS, so no request was made."
+        )
+        assert (error.path, error.status, error.file_set_id) == (NAMED, None, SET)
+        assert url not in str(error) + repr(vars(error))
+    assert asked == []
     assert left(where) == []

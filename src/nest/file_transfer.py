@@ -31,6 +31,7 @@ import stat
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -1139,38 +1140,55 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     Raises:
         [`errors.FileSetBusyError`]: The store refused the link, as it answers
             [`REFUSED`]. The file waits for a new round with a new link.
-        [`errors.FileTransferError`]: The store answered another status than
-            one that takes the file, could not be reached, or its answer could
-            not be read to the end.
+        [`errors.FileTransferError`]: The link is not one of HTTP or HTTPS,
+            and no request was made for it; the store answered another status
+            than one that takes the file, could not be reached, or its answer
+            could not be read to the end. No error keeps the link: the errors
+            are made outside the blocks that handle an error of `urllib`,
+            which would be the context of an error made in them and holds it.
     """
     ask = opener if opener is not None else _opener()
+    try:
+        scheme = urllib.parse.urlsplit(link.url).scheme
+    except ValueError:
+        scheme = ""
+    if scheme not in ("http", "https"):
+        raise _received(
+            link, ident, "its link is not one of HTTP or HTTPS, so no request was made."
+        )
+    # Made here: a link that urllib refuses raises ValueError, with the link
+    # in the text of that error.
     request = urllib.request.Request(
         link.url, headers={"Accept-Encoding": "identity"}, method="GET"
     )
-
-    def refused(code: int) -> Exception:
-        """The error of a status `code` the store answered before any byte."""
-        if code in REFUSED:
-            return _refused(link, 1, ident)
-        return _received(link, ident, f"the file store answered HTTP {code}.", code)
-
+    answer: IO[bytes] | None = None
+    status, failed, unread = None, False, False
     try:
         answer = ask.open(request, timeout=SEND_SECONDS)
     except urllib.error.HTTPError as error:
+        status = error.code
         error.close()
-        raise refused(error.code) from None
-    except http.client.HTTPException, ValueError, OSError:
-        raise _received(link, ident, "the file store could not be reached.") from None
-    with answer:
-        status = answer.status
-        if not 200 <= status < 300:
-            raise refused(status)
-        try:
-            _receive(answer, out, link, ident, stop)
-        except _Unread:
-            raise _received(
-                link, ident, "the answer of the file store could not be read."
-            ) from None
+    except http.client.HTTPException, ValueError:
+        failed = True
+    except OSError:
+        failed = True
+    # The errors are made here and not in the blocks above, as in `send_file`.
+    if failed:
+        raise _received(link, ident, "the file store could not be reached.")
+    if answer is not None:
+        with answer:
+            status = answer.status
+            if 200 <= status < 300:
+                try:
+                    _receive(answer, out, link, ident, stop)
+                except _Unread:
+                    unread = True
+    if unread:
+        raise _received(link, ident, "the answer of the file store could not be read.")
+    if status is None or not 200 <= status < 300:
+        if status in REFUSED:
+            raise _refused(link, 1, ident)
+        raise _received(link, ident, f"the file store answered HTTP {status}.", status)
 
 
 def receive_file(
