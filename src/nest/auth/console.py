@@ -13,7 +13,8 @@ answered by the server.
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
+| `GET /console/favicon.svg`, `/console/favicon.ico` | Nest's mark (tab icon, listener's pages) |
+| `GET /console/cerulean-mark.png` | Cerulean's mark |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
 Its Content Security Policy admits only the listener's own scripts, stylesheets, fonts and
@@ -86,6 +87,8 @@ CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 
 CONSOLE_ASSETS = {
     "cerulean-mark.png": "image/png",
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
 }
 """The static files under `CONSOLE_PATH/` outside the built app (the mark, which the listener's
 pages and the Console's icon use), with their content types."""

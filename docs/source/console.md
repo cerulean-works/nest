@@ -460,7 +460,8 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/cerulean-mark.png (the mark)
+                                                ├─ GET /console/favicon.svg, /console/favicon.ico (Nest's mark)
+                                                ├─ GET /console/cerulean-mark.png (Cerulean's mark)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
