@@ -153,7 +153,8 @@ each write one bounded signal per outcome, counted with no run, path or host:
 - `nest_input_deletions_total{outcome}`: `deleted`, `missing`, `refused` (not a
   plain file in the attempt's own directory) or `retry`.
 - `nest_env_gc_total{outcome}`: `removed` and `runtime_removed` per environment
-  or runtime, `failed` per pass that did not finish.
+  or runtime, `stranded` per environment or runtime that was moved away and could not
+  be put back (a run may have wanted it), `failed` per pass that did not finish.
 - `nest_wheel_store_gc_total{outcome}`, one per pass and outcome of the package store's
   cleanup: `removed`, `put_back` (a run needed a file again), `kept` (a file could neither
   be deleted nor put back) or `failed`.

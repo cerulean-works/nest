@@ -51,7 +51,8 @@ class _Environment:
 
     files: tuple[bytes, bytes]
     attempts: list[int] = field(default_factory=list)
-    selection: tuple[int, str] | None = None  # A check that is due, and its architecture.
+    # A check that is due, its architecture and the policy it was linked under.
+    selection: tuple[int, str, str] | None = None
 
     @property
     def size(self) -> int:
@@ -218,7 +219,7 @@ class EnvironmentChecks:
                 if not environment.attempts and environment.selection is None:
                     self._waiting.pop(key, None)
 
-    def _link(self, key: Key, attempts: list[int]) -> tuple[int, str] | None:
+    def _link(self, key: Key, attempts: list[int]) -> tuple[int, str, str] | None:
         """Links the runs to their environment's result. Returns a check that is due."""
         architecture = self._architecture(key.architecture)
         # Asked every time: uv can be replaced while the Controller runs.
@@ -231,10 +232,12 @@ class EnvironmentChecks:
                 attempt_id, key.environment_id, architecture=architecture, policy=policy
             )
             if found is not None:
-                due = (found, architecture)
+                due = (found, architecture, policy)
         return due
 
-    def _check(self, files: tuple[bytes, bytes], selection_id: int, architecture: str) -> None:
+    def _check(
+        self, files: tuple[bytes, bytes], selection_id: int, architecture: str, policy: str
+    ) -> None:
         if not self._registry.claim_selection(selection_id):
             return  # Another Controller has it, or it is decided.
         try:
@@ -253,6 +256,11 @@ class EnvironmentChecks:
             return
         else:
             refusals = ()
+        if self._selector.policy() != policy:
+            # uv changed since the link, and may have given this answer: it isn't one for
+            # that policy. The environment's next run is linked under the new one.
+            logger.info("uv changed during an environment's check selection_id=%s", selection_id)
+            return
         if self._registry.decide_selection(selection_id, refusals):
             logger.info(
                 "An environment's check ended selection_id=%s packages_without_wheel=%s",

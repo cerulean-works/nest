@@ -34,11 +34,16 @@ from nest.backends.slurm import (
     SlurmBackend,
     environment_id,
 )
-from nest.backends.transport import SlurmTransport
+from nest.backends.transport import SlurmTransport, _OpenSSHTransport
 from nest.config import ConfigError, load_controller_config
 from nest.db.connection import DatabaseError
 from nest.db.scratch import InputJob, ScratchIndex
-from nest.errors import InfrastructureError, ResultTooLargeError, SSHTimeoutError
+from nest.errors import (
+    InfrastructureError,
+    RemoteCommandError,
+    ResultTooLargeError,
+    SSHTimeoutError,
+)
 from nest.gpu_types import ARCHITECTURES
 from nest.proto import execution_pb2
 from nest.scratch import ENV_GC_PER_PASS, DiskThresholds, ScratchMaintainer, disk_level
@@ -95,7 +100,10 @@ class _Shell(unittest.TestCase):
                 timeout=timeout,
             )
             if done.returncode:
-                raise InfrastructureError(f"remote command failed: {done.stderr!r}")
+                # As the SSH transport: what it printed travels with the error.
+                error = InfrastructureError(f"remote command failed: {done.stderr!r}")
+                error.partial_output = done.stdout
+                raise error
             return done.stdout
 
         def run_bounded(command, limit):
@@ -707,6 +715,586 @@ class EnvironmentGcShellTests(_Shell):
             self.backend.collect_environments(expired=[], idle=[], days=0)
 
 
+class EnvironmentGcRaceTests(_Shell):
+    """
+    A run that comes while environment GC works, without a `flock` that excludes it.
+
+    GC and the run are real shells. GC's `mv` stops before and after each move until the
+    test has done its part, or for at most ten seconds.
+    """
+
+    def setUp(self):
+        self.run_backend = self.make_backend(ssh_timeout=20)
+        workdir, image = self.workdir, self.image
+        self.tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tools, True)
+        self.gc_backend = self.make_backend(
+            ssh_timeout=20, env={"PATH": f"{self.tools}:{os.environ['PATH']}"}
+        )
+        self.gc_backend.config = self.run_backend.config
+        self.workdir, self.image = workdir, image
+        self.tool("flock", "exit 0")
+        # A change time can't be moved back: read as the modification time.
+        self.tool(
+            "find",
+            'for a; do shift; [ "$a" = -cmin ] && a=-mmin; set -- "$@" "$a"; done',
+            f'exec {shutil.which("find")} "$@"',
+        )
+        self.tool(
+            "mv",
+            f"cd_={self.tools}",
+            'n=$(($(cat "$cd_/count" 2>/dev/null || echo 0) + 1)); echo $n > "$cd_/count"',
+            'stop() { : > "$cd_/$1.$n"; i=0; while [ -e "$cd_/$1.$n" ] && [ $i -lt 1000 ]; '
+            "do sleep 0.01; i=$((i + 1)); done; }",
+            'for a; do from=$to; to=$a; done; stop before; e=1; if [ -e "$cd_/broken.$n" ]; then :; '
+            # What `mv` does between file systems, up to the end or not.
+            'elif [ -e "$cd_/partial.$n" ]; then mkdir "$to" && cp -a "$from/." "$to"; '
+            'rm -f "$to/ours"; elif [ -e "$cd_/copied.$n" ]; then cp -a "$from" "$to" && '
+            'rm -rf "$from"; e=$?; '
+            f'else {shutil.which("mv")} "$@"; e=$?; fi',
+            "stop after; exit $e",
+        )
+        # `foreign` and `silent` hold a path, as GC names it: it and what is below it. An
+        # empty file means every path.
+        self.tool(
+            "stat",
+            f"cd_={self.tools}; for a; do name=$a; done",
+            'is() { [ -e "$cd_/$1" ] || return 1; [ -s "$cd_/$1" ] || return 0; p=/$(cat "$cd_/$1"); '
+            'case "/$name" in *"$p" | *"$p"/*) true ;; *) false ;; esac; }',
+            "is silent && exit 1",
+            'if is foreign; then case "$*" in *%d:%i*) echo 1:1 ;; *) echo 1 ;; esac; exit; fi',
+            f'exec {shutil.which("stat")} "$@"',
+        )
+        old(self.image)
+        self.envs = self.workdir / "environments"
+        self.trash = self.envs / ".gc-trash"
+        self.env = Path(
+            self.run_backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+        )
+        (self.env / "ours").touch()
+        self.stale = [self.env / "runtimes" / (c * 64) for c in "ef"]
+        for runtime in self.stale:
+            runtime.mkdir(parents=True)
+            (runtime / "ours").touch()
+        old(self.env / ENVIRONMENT_USE_MARK)
+
+    def tool(self, name: str, *lines: str) -> None:
+        (self.tools / name).write_text("\n".join(("#!/bin/sh", *lines, "")))
+        (self.tools / name).chmod(0o755)
+
+    def use(self) -> None:
+        """What a run does on the login node with its environment."""
+        self.run_backend.stage_environment_bytes(pyproject_toml=PYPROJECT, uv_lock=LOCK)
+
+    def collect(self, steps=None, *, others=(), whole=True, run=None):
+        """GC's answer or error, or that of `run`. `steps` are done at GC's stops, such as `before.1`."""
+        steps = dict(steps or {})
+        names = [*others, self.env.name]
+        answer: list = []
+
+        def gc():
+            try:
+                answer.append(
+                    run()
+                    if run is not None
+                    else self.gc_backend.collect_environments(
+                        expired=names if whole else [], idle=names, days=30
+                    )
+                )
+            except InfrastructureError as error:
+                answer.append(error)
+
+        thread = threading.Thread(target=gc)
+        thread.start()
+        try:
+            while thread.is_alive():
+                for stop in (*self.tools.glob("before.*"), *self.tools.glob("after.*")):
+                    if stop.name in steps:
+                        steps.pop(stop.name)()
+                    stop.unlink()
+                time.sleep(0.005)
+        finally:
+            thread.join(30)
+        self.assertEqual(steps, {}, "GC never came to these stops")
+        return answer[0]
+
+    def moved(self) -> list[str]:
+        """The names in the trash directories."""
+        return sorted(p.name for p in self.trash.glob("*/*"))
+
+    def emptied(self) -> None:
+        deadline = time.monotonic() + 10
+        while any(self.trash.iterdir()):
+            self.assertLess(time.monotonic(), deadline, "the trash was not deleted")
+            time.sleep(0.01)
+
+    def broken_put_back(self) -> None:
+        (self.tools / "broken.2").touch()
+
+    def reset(self) -> None:
+        """As at the start: an old environment with two stale runtimes."""
+        shutil.rmtree(self.envs)
+        for name in ("count", "foreign", "silent"):
+            (self.tools / name).unlink(missing_ok=True)
+        for pattern in ("broken.*", "partial.*", "copied.*"):
+            for file in self.tools.glob(pattern):
+                file.unlink()
+        self.use()
+        (self.env / "ours").touch()
+        for runtime in self.stale:
+            runtime.mkdir(parents=True)
+            (runtime / "ours").touch()
+        old(self.env / ENVIRONMENT_USE_MARK)
+
+    def other(self, name: str) -> Path:
+        """Another environment that can go."""
+        directory = self.envs / (name * 64)
+        directory.mkdir()
+        (directory / ENVIRONMENT_USE_MARK).touch()
+        old(directory / ENVIRONMENT_USE_MARK)
+        return directory
+
+    def passes(self, steps=None, *, whole=True, group=MAX_GC_CHUNK):
+        """A whole pass of the Controller: its audit records, its signals and itself."""
+        ids = self.gc_backend.environment_ids()
+        audit = mock.Mock()
+        maintainer = ScratchMaintainer(
+            _FakeIndex(idle=ids, expired=ids if whole else ()),  # ty: ignore[invalid-argument-type]
+            self.gc_backend,
+            uuid.uuid4(),
+            interval=60,
+            batch=10,
+            env_gc_days=30,
+            audit=audit,
+        )
+        with (
+            mock.patch("nest.scratch.MAX_GC_CHUNK", group),
+            self.assertLogs("nest.signal", logging.INFO) as logs,
+        ):
+            self.collect(steps, run=maintainer.run_once)
+        records = [(c.args[1], c.kwargs["details"]) for c in audit.record.call_args_list]
+        lines = [record.getMessage() for record in logs.records]
+        return records, [v.removeprefix("signal env_gc outcome=") for v in lines], maintainer
+
+    # Whole environments
+
+    def test_an_environment_used_between_the_look_and_the_move_is_put_back(self):
+        inode = self.env.stat().st_ino
+        result = self.collect({"before.1": self.use})
+        self.assertEqual((result.removed, result.kept), ([], {self.env.name: "recent"}))
+        self.assertEqual(self.env.stat().st_ino, inode)
+        self.assertTrue((self.env / "ours").exists())
+        self.assertTrue(all(r.is_dir() for r in self.stale), "its runtimes are in use, too")
+        self.emptied()
+        self.assertTrue((self.env / "ours").exists())
+
+    def test_an_environment_whose_mark_is_no_plain_file_after_the_move_is_put_back(self):
+        mark = self.env / ENVIRONMENT_USE_MARK
+        target = self.root / "old-file"
+        target.touch()
+        old(target)
+
+        def link():
+            mark.unlink()
+            mark.symlink_to(target)
+            then = target.stat().st_mtime
+            os.utime(mark, (then, then), follow_symlinks=False)
+
+        def directory():
+            mark.unlink()
+            mark.mkdir()
+            old(mark)
+
+        for change in (link, directory, mark.unlink):
+            result = self.collect({"before.1": change})
+            self.assertEqual(result.removed, [])
+            self.assertTrue((self.env / "ours").exists())
+            (self.tools / "count").unlink()
+            if mark.is_dir() and not mark.is_symlink():
+                mark.rmdir()
+            mark.unlink(missing_ok=True)
+            mark.touch()
+            old(mark)
+
+    def test_nothing_is_moved_while_the_mark_is_young(self):
+        self.use()
+        result = self.collect()
+        self.assertEqual((result.removed, result.runtimes), ([], []))
+        self.assertEqual(result.kept, {self.env.name: "recent"})
+        self.assertFalse((self.tools / "count").exists())
+
+    def test_what_could_not_be_moved_is_not_reported(self):
+        for whole in (True, False):
+            with self.subTest(whole=whole):
+                for n in (1, 2, 3):
+                    (self.tools / f"broken.{n}").touch()
+                result = self.collect(whole=whole)
+                self.assertEqual((result.removed, result.runtimes, result.kept), ([], [], {}))
+                self.assertTrue(all((r / "ours").exists() for r in self.stale))
+                (self.tools / "count").unlink()
+
+    def test_nothing_is_deleted_before_the_second_look(self):
+        seen: list = []
+        result = self.collect(
+            {"after.1": lambda: seen.extend(self.trash.glob(f"*/{self.env.name}/ours"))}
+        )
+        self.assertEqual((len(seen), result.removed), (1, [self.env.name]))
+        self.emptied()
+        self.assertFalse(self.env.exists())
+
+    def test_an_environment_that_a_run_makes_anew_is_never_replaced(self):
+        def restage():
+            self.use()
+            (self.env / "new").touch()
+
+        for name, stop, make in (
+            ("staged", "after.1", restage),
+            ("empty", "after.1", self.env.mkdir),
+        ):
+            with self.subTest(name):
+                result = self.collect({"before.1": self.use, stop: make})
+                self.assertEqual(result.removed, [self.env.name])
+                self.assertFalse((self.env / "ours").exists())
+                self.assertEqual((self.env / "new").exists(), make is restage)
+                self.emptied()
+                self.assertTrue(self.env.is_dir())
+                (self.tools / "count").unlink()
+                self.use()
+                (self.env / "new").unlink(missing_ok=True)
+                (self.env / "ours").touch()
+                old(self.env / ENVIRONMENT_USE_MARK)
+
+    def test_after_a_failed_put_back_nothing_is_deleted_until_a_day_later(self):
+        def used():
+            self.use()
+            (self.tools / "broken.3").touch()
+
+        # The first one is removed as always; the second one can't be put back.
+        other = self.envs / ("0" * 64)
+        other.mkdir()
+        (other / ENVIRONMENT_USE_MARK).touch()
+        old(other / ENVIRONMENT_USE_MARK)
+        error = self.collect({"before.2": used}, others=[other.name])
+        self.assertIsInstance(error, InfrastructureError)
+        self.assertEqual(self.moved(), sorted((other.name, self.env.name)))
+        # The next pass leaves both alone, too.
+        self.assertTrue(self.collect().done)
+        time.sleep(0.2)
+        self.assertEqual(self.moved(), sorted((other.name, self.env.name)))
+        [kept] = [p for p in self.trash.iterdir() if any(p.iterdir())]
+        old(kept, days=2)
+        self.assertTrue(self.collect().done)
+        self.emptied()
+
+    # Runtimes
+
+    def test_a_runtime_of_an_environment_used_since_the_look_is_put_back(self):
+        result = self.collect({"before.1": self.use}, whole=False)
+        self.assertEqual(result.runtimes, [])
+        # The mark is young: the second one is not even moved.
+        self.assertEqual((self.tools / "count").read_text(), "2\n")
+        self.emptied()
+        self.assertTrue(all((r / "ours").exists() for r in self.stale))
+
+    def test_a_runtime_that_a_build_makes_anew_is_never_replaced(self):
+        first, second = self.stale
+        result = self.collect({"before.1": self.use, "after.1": first.mkdir}, whole=False)
+        self.assertEqual(result.runtimes, [(self.env.name, first.name)])
+        # One move and no try to put it back: the second one is never moved.
+        self.assertEqual((self.tools / "count").read_text(), "1\n")
+        self.emptied()
+        self.assertEqual(list(first.iterdir()), [])
+        self.assertTrue((second / "ours").exists())
+
+    def test_after_a_failed_put_back_of_a_runtime_nothing_is_deleted(self):
+        def used():
+            self.use()
+            self.broken_put_back()
+
+        error = self.collect({"before.1": used}, whole=False)
+        self.assertIsInstance(error, InfrastructureError)
+        time.sleep(0.2)
+        self.assertEqual(len(list(self.trash.glob(f"*/*/{self.stale[0].name}/ours"))), 1)
+        self.assertTrue((self.stale[1] / "ours").exists())
+
+    # Both
+
+    def ours(self, whole: bool) -> list[Path]:
+        """What is left in the trash of the directory that is moved first."""
+        name = self.env.name if whole else f"{self.env.name}/{self.stale[0].name}"
+        return list(self.trash.glob(f"*/{name}/ours"))
+
+    STRANDED: ClassVar[dict[bool, dict[str, int]]] = {
+        whole: {
+            "environments": 0,
+            "runtimes": 0,
+            "stranded_environments": int(whole),
+            "stranded_runtimes": int(not whole),
+        }
+        for whole in (True, False)
+    }
+
+    def assert_stranded(self, steps, *, whole: bool, kept: int = 1) -> None:
+        """The pass moves this one away, records that and deletes nothing."""
+        records, outcomes, _ = self.passes(steps, whole=whole)
+        self.assertEqual(records, [("failed", self.STRANDED[whole])])
+        self.assertEqual(outcomes, ["stranded", "failed"])
+        time.sleep(0.2)
+        self.assertEqual(len(self.ours(whole)), kept)
+        self.assertTrue(whole or (self.stale[1] / "ours").exists())
+
+    def test_what_could_not_be_put_back_is_recorded(self):
+        for whole in (True, False):
+            with self.subTest(whole=whole):
+                self.reset()
+                self.broken_put_back()
+                self.assert_stranded({"before.1": self.use}, whole=whole)
+
+    def test_a_link_at_the_name_is_never_replaced(self):
+        for whole, path in ((True, self.env), (False, self.stale[0])):
+            with self.subTest(whole=whole):
+                self.reset()
+
+                def link(path=path):
+                    path.symlink_to("nowhere")
+
+                result = self.collect({"before.1": self.use, "after.1": link}, whole=whole)
+                self.assertEqual(len(result.removed) + len(result.runtimes), 1)
+                self.assertTrue(path.is_symlink())
+                self.emptied()
+
+    def test_a_name_made_during_the_put_back_strands_ours(self):
+        """It can't be told from a part of a copy."""
+        for whole, path in ((True, self.env), (False, self.stale[0])):
+            for name in ("directory", "link"):
+                with self.subTest(whole=whole, name=name):
+                    self.reset()
+
+                    def make(path=path, name=name):
+                        path.mkdir() if name == "directory" else path.symlink_to("nowhere")
+
+                    self.assert_stranded({"before.1": self.use, "before.2": make}, whole=whole)
+                    self.assertEqual(path.is_symlink(), name == "link")
+                    self.assertFalse((path / "ours").exists())
+
+    def test_a_part_of_a_copy_never_passes_for_a_directory_a_run_has_made(self):
+        for whole, path in ((True, self.env), (False, self.stale[0])):
+            with self.subTest("back", whole=whole):
+                self.reset()
+                (self.tools / "partial.2").touch()
+                self.assert_stranded({"before.1": self.use}, whole=whole)
+                self.assertTrue(path.is_dir())
+            with self.subTest("out", whole=whole):
+                self.reset()
+                (self.tools / "partial.1").touch()
+                self.assert_stranded({}, whole=whole, kept=0)
+                self.assertTrue((path / "ours").exists())
+                # Nothing is put back.
+                self.assertEqual((self.tools / "count").read_text(), "1\n")
+
+    def test_a_copy_that_worked_stops_the_command_too(self):
+        for whole in (True, False):
+            for n, steps in ((1, {}), (2, {"before.1": self.use})):
+                with self.subTest(whole=whole, n=n):
+                    self.reset()
+                    (self.tools / f"copied.{n}").touch()
+                    self.assert_stranded(steps, whole=whole, kept=2 - n)
+                    self.assertEqual((self.tools / "count").read_text(), f"{n}\n")
+
+    def test_a_directory_without_an_inode_number_is_not_the_same(self):
+        name = f"{self.env.name}/{self.stale[0].name}"
+        for whole, silent in ((True, f"/{self.env.name}"), (False, f"/{name}")):
+            with self.subTest(whole=whole):
+                self.reset()
+
+                def silence(silent=silent):
+                    # Only in the trash.
+                    [trash] = [p.name for p in self.trash.iterdir()]
+                    (self.tools / "silent").write_text(trash + silent)
+
+                self.assert_stranded({"after.1": silence}, whole=whole)
+
+    def test_nothing_is_moved_to_a_trash_on_another_file_system(self):
+        for whole in (True, False):
+            for fake, name in (
+                ("foreign", ".gc-trash"),
+                ("foreign", "."),
+                ("silent", ".gc-trash"),
+                ("silent", "."),
+                ("silent", ""),
+            ):
+                with self.subTest(whole=whole, fake=fake, name=name):
+                    self.reset()
+                    (self.tools / fake).write_text(name)
+                    records, outcomes, _ = self.passes(whole=whole)
+                    self.assertEqual((records, outcomes), ([], ["failed"]))
+                    self.assertFalse((self.tools / "count").exists())
+                    self.assertEqual(list(self.trash.iterdir()), [])
+
+    def test_a_mount_in_one_environment_never_holds_up_the_others(self):
+        mounts = (
+            (True, self.env.name),
+            (True, f"{self.env.name}/runtimes"),
+            (False, f"{self.env.name}/runtimes"),
+        )
+        for fake in ("foreign", "silent"):
+            for whole, name in mounts:
+                for group in (MAX_GC_CHUNK, 1):
+                    with self.subTest(fake=fake, whole=whole, name=name, group=group):
+                        self.reset()
+                        (self.tools / fake).write_text(name)
+                        last = self.other("f")
+                        runtime = last / "runtimes" / ("e" * 64)
+                        runtime.mkdir(parents=True)
+                        self.assertLess(self.env.name, last.name)
+                        with self.assertLogs("nest.scratch", logging.INFO) as logs:
+                            records, outcomes, maintainer = self.passes(whole=whole, group=group)
+                        self.assertIn(" kept_otherfs=1 ", logs.output[-1])
+                        self.assertEqual(
+                            records,
+                            [("succeeded", {"environments": whole, "runtimes": not whole})],
+                        )
+                        self.assertNotIn("failed", outcomes)
+                        self.assertEqual(maintainer._gc_cursor, last.name)
+                        self.assertFalse(runtime.exists())
+                        self.assertEqual((self.tools / "count").read_text(), "1\n")
+                        self.assertTrue(all((r / "ours").exists() for r in self.stale))
+
+    def test_a_mounted_environment_without_runtimes_is_kept(self):
+        for fake in ("foreign", "silent"):
+            with self.subTest(fake):
+                self.reset()
+                shutil.rmtree(self.env / "runtimes")
+                (self.tools / fake).write_text(self.env.name)
+                result = self.collect()
+                self.assertEqual((result.removed, result.kept), ([], {self.env.name: "otherfs"}))
+                self.assertTrue((self.env / "ours").exists())
+
+    def test_a_mounted_runtime_is_not_moved_and_the_next_one_is(self):
+        first, second = self.stale
+        for fake in ("foreign", "silent"):
+            with self.subTest(fake):
+                self.reset()
+                (self.tools / fake).write_text(first.name)
+                result = self.collect(whole=False)
+                self.assertEqual(result.runtimes, [(self.env.name, second.name)])
+                self.assertTrue((first / "ours").exists())
+                self.assertEqual((self.tools / "count").read_text(), "1\n")
+
+    def test_what_is_deleted_stays_on_its_file_system(self):
+        """This looks at the options only; `MountTests` has a real mount."""
+        self.tool("rm", f'echo "$@" >> {self.tools}/deleted', f'exec {shutil.which("rm")} "$@"')
+        self.collect()
+        self.emptied()
+        left = self.trash / "left"
+        left.mkdir()
+        old(left, days=2)
+        self.collect()
+        self.emptied()
+        lines = (self.tools / "deleted").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(line.startswith("-rf --one-file-system -- .gc-trash/"), line)
+        self.assertIn(" .gc-trash/left", lines[1])
+
+    def test_only_a_whole_line_says_that_something_is_stranded(self):
+        a, b = "a" * 64, "b" * 64
+        for text, stranded in (
+            (f"nest-gc stranded {a}\n", [(a, None)]),
+            (f"nest-gc stranded {a} {b}\n", [(a, b)]),
+            (f"nest-gc stranded {a} {b}", []),
+            (f"nest-gc stranded {a} {b[:9]}\n", []),
+        ):
+            with self.subTest(text):
+                error = InfrastructureError("gone")
+                error.partial_output = f"nest-gc removed {b}\n{text}".encode()
+                part = self.gc_backend.arrived(error)
+                self.assertEqual((part.removed, part.stranded), ([b], stranded))
+
+
+class MountTests(_Shell):
+    """
+    A real file system mounted in an environment that is removed.
+
+    It is mounted in a user and mount namespace of the test's own shell: nothing outside
+    sees it, and it is gone when that shell ends.
+    """
+
+    # $1: GC's command, $2: the runtime, $3: the trash, $4: where the outcome goes.
+    SCRIPT = """
+        set -e
+        mount -t tmpfs tmpfs "$2"
+        mkdir "$2/shared"; echo canary > "$2/shared/file"
+        mounted=$(stat -c %d "$2")
+        for pass in 1 2; do
+            sh -c "$1" > "$4/answer.$pass"
+            i=0; until [ -e "$4/deleted" ]; do
+                [ $i -lt 1000 ]; i=$((i + 1)); sleep 0.01
+            done
+            command rm "$4/deleted"
+            find "$3" -mindepth 1 ! -type d > "$4/files.$pass"
+            find "$3" -path '*/shared/file' -exec cat {} + > "$4/canary.$pass"
+            find "$3" -mindepth 1 -maxdepth 1 -exec touch -d '2 days ago' {} +
+        done
+        [ "$(stat -c %d "$3"/*/*/runtimes/*)" = "$mounted" ]
+    """
+
+    def test_what_is_mounted_in_a_removed_environment_is_not_deleted(self):
+        tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, True)
+        (tools / "probe").mkdir()
+        inside = ["unshare", "-Urm"]
+        try:
+            probe = subprocess.run(
+                [*inside, "mount", "-t", "tmpfs", "tmpfs", str(tools / "probe")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except FileNotFoundError:
+            self.skipTest("no real mount: this machine has no unshare")
+        if probe.returncode:
+            self.skipTest(f"no real mount in a namespace here: {probe.stderr.strip()[:200]}")
+        # Says when the deletion in the background has ended.
+        (tools / "nohup").write_text(f'#!/bin/sh\n"$@"\n: > {tools}/deleted\n')
+        (tools / "nohup").chmod(0o755)
+        backend = self.make_backend()
+        envs = self.workdir / "environments"
+        first, second = (envs / (c * 64) for c in "ab")
+        for env in (first, second):
+            (env / "runtimes" / ("e" * 64)).mkdir(parents=True)
+            (env / "ours").touch()
+            (env / ENVIRONMENT_USE_MARK).touch()
+            old(env / ENVIRONMENT_USE_MARK)
+        names = [first.name, second.name]
+        with mock.patch.object(backend, "_ssh_bounded", return_value=b"nest-gc done\n") as run:
+            backend.collect_environments(expired=names, idle=names, days=30)
+        trash = envs / ".gc-trash"
+        done = subprocess.run(
+            [
+                *(*inside, "sh", "-c", self.SCRIPT, "sh", run.call_args.args[0]),
+                *map(str, (first / "runtimes" / ("e" * 64), trash, tools)),
+            ],
+            env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        answers = [(tools / f"answer.{n}").read_text().splitlines() for n in (1, 2)]
+        for name in names:
+            self.assertIn(f"nest-gc removed {name}", answers[0])
+            self.assertIn(f"nest-gc absent {name}", answers[1])
+        self.assertEqual([answer[-1] for answer in answers], ["nest-gc done"] * 2)
+        for n in (1, 2):
+            # Only the mount's file is left, here and after the leftover's own turn.
+            [file] = (tools / f"files.{n}").read_text().splitlines()
+            self.assertTrue(file.endswith("/shared/file"), file)
+            self.assertEqual((tools / f"canary.{n}").read_text(), "canary\n")
+
+
 class BoundedAnswerTests(unittest.TestCase):
     def test_an_answer_over_its_limit_carries_what_arrived(self):
         transport = object.__new__(SlurmTransport)
@@ -714,6 +1302,20 @@ class BoundedAnswerTests(unittest.TestCase):
         with self.assertRaises(ResultTooLargeError) as caught:
             transport.run_bounded("a command", 12)
         self.assertEqual(caught.exception.partial_output, b"first\nsecond\n")
+
+    def test_a_command_that_fails_carries_what_it_printed(self):
+        class Local(_OpenSSHTransport):
+            target, timeout = "local", 10.0
+
+            def __init__(self):
+                pass
+
+            def ssh_argv(self):
+                return ["sh", "-c"]
+
+        with self.assertRaises(RemoteCommandError) as caught:
+            Local().run_bounded("echo first; exit 1; echo second", 100)
+        self.assertEqual(caught.exception.partial_output, b"first\n")
 
 
 class DiskUsageTests(_Shell):
@@ -924,6 +1526,77 @@ class MaintainerTests(unittest.TestCase):
             [r.getMessage() for r in logs.records].count("signal env_gc outcome=removed"),
             2 * MAX_GC_CHUNK,
         )
+
+    def groups(self, ids, change):
+        """A maintainer of three groups; `change(index, n)` runs after the n-th command."""
+        backend = mock.Mock()
+        backend.environment_ids.return_value = ids
+        index = _FakeIndex(idle=ids, expired=ids)
+        asked: list[tuple[list[str], list[str]]] = []
+
+        def collect(*, expired, idle, days):
+            asked.append((expired, idle))
+            change(index, len(asked))
+            return EnvironmentCollection(removed=list(expired), done=True)
+
+        backend.collect_environments.side_effect = collect
+        audit = mock.Mock()
+        return self.maintainer(index, backend, env_gc_days=30, audit=audit), asked, audit
+
+    def test_the_database_is_read_again_right_before_each_group(self):
+        ids = sorted(f"{i:064x}" for i in range(3 * MAX_GC_CHUNK))
+        first, second, third = (ids[i : i + MAX_GC_CHUNK] for i in range(0, len(ids), MAX_GC_CHUNK))
+
+        def change(index, n):
+            if n == 1:
+                index.idle.discard(second[0])  # A run asked for it.
+                index.expired -= {second[0], second[1]}  # One for this ended just now.
+
+        maintainer, asked, _ = self.groups(ids, change)
+        with self.assertLogs("nest.scratch", logging.INFO) as logs:
+            self.assertEqual(maintainer.collect_environments(), len(ids) - 2)
+        self.assertEqual(asked, [(first, first), (second[2:], second[1:]), (third, third)])
+        self.assertIn(
+            f"found={len(ids)} idle={len(ids)} considered={len(ids)} expired={len(ids) - 2} "
+            f"removed={len(ids) - 2} ",
+            logs.output[-1],
+        )
+
+    def test_a_group_that_is_all_in_use_by_now_is_passed_over(self):
+        ids = sorted(f"{i:064x}" for i in range(4 * MAX_GC_CHUNK))
+        used = {*ids[MAX_GC_CHUNK : 2 * MAX_GC_CHUNK], *ids[-MAX_GC_CHUNK:]}
+        maintainer, asked, _ = self.groups(ids, lambda index, n: index.idle.difference_update(used))
+        self.assertEqual(maintainer.collect_environments(), 2 * MAX_GC_CHUNK)
+        self.assertEqual([idle[0] for _, idle in asked], [ids[0], ids[2 * MAX_GC_CHUNK]])
+        self.assertEqual(maintainer._gc_cursor, ids[-1])
+
+    def test_the_cursor_passes_the_ones_a_group_left_out(self):
+        ids = sorted(f"{i:064x}" for i in range(MAX_GC_CHUNK))
+        used = set(ids[-2:])
+        maintainer, asked, _ = self.groups(ids, lambda index, n: None)
+        collectable = maintainer.index.collectable_environments
+        answers = iter([collectable(None, ids, days=30), (set(ids) - used, set(ids) - used)])
+        maintainer.index.collectable_environments = lambda *a, **k: next(answers)
+        self.assertEqual(maintainer.collect_environments(), MAX_GC_CHUNK - 2)
+        self.assertEqual(asked[0][1][-1], ids[-3])
+        self.assertEqual(maintainer._gc_cursor, ids[-1])
+
+    def test_a_database_that_is_away_in_the_middle_ends_the_pass(self):
+        ids = sorted(f"{i:064x}" for i in range(3 * MAX_GC_CHUNK))
+
+        def change(index, n):
+            index.collectable_environments = mock.Mock(side_effect=DatabaseError("down"))
+
+        maintainer, asked, audit = self.groups(ids, change)
+        with self.signals() as logs:
+            maintainer.run_once()
+        self.assertEqual(asked, [(ids[:MAX_GC_CHUNK], ids[:MAX_GC_CHUNK])])
+        self.assertEqual(
+            audit.record.call_args.kwargs["details"], {"environments": MAX_GC_CHUNK, "runtimes": 0}
+        )
+        audit.record.assert_called_once()
+        self.assertEqual(logs.records[-1].getMessage(), "signal env_gc outcome=failed")
+        self.assertEqual(maintainer._gc_cursor, ids[MAX_GC_CHUNK - 1])
 
     def test_disk_levels_are_recorded_and_signalled(self):
         backend = mock.Mock()
