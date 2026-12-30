@@ -312,7 +312,7 @@ class SSHReadyGuardTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (0, b"ok\n"))
                 self.assertEqual(transport.run_bounded("sleep 2; echo ok", 100), b"ok\n")
                 with self.assertRaisesRegex(SSHTimeoutError, "after 0.5 seconds"):
-                    transport.run("exec sleep 2", timeout=0.5)
+                    transport.run("exec sleep 60", timeout=0.5)
                 hpc.hang_ssh("sleep 60")
                 with self.assertRaisesRegex(SSHTimeoutError, "after 1 seconds"):
                     transport.run("sleep 60")
