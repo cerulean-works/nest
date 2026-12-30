@@ -266,12 +266,15 @@ that round that have not started are not sent, so nothing half sent is left
 in the file store. A send that takes the file set up again sends them then.
 The SDK waits for an answer of the file store in single waits: each single
 wait on the connection, to send bytes of a file or to read an answer, ends
-after 30 seconds. The whole wait for an answer has no limit: a store that
-keeps sending single bytes, each within those 30 seconds, keeps the send
-waiting, with no fixed maximum. With a store that is silent, whether after a
-file was sent or after one that failed, the send normally ends within about
-30 seconds, also when you press Ctrl+C; a second Ctrl+C does not make it
-shorter.
+after 30 seconds. The whole wait for one try of a file has no limit: a store
+that keeps sending single bytes, each within those 30 seconds, keeps that try
+waiting, with no fixed maximum. A file gets at most three tries, as the
+paragraph on a file tried again below says. With a store that is silent,
+whether after a file was sent or after one that failed, the send normally ends
+within about 95 seconds: three waits of 30 seconds and two pauses of about 1
+and 4 seconds between them. When you press Ctrl+C the send normally ends within
+about 30 seconds, as the wait between two tries ends at once; a second Ctrl+C
+does not make a single wait shorter.
 Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
 to stderr, which names the file set and says how to take the send up again:
 
@@ -306,28 +309,44 @@ The store may refuse a link before it reads a large file, and close the
 connection while the file is still being sent. The SDK reads that answer as
 well, and the file gets a new link like any other whose link was refused.
 
-When the store answers another status to a file, or cannot be reached, the
-send ends with `FileTransferError`:
+When the store answers a status to a file that does not say to ask again,
+the send ends at once with `FileTransferError`:
 
 > The file data/faces.bin (place 4) could not be sent: the file store answered
-> HTTP 503.
+> HTTP 400.
 
 An answer that the file was taken (`2xx`) counts only when the whole file was
 sent before. The store may answer before it read the whole body of a large
 file, and close the connection or hold it open without reading on. The SDK
 reads that answer after the body broke off, and it never counts as one that
-took the file: the send then ends with `FileTransferError`:
+took the file: the try ends as one whose store could not be reached, and the
+file is tried again. When the third try ends that way too, the send ends with
+`FileTransferError`:
 
 > The file data/faces.bin (place 4) could not be sent: the file store could not
-> be reached.
+> be reached. It was tried 3 times.
 
 An answer of 401, 403, 412 or of another error is read after the body broke
-off too, and the send then ends as that answer says. A file small enough to be
+off too, and the send then goes on as that answer says: a refused link gets a
+new one in a new round, a status that says to ask again is tried again, and
+another status ends the send. A file small enough to be
 handed over in its whole before the store answered cannot be told from one the
 store took: the seal of the file set then finds the file missing. A store that
 answers a refusal and then neither
 reads on nor closes the connection is answered as one that refused: the SDK
 reads that answer once its call ran out of time.
+
+**A file tried again.** A file whose try the next may mend is tried again
+through the same link and from its start, three tries in all: after a pause of
+about 1 second and then one of about 4 seconds, each with a random part. A
+try is made again when the file store could not be reached, the wait ran out
+of time, the connection broke in the middle, or the store answered 429, 500,
+502, 503 or 504; a refused link (401 or 403) waits for a new link in a new
+round as above, and every other error ends the send with the error of that one
+try. When the third try fails too, the send ends with the error of that try,
+which says that the file was tried 3 times; nothing is printed for a try that
+failed, and Ctrl+C, or an error of another file, ends the wait between two
+tries at once.
 
 The SDK compares each link the Controller gives with the file of the folder
 at its place, as the walk found it: the path, the size and the SHA-256. A
@@ -524,10 +543,30 @@ error after that carries the ID of the file set as `file_set_id`, as does
 `ValueError` when the folder is not one and cannot be made. The errors of
 the Controller are those of [the next section](#the-rate-of-the-calls).
 `FileSetBusyError` also ends a download when the file store refused the link
-of a file three times, as it ends a send. `FileTransferError` ends one when
-the file store answered another status than the one that gives the file,
-could not be reached, sent a file that is shorter than its size, longer or
-of another SHA-256, or when the folder has no space left for a file.
+of a file three times, as it ends a send.
+
+**A file tried again.** A file whose try the next may mend is tried again
+through the same link and from its start, three tries in all, each try in a
+new temporary file. A try is made again when the file store could not be
+reached, the wait ran out of time, the connection broke in the middle, the
+answer came shorter than the size of the file, or the store answered 429,
+500, 502, 503 or 504. A pause of
+about 1 second and then one of about 4 seconds, each with a random part, lies
+between two tries. A refused link (401 or 403) waits for a new link in a new
+round, and nothing else is tried again: another status, a file of another
+SHA-256 or with more bytes than its size, a link refused before any request, a
+certificate that does not check out, or an error of the folder ends the
+download with the error of that one try. When the third try fails too, the
+download ends with the error of that try, which says that the file was tried 3
+times; nothing is printed for a try that failed, and Ctrl+C, or an error of
+another file, ends the wait between two tries at once.
+
+`FileTransferError` ends one when the file store answered a status that does
+not give the file and does not say to ask again, sent a file of another
+SHA-256 or with more bytes than its size, or when the folder has no space left
+for a file; it ends one after the third try that could not be reached, that
+ran out of time, or that the store answered with a status that says to ask
+again.
 
 ## Errors, the rate of calls and the seal on file sets
 

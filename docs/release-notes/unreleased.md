@@ -761,6 +761,17 @@
   keeps whole seconds. A file that is still too new then ends the send with
   `InvalidManifestError`. The wait does not close every case: see *A file
   changed just before the send* on the page of the SDK. No migration.
+- **File transfer, part 4b-2d: a file is tried again (#527).** When the file
+  store cannot be reached, a try times out, the connection breaks in the
+  middle, the store answers 429, 500, 502, 503 or 504, or a download is
+  shorter than the size of the file, `nest.send_files()` and
+  `nest.download_files()` now make the try again through the same link and
+  from the start of the file, three times in all, after pauses of about a
+  second and then of about four seconds. Ctrl+C, or the failure of another
+  file, ends a pause at once. Nothing else is tried again: a refused link
+  goes on as before, with a new link, and any other failure ends the file
+  with its error of before, which now says how many tries were made. No
+  setting and no migration. See *A file tried again* on the page of the SDK.
 
 ## Run archive
 

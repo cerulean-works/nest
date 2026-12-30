@@ -1044,6 +1044,11 @@ class FileTransferError(OSError):
     It never holds a link, a header sent with it, or what the store wrote in
     its answer.
 
+    Where a try of a file may be mended by the next, as when the store could
+    not be reached or answered 429, 500, 502, 503 or 504, the file is tried
+    three times in all before this error ends a send or a download; its
+    message then says in a sentence how many tries were made.
+
     Attributes:
         path (`str | None`): The path of the file as the caller gave it, or
             `None` when the error is about the list of the files of a

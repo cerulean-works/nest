@@ -1,0 +1,654 @@
+"""A file that is tried again by the worker that has it (#527, PR 4b-2d).
+
+Today one lost connection ends a whole transfer. Here the store stand-in makes
+answers for requests through a link ([`FileStore.then`]), and the pause between
+two tries of a file takes no time: [`Pauses`] stands in for the wait. Each row
+of the ruling has a test: what is tried again, three times in all through the
+same link and from the start of the file, with pauses of about a second and
+then about four; and what is never tried again, which makes exactly one
+request.
+"""
+
+import errno
+import http.client
+import ssl
+import urllib.error
+import urllib.request
+from threading import Event
+
+import pytest
+from test_file_transfer_download import OnTheWire
+from test_file_transfer_store import IDENT, SET, folder, served, store  # noqa: F401 (fixtures)
+
+import nest
+from nest import file_set_calls, file_transfer
+from nest.errors import FileChangedError, FileTransferError
+from nest.file_set_calls import FileLink, FileRecord
+
+BODY = b"faces"
+BIG = bytes(range(256)) * 8192
+"""A file of two blocks, as the first block of its body is read by the store
+before the rest."""
+METHOD = {"send": "PUT", "download": "GET"}
+ASK_AGAIN = [429, 500, 502, 503, 504]
+"""The statuses with which the store says to ask for the file again."""
+
+
+class Pauses:
+    """Stands in for the wait between two tries of a file: it takes no time
+    and notes how long each pause was asked to be. `during` is called in the
+    pause, where a test makes another file fail. The pause ends when the round
+    stopped meanwhile, as the real one does."""
+
+    def __init__(self) -> None:
+        self.lengths: list[float] = []
+        self.during = None
+        """What runs in the first pause of the test, or nothing."""
+
+    def __call__(self, stopped: Event, seconds: float) -> bool:
+        self.lengths.append(seconds)
+        if self.during is not None:
+            self.during()
+        return stopped.is_set()
+
+
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch) -> Pauses:
+    """Every test here waits no second between two tries of a file."""
+    pauses = Pauses()
+    monkeypatch.setattr(file_set_calls, "_halt", pauses)
+    monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
+    return pauses
+
+
+@pytest.fixture
+def ways(store, tmp_path):  # noqa: F811
+    """Sends one file, of `BODY` bytes and the path `a.bin`, as a new file set
+    when `way` is `send`; downloads a set made by a send before then into
+    `out` when `way` is `download`. What `then` does is done before the
+    call in that way, after the send of a download; the requests of that send
+    are not counted."""
+
+    def run(way: str, then=None):
+        where = folder(tmp_path, ("a.bin", BODY))
+        if way == "send":
+            if then is not None:
+                then()
+            return nest.send_files(where)
+        nest.send_files(where)
+        store.link_requests.clear()
+        store.answers.clear()
+        if then is not None:
+            then()
+        return nest.download_files(IDENT, tmp_path / "out")
+
+    return run
+
+
+def failing(monkeypatch, asked: list[str], error: BaseException) -> list[str]:
+    """The opener of the transfer answers no request: it notes each one by its
+    method and raises `error`, as a store that cannot be reached, one that
+    timed out or one whose certificate does not check out does. An error of
+    the system and one of HTTP end a try; `ValueError` comes before a
+    request is made."""
+
+    class Failing(urllib.request.BaseHandler):
+        handler_order = 100
+
+        def http_open(self, request):
+            asked.append(request.get_method())
+            raise error
+
+    monkeypatch.setattr(file_transfer, "_opener", lambda: urllib.request.build_opener(Failing()))
+    return asked
+
+
+def said_of(error: BaseException) -> str:
+    """The text of `error` and of all it holds."""
+    return str(error) + repr(vars(error))
+
+
+ABOUT = [pytest.approx(1.0, abs=0.5), pytest.approx(4.0, abs=2.0)]
+"""The two pauses between three tries: about a second, then about four, each
+with a random part of at most its half."""
+
+
+def private(error: BaseException, store) -> None:  # noqa: F811
+    """The error holds neither the address of the store, nor a part of the
+    query of a link, nor the text of the store's answer."""
+    said = said_of(error)
+    for part in (store.endpoint_url, "X-Amz-Algorithm", "MARKER"):
+        assert part not in said
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+@pytest.mark.parametrize("status", ASK_AGAIN)
+def test_a_status_that_says_to_ask_again_is_tried_three_times(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    status,
+    pauses,
+    capsys,
+):
+    """The store answers 429, 500, 502, 503 or 504 to each request for the
+    file. The worker that has the file tries again through the same link,
+    three times in all, and then ends with the error of today, which says how
+    many tries were made. Nothing is printed for a try that failed."""
+
+    def made():
+        assert file_transfer.AGAIN == frozenset(ASK_AGAIN)
+        store.then(status=status, times=3)
+
+    with pytest.raises(FileTransferError, match=f"answered HTTP {status}") as failed:
+        ways(way, made)
+
+    assert str(failed.value).count(" It was tried 3 times.") == 1
+    private(failed.value, store)
+    assert store.link_requests == [METHOD[way]] * 3
+    assert pauses.lengths == ABOUT
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+@pytest.mark.parametrize(
+    "error, what",
+    [
+        (urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")), "reached"),
+        (TimeoutError("The read timed out"), "reached"),
+        (http.client.IncompleteRead(b"fa"), "reached"),
+    ],
+    ids=["cannot be reached", "timed out", "broke off"],
+)
+def test_a_try_that_the_store_did_not_answer_is_tried_three_times(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    monkeypatch,
+    error,
+    what,
+    pauses,
+):
+    """The store cannot be reached, the request times out, or the connection
+    breaks in the middle: each try ends that way and the file is tried three
+    times in all, each time from its start, before the error of today ends
+    it with how many tries were made."""
+    asked: list[str] = []
+
+    def unanswerable():
+        failing(monkeypatch, asked, error)
+
+    with pytest.raises(FileTransferError, match=f"store could not be {what}") as failed:
+        ways(way, unanswerable)
+
+    assert " It was tried 3 times." in str(failed.value)
+    private(failed.value, store)
+    assert asked == [METHOD[way]] * 3
+    assert pauses.lengths == ABOUT
+
+
+def held(store) -> list[bytes]:  # noqa: F811
+    """The bodies the store holds for the files of the set."""
+    return [
+        version["body"]
+        for version in store.versions
+        if version["key"].startswith(f"sets/{IDENT}/files/")
+    ]
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+def test_a_file_that_the_store_takes_on_the_second_try_is_sent_once(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    pauses,
+):
+    """The store answers 503 to the first request and takes the file on the
+    second. The file is stored once, after one pause of about a second."""
+
+    def busy_once():
+        store.then(status=503)
+
+    assert ways(way, busy_once).state == "ready"
+
+    assert store.link_requests == [METHOD[way]] * 2
+    assert held(store) == [BODY]
+    assert pauses.lengths == ABOUT[:1]
+
+
+def test_a_send_whose_answer_was_lost_counts_as_sent_when_the_store_has_the_file(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    pauses,
+):
+    """The store took the file on the first try but answered 503, as when its
+    answer of 200 was lost. The next try is answered 412: the store has the
+    file, and it counts as sent, as before."""
+
+    def lost():
+        store.then(status=503, keep=True)
+
+    sent = ways("send", lost)
+
+    assert sent.state == "ready"
+    assert store.link_requests == ["PUT", "PUT"]
+    assert held(store) == [BODY]
+    assert pauses.lengths == ABOUT[:1]
+
+
+def test_a_download_that_is_shorter_than_the_size_of_the_file_is_tried_again(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    pauses,
+    monkeypatch,
+):
+    """The store answers the first request with the first bytes of the file
+    only. The download is tried again from its start: a new temporary file is
+    made, and none of the first try is left in the folder before. The file
+    that comes whole is kept under its real name."""
+    out = tmp_path / "out"
+    seen, real = [], file_transfer._receive_file
+
+    def fresh(link, entries, root, ident, **kwargs):
+        seen.append(sorted(p.name for p in out.rglob("*") if p.is_file()))
+        return real(link, entries, root, ident, **kwargs)
+
+    def short():
+        store.then(short=2)
+        monkeypatch.setattr(file_transfer, "_receive_file", fresh)
+
+    sent = ways("download", short)
+
+    assert (sent.state, (out / "a.bin").read_bytes()) == ("ready", BODY)
+    assert seen == [[], []]
+    assert [p.name for p in out.rglob("*") if p.is_file()] == ["a.bin"]
+    assert store.link_requests == ["GET", "GET"]
+    assert pauses.lengths == ABOUT[:1]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refusal_of_the_link_on_the_last_try_that_began_late_does_not_count(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    status,
+    pauses,
+):
+    """Each request takes twenty seconds by the clock of the SDK. The store
+    refuses the link in the first two rounds, and each refusal counts. In the
+    third round it answers 503 twice and then refuses the link once more: the
+    first two tries of that round began soon after its link was given, and
+    the last began forty seconds after it. The link may have run out
+    meanwhile, so that refusal does not count towards the three. The file
+    gets a new link in a fourth round, and that link sends it."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    ticks = [1000.0]
+    monkeypatch.setattr(file_set_calls, "_now", lambda: ticks[0])
+    real = file_transfer._send_file
+
+    def slow(link, path, **kwargs):
+        """A request that takes twenty seconds, by the clock of the SDK."""
+        ticks[0] += file_set_calls.LINK_COUNTED_SECONDS * 2 / 3
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "_send_file", slow)
+    store.then(status=status, times=2)
+    store.then(status=503, times=2)
+    store.then(status=status)
+
+    assert nest.send_files(where).state == "ready"
+
+    assert store.link_requests == ["PUT"] * 6
+    assert held(store) == [BODY]
+    assert pauses.lengths == ABOUT
+    assert [name for name, _ in served.requests].count("GetFileSetUploadLinks") == 4
+
+
+def waiting_in_the_pause(monkeypatch) -> Event:
+    """Stands in for the pause between two tries for a test that stops the
+    round from the thread of the caller: the pause begins by setting the
+    event, and ends when the round is told to stop, or after ten seconds
+    when nothing tells it to."""
+    paused = Event()
+
+    def halt(stopped: Event, seconds: float) -> bool:
+        paused.set()
+        return stopped.wait(10.0)
+
+    monkeypatch.setattr(file_set_calls, "_halt", halt)
+    return paused
+
+
+def test_ctrl_c_during_a_pause_between_two_tries_ends_the_file_at_once(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    """The store answers 503 to the first request. While the file waits
+    before its second try, Ctrl+C comes to the thread of the caller: the
+    pause ends at once, the file makes no second request and nothing of it
+    is kept. The send ends with `KeyboardInterrupt` and its line that says
+    how to take it up again."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    paused = waiting_in_the_pause(monkeypatch)
+    real = file_set_calls.as_completed
+
+    def interrupted(futures, *args, **kwargs):
+        if paused.wait(10.0):
+            raise KeyboardInterrupt
+        return real(futures, *args, **kwargs)
+
+    monkeypatch.setattr(file_set_calls, "as_completed", interrupted)
+    store.then(status=503)
+
+    with pytest.raises(KeyboardInterrupt):
+        nest.send_files(where)
+
+    assert store.link_requests == ["PUT"]
+    assert held(store) == []
+    assert capsys.readouterr().err.endswith(
+        f"nest: the send of the file set {IDENT} stopped before the seal. "
+        f'Take it up again with file_set_id="{IDENT}".\n'
+    )
+
+
+def test_another_file_that_fails_during_a_pause_ends_the_pause_at_once(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Two files are sent at once. The store answers 503 to `z.bin`, which
+    then waits before its second try. In that wait `x.bin` fails. The pause
+    ends at once: `z.bin` makes no second request, the error of `x.bin`
+    ends the send, and nothing of either file is kept."""
+    where = folder(tmp_path, ("x.bin", BODY), ("z.bin", b"other"))
+    paused = waiting_in_the_pause(monkeypatch)
+    real = file_transfer._send_file
+
+    def failing(link, path, **kwargs):
+        if link.path == "x.bin":
+            assert paused.wait(10.0)
+            raise FileTransferError("The file x.bin could not be sent.", "x.bin", 0)
+        return real(link, path, **kwargs)
+
+    monkeypatch.setattr(file_transfer, "_send_file", failing)
+    store.then(status=503)
+
+    with pytest.raises(FileTransferError, match="x.bin"):
+        nest.send_files(where)
+
+    assert store.link_requests == ["PUT"]
+    assert held(store) == []
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_link_keeps_its_way_and_the_file_waits_for_a_new_link(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    status,
+    pauses,
+):
+    """The store answers 401 or 403, as to a link that ran out. The link is
+    not tried again: the file waits for a new link in a new round, which
+    sends it, as before."""
+
+    def refused():
+        store.then(status=status)
+
+    assert ways(way, refused).state == "ready"
+
+    assert store.link_requests == [METHOD[way]] * 2
+    assert pauses.lengths == []
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+@pytest.mark.parametrize("status", [400, 404, 501])
+def test_a_status_that_says_nothing_about_trying_again_ends_the_file(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    status,
+    pauses,
+):
+    """The store answers a status that is neither 401 or 403 nor one that
+    says to ask again. The file is not tried again: one request is made, and
+    the error of today ends it."""
+
+    def answered():
+        store.then(status=status)
+
+    with pytest.raises(FileTransferError, match=f"answered HTTP {status}") as failed:
+        ways(way, answered)
+
+    assert "tried" not in str(failed.value)
+    assert store.link_requests == [METHOD[way]]
+    assert pauses.lengths == []
+    private(failed.value, store)
+
+
+def swapped(store, body: bytes) -> None:  # noqa: F811
+    """Puts `body` in the place of the file the store holds for the set."""
+    for version in store.versions:
+        if version["key"].startswith(f"sets/{IDENT}/files/"):
+            version["body"] = body
+
+
+@pytest.mark.parametrize(
+    "body, what",
+    [(b"other", "another SHA-256"), (BODY + b"s", "more bytes than the size")],
+    ids=["another file", "more bytes"],
+)
+def test_a_download_whose_bytes_are_not_those_of_the_file_makes_one_request(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    body,
+    what,
+    pauses,
+):
+    """The store sends bytes of another SHA-256 than the file, or more bytes
+    than its size. The file is not tried again: one request is made, nothing
+    is kept in the folder, and the error of today ends the download."""
+
+    def another():
+        swapped(store, body)
+
+    with pytest.raises(FileTransferError, match=what) as failed:
+        ways("download", another)
+
+    assert store.link_requests == ["GET"]
+    assert pauses.lengths == []
+    private(failed.value, store)
+    assert [p.name for p in (tmp_path / "out").rglob("*") if p.is_file()] == []
+
+
+def nothing_left(tmp_path) -> None:
+    """No file is left in the folder of a download."""
+    out = tmp_path / "out"
+    assert [p.name for p in out.rglob("*") if p.is_file()] == []
+
+
+def test_a_file_that_changes_while_it_is_sent_makes_one_request(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    pauses,
+):
+    """A file of two blocks changes after its first block went to the
+    store. The store gets no last block of it, and the file is not tried
+    again: one request is made, and the error of today ends the send."""
+    where = folder(tmp_path, ("a.bin", BIG))
+
+    def changed(key):
+        if key.startswith(f"sets/{IDENT}/files/"):
+            (where / "a.bin").write_bytes(b"other")
+
+    store.during_put = changed
+
+    with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
+        nest.send_files(where)
+
+    assert store.link_requests == ["PUT"]
+    assert held(store) == []
+    assert pauses.lengths == []
+
+
+@pytest.mark.parametrize(
+    "error, ended, what",
+    [
+        (OSError(errno.ENOSPC, "No space left"), FileTransferError, "no space left"),
+        (PermissionError(errno.EACCES, "Permission denied"), PermissionError, "denied"),
+    ],
+    ids=["no room", "the folder of the user"],
+)
+def test_a_file_that_cannot_be_written_makes_one_request(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    monkeypatch,
+    error,
+    ended,
+    what,
+    pauses,
+):
+    """The folder of the download has no room, or its file cannot be written
+    for another reason of the folder of the user. The file is not tried
+    again: one request is made, no file is left, and the error of today
+    ends the download."""
+
+    def not_written(out, block: bytes) -> None:
+        raise error
+
+    def locked():
+        monkeypatch.setattr(file_transfer, "_write", not_written)
+
+    with pytest.raises(ended, match=what):
+        ways("download", locked)
+
+    assert store.link_requests == ["GET"]
+    assert pauses.lengths == []
+    nothing_left(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "call", [file_set_calls.upload_links, file_set_calls.download_links], ids=["send", "download"]
+)
+def test_a_link_that_is_refused_before_any_request_is_not_tried_again(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    call,
+):
+    """A link that has no scheme is refused before any request is made, by
+    `urllib` in a send and by the SDK in a download. The file is not tried
+    again: the opener is never asked to make a request, and no pause is
+    made."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, "of/the/test", {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+    asked: list[str] = []
+    real = file_transfer._opener
+
+    class Refusing(urllib.request.BaseHandler):
+        """A part of the opener that says a request was made."""
+
+        handler_order = 100
+
+        def http_open(self, request):
+            asked.append(request.get_method())
+            raise AssertionError("a request was made")
+
+    def noting():
+        # A new opener each time: the one of the module is kept and shared.
+        opener = real.__wrapped__()
+        opener.add_handler(Refusing())
+        return opener
+
+    monkeypatch.setattr(file_transfer, "_opener", noting)
+    done = where if call is file_set_calls.upload_links else _taking(where, walked.entries)
+
+    with pytest.raises(FileTransferError, match="no request was made|could not be sent"):
+        file_set_calls._files_sent(
+            OnTheWire([link]), SET, 0, absent, done, 1, walked.entries, ask=call
+        )
+
+    assert asked == [] and store.link_requests == []
+    assert pauses.lengths == []
+
+
+def _taking(where, entries):
+    """What is done on one file in a download into a folder opened for it."""
+    return file_set_calls._taking(file_transfer.open_root(where), entries, SET)
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate"),
+        urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed")
+        ),
+    ],
+    ids=["of itself", "in the error of urllib"],
+)
+def test_a_certificate_that_does_not_check_out_makes_one_request(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    ways,
+    way,
+    monkeypatch,
+    error,
+    pauses,
+):
+    """The store presents a certificate that does not check out. The next
+    try would end the same way, so the file is not tried again: one request
+    is made, and the error of today ends the file."""
+    asked: list[str] = []
+
+    def untrusted():
+        failing(monkeypatch, asked, error)
+
+    with pytest.raises(FileTransferError, match="store could not be"):
+        ways(way, untrusted)
+
+    assert asked == [METHOD[way]]
+    assert pauses.lengths == []
+
+
+def test_a_pause_is_about_its_length_with_a_random_part_of_at_most_its_half():
+    """Before the second try the pause is about a second, and before the
+    third about four; each is lengthened or shortened by a random part of
+    at most its half, so that files that waited together do not ask again
+    all at once."""
+    for number, about in ((2, 1.0), (3, 4.0)):
+        lengths = [file_set_calls._pause(number) for _ in range(100)]
+
+        assert all(about / 2 <= length < about * 3 / 2 for length in lengths)
+        assert len(set(lengths)) > 1

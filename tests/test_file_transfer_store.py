@@ -825,13 +825,13 @@ def test_a_file_missing_at_the_seal_ends_the_send_and_a_send_taken_up_again_seal
     the file and to ask for the seal again. The seal is asked once. A send that
     takes the set up again sends that file alone and seals the set."""
     where = folder(tmp_path, ("a.bin", b"faces"), ("b/c.txt", b"of the test"))
-    real = file_transfer.send_file
+    real = file_transfer._send_file
 
     def sent(link, path, **kwargs):
         # The store has not got the second file when the seal is asked.
         return None if link.path == "b/c.txt" else real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", sent)
+    monkeypatch.setattr(file_transfer, "_send_file", sent)
     with pytest.raises(FileSetFilesError) as fault:
         file_set_calls.send_files(where)
 
@@ -844,7 +844,7 @@ def test_a_file_missing_at_the_seal_ends_the_send_and_a_send_taken_up_again_seal
     assert names_of(served).count("SealFileSet") == 1
     assert served.service.state == "uploading"
     assert held_bodies(store) == [b"faces"]
-    monkeypatch.setattr(file_transfer, "send_file", real)
+    monkeypatch.setattr(file_transfer, "_send_file", real)
     sealed = file_set_calls.send_files(where, file_set_id=IDENT)
 
     assert (sealed.file_set_id, sealed.state, sealed.files) == (IDENT, "ready", 2)
@@ -907,7 +907,7 @@ def test_a_folder_changed_into_a_link_between_the_walk_and_the_upload_sends_noth
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "notes.txt").write_bytes(b"outside")
-    real = file_transfer.send_file
+    real = file_transfer._send_file
     swapped: list[str] = []
 
     def send_file(link, root, **kwargs):
@@ -918,7 +918,7 @@ def test_a_folder_changed_into_a_link_between_the_walk_and_the_upload_sends_noth
             (where / "data").symlink_to(outside, target_is_directory=True)
         return real(link, root, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", send_file)
+    monkeypatch.setattr(file_transfer, "_send_file", send_file)
 
     with pytest.raises(InvalidManifestError) as refused:
         file_set_calls.send_files(where, jobs=1)
@@ -1061,13 +1061,15 @@ def test_an_error_of_the_first_read_of_a_file_set_taken_up_again_names_that_set(
 
 
 def test_the_error_of_a_file_that_could_not_be_sent_keeps_its_fields_through_a_copy(
-    store, served, tmp_path
+    store, served, tmp_path, monkeypatch
 ):
     """The error ends a send in a worker process too, where it comes back as
     a copy: the copy keeps the text, `path`, `place`, `status` and
-    `file_set_id`."""
+    `file_set_id`. The store answers 503 to each of the three tries of the
+    file, which wait no second here."""
     where = folder(tmp_path, ("a.bin", b"faces"))
-    store.early = (503, 0, 0.0)
+    monkeypatch.setattr(file_set_calls, "_halt", lambda stopped, seconds: stopped.is_set())
+    store.then(status=503, times=3)
 
     with pytest.raises(FileTransferError) as refused:
         file_set_calls.send_files(where)
@@ -1081,7 +1083,7 @@ def test_the_error_of_a_file_that_could_not_be_sent_keeps_its_fields_through_a_c
         == str(error)
         == (
             f"The file a.bin (place 0) could not be sent: the file store answered HTTP 503. "
-            f"The ID of the file set is {IDENT}."
+            f"It was tried 3 times. The ID of the file set is {IDENT}."
         )
     )
     assert (copy.path, copy.place, copy.status, copy.file_set_id) == ("a.bin", 0, 503, IDENT)
@@ -1136,7 +1138,7 @@ def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_f
     have not started: they are not sent, nothing of them is in the store, and
     the seal is not asked."""
     where = folder(tmp_path, *((f"f{number}", b"f") for number in range(4)))
-    real = file_transfer.send_file
+    real = file_transfer._send_file
     tried = []
 
     def first_changed(link, path, **kwargs):
@@ -1145,7 +1147,7 @@ def test_the_files_of_a_round_that_have_not_started_are_dropped_when_the_round_f
             raise FileChangedError("The file f0 changed while the folder was sent.")
         return real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", first_changed)
+    monkeypatch.setattr(file_transfer, "_send_file", first_changed)
 
     with pytest.raises(FileChangedError, match="f0 changed"):
         file_set_calls.send_files(where, jobs=1)
@@ -1184,7 +1186,7 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
     the store. A send that takes the set up again sends the four files and
     seals the set."""
     where = folder(tmp_path, *((f"f{number}", b"f") for number in range(4)))
-    real = file_transfer.send_file
+    real = file_transfer._send_file
     started, let_go = Event(), Event()
 
     def one_fails_and_one_waits(link, path, **kwargs):
@@ -1200,7 +1202,7 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
             assert let_go.wait(30)
         return real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", one_fails_and_one_waits)
+    monkeypatch.setattr(file_transfer, "_send_file", one_fails_and_one_waits)
 
     with pytest.raises(FileChangedError, match="f0 changed"):
         file_set_calls.send_files(where, jobs=2)
@@ -1208,7 +1210,7 @@ def test_the_file_being_sent_when_the_round_failed_stops_and_a_send_taken_up_aga
     assert held_bodies(store) == []
     assert "SealFileSet" not in names_of(served)
 
-    monkeypatch.setattr(file_transfer, "send_file", real)
+    monkeypatch.setattr(file_transfer, "_send_file", real)
     sent = file_set_calls.send_files(where, file_set_id=IDENT)
 
     assert (sent.state, sent.files) == ("ready", 4)
@@ -1380,7 +1382,7 @@ def test_lost_answers_of_pages_that_were_taken_all_the_same_do_not_add_up(monkey
 @pytest.mark.parametrize("jobs", [2, 4])
 def test_the_files_are_sent_at_most_jobs_at_a_time(store, served, tmp_path, monkeypatch, jobs):
     where = folder(tmp_path, *((f"f{number}", b"f") for number in range(2 * jobs)))
-    real = file_transfer.send_file
+    real = file_transfer._send_file
     inside = Barrier(jobs)
 
     def together(link, path, **kwargs):
@@ -1388,7 +1390,7 @@ def test_the_files_are_sent_at_most_jobs_at_a_time(store, served, tmp_path, monk
         inside.wait(timeout=30)
         return real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", together)
+    monkeypatch.setattr(file_transfer, "_send_file", together)
 
     assert file_set_calls.send_files(where, jobs=jobs).state == "ready"
 
@@ -1519,7 +1521,7 @@ def test_a_folder_above_the_root_swapped_before_the_upload_changes_nothing_that_
     other = tmp_path / "b" / "folder"
     other.mkdir(parents=True)
     (other / "a.bin").write_bytes(b"other")
-    real = file_transfer.send_file
+    real = file_transfer._send_file
 
     def send(link, root, **kwargs):
         if not above.is_symlink():
@@ -1527,7 +1529,7 @@ def test_a_folder_above_the_root_swapped_before_the_upload_changes_nothing_that_
             above.symlink_to(tmp_path / "b", target_is_directory=True)
         return real(link, root, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", send)
+    monkeypatch.setattr(file_transfer, "_send_file", send)
 
     sent = file_set_calls.send_files(where)
 
@@ -1622,7 +1624,7 @@ def test_a_file_that_starts_not_after_a_refusal_that_does_not_count_is_sent_in_t
     monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
     monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
-    real_round, real_send = file_set_calls._sent, file_transfer.send_file
+    real_round, real_send = file_set_calls._sent, file_transfer._send_file
 
     def round_of(links, root, jobs, tries, entries, issued):
         if not moved[0]:
@@ -1664,7 +1666,7 @@ def test_a_file_that_starts_not_after_a_refusal_that_does_not_count_is_sent_in_t
             return future
 
     monkeypatch.setattr(file_set_calls, "_sent", round_of)
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
     monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Held)
 
     sent = file_set_calls.send_files(where, jobs=1)
@@ -1696,7 +1698,7 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
     real_done, real_round, real_send = (
         file_set_calls.as_completed,
         file_set_calls._sent,
-        file_transfer.send_file,
+        file_transfer._send_file,
     )
 
     def round_of(links, root, jobs, tries, entries, issued):
@@ -1750,7 +1752,7 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
             return super().submit(ended)
 
     monkeypatch.setattr(file_set_calls, "_sent", round_of)
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
     monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Ended)
     monkeypatch.setattr(file_set_calls, "as_completed", held)
 
@@ -1784,7 +1786,7 @@ def test_the_lock_holds_the_gate_from_its_check_to_the_beginning_of_a_file(
     issued = {place: file_set_calls._now() - 31.0 for place in (0, 1)}
     inside, checking, closed = Event(), Event(), Event()
     seen, asked = [], []
-    real_now, real_send = file_set_calls._now, file_transfer.send_file
+    real_now, real_send = file_set_calls._now, file_transfer._send_file
 
     class Noted(Event):
         """An event of the round that tells when it was set."""
@@ -1827,7 +1829,7 @@ def test_the_lock_holds_the_gate_from_its_check_to_the_beginning_of_a_file(
         return real_send(link, path, **kwargs)
 
     monkeypatch.setattr(file_set_calls, "_now", now)
-    monkeypatch.setattr(file_transfer, "send_file", send)
+    monkeypatch.setattr(file_transfer, "_send_file", send)
     monkeypatch.setattr(file_set_calls, "Event", Noted)
     monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Second)
 
@@ -1855,7 +1857,7 @@ def test_the_third_refusal_that_counts_stops_the_round_before_the_caller_knows(
     issued = {place: file_set_calls._now() for place in (0, 1)}
     tries = {0: file_set_calls.LINK_TRIES - 1}
     ended, asked = Event(), []
-    real_done, real_send = file_set_calls.as_completed, file_transfer.send_file
+    real_done, real_send = file_set_calls.as_completed, file_transfer._send_file
 
     def held(futures):
         """`as_completed` of the round: the caller gets the first future only
@@ -1885,7 +1887,7 @@ def test_the_third_refusal_that_counts_stops_the_round_before_the_caller_knows(
 
             return super().submit(ended_task)
 
-    monkeypatch.setattr(file_transfer, "send_file", send)
+    monkeypatch.setattr(file_transfer, "_send_file", send)
     monkeypatch.setattr(file_set_calls, "as_completed", held)
     monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Ended)
     store.refuse_links = 1
@@ -2054,7 +2056,7 @@ from nest import file_set_calls, file_transfer
 folder, marker, gate = sys.argv[1:4]
 serve = contextlib.contextmanager(_serve)
 started, slow, waiting, bodies = [], [], [], {}
-real_read, real_send = file_transfer._Body.read, file_transfer.send_file
+real_read, real_send = file_transfer._Body.read, file_transfer._send_file
 
 # A pytest started with SIGINT ignored hands that on to this process, and
 # Python keeps the signal ignored then. The handler of Python is set again,
@@ -2088,7 +2090,7 @@ def send(link, path, **kwargs):
 
 
 file_transfer._Body.read = read
-file_transfer.send_file = send
+file_transfer._send_file = send
 store = FileStore(bucket="nest-files-test", access_key_id="testing", secret_access_key="secret")
 with store, serve(TransferServicer(store)) as served:
     try:
@@ -2252,17 +2254,17 @@ def half_sent(store, served, tmp_path, monkeypatch) -> Path:
     them were sent: the set is `uploading` and the store has the files at the
     places 0 and 1."""
     where = folder(tmp_path, *((f"f{number}", b"faces") for number in range(4)))
-    real = file_transfer.send_file
+    real = file_transfer._send_file
 
     def noted(link, path, **kwargs):
         if link.place == 2:
             raise ConnectionError("The connection to the Controller was lost.")
         return real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
     with pytest.raises(ConnectionError):
         file_set_calls.send_files(where, jobs=1)
-    monkeypatch.setattr(file_transfer, "send_file", real)
+    monkeypatch.setattr(file_transfer, "_send_file", real)
     assert held_bodies(store) == [b"faces"] * 2
     return where
 
@@ -2274,13 +2276,13 @@ def test_a_page_half_sent_is_taken_up_and_only_its_missing_files_are_sent(
     store has got. When the send is taken up again, only the files that the
     answer of the files missing names are sent."""
     where = half_sent(store, served, tmp_path, monkeypatch)
-    real, sent = file_transfer.send_file, []
+    real, sent = file_transfer._send_file, []
 
     def noted(link, path, **kwargs):
         sent.append(link.place)
         return real(link, path, **kwargs)
 
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
     with _Act() as act:
         absent = file_set_calls.missing(act, IDENT, 0)
         links, after = file_set_calls.upload_links(act, IDENT, 0)
@@ -2580,7 +2582,7 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
     moved, asked = [0.0], []
     monkeypatch.setattr(file_set_calls, "_now", lambda: time.monotonic() + moved[0])
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
-    real = file_transfer.send_file
+    real = file_transfer._send_file
     slow, refused = "x.bin", ["x.bin", "z.bin", "x.bin", "z.bin", "", "z.bin", ""]
     """The file whose requests are long, and which request the store refuses, in
     order; an empty name is one it takes."""
@@ -2594,7 +2596,7 @@ def test_a_refusal_counts_only_when_its_request_began_soon_after_the_link(
             if link.path.rsplit("/", 1)[-1] == slow:
                 moved[0] += step
 
-    monkeypatch.setattr(file_transfer, "send_file", took)
+    monkeypatch.setattr(file_transfer, "_send_file", took)
     if step < file_set_calls.LINK_COUNTED_SECONDS:
         with pytest.raises(FileSetBusyError, match="z.bin .* refused 3 times"):
             file_set_calls.send_files(where, jobs=1)
@@ -2630,7 +2632,7 @@ def test_a_store_that_refuses_for_ever_ends_the_send_on_a_page_of_a_thousand_fil
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
     # The pacing of the calls notes the moved clock: it takes no wait here.
     monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
-    real_send = file_transfer.send_file
+    real_send = file_transfer._send_file
     real_sent = file_set_calls._sent
 
     def sent(*args, **kwargs):
@@ -2642,7 +2644,7 @@ def test_a_store_that_refuses_for_ever_ends_the_send_on_a_page_of_a_thousand_fil
         return real_send(link, path, **kwargs)
 
     monkeypatch.setattr(file_set_calls, "_sent", sent)
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
     store.refuse_links = 10_000
 
     with pytest.raises(FileSetBusyError) as refused:
@@ -2682,7 +2684,7 @@ def test_a_slow_page_whose_links_run_out_while_their_files_wait_is_sent_to_its_e
     monkeypatch.setattr(file_set_calls, "_sleep", lambda seconds: None)
     # The pacing of the calls notes the moved clock: it takes no wait here.
     monkeypatch.setattr(file_set_calls._rate, "pace", lambda: 0.0)
-    real, real_send = file_set_calls.upload_links, file_transfer.send_file
+    real, real_send = file_set_calls.upload_links, file_transfer._send_file
 
     def links(act, ident, number, *, after=0):
         answer = real(act, ident, number, after=after)
@@ -2705,7 +2707,7 @@ def test_a_slow_page_whose_links_run_out_while_their_files_wait_is_sent_to_its_e
             moved[0] += 1.0
 
     monkeypatch.setattr(file_set_calls, "upload_links", links)
-    monkeypatch.setattr(file_transfer, "send_file", noted)
+    monkeypatch.setattr(file_transfer, "_send_file", noted)
 
     sent = file_set_calls.send_files(where, jobs=1)
 
