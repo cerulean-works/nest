@@ -10,6 +10,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import termios
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
@@ -855,6 +856,71 @@ def test_ctrl_c_after_a_real_keep_or_delete_call_names_the_show_command(
         assert request.remove_names is True
 
 
+@pytest.mark.parametrize(
+    ("action", "rpc"), [("keep", "SetFileSetKept"), ("delete", "DeleteFileSet")]
+)
+def test_ctrl_c_while_the_changing_act_closes_keeps_the_post_call_warning(
+    served, tmp_path, monkeypatch, action, rpc
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    normalized = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    view = replace(served.service._view(), id=UUID(normalized))
+    monkeypatch.setattr(served.service, "_view", lambda: view)
+    changing_answer(served, action)
+    served.requests.clear()
+    real_exit = file_set_calls._Act.__exit__
+
+    def interrupt_after_closing(self, *args):
+        real_exit(self, *args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls._Act, "__exit__", interrupt_after_closing)
+    ident = normalized.upper()
+    argv = (action, ident, "--yes", "--remove-names") if action == "delete" else (action, ident)
+
+    code, out, err = run(monkeypatch, *argv)
+
+    assert (code, out) == (130, "")
+    assert "may have been" in err
+    assert f"`nest files show {normalized}`" in err
+    assert f"nest files show {ident}" not in err
+    assert "nest: cancelled" not in err
+    [(name, request)] = served.requests
+    assert (name, request.file_set_id) == (rpc, normalized)
+    if action == "delete":
+        assert request.remove_names is True
+
+
+@pytest.mark.parametrize(
+    ("action", "rpc"), [("keep", "SetFileSetKept"), ("delete", "DeleteFileSet")]
+)
+def test_ctrl_c_while_the_changed_result_is_printed_keeps_the_post_call_warning(
+    served, tmp_path, monkeypatch, action, rpc
+):
+    root = folder(tmp_path)
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    changing_answer(served, action)
+    served.requests.clear()
+
+    def interrupt_printing(found):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_print_file_set", interrupt_printing)
+    argv = (action, IDENT, "--yes", "--remove-names") if action == "delete" else (action, IDENT)
+
+    code, out, err = run(monkeypatch, *argv)
+
+    assert (code, out) == (130, "")
+    assert "may have been" in err
+    assert f"`nest files show {IDENT}`" in err
+    assert "nest: cancelled" not in err
+    [(name, request)] = served.requests
+    assert name == rpc
+    if action == "delete":
+        assert request.remove_names is True
+
+
 @pytest.mark.parametrize("answer", [" YES \n", "y\n"])
 def test_delete_terminal_affirmation_prompts_on_stderr_and_makes_one_request(
     served, monkeypatch, answer
@@ -968,6 +1034,21 @@ def test_delete_drops_typed_ahead_input_before_printing_the_question(served, mon
     assert (code, out) == (1, "")
     assert FlushingTermios.calls == 1
     assert err.endswith("[y/N] nest: deletion cancelled.\n")
+    assert served.requests == []
+
+
+def test_delete_termios_error_is_clean_wrong_use_without_a_question_or_request(served, monkeypatch):
+    def cannot_flush(descriptor, queue):
+        raise termios.error("the terminal is gone")
+
+    monkeypatch.setattr(cli.termios, "tcflush", cannot_flush)
+    monkeypatch.setattr(Terminal, "fileno", lambda self: 37)
+
+    code, out, err = run(monkeypatch, "delete", IDENT, terminal=True, answer="yes\n")
+
+    assert (code, out) == (2, "")
+    assert "cannot discard waiting terminal input" in err
+    assert "Traceback" not in err and "[y/N]" not in err
     assert served.requests == []
 
 
@@ -1187,6 +1268,43 @@ def test_resume_unmatched_pattern_names_exclude_and_preserves_literal_tokens(
         f'nest: The pattern "{pattern}" of --exclude matches no file in the folder. '
         f"The ID of the file set is {IDENT}.\n"
     )
+
+
+@pytest.mark.parametrize("kind", ["pattern", "folder"])
+def test_resume_user_text_holding_the_whole_sdk_read_instruction_is_unchanged(
+    served, tmp_path, monkeypatch, kind
+):
+    root = folder(tmp_path)
+    real_seal = file_set_calls.seal
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(file_set_calls, "seal", interrupted)
+    assert run(monkeypatch, "upload", str(root))[0] == 130
+    monkeypatch.setattr(file_set_calls, "seal", real_seal)
+    phrase = f"Read the set with `nest.file_set('{IDENT}')`"
+    if kind == "pattern":
+        supplied = phrase
+        directory = root
+        expected = f'nest: The pattern "{phrase}" of --exclude matches no file in the folder.\n'
+    else:
+        supplied = "*"
+        directory = tmp_path / phrase
+        directory.mkdir()
+        (directory / "a.txt").write_bytes(b"faces")
+        expected = (
+            f"nest: --exclude took every file of the folder {directory}, so there is no file "
+            "to send.\n"
+        )
+
+    code, out, err = run(
+        monkeypatch, "upload", str(directory), "--resume", IDENT, "--exclude", supplied
+    )
+
+    assert (code, out) == (2, "")
+    assert err == expected
+    assert "nest files show" not in err
 
 
 def test_a_file_in_the_way_has_no_take_up_again_advice(served, tmp_path, monkeypatch):
@@ -1426,6 +1544,66 @@ def test_permanent_creation_and_final_rename_errors_keep_errno_and_get_no_advice
     assert "Take the download up again" not in err and "nest files download" not in err
     assert store.link_requests == ([] if stage == "create" else ["GET"])
     assert [path for path in outdir.rglob("*") if not path.is_dir()] == []
+
+
+def fail_at_subfolder_creation(monkeypatch, number):
+    """Makes the one subfolder of a nested download fail before any store read."""
+    real_mkdir = os.mkdir
+
+    def full(name, *args, **kwargs):
+        if name != "nested":
+            return real_mkdir(name, *args, **kwargs)
+        raise OSError(number, os.strerror(number), name)
+
+    monkeypatch.setattr(os, "mkdir", full)
+
+
+def uploaded_nested(served, store, tmp_path, monkeypatch):
+    """One sealed nested file and an empty existing download root."""
+    root = tmp_path / "input"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "keep.txt").write_bytes(b"faces")
+    assert run(monkeypatch, "upload", str(root))[0] == 0
+    served.requests.clear()
+    store.link_requests.clear()
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    return outdir
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT], ids=["ENOSPC", "EDQUOT"])
+def test_real_no_room_while_a_download_subfolder_is_made_gets_retry_advice(
+    served, store, tmp_path, monkeypatch, number
+):
+    outdir = uploaded_nested(served, store, tmp_path, monkeypatch)
+    fail_at_subfolder_creation(monkeypatch, number)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert "has no space left" in err and "Take the download up again" in err
+    assert store.link_requests == []
+    assert [name for name, _ in served.requests] == [
+        "GetFileSet",
+        "GetFileSetPages",
+        "GetFileSetFiles",
+    ]
+    assert list(outdir.iterdir()) == []
+
+
+def test_permanent_subfolder_creation_error_keeps_errno_and_gets_no_advice(
+    served, store, tmp_path, monkeypatch
+):
+    outdir = uploaded_nested(served, store, tmp_path, monkeypatch)
+    fail_at_subfolder_creation(monkeypatch, errno.EROFS)
+
+    code, out, err = run(monkeypatch, "download", IDENT, str(outdir))
+
+    assert (code, out) == (1, "")
+    assert os.strerror(errno.EROFS) in err
+    assert "Take the download up again" not in err and "nest files download" not in err
+    assert store.link_requests == []
+    assert list(outdir.iterdir()) == []
 
 
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl makes no certificate")

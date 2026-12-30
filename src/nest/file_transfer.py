@@ -1329,20 +1329,25 @@ def _received(
     return error
 
 
+def _no_room_at(path: str, place: int, ident: str, root: manifest.Root) -> FileTransferError:
+    """The structured error of a file or its folder that has no room left."""
+    error = FileTransferError(
+        f"The file {manifest.shown(path)} (at place {place}) could not be "
+        f"received: the folder {manifest.shown(root.given)} has no space left.",
+        path,
+        place,
+        again=True,
+    )
+    error.file_set_id = ident
+    return error
+
+
 def _no_room(link: FileLink, ident: str, root: manifest.Root) -> FileTransferError:
     """The error of a file whose bytes could not be written for want of room in
     the folder: it names the file and the folder as it was given, and the ID
     of the file set is on it. The temporary file is taken away before it is
     raised."""
-    error = FileTransferError(
-        f"The file {manifest.shown(link.path)} (at place {link.place}) could not be "
-        f"received: the folder {manifest.shown(root.given)} has no space left.",
-        link.path,
-        link.place,
-        again=True,
-    )
-    error.file_set_id = ident
-    return error
+    return _no_room_at(link.path, link.place, ident, root)
 
 
 def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
@@ -1792,7 +1797,9 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
             os.close(folder)
 
 
-def make_folders(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
+def make_folders(
+    root: manifest.Root, entries: Sequence[manifest.Entry], *, _ident: str | None = None
+) -> None:
     """Makes the folders under the folder `root` that the paths of `entries`
     need and that are not there yet. Each is made through the handle of the
     folder above it, where handles can be used, and no link is followed: a
@@ -1802,16 +1809,23 @@ def make_folders(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None
     Raises:
         `NotADirectoryError`: A file or a link is in the place of a folder
             of a path; the path in the folder is named.
+        [`errors.FileTransferError`]: With `_ident`, `ENOSPC` or `EDQUOT`
+            says that a folder of the path has no room left.
         `OSError`: The folder `root` cannot be opened, or a folder cannot be
-            made in it.
+            made in it for another reason.
     """
     made: set[str] = set()
-    for entry in entries:
+    for place, entry in enumerate(entries):
         parts = entry.path.split("/")[:-1]
         for depth, part in enumerate(parts, start=1):
             relative = "/".join(parts[:depth])
             if relative not in made:
-                _folder_made(root, "/".join(parts[: depth - 1]), part, relative)
+                try:
+                    _folder_made(root, "/".join(parts[: depth - 1]), part, relative)
+                except OSError as error:
+                    if _ident is not None and error.errno in NO_ROOM:
+                        raise _no_room_at(entry.path, place, _ident, root) from None
+                    raise
                 made.add(relative)
 
 

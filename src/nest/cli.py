@@ -137,7 +137,9 @@ from .config import (
 from .errors import (
     AuthenticationRequiredError,
     FileSetBusyError,
+    FileSetStateError,
     FileSetUnavailableError,
+    FileSetUnknownError,
     FileTransferError,
     ProjectSelectionError,
     RpcTimeoutError,
@@ -1651,6 +1653,10 @@ def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
     if termios is not None:
         try:
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except termios.error:
+            raise ValueError(
+                "delete cannot discard waiting terminal input; use --yes to skip the question."
+            ) from None
         except AttributeError, OSError, ValueError:
             # An in-memory terminal, or one without a descriptor, cannot be flushed.
             pass
@@ -1741,22 +1747,24 @@ def _files(args) -> int:
         if args.action == "delete" and not _delete_confirmed(ident, args.yes, args.remove_names):
             print("nest: deletion cancelled.", file=sys.stderr)
             return 1
-        with file_set_calls._Act() as act:
-            try:
+        begun = False
+        try:
+            with file_set_calls._Act() as act:
+                begun = True
                 if args.action == "keep":
                     found = file_set_calls.set_kept(act, ident, not args.off)
                 else:
                     found = file_set_calls.delete(act, ident, remove_names=args.remove_names)
-            except KeyboardInterrupt:
-                if args.action == "keep":
-                    warning = f"the kept mark of file set {ident} may have been changed"
-                else:
-                    warning = f"deletion of file set {ident} may have been carried out"
-                print(
-                    f"nest: {warning}. Inspect it with `nest files show {ident}`.", file=sys.stderr
-                )
-                return 130
-        _print_file_set(found)
+            _print_file_set(found)
+        except KeyboardInterrupt:
+            if not begun:
+                raise
+            if args.action == "keep":
+                warning = f"the kept mark of file set {ident} may have been changed"
+            else:
+                warning = f"deletion of file set {ident} may have been carried out"
+            print(f"nest: {warning}. Inspect it with `nest files show {ident}`.", file=sys.stderr)
+            return 130
         return 0
 
     def command(ident: str) -> str:
@@ -2023,8 +2031,9 @@ def _print_failure(args, error: BaseException) -> None:
     continued = False
     if args.command == "files" and args.action == "upload":
         text = _upload_failure_text(text)
-        if ident is not None:
+        if ident is not None and isinstance(error, (FileSetUnknownError, FileSetStateError)):
             text = _file_set_read(text, ident)
+        if ident is not None:
             old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
             text, continued = _continuation_ending(text, old, "Take the send up again as follows")
             old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
@@ -2033,11 +2042,12 @@ def _print_failure(args, error: BaseException) -> None:
             )
             continued = continued or second
     elif args.command == "files" and args.action in ("keep", "delete"):
-        try:
-            normalized = _file_id(args.file_set_id)
-        except ValueError:
-            normalized = args.file_set_id
-        text = _file_set_read(text, normalized)
+        if isinstance(error, FileSetUnknownError):
+            try:
+                normalized = _file_id(args.file_set_id)
+            except ValueError:
+                normalized = args.file_set_id
+            text = _file_set_read(text, normalized)
     elif args.command == "files" and args.action == "list":
         text = text.replace(
             "after is the file_set_id of the last file set of the page before.",

@@ -67,9 +67,10 @@ command says how to take the download up again; whole files are kept and only
 files still missing are read. This includes an unreachable store, a broken or
 short answer, a read/Controller timeout, a refused link, an unavailable file
 store, and a full local disk or quota (after room is made), whether space runs
-out while the temporary file is created, written or closed, or while it is
-given its final name. A permanent refusal, a certificate that does not verify,
-or another permanent error gets no retry command.
+out while a subfolder or the temporary file is created, while the temporary
+file is written or closed, or while it is given its final name. A permanent
+refusal, a certificate that does not verify, or another permanent error gets
+no retry command.
 
 ## List and inspect file sets
 

@@ -2006,6 +2006,7 @@ def download_files(
         [`errors.FileTransferError`]: The system cannot hold a name of a path,
             or, on Windows, a name of a path is one Windows does not allow; a
             name of a path has the form of a temporary file of this file set;
+            a subfolder cannot be made for want of room (`ENOSPC` or `EDQUOT`);
             the free room of the folder is less than the bytes still to
             download; a file of the set is in parts; the list of the files is
             not the manifest the Controller accepted; a link is one that no
@@ -2040,7 +2041,7 @@ def download_files(
             file_transfer.refuse_own_temporary(entries, ident)
             _made(directory)
             opened = file_transfer.open_root(directory)
-            file_transfer.make_folders(opened, entries)
+            file_transfer.make_folders(opened, entries, _ident=ident)
             file_transfer.sweep_folders(opened, entries, ident)
             file_transfer.held_names(opened, entries)
             file_transfer.case_apart(opened, ident, entries)
