@@ -1525,3 +1525,43 @@ def test_a_junction_that_appears_after_the_folders_were_made_ends_the_sweep(
         "[Errno 20] The folder d is a junction, which is not followed.: " + repr(str(named))
     )
     assert old.read_bytes() == b"of an earlier call"
+
+
+@pytest.mark.parametrize("ending", [".part", ".PART"], ids=["the small name", "the capital name"])
+def test_a_close_that_fails_after_the_create_of_a_name_of_the_case_takes_the_file_out(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    ending,
+):
+    """The try of two paths which differ by case only made a file under one
+    of its two names, and the close of that file fails. The file that was
+    made is taken out: nothing of the try is left in the folder, and the
+    download ends with the error of the system before any file is asked
+    for."""
+    made = nest.send_files(folder(tmp_path, ("A/x", b"faces"), ("a/y", b"of the test")))
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    real_open, real_close, of_name = os.open, os.close, []
+
+    def opening(path, flags, *args, **kwargs):
+        handle = real_open(path, flags, *args, **kwargs)
+        if os.path.basename(os.fsdecode(path)).endswith(ending):
+            of_name.append(handle)
+        return handle
+
+    def closing(handle):
+        real_close(handle)
+        if handle in of_name:
+            raise OSError(errno.EIO, "Told at the close")
+
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "close", closing)
+
+    with pytest.raises(OSError) as failed:
+        nest.download_files(made.file_set_id, out)
+
+    assert failed.value.errno == errno.EIO
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == []
