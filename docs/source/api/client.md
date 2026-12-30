@@ -336,14 +336,17 @@ answers a refusal and then neither
 reads on nor closes the connection is answered as one that refused: the SDK
 reads that answer once its call ran out of time.
 
-**A file tried again.** A file whose try the next may mend is tried again
-through the same link and from its start, three tries in all: after a pause of
-about 1 second and then one of about 4 seconds, each with a random part. A
-try is made again when the file store could not be reached, the wait ran out
-of time, the connection broke in the middle, or the store answered 429, 500,
-502, 503 or 504; a refused link (401 or 403) waits for a new link in a new
-round as above, and every other error ends the send with the error of that one
-try. When the third try fails too, the send ends with the error of that try,
+**A file tried again.** A send and a download alike try a file again when the
+next try may mend its try: through the same link and from the start of the
+file, three tries in all, with a pause of about 1 second before the second try
+and one of about 4 seconds before the third. A try is made again when the file
+store could not be reached, the wait ran out of time (also while the two made
+a TLS connection), the connection broke in the middle, or the store answered
+429, 500, 502, 503 or 504. A refused link (401 or 403) waits for a new link in
+a new round, and nothing else is tried again: another status, a certificate of
+the store that does not check out, a link that no request can be made for, or a
+file of a send that cannot be read ends the call with the error of that one
+try. When the third try fails too, the call ends with the error of that try,
 which says that the file was tried 3 times; nothing is printed for a try that
 failed, and Ctrl+C, or an error of another file, ends the wait between two
 tries at once.
@@ -545,21 +548,11 @@ the Controller are those of [the next section](#the-rate-of-the-calls).
 `FileSetBusyError` also ends a download when the file store refused the link
 of a file three times, as it ends a send.
 
-**A file tried again.** A file whose try the next may mend is tried again
-through the same link and from its start, three tries in all, each try in a
-new temporary file. A try is made again when the file store could not be
-reached, the wait ran out of time, the connection broke in the middle, the
-answer came shorter than the size of the file, or the store answered 429,
-500, 502, 503 or 504. A pause of
-about 1 second and then one of about 4 seconds, each with a random part, lies
-between two tries. A refused link (401 or 403) waits for a new link in a new
-round, and nothing else is tried again: another status, a file of another
-SHA-256 or with more bytes than its size, a link refused before any request, a
-certificate that does not check out, or an error of the folder ends the
-download with the error of that one try. When the third try fails too, the
-download ends with the error of that try, which says that the file was tried 3
-times; nothing is printed for a try that failed, and Ctrl+C, or an error of
-another file, ends the wait between two tries at once.
+**A file tried again.** A file of a download is tried again as
+[*A file tried again*](#send-a-folder) under *Send a folder* says: three tries
+in all, each one written to a new temporary file. A download also tries again
+when the answer came shorter than the size of the file, or could not be read
+to its end.
 
 `FileTransferError` ends one when the file store answered a status that does
 not give the file and does not say to ask again, sent a file of another
