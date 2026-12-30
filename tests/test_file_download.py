@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from test_file_list import telling_apart_or_not
 from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
 
@@ -800,3 +801,79 @@ def test_on_windows_a_path_windows_cannot_hold_ends_the_download_before_a_folder
     nest.download_files(made.file_set_id, out)
 
     assert files_in(out) == sorted(files)
+
+
+@pytest.mark.parametrize("told_apart", [True, False], ids=["told apart", "not told apart"])
+def test_two_paths_that_differ_by_case_only_end_the_download_where_they_cannot_be_told_apart(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    told_apart,
+):
+    """A set with two paths that differ by case only, `A/x` and `a/y`, is
+    downloaded into a folder that tells two such names apart, or does not, as
+    one on Windows or on macOS (a stand-in of what the system answers). Where
+    it does not, the download ends before anything is written with
+    `FileTransferError` that names the first of the two paths, with its place
+    and the ID of the file set, and no file is asked for. Where it does, both
+    files are written under their paths."""
+    made = nest.send_files(folder(tmp_path / "sent", ("A/x", b"faces"), ("a/y", b"of the test")))
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    telling_apart_or_not(monkeypatch, told_apart)
+
+    if told_apart:
+        assert nest.download_files(made.file_set_id, out).state == "ready"
+        assert files_in(out) == [("A/x", b"faces"), ("a/y", b"of the test")]
+    else:
+        with pytest.raises(FileTransferError) as refused:
+            nest.download_files(made.file_set_id, out)
+        assert str(refused.value) == (
+            "The paths A and a differ by case only, and this folder does not tell them apart. "
+            f"Nothing was written. The ID of the file set is {made.file_set_id}."
+        )
+        assert (refused.value.path, refused.value.place) == ("A", 0)
+        assert vars(refused.value)["file_set_id"] == made.file_set_id
+        assert asking_for == {"GET": 0}
+        assert files_in(out) == []
+
+
+def test_a_name_the_system_cannot_hold_ends_the_download_before_anything_is_written(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The system cannot hold the name of one file of the set, as one that is
+    too long for it (said by a stand-in of what the system answers to a look at
+    a file, without following a link). The download ends before anything is
+    written with `FileTransferError` that names the path and its place, with
+    the ID of the file set, and no file is asked for. The name is looked at
+    in its folder, through the handle of the folder."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    asking_for, _ = told(monkeypatch)
+    real = os.stat
+    seen = []
+
+    def looking(name, *args, **named):
+        if named.get("follow_symlinks") is False and str(name).endswith("c.txt"):
+            seen.append(str(name))
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(name))
+        return real(name, *args, **named)
+
+    monkeypatch.setattr(os, "stat", looking)
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(made.file_set_id, out)
+
+    assert str(refused.value) == (
+        "The path b/c.txt cannot be held by this system: file name too long. Nothing was written. "
+        f"The ID of the file set is {made.file_set_id}."
+    )
+    assert (refused.value.path, refused.value.place) == ("b/c.txt", 1)
+    assert vars(refused.value)["file_set_id"] == made.file_set_id
+    assert seen == ["c.txt"]
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == []
