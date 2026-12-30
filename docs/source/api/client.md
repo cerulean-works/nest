@@ -454,15 +454,21 @@ A call does this, in this order:
    Two paths of the set that differ by case only, in the name of a file or
    in that of a folder of its way, are refused with `FileTransferError` only
    where the folder cannot tell them apart; the error names the two paths
-   that differ. Two paths that differ only as `casefold()` folds them, as
+   that differ. Each folder that holds two such paths is asked itself, in
+   the folder of the file or of the folder of its way, before any file of
+   the set is written: that one folder tells them apart says nothing of
+   another. Two paths that differ only as `casefold()` folds them, as
    `straße` and `strasse`, are refused where the folder does not tell them
    apart, and may then be refused where it does.
 5. The files that are there already are found. A file that is there and is
    the same file, with the size and the SHA-256 of the set, is kept and
-   counts as done. A link, a folder or another file in its place, or a file
-   where the set has a folder, ends the download with `FileExistsError` or
-   `NotADirectoryError`; the path in the folder is on the error. Nothing of
-   yours is replaced or deleted.
+   counts as done. A link (also one that points nowhere), a junction, a
+   folder or another file in its place, or a file where the set has a
+   folder, ends the download with `FileExistsError` or `NotADirectoryError`;
+   the path in the folder is on the error. Nothing of yours is replaced or
+   deleted. Where no folder can be opened, as on Windows, a link or a
+   junction is refused by its path, before it is followed: at a file of the
+   set and at every folder of the way.
 6. The room free in the folder is compared with the bytes of the files still
    to download, where the system says how much is free. When less is free
    than they need, the download ends with `FileTransferError`, which names
@@ -491,6 +497,10 @@ A call does this, in this order:
    A call removes only the temporary files of its own file set that are more
    than one day old. A temporary file of another set, of another form, or a
    link or a folder with such a name is left as it is.
+
+**Another program in the folder.** Do not let another program change the
+files in the folder during a download, as this is not guarded against. Two
+downloads of the same file set into one folder stay supported.
 
 **A download taken up again.** A download that ends before its end, by an
 error, by a lost connection or by Ctrl+C, leaves the files that are whole in

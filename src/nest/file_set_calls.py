@@ -1824,7 +1824,8 @@ def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
     before the first file is read: temporary files that an earlier call of this set
     left there, more than a day old, are taken out. Every name is looked at, and two
     paths that differ by case only, of files or of folders of their ways, are
-    refused where the folder cannot tell them apart. The room free in the folder is
+    refused where the folder that holds them cannot tell them apart; each such
+    folder is asked itself. The room free in the folder is
     compared with the bytes still to download where the system says how much is
     free; a quota is not seen by that. Then each page is asked for its links and its
     files are read, at most `jobs` at a time, each into a temporary file that is
