@@ -563,13 +563,39 @@ esac
             def run(step, code, extra, path):
                 out, err = io.StringIO(), io.StringIO()
                 fake = {"PATH": path, "FAKE_STEP": step, "FAKE_CODE": code}
+
+                def is_target(argv):
+                    words = [str(word) for word in argv]
+                    if "docker" not in words:
+                        return False
+                    args = words[words.index("docker") + 1 :]
+                    if step == "compose":
+                        return args[:1] == ["compose"]
+                    if step == "ps":
+                        return args[:1] == ["ps"]
+                    if step == "inspect":
+                        return args[:2] == ["container", "inspect"]
+                    if step == "exec":
+                        return args[:1] == ["exec"] and (
+                            args[2:4] == ["cat", target] or args[2:3] == ["test"]
+                        )
+                    return False
+
+                def capture(argv):
+                    if code == "hang" and is_target(argv):
+                        with mock.patch.object(doctor, "SECRET_STEP_TIMEOUT", 1.0):
+                            return doctor.capture_bytes(argv)
+                    return doctor.capture_bytes(argv)
+
                 with (
                     mock.patch.dict("os.environ", fake),
-                    mock.patch.object(doctor, "SECRET_STEP_TIMEOUT", 1.0 if code == "hang" else 60),
                     redirect_stdout(out),
                     redirect_stderr(err),
                 ):
-                    result = doctor.main(["secrets-runtime", "--env-file", f"{root}/.env", *extra])
+                    result = doctor.main(
+                        ["secrets-runtime", "--env-file", f"{root}/.env", *extra],
+                        capture=capture,
+                    )
                 self.assertEqual((result, err.getvalue()), (1, ""))
                 self.assertNotIn(canary[:6], out.getvalue())
                 return out.getvalue()

@@ -10,6 +10,7 @@ user-owned session advertises.
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -273,7 +274,7 @@ class SSHReadyGuardTests(unittest.TestCase):
             root = Path(directory)
             hpc = FakeHpc(root / "hpc", nvidia_driver=False, project_checkout=False)
             script = hpc.bin / "ssh"
-            script.write_text("#!/bin/sh\nexec sleep 3600\n")
+            script.write_text("#!/bin/sh\nexec sleep 5\n")
             script.chmod(0o755)
             with (
                 mock.patch.object(
@@ -290,7 +291,7 @@ class SSHReadyGuardTests(unittest.TestCase):
                 )
             self.assertIsNotNone(cleanup.call_args, "the guard did not clean up the child")
             process = cleanup.call_args.args[0]
-            self.assertIsNotNone(process.returncode)
+            self.assertEqual(process.returncode, -signal.SIGKILL)
             self.assertTrue(process.stdin.closed)
             self.assertTrue(process.stdout.closed)
             self.assertTrue(process.stderr.closed)
