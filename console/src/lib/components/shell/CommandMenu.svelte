@@ -19,7 +19,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { roleLabel } from '#lib/components/project/roles.ts';
 	import { recent, type Visit } from '#lib/recent.svelte.ts';
-	import { parseTheme, setTheme, type Theme } from '#lib/theme.ts';
+	import { currentTheme, setTheme, themes } from '#lib/theme.svelte.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
 	interface Props {
@@ -490,33 +490,19 @@
 
 	// ---- Actions: the appearance, and signing out -------------------------------------------
 
-	// app.html's script set it before the first paint; the account menu changes it too, so each
-	// opening reads it again.
-	let theme = $state<Theme>(parseTheme(document.documentElement.dataset.theme));
-	$effect(() => {
-		if (palette.open) theme = parseTheme(document.documentElement.dataset.theme);
-	});
-	const THEMES: readonly [Theme, string, IconName][] = [
-		['light', m.account_theme_light(), 'sun'],
-		['dark', m.account_theme_dark(), 'moon'],
-		['system', m.account_theme_system(), 'monitor']
-	];
 	const themeLevel = (): Level => ({
 		id: 'theme',
 		label: m.account_theme(),
 		items: () =>
-			THEMES.map(([value, label, icon]) => ({
+			themes().map(({ value, label, icon }) => ({
 				id: value,
 				label,
 				group: m.account_theme(),
 				icon,
-				checked: theme === value,
+				checked: currentTheme() === value,
 				// Stays open: the page behind shows the choice, and another may follow.
 				stay: true,
-				run: () => {
-					theme = value;
-					setTheme(value);
-				}
+				run: () => setTheme(value)
 			}))
 	});
 	// A language to choose, only where this Nest offers more than English (NEST_CONSOLE_LANGUAGES).
