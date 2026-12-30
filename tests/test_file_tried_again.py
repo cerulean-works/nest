@@ -851,3 +851,28 @@ def test_a_file_that_cannot_be_read_ends_the_send_after_one_try(
     assert held(store) == []
     assert pauses.lengths == []
     assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_no_other_file_starts_after_the_last_try_of_a_file_failed(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    pauses,
+    capsys,
+):
+    """The store answers 503 to each of the three tries of the first file
+    of a send with one worker. No other file starts before the thread of
+    the caller has the error of that file: three requests are made in all,
+    and the store keeps nothing. Before, the worker raised the error
+    without stopping the round, and the next file started."""
+    where = folder(tmp_path, ("a.bin", BODY), ("b.bin", b"of the second file"))
+    store.then(status=503, times=3)
+
+    with pytest.raises(FileTransferError, match=" HTTP 503. It was tried 3 times.") as failed:
+        nest.send_files(where, jobs=1)
+
+    assert failed.value.path == "a.bin"
+    assert store.link_requests == ["PUT"] * 3
+    assert held(store) == []
+    assert pauses.lengths == ABOUT
+    assert capsys.readouterr().err.count("\n") == 1

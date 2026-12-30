@@ -1543,7 +1543,7 @@ def _sent(
         reads. A round that stops, as another file failed or Ctrl+C came,
         ends a pause at once, and the file is not one that was sent. After
         the last try the error of that one is raised, as [`_tried`] makes
-        it."""
+        it, and the round is stopped first, as after any other error."""
         with gate:
             if stopped.is_set() or no_start.is_set():
                 return
@@ -1580,6 +1580,9 @@ def _sent(
                 stopped.set()
                 raise
         assert error is not None
+        # As after any other error of a file: no other file starts while the
+        # thread of the caller does not yet have the error.
+        stopped.set()
         raise _tried(error)
 
     sent: dict[Future[None], FileLink] = {}
