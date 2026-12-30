@@ -79,6 +79,10 @@ class FileStore:
     they were made: `{"key", "id", "body"}` with `body` `None` for a delete
     marker. `put` makes a version without a request, to prepare a state.
     `failures` holds the type names of the stand-in's own errors.
+
+    A test sets configuration while requests are quiescent. Request handlers
+    snapshot their knobs under `_lock`; bucket, region, signing keys and the
+    server lifecycle stay fixed for the server's life.
     """
 
     def __init__(
@@ -87,6 +91,7 @@ class FileStore:
         self.bucket = bucket
         self.region = region
         self._keys = {access_key_id: secret_access_key}
+        self._lock = threading.RLock()
         self.versioning: Any = "off"
         self.encryption: Any = None
         self.object_lock: Any = False
@@ -209,46 +214,51 @@ class FileStore:
         reading the body or answering; `short` answers a download with the
         first so many bytes of the file only. With `keep` true, an upload is
         kept before its answer, as one is whose answer of 200 was lost."""
-        self.answers.extend([what] * times)
+        with self._lock:
+            self.answers.extend([what] * times)
 
     def put(self, key: str, body: bytes) -> None:
         self._store(key, body)
 
     def keys(self) -> list[str]:
         """The keys with a version or a delete marker, each once, in order."""
-        return list(dict.fromkeys(v["key"] for v in self.versions))
+        with self._lock:
+            return list(dict.fromkeys(v["key"] for v in self.versions))
 
     def _store(self, key: str, body: bytes) -> None:
-        if self.versioning == "Enabled":
-            self._add(key, _new_id(), body)
-            return
-        kept = [v for v in self.versions if not (v["key"] == key and v["id"] == "null")]
-        kept.append(self._add(key, "null", body))
-        self.versions[:] = kept
+        with self._lock:
+            if self.versioning == "Enabled":
+                self._add(key, _new_id(), body)
+                return
+            kept = [v for v in self.versions if not (v["key"] == key and v["id"] == "null")]
+            kept.append(self._add(key, "null", body))
+            self.versions[:] = kept
 
     def _add(self, key: str, version_id: str, body: bytes | None) -> dict[str, Any]:
         """Puts a version, or a delete marker for `body` `None`, in the store with
         its place in the order of the store."""
-        self.made += 1
-        version = {"key": key, "id": version_id, "body": body}
-        self.versions.append(version)
-        self.places[(key, version_id)] = self.made - 1
-        return version
+        with self._lock:
+            self.made += 1
+            version = {"key": key, "id": version_id, "body": body}
+            self.versions.append(version)
+            self.places[(key, version_id)] = self.made - 1
+            return version
 
     def _delete(self, key: str, version_id: str | None) -> None:
-        if version_id is not None:
-            self.versions[:] = [
-                v for v in self.versions if not (v["key"] == key and v["id"] == version_id)
-            ]
-            return
-        # A delete without a version: with versioning on, or suspended, a delete
-        # marker is inserted; otherwise the one version is removed.
-        if self.versioning != "Enabled":
-            self.versions[:] = [
-                v for v in self.versions if not (v["key"] == key and v["id"] == "null")
-            ]
-        if self.versioning in ("Enabled", "Suspended"):
-            self._add(key, _new_id(), None)
+        with self._lock:
+            if version_id is not None:
+                self.versions[:] = [
+                    v for v in self.versions if not (v["key"] == key and v["id"] == version_id)
+                ]
+                return
+            # A delete without a version: with versioning on, or suspended, a delete
+            # marker is inserted; otherwise the one version is removed.
+            if self.versioning != "Enabled":
+                self.versions[:] = [
+                    v for v in self.versions if not (v["key"] == key and v["id"] == "null")
+                ]
+            if self.versioning in ("Enabled", "Suspended"):
+                self._add(key, _new_id(), None)
 
     # The signature.
 
@@ -259,6 +269,9 @@ class FileStore:
         or `None`. The signature is made again from the request as it came: the
         method, the path, the query, the headers the request names as signed, and
         the body's hash."""
+        with self._lock:
+            unchecked = set(self.unchecked)
+            now = self.now
         # The query as the signature is made over it: every parameter but the
         # signature, each name and value URI-encoded, in order of the names.
         pairs = sorted(
@@ -322,7 +335,7 @@ class FileStore:
             )
         )
         made = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(made, given) and "signature" not in self.unchecked:
+        if not hmac.compare_digest(made, given) and "signature" not in unchecked:
             return "SignatureDoesNotMatch"
         if "X-Amz-Algorithm" in query_values:
             try:
@@ -331,7 +344,7 @@ class FileStore:
                 )
             except ValueError:
                 return "AuthorizationQueryParametersError"
-            if self.now() > end:
+            if now() > end:
                 # A link that is too old is refused, like any other.
                 return "AccessDenied"
         return None
@@ -339,7 +352,8 @@ class FileStore:
     # The answers, as a service gives them.
 
     def bucket_answer(self, name: str, query: dict[str, str]) -> tuple[int, str]:
-        setting = getattr(self, {"object-lock": "object_lock"}.get(name, name))
+        with self._lock:
+            setting = getattr(self, {"object-lock": "object_lock"}.get(name, name))
         if setting == "error":
             return 503, _error("SlowDown", "Please reduce your request rate.")
         if setting == "unsupported":
@@ -388,9 +402,11 @@ class FileStore:
         this one, when there is a next page. `after` is the key the request asks
         to start after (`start-after`, as S3 names it), honoured when no token is
         given, as S3 does."""
-        latest: dict[str, Any] = {}
-        for v in self.versions:
-            latest[v["key"]] = v
+        with self._lock:
+            latest: dict[str, Any] = {}
+            for v in self.versions:
+                latest[v["key"]] = v
+            page_size = self.objects_page
         keys = sorted(
             key for key, v in latest.items() if key.startswith(prefix) and v["body"] is not None
         )
@@ -398,7 +414,7 @@ class FileStore:
             keys = [key for key in keys if key > token]
         elif after:
             keys = [key for key in keys if key > after]
-        size = self.objects_page if most is None else most
+        size = page_size if most is None else most
         page = keys if size is None else keys[:size]
         out = [
             f"<Contents><Key>{escape(key)}</Key><Size>{len(latest[key]['body'])}</Size></Contents>"
@@ -423,17 +439,22 @@ class FileStore:
         made first. A listing goes on after the place of the markers even when
         that version is gone, as a removal during the listing makes happen."""
 
-        def order(version: dict[str, Any]) -> tuple[str, int]:
-            return (version["key"], -self.places[(version["key"], version["id"])])
+        with self._lock:
+            versions = list(self.versions)
+            places = dict(self.places)
+            page_size = self.page_size
 
-        entries = sorted((v for v in self.versions if v["key"].startswith(prefix)), key=order)
+        def order(version: dict[str, Any]) -> tuple[str, int]:
+            return (version["key"], -places[(version["key"], version["id"])])
+
+        entries = sorted((v for v in versions if v["key"].startswith(prefix)), key=order)
         marker = (key_marker, version_marker)
-        if marker in self.places:
-            place = (key_marker, -self.places[marker])
+        if marker in places:
+            place = (key_marker, -places[marker])
             entries = [v for v in entries if order(v) > place]
-        page = entries if self.page_size is None else entries[: self.page_size]
+        page = entries if page_size is None else entries[:page_size]
         latest: dict[str, Any] = {}
-        for v in self.versions:
+        for v in versions:
             latest[v["key"]] = v
         out = []
         for v in page:
@@ -503,10 +524,13 @@ class _Handler(BaseHTTPRequestHandler):
     def answer(self) -> None:
         store = cast(_Server, self.server).store
         through = "X-Amz-Algorithm" in self.path
-        if through:
-            store.link_requests.append(self.command)
-        if through and store.answers:
-            what = store.answers.popleft()
+        what = None
+        with store._lock:
+            if through:
+                store.link_requests.append(self.command)
+            if through and store.answers:
+                what = store.answers.popleft()
+        if what is not None:
             if "drop" in what:
                 if what["drop"] == "read":
                     self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -516,10 +540,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if "short" in what:
                 key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
-                latest = [w for w in store.versions if w["key"] == key][-1:]
-                body = latest[0]["body"][: int(what["short"])] if latest else b""
+                with store._lock:
+                    latest = [w for w in store.versions if w["key"] == key][-1:]
+                    body = latest[0]["body"][: int(what["short"])] if latest else b""
+                    length = len(latest[0]["body"])
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(latest[0]["body"])))
+                self.send_header("Content-Length", str(length))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
@@ -531,10 +557,12 @@ class _Handler(BaseHTTPRequestHandler):
                 store._store(key, self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             self._send(int(what["status"]), "MARKER")
             return
-        early = store.early
-        if early is not None and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
+        with store._lock:
+            early = store.early
+            if early is not None and self.command == "PUT" and through:
+                store.early = None
+        if early is not None and self.command == "PUT" and through:
             status, read, held = early
-            store.early = None
             try:
                 self.rfile.read(read)
             except OSError:
@@ -544,25 +572,33 @@ class _Handler(BaseHTTPRequestHandler):
                 # The connection stays open, with the rest of the body unread.
                 time.sleep(held)
             return
-        if store.silent and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
-            held, store.silent = store.silent, 0.0
-            time.sleep(held)
+        with store._lock:
+            silent = store.silent if self.command == "PUT" and through else 0.0
+            if silent:
+                store.silent = 0.0
+        if silent:
+            time.sleep(silent)
             return
-        if store.refuse_unread and self.command == "PUT" and "X-Amz-Algorithm" in self.path:
-            store.refuse_unread -= 1
+        with store._lock:
+            refused = bool(store.refuse_unread) and self.command == "PUT" and through
+            if refused:
+                store.refuse_unread -= 1
+        if refused:
             self._send(403, _error("AccessDenied", "Access Denied."))
             return
+        with store._lock:
+            during_put = store.during_put
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if store.during_put is None or self.command != "PUT":
+            if during_put is None or self.command != "PUT":
                 body = self.rfile.read(length)
             else:
                 first = self.rfile.read(min(length, PUT_PART))
         except ValueError, OSError:
             body, length, first = b"", 0, b""
-        if store.during_put is not None and self.command == "PUT":
+        if during_put is not None and self.command == "PUT":
             key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
-            store.during_put(key)
+            during_put(key)
             try:
                 body = first + self.rfile.read(length - len(first))
             except OSError:
@@ -570,14 +606,17 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._answer(store, body)
         except Exception as exc:  # noqa: BLE001
-            store.failures.append(type(exc).__name__)
+            with store._lock:
+                store.failures.append(type(exc).__name__)
             self._send(500, _error("InternalError", "The stand-in failed."))
 
     def _send(self, status: int, text: str = "") -> None:
         if status in (400, 403, 412) and self.command == "PUT":
             # The status a test set for an upload refused with this error code.
             code = text.partition("<Code>")[2].partition("</Code>")[0]
-            status = cast(_Server, self.server).store.uploads.get(code, status)
+            store = cast(_Server, self.server).store
+            with store._lock:
+                status = store.uploads.get(code, status)
         data = text.encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -594,8 +633,11 @@ class _Handler(BaseHTTPRequestHandler):
         if bucket != store.bucket:
             self._send(404, _error("NoSuchBucket", "The specified bucket does not exist."))
             return
-        if store.refuse_links and "X-Amz-Algorithm" in query:
-            store.refuse_links -= 1
+        with store._lock:
+            refused = bool(store.refuse_links) and "X-Amz-Algorithm" in query
+            if refused:
+                store.refuse_links -= 1
+        if refused:
             self._send(403, _error("AccessDenied", "Access Denied."))
             return
         code = store.auth_error(self.command, parts.path, parts.query, self.headers, body)
@@ -603,11 +645,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, _error(code, "The request is not signed right."))
             return
         listed = self.command == "GET" and not key and query.get("list-type") == "2"
-        if listed:
-            store.listings.append((query.get("prefix", ""), query.get("start-after", "")))
-        if (key or listed) and store.refusal is not None:
-            code = "AccessDenied" if store.refusal == 403 else "SlowDown"
-            self._send(store.refusal, _error(code, "The request is refused."))
+        with store._lock:
+            if listed:
+                store.listings.append((query.get("prefix", ""), query.get("start-after", "")))
+            refusal = store.refusal
+        if (key or listed) and refusal is not None:
+            code = "AccessDenied" if refusal == 403 else "SlowDown"
+            self._send(refusal, _error(code, "The request is refused."))
             return
         if self.command == "GET" and key and "uploadId" not in query:
             self._get(store, key)
@@ -656,11 +700,12 @@ class _Handler(BaseHTTPRequestHandler):
     def _get(self, store: FileStore, key: str) -> None:
         """`GetObject`: the newest version of the key, or `NoSuchKey` when the
         key has none or its newest version is a delete marker."""
-        latest = [w for w in store.versions if w["key"] == key][-1:]
-        if not latest or latest[0]["body"] is None:
+        with store._lock:
+            latest = [w for w in store.versions if w["key"] == key][-1:]
+            body = latest[0]["body"] if latest else None
+        if body is None:
             self._send(404, _error("NoSuchKey", "The specified key does not exist."))
             return
-        body = latest[0]["body"]
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Type", "application/octet-stream")
@@ -673,19 +718,20 @@ class _Handler(BaseHTTPRequestHandler):
         ones in `undeletable`, which are answered as errors."""
         root = ElementTree.fromstring(body)
         errors = []
-        for item in root.iter():
-            if item.tag.rpartition("}")[2] != "Object":
-                continue
-            fields = {child.tag.rpartition("}")[2]: child.text or "" for child in item}
-            key = fields.get("Key", "")
-            version_id = fields.get("VersionId")
-            if version_id in store.undeletable:
-                errors.append(
-                    f"<Error><Key>{escape(key)}</Key><VersionId>{escape(version_id or '')}</VersionId>"
-                    "<Code>AccessDenied</Code><Message>Access Denied.</Message></Error>"
-                )
-            else:
-                store._delete(key, version_id)
+        with store._lock:
+            for item in root.iter():
+                if item.tag.rpartition("}")[2] != "Object":
+                    continue
+                fields = {child.tag.rpartition("}")[2]: child.text or "" for child in item}
+                key = fields.get("Key", "")
+                version_id = fields.get("VersionId")
+                if version_id in store.undeletable:
+                    errors.append(
+                        f"<Error><Key>{escape(key)}</Key><VersionId>{escape(version_id or '')}</VersionId>"
+                        "<Code>AccessDenied</Code><Message>Access Denied.</Message></Error>"
+                    )
+                else:
+                    store._delete(key, version_id)
         self._send(200, f"{XML_HEAD}<DeleteResult>{''.join(errors)}</DeleteResult>")
 
     def _put(self, store: FileStore, key: str, query: dict[str, str], body: bytes) -> None:
@@ -703,20 +749,26 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if "partNumber" in query and "uploadId" in query:
-            store.parts[(key, query["uploadId"], int(query["partNumber"]))] = body
+            with store._lock:
+                store.parts[(key, query["uploadId"], int(query["partNumber"]))] = body
             self._send(200)
             return
-        if self.headers.get("if-none-match") == "*":
-            latest = [w for w in store.versions if w["key"] == key][-1:]
-            # The newest version of the key exists and is not a delete marker.
-            if latest and latest[0]["body"] is not None:
-                self._send(
-                    412,
-                    _error(
-                        "PreconditionFailed",
-                        "At least one of the preconditions you specified did not hold.",
-                    ),
-                )
-                return
-        store._store(key, body)
-        self._send(200 if store.redirect is None else store.redirect)
+        refused = False
+        with store._lock:
+            if self.headers.get("if-none-match") == "*":
+                latest = [w for w in store.versions if w["key"] == key][-1:]
+                # The newest version of the key exists and is not a delete marker.
+                refused = bool(latest and latest[0]["body"] is not None)
+            if not refused:
+                store._store(key, body)
+            status = 200 if store.redirect is None else store.redirect
+        if refused:
+            self._send(
+                412,
+                _error(
+                    "PreconditionFailed",
+                    "At least one of the preconditions you specified did not hold.",
+                ),
+            )
+            return
+        self._send(status)
