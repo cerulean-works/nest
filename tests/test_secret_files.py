@@ -87,6 +87,9 @@ def test_every_secret_with_a_file_form_is_listed():
         if entry.file_key and entry.env in SECRET_SETTINGS
     }
     assert files == set(SECRET_FILE_SETTINGS)
+    # A certificate's file can have its key too.
+    certificates = {"NEST_TLS_CERT_FILE", "NEST_DATABASE_SSLCERT"}
+    assert set(HIDDEN_FILE_SETTINGS) == files | certificates
 
 
 @pytest.mark.parametrize("canary", CANARIES)
