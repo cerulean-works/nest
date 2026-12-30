@@ -497,17 +497,18 @@ class PackageRuns:
             CleanupAudit(admission.audit, admission.platform_id),
             BuildJobs(self._registry, admission.backend, admission.platform_id),
         )
+        downloader = PackageDownloader(
+            store,
+            self._registry,
+            admission.platform_id,
+            turns,
+            space=space,
+            make_room=self.cleaner.make_room,
+        )
         self.preparations = Preparations(
             self._ready,
             self._select,
-            PackageDownloader(
-                store,
-                self._registry,
-                admission.platform_id,
-                turns,
-                space=space,
-                make_room=self.cleaner.make_room,
-            ),
+            downloader,
             self._registry,
             admission.platform_id,
             DownloadSlots(downloads),
@@ -515,7 +516,9 @@ class PackageRuns:
             audit=DownloadAudit(admission.audit),
             clock=clock,
         )
-        self.checks = EnvironmentChecks(self._registry, background, self._architecture)
+        self.checks = EnvironmentChecks(
+            self._registry, background, self._architecture, downloader.could_hold
+        )
         self._lock = threading.Lock()
         self._runs: dict[int, PackageRun] = {}  # The admitted ones, by attempt.
         self._entries: list[_Entry] = []  # Detached runs whose wait is over, in order.
@@ -613,11 +616,10 @@ class PackageRuns:
 
     def _used_architecture(self, partition: str | None) -> str | None:
         """The compute nodes' architecture in a partition that a run used, or `None` when
-        the inventory doesn't say it (any more)."""
+        the inventory doesn't say it (any more), or there is none. The login node's is no
+        answer here: the run may have used another."""
         if partition is None:
             return None
-        if self.admission.profile.gpu_types is None:
-            return self._architecture(_LOGIN_NODE)
         try:
             return self.admission.cache_architecture(partition)
         except ValueError:

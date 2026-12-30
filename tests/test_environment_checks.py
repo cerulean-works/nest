@@ -113,12 +113,19 @@ class Selector:
 
 @pytest.fixture
 def make(request):
-    def make(selector: Any = None, architecture=lambda name: name, start=True, clock=None):
+    def make(
+        selector: Any = None,
+        architecture=lambda name: name,
+        start=True,
+        clock=None,
+        could_hold=lambda wheels: True,
+    ):
         registry = Registry()
         checks = EnvironmentChecks(
             cast(Any, registry),
             selector if selector is not None else cast(Any, Selector()),
             architecture,
+            could_hold,
             clock=clock or time.monotonic,
         )
 
@@ -162,6 +169,21 @@ def test_only_an_answer_about_the_lock_is_recorded(make, caplog, answer, result)
     assert registry.links == {1: (key().environment_id, "x86_64", "d" * 64)}
     assert selector.calls == [(*FILES, "x86_64", "background")]
     assert "canary" not in caplog.text
+
+
+@pytest.mark.parametrize("run", [True, False])
+def test_wheels_over_the_stores_limits_are_no_answer(make, caplog, run):
+    """The same whether a run or environment GC asked. Not an answer about the lock."""
+    caplog.set_level(logging.INFO, "nest")
+    asked: list = []
+    checks, registry = make(could_hold=lambda wheels: bool(asked.append(wheels)))
+    if run:
+        checks.offer(1, FILES, key())
+    else:
+        checks.review(PLATFORM, reviews(1), lambda env: FILES)
+    until(lambda: asked and quiet(checks) and empty(checks))
+    assert (asked, registry.claimed, registry.results) == ([()], [1], {})
+    assert "don't fit the store's limits" in caplog.text
 
 
 def reviews(*numbers: int) -> list[Review]:
@@ -687,7 +709,7 @@ def test_no_process_is_left_when_the_controller_ends_before_the_check(selections
         wheel_selection._read_output = lambda *args, **kwargs: time.sleep(60)
         limits = wheel_selection.SelectionLimits(seconds=2, extra_processes=2000)
         selector = wheel_selection.WheelSelector(uv={program!r}, limits=limits)
-        checks = EnvironmentChecks(Registry(), selector, lambda name: name)
+        checks = EnvironmentChecks(Registry(), selector, lambda name: name, bool)
         checks.start()
         checks.offer(1, {FILES!r}, Key("0" * 64, "x86_64"))
         input()

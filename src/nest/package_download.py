@@ -182,6 +182,11 @@ def _still_needed(wheel: Wheel, on_disk: int) -> int:
     return max((wheel.size or 0) - on_disk, 0)
 
 
+def _distinct(wheels: Sequence[Wheel]) -> list[Wheel]:
+    """What a download needs: files with the same content only once."""
+    return list({wheel.sha256: wheel for wheel in wheels}.values())
+
+
 class Space:
     """
     The room in a Platform's store, as far as this Controller knows: what `prepare` last
@@ -198,6 +203,10 @@ class Space:
         self._used = 0
         self._files: dict[tuple[str, int | None, str], _File] = {}
         self._promised: dict[object, int] = {}
+
+    def too_small(self, needed: int) -> bool:
+        """Whether so many bytes don't fit even when the store is empty."""
+        return needed > self.limit
 
     def admit(self, run: object, state: StoreState, wheels: Sequence[Wheel]) -> int:
         """
@@ -366,6 +375,18 @@ class PackageDownloader:
         self.clock = clock
         self.sleep = sleep
 
+    def could_hold(self, wheels: Sequence[Wheel]) -> bool:
+        """
+        Whether the sizes in the lock show that the store could have all these wheels at
+        once, if it had nothing else. `False` also when a size isn't known. Asks nobody,
+        and says nothing about a run: a run's download decides by itself.
+        """
+        wheels = _distinct(wheels)
+        return not (
+            any(wheel.size is None or self.store.too_large(wheel) for wheel in wheels)
+            or self.space.too_small(sum(_still_needed(wheel, 0) for wheel in wheels))
+        )
+
     def run(
         self,
         wheels: Sequence[Wheel],
@@ -415,7 +436,7 @@ class _Run:
         self.owner = owner
         self.store = owner.store
         self.listed = wheels
-        self.wheels = list({wheel.sha256: wheel for wheel in wheels}.values())
+        self.wheels = _distinct(wheels)
         self.wanted = wanted
         self.progress = progress
         self.gained = gained
@@ -518,7 +539,7 @@ class _Run:
             for wheel, there, part in zip(self.wheels, state.present, state.partial, strict=True)
             if not there
         )
-        if short and needed > self.owner.space.limit:
+        if short and self.owner.space.too_small(needed):
             raise DownloadFailed("store_full")  # Even an empty store is too small.
         return state.present, short, needed
 

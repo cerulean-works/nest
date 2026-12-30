@@ -51,10 +51,11 @@ from nest.db.scratch import ScratchIndex
 from nest.detached import DetachedRunner
 from nest.environment_checks import Review
 from nest.errors import SlurmJobError, SSHError, SubmissionUnknownError
+from nest.gpu_types import PartitionCapability, PlatformCapabilities
 from nest.package_errors import PackageError
 from nest.package_runs import EnvironmentGoneError, PackageRun, PackageRuns, preparation_key
 from nest.proto import execution_pb2, execution_pb2_grpc
-from nest.scratch import ScratchMaintainer
+from nest.scratch import Rebuildable, ScratchMaintainer
 from nest.shared_preparation import (
     Key,
     Member,
@@ -1781,6 +1782,14 @@ class EnvironmentGcTests(_StoreBase):
         then = time.time() - 40 * 86400
         os.utime(self.directory / ENVIRONMENT_USE_MARK, (then, then))
         self.sql("UPDATE executions SET updated_at = now() - interval '40 days'")
+        self.inventory(PartitionCapability("dev", "x86_64"))
+
+    def inventory(self, *partitions: PartitionCapability) -> None:
+        """What the operator says about the Platform from now on; nothing for none."""
+        found = PlatformCapabilities("nano", 1, datetime.now(UTC), partitions)
+        self.admission.profile = dataclasses.replace(
+            self.admission.profile, gpu_types=found if partitions else None
+        )
 
     def checked(self) -> list[tuple[str, str]]:
         checks = self.runs.checks
@@ -1836,6 +1845,49 @@ class EnvironmentGcTests(_StoreBase):
         self.checked()
         with mock.patch.object(self.runs, "_used_architecture", return_value=None):
             self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertEqual(self.gc.collect_environments(), 1)
+
+    def test_without_an_inventory_every_environment_stays_and_none_is_checked(self):
+        """Although the login node would name an architecture that has a result."""
+        self.gc.collect_environments()
+        self.assertEqual(self.checked(), [("x86_64", "supported")])
+        self.inventory()
+        self.assertEqual(self.runs._architecture(""), "x86_64")
+        self.assertEqual(self.runs.rebuildable([self.env]), Rebuildable())
+        self.assertEqual(self.gc.collect_environments(), 0)
+        self.sql("DELETE FROM attempt_environment_selections")
+        self.sql("DELETE FROM environment_selections")
+        self.assertEqual(self.gc.collect_environments(), 0)
+        self.assertEqual(self.checked(), [])
+        self.assertEqual(len(self.background.calls), 1)
+        self.assertTrue(self.directory.is_dir())
+
+    def test_an_environment_that_the_store_could_not_hold_stays_until_it_could(self):
+        """Also when the operator raises the limit only after the check."""
+        size = WHEEL.size
+        assert size is not None
+        other = _wheel(b"2" * size, "other-1.0-py3-none-any.whl")
+        space = self.runs.cleaner.space
+        for wheels, too_low, enough in (
+            ((WHEEL,), (size - 1, size), (size, size)),
+            ((WHEEL, other), (size, 2 * size - 1), (size, 2 * size)),
+            ((dataclasses.replace(WHEEL, size=None),), (size, size), None),
+        ):
+            with self.subTest(wheels=len(wheels), size=wheels[0].size):
+                self.sql("DELETE FROM environment_selections")
+                self.background.answer = wheels
+                self.store.max_wheel_bytes, space.limit = too_low
+                for _ in range(2):
+                    self.assertEqual(self.gc.collect_environments(), 0)
+                    self.assertEqual(self.checked(), [("x86_64", "unknown")])
+                if enough is None:
+                    self.background.answer = (WHEEL,)
+                else:
+                    self.store.max_wheel_bytes, space.limit = enough
+                self.sql("UPDATE environment_selections SET tried_at = now() - interval '25 hours'")
+                self.assertEqual(self.gc.collect_environments(), 0)
+                self.assertEqual(self.checked(), [("x86_64", "supported")])
+        self.assertEqual(len(self.background.calls), 6)
         self.assertEqual(self.gc.collect_environments(), 1)
 
 
@@ -1902,6 +1954,26 @@ def test_which_environments_could_be_built_again(uses, expected):
     assert found.refused == ({"env"} if expected == "refused" else set())
     left = {} if isinstance(expected, str) else dict(expected)
     assert found.unchecked == {("env", machines[p]): when for p, when in left.items()}
+
+
+def test_without_an_inventory_no_result_counts():
+    """Neither that of the login node's architecture nor a refusal for another one."""
+    use = EnvironmentUse(
+        frozenset({"gpu", "arm"}), {"x86_64": "supported", "aarch64": "refused"}, {}, frozenset()
+    )
+    runs = PackageRuns.__new__(PackageRuns)
+    admission = RegistryAdmission.__new__(RegistryAdmission)
+    admission.platform_id = cast(Any, "platform")
+    admission.profile = cast(
+        Any, SimpleNamespace(gpu_types=None, shape=SimpleNamespace(env_build_partition=None))
+    )
+    runs.admission, runs._login_architecture = admission, "x86_64"
+    runs.checks = cast(Any, SimpleNamespace(policy=lambda: "d" * 64))
+    runs._registry = cast(Any, SimpleNamespace(environment_uses=lambda *args, **rest: {"env": use}))
+    assert runs.rebuildable(["env"]) == Rebuildable()
+    machines = (PartitionCapability("gpu", "x86_64"), PartitionCapability("arm", "aarch64"))
+    admission.profile.gpu_types = PlatformCapabilities("nano", 1, datetime.now(UTC), machines)
+    assert runs.rebuildable(["env"]) == Rebuildable(refused={"env"})
 
 
 def test_an_environment_that_was_never_checked_is_first_then_the_oldest_try():

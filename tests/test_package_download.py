@@ -92,6 +92,8 @@ class Script:
         self.checks: list[str | None] = []
         self.on: Callable[[str], None] = lambda step: None
 
+    too_large = WheelStore.too_large
+
     def _next(self, step: str) -> Any:
         self.log.append(step)
         self.on(step)
@@ -269,6 +271,35 @@ def test_the_operators_limit_is_not_the_locks_size():
     big = _wheel(size=Script.max_wheel_bytes + 1)
     for wheel in (_wheel(size=None), big):
         assert Run(Script(fetch=[says("too_large")]), wheel=wheel).fails() == "too_large"
+
+
+@pytest.mark.parametrize(
+    ("sizes", "fits"),
+    [
+        ((), True),
+        ((SIZE,), True),
+        ((10 * SIZE,), True),
+        ((10 * SIZE + 1,), False),
+        ((SIZE, 10 * SIZE + 1), False),
+        ((None,), False),
+        ((SIZE, None), False),
+        ((10 * SIZE, 5 * SIZE), True),
+        ((10 * SIZE, 5 * SIZE + 1), False),
+    ],
+)
+def test_what_an_empty_store_could_hold(sizes, fits):
+    store = Script()
+    wheels = [
+        _wheel(bytes([i]) * SIZE, f"demo{i}-1.0-py3-none-any.whl", size=size)
+        for i, size in enumerate(sizes)
+    ]
+    owner = PackageDownloader(
+        cast(Any, store), cast(Any, None), uuid4(), Turns(), space=Space(15 * SIZE)
+    )
+    assert owner.could_hold(wheels) is fits
+    # The same file twice is stored once.
+    assert owner.could_hold(wheels * 2) is fits
+    assert store.log == []
 
 
 GOES_ON = [

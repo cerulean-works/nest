@@ -683,23 +683,34 @@ Controller, a pass every `NEST_SCRATCH_INTERVAL` seconds (600 by default). See
   each login-node command.
 
   On a Platform with a package store, compute nodes have no network, so an
-  environment can only be built again if every wheel in its lock can still be
-  provided. There GC removes an environment, or a runtime in it, only if a
-  check under today's `uv` and rules found that it can, for every CPU
-  architecture it was used on. One that can't be built again is kept for good;
-  an operator can still remove it by hand. One that nobody has checked yet, or
-  whose partition the inventory doesn't know (any more), is kept too. This also
-  goes for the build partition: if `ENV_BUILD_PARTITION` is set to a partition
-  that the inventory doesn't describe, no environment is ever checked and GC
-  removes none, nor any runtime. Describe it in the inventory then. The pass
-  then has up to 50 of those that a check could decide checked in the
+  environment can only be built again if the store can get every wheel in its
+  lock. There GC removes an environment, or a runtime in it, only if a check
+  under today's `uv` and rules found, for every CPU architecture it was used on,
+  that the lock has a wheel that fits for every package and that the store's
+  size limits allow each of them and all together. One without a wheel that fits
+  is kept for good; an operator can still remove it by hand. One that nobody has
+  checked yet, whose wheels are over a limit, or whose lock doesn't give a
+  wheel's size is kept too, and can be checked again after a day.
+
+  The check doesn't ask the package index. A wheel that the index doesn't serve
+  any more isn't noticed, whether it went before the check or after it. The
+  environment can then be removed although it can't be built again. A limit that
+  is lowered later doesn't change an earlier result either.
+
+  GC needs the inventory to know the architecture. Without one it removes no
+  environment on such a Platform, nor any runtime, and none is checked. The same
+  goes for environments used on a partition that the inventory doesn't know (any
+  more), and for all of them if `ENV_BUILD_PARTITION` is set to a partition that
+  it doesn't describe. Describe it in the inventory then.
+
+  The pass has up to 50 of those that a check could decide checked in the
   background, one at a time, from the `pyproject.toml` and `uv.lock` in the
-  environment's own directory, if they still match its ID. No check starts
-  later than 30 minutes after the pass, and checks for runs come first. So an
-  old environment is usually removed by the pass a day after its check. An
-  update of `uv` in the Controller makes all earlier results void. If `uv`
-  doesn't answer, the pass removes nothing. The log line `Environment GC kept
-  what may not be built again` has the counts.
+  environment's own directory, if they still match its ID. No check starts later
+  than 30 minutes after the pass, and checks for runs come first. So an old
+  environment is usually removed by the pass a day after its check. An update of
+  `uv` in the Controller makes all earlier results void. If `uv` doesn't answer,
+  the pass removes nothing. The log line `Environment GC kept what may not be
+  built again` has the counts.
 
   For an environment that meets 1 and 2, its stale runtimes
   (`runtimes/<runtime ID>` that the current image names for no architecture)

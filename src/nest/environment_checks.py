@@ -31,7 +31,7 @@ from ._logging import get_logger
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
 from .shared_preparation import Key
-from .wheel_selection import SelectionError, UnsupportedPackagesError, WheelSelector
+from .wheel_selection import SelectionError, UnsupportedPackagesError, Wheel, WheelSelector
 
 if TYPE_CHECKING:
     from .db.packages import PackageRegistry
@@ -92,6 +92,10 @@ class EnvironmentChecks:
             the place of a selection that a run waits for.
         architecture (`Callable`): The compute nodes' architecture for that of a
             [`shared_preparation.Key`]. May ask the login node.
+        could_hold (`Callable`): Whether the store's limits allow all these wheels
+            ([`package_download.PackageDownloader.could_hold`]). If not, nothing is
+            recorded, so the check is due again after a day: the operator may have
+            raised a limit by then, and no run is refused for it.
         clock (`Callable`): Replaced only in tests.
     """
 
@@ -100,12 +104,14 @@ class EnvironmentChecks:
         registry: PackageRegistry,
         selector: WheelSelector,
         architecture: Callable[[str], str],
+        could_hold: Callable[[Sequence[Wheel]], bool],
         *,
         clock: Callable[[], float] = time.monotonic,
     ):
         self._registry = registry
         self._selector = selector
         self._architecture = architecture
+        self._could_hold = could_hold
         self._clock = clock
         self._changed = threading.Condition()
         self._waiting: OrderedDict[Key, _Environment] = OrderedDict()
@@ -336,7 +342,7 @@ class EnvironmentChecks:
         self, files: tuple[bytes, bytes], selection_id: int, architecture: str, policy: str
     ) -> None:
         try:
-            self._selector.select(
+            wheels = self._selector.select(
                 *files, architecture, user="background", wanted=lambda: not self._closed
             )
         except UnsupportedPackagesError as error:
@@ -350,6 +356,13 @@ class EnvironmentChecks:
             )
             return
         else:
+            if not self._could_hold(wheels):
+                logger.info(
+                    "An environment's wheels don't fit the store's limits, or their sizes "
+                    "aren't known selection_id=%s",
+                    selection_id,
+                )
+                return
             refusals = ()
         if self._selector.policy() != policy:
             # uv changed since the link, and may have given this answer: it isn't one for

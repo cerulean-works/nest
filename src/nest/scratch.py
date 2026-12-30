@@ -107,8 +107,9 @@ class Rebuildable:
     neither `supported` nor `refused` is unknown.
 
     Attributes:
-        supported (`set[str]`): Every wheel can still be provided, for each architecture
-            the environment was used on, by today's settings.
+        supported (`set[str]`): Its lock has a wheel that fits for every package, for each
+            architecture the environment was used on, by today's settings. Whether the
+            package index still serves them isn't known.
         refused (`set[str]`): Not so for one of them.
         unchecked (`dict[tuple[str, str], datetime | None]`): What a check could find out:
             the environment and an architecture, and when it was last tried.
