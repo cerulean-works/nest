@@ -78,6 +78,7 @@ async function open(name: keyof typeof PAGES) {
 				(a) => a.getAttribute('href')!.split('id-')[1]
 			),
 		text: () => container.textContent!,
+		alert: () => container.querySelector('[role=alert]'),
 		table: () => container.querySelector('table, [role=table]')!.getAttribute('aria-label'),
 		pressed: (label: string) => button(label)!.getAttribute('aria-pressed') === 'true',
 		/** Whether "Load more" is offered, and whether it can be pressed. */
@@ -194,11 +195,49 @@ describe.each(['Projects', 'Users'] as const)('the admin list of %s', (name) => 
 		expect(page.asked()[1]).toBe('&after=token-new');
 	});
 
+	it('shows no failure of an earlier "Load more" on a first page that the load brought', async () => {
+		const page = await open(name);
+		await page.press('Load more');
+		await page.reload(['new one'], 'token-new');
+		// The new list waits for nothing.
+		expect(page.more()).toBe('ready');
+		await asked[0].answer(FAILURE, 503);
+		expect(page.text()).not.toContain('The read failed');
+		await page.press('Load more');
+		await asked[1].answer(FAILURE, 503);
+		expect(page.text()).toContain('The read failed');
+		await page.reload(['newer one'], 'token-newer');
+		expect(page.text()).not.toContain('The read failed');
+		await page.press('Load more');
+		expect(page.asked()).toEqual(['&after=token-1', '&after=token-new', '&after=token-newer']);
+	});
+
+	it('still waits for a search when the load brings a new first page', async () => {
+		const page = await open(name);
+		await page.search('new');
+		await page.reload(['new one'], 'token-new');
+		expect(page.more()).toBe('busy');
+		await asked[0].answer(FAILURE, 503);
+		expect(page.names()).toEqual(['new one']);
+		expect(page.more()).toBe('ready');
+		expect(page.text()).toContain('The read failed');
+	});
+
+	it('shows no failure to a reader who is no longer a platform admin', async () => {
+		const page = await open(name);
+		await page.press('Load more');
+		// The shell is read again and drops the page.
+		await asked[0].answer({ ...FAILURE, reason: 'platform_admin_required' }, 403);
+		expect(page.alert()).toBeNull();
+		expect(page.more()).toBe('ready');
+	});
+
 	it('can load more again after that failed', async () => {
 		const page = await open(name);
 		await page.press('Load more');
 		await asked[0].lose();
 		expect(page.names()).toEqual(['one', 'two']);
+		expect(page.alert()).not.toBeNull();
 		expect(page.more()).toBe('ready');
 		await page.press('Load more');
 		expect(page.asked()).toEqual(['&after=token-1', '&after=token-1']);

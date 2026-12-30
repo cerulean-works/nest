@@ -13,6 +13,14 @@ interface List<Row, A extends Asked> {
 	asked: A;
 }
 
+/** A read: what it asks for, the list that it extends (none for a search), and how it stands. */
+interface Read<Row, A extends Asked> {
+	asked: A;
+	from: List<Row, A> | null;
+	pending: boolean;
+	error: string | null;
+}
+
 /**
  * A Platform page's list, read a page at a time. The first page comes with the load; a search
  * replaces it, Load more extends it. Only the newest read may change the list, its failure and
@@ -28,9 +36,7 @@ export class AdminListing<
 	#reads = new Newest();
 	#shown = $state.raw<List<Row, A> | null>(null);
 	#first: List<Row, A> | null;
-	/** What the newest read asks for, while it is on its way. */
-	#asking = $state.raw<A | null>(null);
-	error = $state<string | null>(null);
+	#newest = $state.raw<Read<Row, A> | null>(null);
 
 	/** `first` is the load's answer, which was asked with `plain`. */
 	constructor(
@@ -52,40 +58,50 @@ export class AdminListing<
 		return this.#shown ?? this.#first;
 	}
 
+	/** The newest read; null once the load replaced the list that it extends. */
+	get #read(): Read<Row, A> | null {
+		const read = this.#newest;
+		return read?.from && read.from !== this.list ? null : read;
+	}
+
 	get pending(): boolean {
-		return this.#asking !== null;
+		return this.#read?.pending ?? false;
+	}
+
+	get error(): string | null {
+		return this.#read?.error ?? null;
 	}
 
 	/** The choice for the page's controls: the one being read, else that of the list on show. */
 	get chosen(): A | null {
-		return this.#asking ?? this.list?.asked ?? null;
+		return (this.pending ? this.#read : this.list)?.asked ?? null;
 	}
 
 	#list(answer: Answer, asked: A): List<Row, A> {
 		return { rows: this.#rows(answer), next: answer.next_after, asked };
 	}
 
-	async #read(asked: A, after: string | null): Promise<Answer | null> {
+	async #ask(asked: A, from: List<Row, A> | null): Promise<Answer | null> {
 		const params = ['limit=50'];
-		for (const [name, value] of Object.entries({ ...asked, after: after ?? '' }))
+		for (const [name, value] of Object.entries({ ...asked, after: from?.next ?? '' }))
 			if (value) params.push(`${name}=${q(value)}`);
 		const current = this.#reads.start();
-		this.#asking = asked;
-		this.error = null;
+		this.#newest = { asked, from, pending: true, error: null };
+		let answer: Answer | null = null;
+		let error: string | null = null;
 		try {
-			const answer = await get<Answer>(`${this.#path}?${params.join('&')}`);
-			return current() ? answer : null;
+			answer = await get<Answer>(`${this.#path}?${params.join('&')}`);
 		} catch (failure) {
-			if (!revoked(failure) && current()) this.error = describe(failure);
-			return null;
-		} finally {
-			if (current()) this.#asking = null;
+			if (!revoked(failure)) error = describe(failure);
 		}
+		if (!current()) return null;
+		this.#newest = { asked, from, pending: false, error };
+		return answer;
 	}
 
 	/** Shows the list asked with `asked` in place of this one, once it is read. */
 	async search(asked: A): Promise<void> {
-		const answer = await this.#read(asked, null);
+		const answer = await this.#ask(asked, null);
 		if (answer) this.#shown = this.#list(answer, asked);
 	}
 
@@ -93,7 +109,7 @@ export class AdminListing<
 	async more(): Promise<void> {
 		const from = this.list;
 		if (!from?.next || this.pending) return;
-		const answer = await this.#read(from.asked, from.next);
+		const answer = await this.#ask(from.asked, from);
 		// The load may have brought a new first page meanwhile.
 		if (!answer || this.list !== from) return;
 		const seen = from.rows.map((row) => row.id);
