@@ -28,7 +28,8 @@ export class AdminListing<
 	#reads = new Newest();
 	#shown = $state.raw<List<Row, A> | null>(null);
 	#first: List<Row, A> | null;
-	pending = $state(false);
+	/** What the newest read asks for, while it is on its way. */
+	#asking = $state.raw<A | null>(null);
 	error = $state<string | null>(null);
 
 	/** `first` is the load's answer, which was asked with `plain`. */
@@ -51,6 +52,15 @@ export class AdminListing<
 		return this.#shown ?? this.#first;
 	}
 
+	get pending(): boolean {
+		return this.#asking !== null;
+	}
+
+	/** The choice for the page's controls: the one being read, else that of the list on show. */
+	get chosen(): A | null {
+		return this.#asking ?? this.list?.asked ?? null;
+	}
+
 	#list(answer: Answer, asked: A): List<Row, A> {
 		return { rows: this.#rows(answer), next: answer.next_after, asked };
 	}
@@ -60,7 +70,7 @@ export class AdminListing<
 		for (const [name, value] of Object.entries({ ...asked, after: after ?? '' }))
 			if (value) params.push(`${name}=${q(value)}`);
 		const current = this.#reads.start();
-		this.pending = true;
+		this.#asking = asked;
 		this.error = null;
 		try {
 			const answer = await get<Answer>(`${this.#path}?${params.join('&')}`);
@@ -69,7 +79,7 @@ export class AdminListing<
 			if (!revoked(failure) && current()) this.error = describe(failure);
 			return null;
 		} finally {
-			if (current()) this.pending = false;
+			if (current()) this.#asking = null;
 		}
 	}
 

@@ -13,6 +13,9 @@
 
 	let { data }: PageProps = $props();
 
+	// `deleted`: 'true' lists deleted users only, as history; they're hidden everywhere else.
+	// `sort`: 'last_sign_in' is latest sign-in first, those who never signed in last (server-side);
+	// empty is by the day they joined.
 	const listing = new AdminListing(
 		'/api/admin/users',
 		(answer: NonNullable<PageProps['data']['first']>) => answer.users,
@@ -21,36 +24,28 @@
 	);
 	const list = $derived(listing.list);
 
+	/** The view and the order that the buttons show: after a failed change, the list's own again. */
+	const chosen = $derived(listing.chosen);
+	/** The search as typed, also after it failed. */
 	let term = '';
-	/** `deleted` lists deleted users only, as history; they're hidden everywhere else. */
-	let view = $state<'current' | 'deleted'>('current');
-	/** `last_sign_in`: latest sign-in first, those who never signed in last (server-side). */
-	let sort = $state<'joined' | 'last_sign_in'>('joined');
 
-	/** Reads the list as chosen now. */
-	const read = () =>
-		listing.search({
-			deleted: view === 'deleted' ? 'true' : '',
-			sort: sort === 'joined' ? '' : sort,
-			q: term
-		});
+	/** Reads the list as chosen now, with `change`. */
+	function read(change: { deleted?: '' | 'true'; sort?: '' | 'last_sign_in' } = {}) {
+		if (chosen) void listing.search({ ...chosen, ...change, q: term });
+	}
 
 	function search(text: string) {
 		// One letter matches nearly everyone, and the server asks for two.
 		term = text.length === 1 ? '' : text;
-		void read();
+		read();
 	}
 
-	function show(next: 'current' | 'deleted') {
-		if (view === next) return;
-		view = next;
-		void read();
+	function show(deleted: '' | 'true') {
+		if (chosen?.deleted !== deleted) read({ deleted });
 	}
 
-	function order(next: 'joined' | 'last_sign_in') {
-		if (sort === next) return;
-		sort = next;
-		void read();
+	function order(sort: '' | 'last_sign_in') {
+		if (chosen?.sort !== sort) read({ sort });
 	}
 
 	const columns: Column<DirectoryUser>[] = [
@@ -96,31 +91,31 @@
 {/snippet}
 
 <Page title={m.nav_users()} breadcrumbs={[{ label: m.nav_platform(), href: resolve('/admin') }]}>
-	{#if list}
+	{#if list && chosen}
 		<div class="mb-3 flex gap-1" role="group" aria-label={m.adminu_which_users()}>
 			<Button
 				size="sm"
-				variant={view === 'current' ? 'secondary' : 'ghost'}
-				aria-pressed={view === 'current'}
-				onclick={() => show('current')}>{m.adminu_view_current()}</Button
+				variant={chosen.deleted ? 'ghost' : 'secondary'}
+				aria-pressed={!chosen.deleted}
+				onclick={() => show('')}>{m.adminu_view_current()}</Button
 			>
 			<Button
 				size="sm"
-				variant={view === 'deleted' ? 'secondary' : 'ghost'}
-				aria-pressed={view === 'deleted'}
-				onclick={() => show('deleted')}>{m.adminu_status_deleted()}</Button
+				variant={chosen.deleted ? 'secondary' : 'ghost'}
+				aria-pressed={!!chosen.deleted}
+				onclick={() => show('true')}>{m.adminu_status_deleted()}</Button
 			>
 			<div class="ml-auto flex gap-1" role="group" aria-label={m.adminu_sort_users_by()}>
 				<Button
 					size="sm"
-					variant={sort === 'joined' ? 'secondary' : 'ghost'}
-					aria-pressed={sort === 'joined'}
-					onclick={() => order('joined')}>{m.adminu_joined()}</Button
+					variant={chosen.sort ? 'ghost' : 'secondary'}
+					aria-pressed={!chosen.sort}
+					onclick={() => order('')}>{m.adminu_joined()}</Button
 				>
 				<Button
 					size="sm"
-					variant={sort === 'last_sign_in' ? 'secondary' : 'ghost'}
-					aria-pressed={sort === 'last_sign_in'}
+					variant={chosen.sort ? 'secondary' : 'ghost'}
+					aria-pressed={!!chosen.sort}
 					onclick={() => order('last_sign_in')}>{m.adminu_last_sign_in()}</Button
 				>
 			</div>

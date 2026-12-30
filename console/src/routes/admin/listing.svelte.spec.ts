@@ -232,20 +232,89 @@ describe('the admin list of Users', () => {
 		expect(page.asked()[3]).toBe('&deleted=true&sort=last_sign_in&q=ada&after=token-gone');
 	});
 
-	it.each(['Deleted', 'Last sign-in'])(
-		'goes on with the list on show after a change to %s that failed',
-		async (label) => {
+	const CHANGES = [
+		['Deleted', 'Current', '&deleted=true'],
+		['Last sign-in', 'Joined', '&sort=last_sign_in']
+	] as const;
+
+	it.each(CHANGES)(
+		'goes back to the list on show after a change to %s that failed',
+		async (label, before, query) => {
+			const page = await open('Users');
+			const pressed = () => [page.pressed(before), page.pressed(label)];
+			expect(pressed()).toEqual([true, false]);
+			await page.press(label);
+			expect(pressed()).toEqual([false, true]);
+			await asked[0].answer(FAILURE, 503);
+			expect(page.names()).toEqual(['one', 'two']);
+			expect(page.text()).toContain('The read failed');
+			expect(pressed()).toEqual([true, false]);
+			// The choice on show reads nothing; the one that failed is read again.
+			await page.press(before);
+			expect(page.asked()).toEqual([query]);
+			await page.press(label);
+			expect(page.asked()).toEqual([query, query]);
+			await asked[1].answer(page.answer(['three']));
+			expect(page.names()).toEqual(['three']);
+			expect(pressed()).toEqual([false, true]);
+		}
+	);
+
+	it.each(CHANGES)(
+		'loads more of the list on show after a change to %s that failed',
+		async (label, before) => {
 			const page = await open('Users');
 			await page.press(label);
 			await asked[0].answer(FAILURE, 503);
-			expect(page.names()).toEqual(['one', 'two']);
-			expect(page.pressed(label)).toBe(true);
 			await page.press('Load more');
 			expect(page.asked()[1]).toBe('&after=token-1');
 			await asked[1].answer(page.answer(['three']));
 			expect(page.names()).toEqual(['one', 'two', 'three']);
+			expect(page.pressed(before)).toBe(true);
+			expect(page.pressed(label)).toBe(false);
 		}
 	);
+
+	it.each(CHANGES)(
+		'can go back while a change to %s is on its way',
+		async (label, before, query) => {
+			const page = await open('Users');
+			await page.press(label);
+			await page.press(before);
+			expect(page.asked()).toEqual([query, '']);
+			await asked[1].answer(page.answer(['now']));
+			await asked[0].answer(page.answer(['late']));
+			expect(page.names()).toEqual(['now']);
+			expect(page.pressed(before)).toBe(true);
+		}
+	);
+
+	it('keeps the newest choice when an older one fails', async () => {
+		const page = await open('Users');
+		await page.press('Deleted');
+		await page.press('Last sign-in');
+		await asked[0].answer(FAILURE, 503);
+		expect(page.pressed('Deleted')).toBe(true);
+		expect(page.pressed('Last sign-in')).toBe(true);
+		expect(page.text()).not.toContain('The read failed');
+		await asked[1].answer(page.answer(['gone'], 'token-gone'));
+		expect(page.table()).toBe('Deleted users');
+		// A further change that fails goes back to this list, not to the first one.
+		await page.press('Current');
+		await asked[2].answer(FAILURE, 503);
+		expect(page.pressed('Deleted')).toBe(true);
+		expect(page.pressed('Last sign-in')).toBe(true);
+	});
+
+	it('keeps the search as typed after a change that failed', async () => {
+		const page = await open('Users');
+		await page.search('ada');
+		await asked[0].answer(FAILURE, 503);
+		await page.press('Deleted');
+		await asked[1].answer(FAILURE, 503);
+		await page.press('Deleted');
+		expect(page.asked()).toEqual(['&q=ada', '&deleted=true&q=ada', '&deleted=true&q=ada']);
+	});
 
 	it('names the list on show, not the view that is still being read or failed', async () => {
 		const page = await open('Users');
@@ -257,7 +326,7 @@ describe('the admin list of Users', () => {
 		await asked[0].answer(FAILURE, 503);
 		expect(page.table()).toBe('Users');
 		expect(page.text()).not.toContain(NOTE);
-		await page.press('Current');
+		await page.search('');
 		await asked[1].answer(page.answer([]));
 		expect(page.text()).toContain('Nobody has signed in yet');
 		await page.press('Deleted');
