@@ -695,6 +695,21 @@ class _Stopped(Exception):
     it."""
 
 
+class _UnreadFile(Exception):
+    """The body of a file could not read the file: an error of the system
+    ([`_Body`]) is on it. What went to the store before is a part of the
+    file without its last block, and nothing of the file counts as sent.
+    The error is of the user's folder, not of the store, so it is an error
+    of its own: one of the system would be wrapped by `urllib` as one that
+    says the store could not be reached, and the connection would wait for
+    an answer of the store. Only the send of that file handles it."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(type(error).__name__)
+        self.error = error
+        """The error of the system on the read of the file."""
+
+
 class _Body:
     """The body of the `PUT` that sends a file: the bytes of the open file,
     read by blocks of `BLOCK`. The SHA-256 is made as the bytes pass, and the
@@ -709,6 +724,10 @@ class _Body:
     Raises [`errors.FileChangedError`]: from `read`, when the file is not the
         one the link was made for. The store then gets no last block.
 
+    An error of the system on a read of the file is raised as `_UnreadFile`,
+    an error of its own: left as it is, it would come back from the request
+    as one that says the store could not be reached, and the connection
+    would wait for an answer of the store to a body that broke off.
     """
 
     def __init__(
@@ -760,7 +779,10 @@ class _Body:
     def _fill(self) -> None:
         """Reads on until a block may be answered: one that is not held back."""
         while not self._block:
-            fresh = self._source.read(BLOCK)
+            try:
+                fresh = self._source.read(BLOCK)
+            except OSError as error:
+                raise _UnreadFile(error) from None
             self._pass(fresh)
             self._block, self._held = self._held, fresh
             if fresh == b"":
@@ -901,10 +923,11 @@ def _send_file(
             for. The store got no last block of it.
         [`errors.FileSetBusyError`]: The store refused the link.
         [`errors.FileTransferError`]: No request was made for the link, as
-            it is one that no request can be made for; the store answered
-            another status or could not be reached; or its answer could not
-            be read. Also when the store answered that the file was taken
-            and the whole file was not sent; that answer names its status.
+            it is one that no request can be made for; the file could not be
+            read; the store answered another status or could not be reached;
+            or its answer could not be read. Also when the store answered that
+            the file was taken and the whole file was not sent; that answer
+            names its status.
     """
     place = f"The file {link.path} (place {link.place}) could not be sent"
     if _no_request(link.url):
@@ -915,6 +938,7 @@ def _send_file(
             raise _changed(link.path)
         body = _Body(source, before, link, stop)
         status, refused, failed, again, stopped = None, False, False, False, False
+        unread: OSError | None = None
         try:
             # Made here: a link that urllib refuses raises ValueError, with the link
             # in the text of that error.
@@ -932,6 +956,10 @@ def _send_file(
             # Raised again below, outside this block: its frames keep the
             # connection to the store open until they are gone.
             stopped = True
+        except _UnreadFile as error:
+            # The error of the system on the read is kept alone, and the error
+            # of the send is made below, outside this block.
+            unread = error.error
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
@@ -956,6 +984,12 @@ def _send_file(
             raise _Stopped
         if refused:
             raise _no_request_error(link, place)
+        if unread is not None:
+            raise FileTransferError(
+                f"{place}: the file could not be read ({unread.strerror or str(unread)}).",
+                link.path,
+                link.place,
+            )
         if failed:
             raise FileTransferError(
                 f"{place}: the file store could not be reached.", link.path, link.place

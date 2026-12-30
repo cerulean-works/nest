@@ -777,3 +777,77 @@ def test_a_link_that_http_client_refuses_before_it_sends_anything_ends_the_file(
     assert str(refused.value) == f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
     assert "the/link" not in str(refused.value) + repr(vars(refused.value))
     assert store.link_requests == [] and pauses.lengths == []
+
+
+def unreadable(monkeypatch, failing: int) -> list[int]:
+    """Stands in for the opening of a file of a send: the read number
+    `failing` of the open file fails with `EIO`, as a disk of the user's
+    does. Answers the number of reads made so far."""
+    real, reads = file_transfer._opened, []
+
+    class Reading:
+        """The open file, whose `read` fails once."""
+
+        def __init__(self, source):
+            self._source = source
+
+        def read(self, size=-1):
+            reads.append(1)
+            if len(reads) == failing:
+                raise OSError(errno.EIO, "Input/output error")
+            return self._source.read(size)
+
+        def fileno(self):
+            return self._source.fileno()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *given):
+            self._source.close()
+
+    def opening(root, path):
+        source, before = real(root, path)
+        return Reading(source), before
+
+    monkeypatch.setattr(file_transfer, "_opened", opening)
+    return reads
+
+
+@pytest.mark.parametrize(
+    ("body, failing"),
+    [(BODY, 1), (BIG, 3)],
+    ids=["at its first block", "after a block went to the store"],
+)
+def test_a_file_that_cannot_be_read_ends_the_send_after_one_try(
+    store,  # noqa: F811
+    served,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    capsys,
+    body,
+    failing,
+):
+    """A file of a send that cannot be read, as one on a disk that failed.
+    The send ends with `FileTransferError` that names the file and does not
+    say that the store could not be reached. At most one request is made:
+    the file is not tried again. When a block went to the store before the
+    read failed, the store keeps no part of the file. Nothing is printed
+    for the try. Before, the error came back as one of the store, and the file
+    was tried three times."""
+    where = folder(tmp_path, ("a.bin", body))
+    unreadable(monkeypatch, failing)
+
+    with pytest.raises(FileTransferError) as failed:
+        nest.send_files(where)
+
+    assert str(failed.value) == (
+        "The file a.bin (place 0) could not be sent: the file could not be read "
+        f"(Input/output error). The ID of the file set is {IDENT}."
+    )
+    assert (failed.value.path, failed.value.place) == ("a.bin", 0)
+    assert len(store.link_requests) <= 1
+    assert held(store) == []
+    assert pauses.lengths == []
+    assert capsys.readouterr().err.count("\n") == 1
