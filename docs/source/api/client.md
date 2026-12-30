@@ -637,7 +637,7 @@ When the 20 minutes are over and the seal still got no answer, the call raises
 `FileSetStateError` with this text, where `{file_set_id}` is the ID of the set:
 
 > The seal of the file set {file_set_id} got no answer in 20 minutes, so the
-> set may still be sealed. Read it with `nest.file_set({file_set_id})`: its
+> set may still be sealed. Read it with `nest.file_set('{file_set_id}')`: its
 > state is `ready` when it is sealed. To go on from what was sent, run
 > `nest files upload DIR --resume {file_set_id}`.
 
@@ -649,11 +649,12 @@ the audit log when it is allowed, as its answer holds no name of a file.
 ### What is not there yet
 
 A folder is sent from end to end by `nest.send_files()`, and a file set
-that is `ready` is read back by `nest.download_files()`. No command of
-`nest` sends one or reads one back: both come with later parts of file
-transfer.
-[File sets](../projects#file-sets) on the page of Projects says who may do
-what with one.
+that is `ready` is read back by `nest.download_files()`.
+[File sets on the command line](../files-cli) documents the corresponding
+`nest files upload`, `download`, `list` and `show` commands. Listing the
+individual files of a set, changing its kept mark, deleting it and changing
+retention days are not there yet. [File sets](../projects#file-sets) on the
+page of Projects says who may do what with one.
 
 ## Source packaging
 

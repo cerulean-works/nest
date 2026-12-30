@@ -784,6 +784,17 @@
   character of control, and a file that cannot be read, end the file at once
   with an error that says so. No setting and no migration. See *A file tried
   again* on the page of the SDK.
+- **File transfer, part 4b-3a: file sets on the command line (#527).**
+  `nest files upload DIR` sends a folder, with repeatable `--exclude` patterns
+  and `--resume ID` to take an upload up again; `nest files download ID DIR`
+  reads one back and reports files written and already present. `nest files
+  list` and `nest files show ID` report state, file and byte counts, the
+  manifest hash, kept state and expiry, one page at a time. Each command takes
+  `--json`; results go to stdout, diagnostics to stderr, and no signed link is
+  printed. Continuations name the CLI command and repeat every exclude. The
+  `FileSet` response and SDK model now carry optional manifest hash, kept and
+  expiry fields; an older Controller leaves them unknown. Listing individual
+  files, `keep`, `delete` and `days` are not in this part. No migration.
 
 ## Run archive
 

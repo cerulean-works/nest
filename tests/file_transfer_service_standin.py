@@ -15,6 +15,7 @@ alone is kept.
 
 from __future__ import annotations
 
+import builtins
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -42,6 +43,7 @@ from nest.proto import execution_pb2_grpc
 ACTS = {
     "CreateFileSet": "create",
     "GetFileSet": "get",
+    "ListFileSets": "list",
     "PutFileSetPage": "put_page",
     "GetFileSetUploadLinks": "upload_links",
     "GetFileSetMissingFiles": "missing",
@@ -92,10 +94,12 @@ class TransferService(FileSetServiceStandIn):
     def __init__(self, store: FileStore) -> None:
         super().__init__()
         self.objects_kept = file_objects.FileSetObjects(client_of(store))
-        self.hashes: list[str] = []
-        self.entries: list[manifest.Entry] = []
+        self.hashes: builtins.list[str] = []
+        self.entries: builtins.list[manifest.Entry] = []
         self.state = "uploading"
         self.label = ""
+        self.kept = False
+        self.listed: builtins.list[FileSetView] | None = None
 
     def _kept(self, name: str, *args: Any, **kwargs: Any) -> None:
         self.calls.append((name, args, kwargs))
@@ -113,6 +117,13 @@ class TransferService(FileSetServiceStandIn):
             sizes,
             datetime(2026, 12, 1, tzinfo=UTC),
             self.label,
+            manifest_sha256=(
+                manifest.manifest_hash(self.hashes) if self.state == "ready" else None
+            ),
+            kept=self.kept,
+            expires_at=(
+                None if self.state != "ready" or self.kept else datetime(2026, 12, 31, tzinfo=UTC)
+            ),
         )
 
     def create(
@@ -125,6 +136,19 @@ class TransferService(FileSetServiceStandIn):
     def get(self, principal: Any, file_set_id: Any) -> Any:
         self._kept("get", principal, file_set_id)
         return self._view()
+
+    def list(self, principal: Any, project_id: Any, *, after: Any = None) -> Any:
+        self._kept("list", principal, project_id, after=after)
+        found = [self._view()] if self.listed is None else self.listed
+        first = 0
+        if after is not None:
+            first = next(number for number, row in enumerate(found) if row.id == after) + 1
+        return found[first : first + 100]
+
+    def held_bytes(self, principal: Any, project_id: Any) -> Any:
+        self._kept("held_bytes", principal, project_id)
+        found = [self._view()] if self.listed is None else self.listed
+        return sum(row.bytes + row.manifest_bytes for row in found)
 
     def pages(self, principal: Any, file_set_id: Any) -> Any:
         self._kept("pages", principal, file_set_id)
@@ -143,7 +167,7 @@ class TransferService(FileSetServiceStandIn):
             self.entries.extend(entries)
         return self._view()
 
-    def _missing(self, set_id: str, number: int) -> list[MissingFile]:
+    def _missing(self, set_id: str, number: int) -> builtins.list[MissingFile]:
         first, last = number * manifest.PAGE_FILES, (number + 1) * manifest.PAGE_FILES
         found = self.objects_kept.listed(set_id, first, last)
         return [
@@ -169,7 +193,7 @@ class TransferService(FileSetServiceStandIn):
         ]
         return self.objects_kept.upload_links(set_id, placed)
 
-    def _ready(self, file_set_id: Any, number: int) -> list[tuple[int, manifest.Entry]]:
+    def _ready(self, file_set_id: Any, number: int) -> builtins.list[tuple[int, manifest.Entry]]:
         """What the service reads before it answers the files or the links of
         page `number`, in its order: the set is there, is `ready` and has that
         page; then the records of the page with the place of each file in the
@@ -229,6 +253,7 @@ class TransferService(FileSetServiceStandIn):
         # The error of the files is the one the wire ends on, as in the service.
         self.objects_kept.check(str(file_set_id), self.hashes)
         self.state = "ready"
+        self.kept = kept
         return self._view()
 
 
@@ -245,10 +270,10 @@ class TransferServicer(execution_pb2_grpc.ExecutionServiceServicer):
         self.service = TransferService(store)
         self.rpc = FileSetRpc(cast(FileSetService, self.service), LIMITS)
         self.endings: dict[
-            str, list[tuple[grpc.StatusCode, str] | tuple[grpc.StatusCode, str, str]]
+            str, builtins.list[tuple[grpc.StatusCode, str] | tuple[grpc.StatusCode, str, str]]
         ] = {}
-        self.late: dict[str, list[tuple[grpc.StatusCode, str]]] = {}
-        self.requests: list[tuple[str, object]] = []
+        self.late: dict[str, builtins.list[tuple[grpc.StatusCode, str]]] = {}
+        self.requests: builtins.list[tuple[str, object]] = []
 
     def __getattribute__(self, name: str) -> Any:
         if name not in ACTS:

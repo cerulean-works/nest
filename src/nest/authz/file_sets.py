@@ -114,8 +114,8 @@ _RUN_OWN_SET = (
 
 @dataclass(frozen=True)
 class FileSetView:
-    """A file set as its caller may see it. `label` is `None` for a caller who may
-    not read the names of the file set."""
+    """A file set as its caller may see it. `label` and `manifest_sha256` are `None`
+    for a caller who may not read the names of the file set."""
 
     id: UUID
     project_id: UUID
@@ -127,10 +127,13 @@ class FileSetView:
     manifest_bytes: int
     created_at: datetime
     label: str | None
+    manifest_sha256: str | None = None
+    kept: bool | None = None
+    expires_at: datetime | None = None
 
     @classmethod
     def of(cls, found: FileSet, *, names: bool) -> FileSetView:
-        """The view of a file set the store read. Its label comes only with `names`."""
+        """The view of a file set the store read. Its label and hash need `names`."""
         return cls(
             found.id,
             found.project_id,
@@ -142,6 +145,9 @@ class FileSetView:
             found.manifest_bytes,
             found.created_at,
             found.label if names else None,
+            found.manifest_sha256 if names else None,
+            found.kept,
+            found.expires_at,
         )
 
 

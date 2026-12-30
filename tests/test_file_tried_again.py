@@ -458,6 +458,45 @@ def test_a_try_does_not_start_when_the_round_stops_after_the_pause(
 
 
 @pytest.mark.parametrize("way", ["send", "download"])
+def test_a_closed_start_gate_does_not_stop_a_retry_after_its_pause(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    way,
+):
+    """A late refusal of another file closes the gate during this file's pause.
+    The file already began, so its second try is made; only new files are gated."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    if way == "send":
+        link, done = upload_link(store, BODY), where
+    else:
+        key = manifest.object_key(SET, 0)
+        store.put(key, BODY)
+        url = client_of(store).download_link(key)
+        link = FileLink(0, "a.bin", len(BODY), walked.entries[0].sha256, url, {})
+        out = tmp_path / "out"
+        out.mkdir()
+        done = _taking(out, walked.entries)
+    events = []
+    real_event = file_set_calls.Event
+    monkeypatch.setattr(file_set_calls, "Event", lambda: events.append(real_event()) or events[-1])
+
+    def halt(stopped, seconds):
+        del stopped, seconds
+        events[1].set()  # no_start: the second Event made by _sent
+        return False
+
+    monkeypatch.setattr(file_set_calls, "_halt", halt)
+    store.then(status=503)
+
+    left = file_set_calls._sent((link,), done, 1, {}, walked.entries, {0: 1000.0})
+
+    assert left == ()
+    assert store.link_requests == [METHOD[way]] * 2
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
 @pytest.mark.parametrize("status", [401, 403])
 def test_a_refused_link_keeps_its_way_and_the_file_waits_for_a_new_link(
     store,  # noqa: F811
@@ -1353,3 +1392,10 @@ def test_send_files_documents_a_file_not_read_and_a_link_not_sent():
     documented = " ".join(documented.split())
     assert "a file could not be read during its send" in documented
     assert "its link is one that no request can be made for" in documented
+
+
+def test_download_files_documents_a_link_not_sent():
+    """The matching public download docstring names the unrequestable-link case."""
+    documented = nest.download_files.__doc__
+    assert documented is not None
+    assert "a link is one that no request can be made for" in " ".join(documented.split())

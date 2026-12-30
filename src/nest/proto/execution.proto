@@ -1019,6 +1019,10 @@ message FileSet {
     string created_at = 9;
     // Absent for a caller who may not read the names of the file set.
     optional string label = 10;
+    // Absent until the set is sealed, and on a Controller that predates them.
+    optional string manifest_sha256 = 11;
+    optional bool kept = 12;
+    optional string expires_at = 13;
 }
 
 message CreateFileSetRequest {
