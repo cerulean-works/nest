@@ -86,6 +86,8 @@ CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 
 CONSOLE_ASSETS = {
     "cerulean-mark.png": "image/png",
+    "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
 }
 """The static files under `CONSOLE_PATH/` outside the built app (the mark, which the listener's
 pages and the Console's icon use), with their content types."""
