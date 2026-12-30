@@ -975,3 +975,82 @@ def test_the_id_of_a_set_given_in_another_way_names_its_temporary_files_in_the_s
     assert names and all(
         file_transfer.own_temporary(name, made.file_set_id) == name for name in names
     )
+
+
+def test_the_root_is_closed_when_the_download_ends_however_it_ends(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """The folder of the download is opened once as the root, and its handle
+    is closed when the download ends with an error and when it ends well: no
+    handle is left open. The closing is seen by a stand-in of the method
+    that closes the root, which says whether the handle was open."""
+    made = sent(tmp_path)
+    out = tmp_path / "out"
+    (out / "b").mkdir(parents=True)
+    (out / "b/c.txt").write_bytes(b"of another test")
+    closed = []
+    real = manifest.Root.close
+
+    def closing(root):
+        closed.append(not root.closed)
+        real(root)
+
+    monkeypatch.setattr(manifest.Root, "close", closing)
+
+    with pytest.raises(FileExistsError):
+        nest.download_files(made.file_set_id, out)
+    (out / "b/c.txt").write_bytes(b"of the test")
+
+    assert nest.download_files(made.file_set_id, out).state == "ready"
+
+    assert closed == [True, True]
+    assert files_in(out) == SORTED
+
+
+def test_a_link_and_a_folder_with_a_temporary_name_are_left_by_the_sweep_by_path(
+    tmp_path, request, monkeypatch
+):
+    """Where no folder can be opened, as on Windows, and each file of the
+    sweep is taken out by its path: a regular file with a temporary name of
+    this file set, more than a day old, is taken out of the folder of the
+    download. A link with such a name, which points to a file outside the
+    folder, and a folder with such a name are left, and the file the link
+    points to is left too."""
+    request.getfixturevalue("as_windows")
+    taken = []
+    real = os.unlink
+
+    def unlinking(name, **named):
+        taken.append(named.get("dir_fd"))
+        return real(name, **named)
+
+    monkeypatch.setattr(os, "unlink", unlinking)
+    ident = "00000000-0000-4000-8000-000000000009"
+    where = tmp_path / "out"
+    where.mkdir()
+    root = file_transfer.open_root(where)
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+
+    def temporary(place: int, random: str) -> Path:
+        return where / file_transfer.TEMPORARY.format(ident=ident, place=place, random=random)
+
+    old = temporary(1, "0123456789abcdef")
+    link = temporary(2, "fedcba9876543210")
+    folder = temporary(3, "aaaaaaaaaaaaaaaa")
+    old.write_bytes(b"of an earlier call")
+    link.symlink_to(outside)
+    folder.mkdir()
+    age = file_transfer._now() - 3 * file_transfer.DAY
+    for named in (old, link, folder):
+        os.utime(named, (age, age), follow_symlinks=False)
+
+    file_transfer.sweep_folders(root, (manifest.Entry("a.txt", 0, "0" * 64),), ident)
+
+    assert not old.exists()
+    assert link.is_symlink() and outside.read_bytes() == b"outside"
+    assert folder.is_dir()
+    assert taken == [None]

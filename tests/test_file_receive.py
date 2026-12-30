@@ -862,6 +862,65 @@ def test_a_folder_of_the_way_that_is_a_link_names_its_path_and_the_words_of_a_do
     assert os.listdir(target) == []
 
 
+def test_a_folder_that_another_download_made_first_is_kept_through_the_handles(
+    tmp_path, monkeypatch
+):
+    """Through the handles of the folders: another download makes a folder of
+    the way between the look that found nothing and the making of it. The
+    download that comes second does not end with the error of the system for
+    a file that is there: the folder is opened through the handle of the
+    folder above it and kept, and the folders under it are made the same
+    way."""
+    where = tmp_path / "out"
+    where.mkdir()
+    root = file_transfer.open_root(where)
+    real = os.mkdir
+    made = []
+
+    def making(name, *args, **named):
+        real(name, *args, **named)
+        made.append(named.get("dir_fd") is not None)
+        return real(name, *args, **named)
+
+    monkeypatch.setattr(os, "mkdir", making)
+
+    file_transfer.make_folders(root, files_under("x/y/z"))
+
+    assert made == [True, True, True]
+    found = sorted(str(found.relative_to(where)) for found in where.rglob("*"))
+    assert found == ["x", "x/y", "x/y/z"]
+
+
+def test_a_link_put_where_a_folder_is_wanted_is_not_followed_through_the_handles(
+    tmp_path, monkeypatch
+):
+    """Through the handles of the folders: between the look that found nothing
+    and the making of a folder of the way, a link to a folder is put where the
+    folder is wanted. The download does not follow the link: it ends with
+    `NotADirectoryError`, which names the path, and nothing is made in the
+    folder the link points to."""
+    where = tmp_path / "out"
+    where.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    root = file_transfer.open_root(where)
+    made = []
+
+    def making(name, *args, **named):
+        os.symlink(target, name, dir_fd=named["dir_fd"])
+        made.append(name)
+
+    monkeypatch.setattr(os, "mkdir", making)
+
+    with pytest.raises(NotADirectoryError) as failed:
+        file_transfer.make_folders(root, files_under("x/y/z"))
+
+    told = os.path.join(root.given, "x")
+    assert (failed.value.errno, failed.value.filename) == (errno.ENOTDIR, told)
+    assert made == ["x"]
+    assert (os.listdir(where), os.listdir(target)) == (["x"], [])
+
+
 def Record(place: int) -> FileRecord:
     """The record of the file of the page, at its place in the page."""
     return FileRecord(place, NAMED, len(BODY), hashlib.sha256(BODY).hexdigest())
