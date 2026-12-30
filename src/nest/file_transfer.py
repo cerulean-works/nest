@@ -1430,8 +1430,10 @@ def _receive_file(
     `root` ([`TEMPORARY`]), and say where that file is and which file it is.
     The caller that makes more tries calls this again with the same link: each
     try makes a new temporary file, and the one of the try before is removed
-    before, with any other ending. Nothing is written under
-    the real name of the file: that is the work of the step after, which also
+    before, with any other ending. An old temporary file that cannot be taken
+    out is left where it is, and the sweep of a later call on the folder
+    takes it out ([`sweep_folders`]). Nothing is written under the real name
+    of the file: that is the work of the step after, which also
     gives the file its name or takes it for one that is the same file.
 
     The link is one of the list of the files ([`checked`]): by its place, its path,

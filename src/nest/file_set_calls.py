@@ -1473,8 +1473,8 @@ def _sent(
     does not count no more file of the round starts: its link may have run out
     while its file waited, and so may the links of the files that wait still.
     The files being sent go on, and a file that waits between two of its tries
-    stops then. Nothing
-    of a dropped file reaches the store. A link that is not the link of the
+    makes its next try then, through its link. Nothing of a dropped file
+    reaches the store. A link that is not the link of the
     file at its place in `entries`, the files of the folder as they were
     walked, ends the send before any file is opened.
 
