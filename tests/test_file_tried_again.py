@@ -490,22 +490,38 @@ def nothing_left(tmp_path) -> None:
     assert [p.name for p in out.rglob("*") if p.is_file()] == []
 
 
+def changed_as_sent(monkeypatch, where) -> None:
+    """Changes the file `a.bin` of `where` while it is sent: from the side of
+    the body, after the first block of it was handed over. The last block is
+    held back until the end of the file is read again, so the change comes
+    before the store can get any of it. A change made by the stand-in after
+    it read the first part of the body comes at no fixed point: the bytes of
+    a file of two blocks fit into the sockets before the stand-in reads
+    them, and the whole file was sent at times before the change."""
+    real, handed = file_transfer._Body.read, [0]
+
+    def reading(body, size=-1):
+        got = real(body, size)
+        handed[0] += len(got)
+        if handed[0] >= len(BIG) // 2:
+            (where / "a.bin").write_bytes(b"other")
+        return got
+
+    monkeypatch.setattr(file_transfer._Body, "read", reading)
+
+
 def test_a_file_that_changes_while_it_is_sent_makes_one_request(
     store,  # noqa: F811
     served,  # noqa: F811
     tmp_path,
+    monkeypatch,
     pauses,
 ):
     """A file of two blocks changes after its first block went to the
     store. The store gets no last block of it, and the file is not tried
     again: one request is made, and the error of today ends the send."""
     where = folder(tmp_path, ("a.bin", BIG))
-
-    def changed(key):
-        if key.startswith(f"sets/{IDENT}/files/"):
-            (where / "a.bin").write_bytes(b"other")
-
-    store.during_put = changed
+    changed_as_sent(monkeypatch, where)
 
     with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
         nest.send_files(where)
