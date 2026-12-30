@@ -1396,6 +1396,8 @@ class SlurmPolicyTests(_LimitsBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(self.batch)
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
