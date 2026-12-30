@@ -569,55 +569,6 @@ def test_a_file_that_cannot_be_written_makes_one_request(
     nothing_left(tmp_path)
 
 
-@pytest.mark.parametrize(
-    "call", [file_set_calls.upload_links, file_set_calls.download_links], ids=["send", "download"]
-)
-def test_a_link_that_is_refused_before_any_request_is_not_tried_again(
-    store,  # noqa: F811
-    tmp_path,
-    monkeypatch,
-    pauses,
-    call,
-):
-    """A link that has no scheme is refused before any request is made, by
-    `urllib` in a send and by the SDK in a download. The file is not tried
-    again: the opener is never asked to make a request, and no pause is
-    made."""
-    where = folder(tmp_path, ("a.bin", BODY))
-    walked = file_transfer.walk(where)
-    sha = walked.entries[0].sha256
-    link = FileLink(0, "a.bin", len(BODY), sha, "of/the/test", {})
-    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
-    asked: list[str] = []
-    real = file_transfer._opener
-
-    class Refusing(urllib.request.BaseHandler):
-        """A part of the opener that says a request was made."""
-
-        handler_order = 100
-
-        def http_open(self, request):
-            asked.append(request.get_method())
-            raise AssertionError("a request was made")
-
-    def noting():
-        # A new opener each time: the one of the module is kept and shared.
-        opener = real.__wrapped__()
-        opener.add_handler(Refusing())
-        return opener
-
-    monkeypatch.setattr(file_transfer, "_opener", noting)
-    done = where if call is file_set_calls.upload_links else _taking(where, walked.entries)
-
-    with pytest.raises(FileTransferError, match="no request was made|could not be sent"):
-        file_set_calls._files_sent(
-            OnTheWire([link]), SET, 0, absent, done, 1, walked.entries, ask=call
-        )
-
-    assert asked == [] and store.link_requests == []
-    assert pauses.lengths == []
-
-
 def _taking(where, entries):
     """What is done on one file in a download into a folder opened for it."""
     return file_set_calls._taking(file_transfer.open_root(where), entries, SET)
@@ -684,6 +635,8 @@ def unrequestable(monkeypatch) -> list[str]:
             asked.append(request.get_method())
             raise AssertionError("a request was made")
 
+        https_open = http_open
+
     def noting():
         # A new opener each time: the one of the module is kept and shared.
         opener = real.__wrapped__()
@@ -698,6 +651,9 @@ REFUSED_LINK = "its link is one that no request can be made for, so no request w
 
 
 @pytest.mark.parametrize(
+    "call", [file_set_calls.upload_links, file_set_calls.download_links], ids=["send", "download"]
+)
+@pytest.mark.parametrize(
     "url",
     [
         "of/the/test",
@@ -705,6 +661,10 @@ REFUSED_LINK = "its link is one that no request can be made for, so no request w
         "http:///of/the/link",
         "http://of.the.test:port/of/the/link",
         "http://[::1",
+        "http://of.the.test/of the/link",
+        "http://of.the test/of/the/link",
+        "http://of.the.test/of\x1fthe/link",
+        "http://of.the\x1ftest/of/the/link",
     ],
     ids=[
         "no scheme",
@@ -712,23 +672,27 @@ REFUSED_LINK = "its link is one that no request can be made for, so no request w
         "no host",
         "a port that is no number",
         "not cut",
+        "a space in the path",
+        "a space in the host",
+        "a control character in the path",
+        "a control character in the host",
     ],
 )
-def test_a_link_of_a_send_that_no_request_can_be_made_for_ends_the_file(
+def test_a_link_that_no_request_can_be_made_for_ends_the_file(
     store,  # noqa: F811
     tmp_path,
     monkeypatch,
     pauses,
+    call,
     url,
 ):
-    """A link of a send that `urllib` refuses, or would ask for with another
-    scheme or no host, ends the file before any request is made: the link
-    is looked at first. `FileTransferError` names the file and says that no
-    request was made. Nothing of the link is on the error, the file is not
-    tried again, and neither the opener nor the store is asked for
-    anything. Before,
-    some of these links were tried again three times, as one the store
-    could not be reached, and another was asked for."""
+    """A link that no request can be made for, in a send and in a download,
+    ends the file before any request is made: the link is looked at first.
+    `FileTransferError` names the file and says that no request was made.
+    Nothing of the link is on the error, the file is not tried again, and
+    neither the opener nor the store is asked for anything; no name is
+    looked up. Before, some of these links were tried again three times, as
+    one the store could not be reached, and another was asked for."""
     where = folder(tmp_path, ("a.bin", BODY))
     walked = file_transfer.walk(where)
     sha = walked.entries[0].sha256
@@ -736,19 +700,24 @@ def test_a_link_of_a_send_that_no_request_can_be_made_for_ends_the_file(
     absent = (FileRecord(0, "a.bin", len(BODY), sha),)
     asked = unrequestable(monkeypatch)
 
+    def looking(*given, **named):
+        del given, named
+        raise AssertionError("a name was looked up")
+
+    monkeypatch.setattr(socket, "getaddrinfo", looking)
+    done = where if call is file_set_calls.upload_links else _taking(where, walked.entries)
+
     with pytest.raises(FileTransferError) as refused:
         file_set_calls._files_sent(
-            OnTheWire([link]),
-            SET,
-            0,
-            absent,
-            where,
-            1,
-            walked.entries,
-            ask=file_set_calls.upload_links,
+            OnTheWire([link]), SET, 0, absent, done, 1, walked.entries, ask=call
         )
 
-    assert str(refused.value) == f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
+    said = (
+        f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
+        if call is file_set_calls.upload_links
+        else f"The file a.bin (at place 0) could not be received: {REFUSED_LINK}"
+    )
+    assert str(refused.value) == said
     assert (refused.value.path, refused.value.place) == ("a.bin", 0)
     assert url not in str(refused.value) + repr(vars(refused.value))
     assert asked == [] and store.link_requests == []
@@ -762,10 +731,11 @@ def test_a_link_that_http_client_refuses_before_it_sends_anything_ends_the_file(
     pauses,
 ):
     """A link of a send whose path holds a control character is one that
-    `http.client` refuses before it sends anything. The send ends with the
-    error of a link refused before any request; nothing is looked up on the
-    network, the store is asked for nothing and the file is not tried
-    again. Before, the link was tried again three times."""
+    `http.client` refuses before it sends anything; the SDK refuses it
+    before that, in its look at the link. The send ends with the error of
+    a link refused before any request; nothing is looked up on the network,
+    the store is asked for nothing and the file is not tried again.
+    Before, the link was tried again three times."""
     where = folder(tmp_path, ("a.bin", BODY))
     walked = file_transfer.walk(where)
     sha = walked.entries[0].sha256

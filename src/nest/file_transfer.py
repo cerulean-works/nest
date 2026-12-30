@@ -806,8 +806,15 @@ def _no_request(url: str) -> bool:
     """Whether no request can be made for `url`, so that none is to be made
     or tried again: the link has no scheme that is HTTP or HTTPS, no host, a
     port that is no number or out of its range, or it cannot be cut into its
-    parts. It is looked at before any request: `urllib` refuses such a link
-    or asks for it wrongly, and the next try would end the same way."""
+    parts, or it holds a space or a character of control. It is looked at
+    before any request: `urllib` refuses such a link or asks for it wrongly,
+    and the next try would end the same way. `urllib` takes a tab, a line
+    break and a return out of a link before it cuts it, which makes another
+    link of it, and `http.client` refuses the others before it sends
+    anything; a space or a character of control in the name of the host
+    would be looked up on the network."""
+    if any(ord(character) < 0x21 or ord(character) == 0x7F for character in url):
+        return True
     try:
         parts = urllib.parse.urlsplit(url)
         scheme, host = parts.scheme, parts.hostname
@@ -1334,9 +1341,10 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
         [`errors.FileSetBusyError`]: The store refused the link, as it answers
             [`REFUSED`]. The file waits for a new round with a new link.
         [`errors.FileTransferError`]: No request was made for the link, as
-            it is not one of HTTP or HTTPS, has no host or a port that is no
-            number; the store answered another status
-            than one that takes the file or one of [`AGAIN`], could not be
+            it is not one of HTTP or HTTPS, has no host, a port that is no
+            number, or a space or a character of control; the store answered
+            another status than one that takes the file or one of [`AGAIN`],
+            could not be
             reached, or its answer could not be read to the end. No error
             keeps the link: the errors are made outside the blocks that handle
             an error of `urllib`, which would be the context of an error made
