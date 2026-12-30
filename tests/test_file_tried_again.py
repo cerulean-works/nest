@@ -1065,8 +1065,10 @@ def test_no_other_file_starts_while_the_caller_does_not_have_the_error_yet(
     assert store.link_requests == [METHOD[way]] * 3
     assert pauses.lengths == ABOUT
     if way == "download":
-        # The files of the set are those of the send that made it.
-        assert held(store) == [BODY, b"of the second file"]
+        # The files of the set are those of the send that made it, each once.
+        # The store keeps them in the order they came, and that send takes
+        # the two at once, so the order is not fixed.
+        assert sorted(held(store)) == sorted([BODY, b"of the second file"])
         nothing_left(tmp_path)
     else:
         assert held(store) == []
