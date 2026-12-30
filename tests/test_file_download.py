@@ -772,6 +772,23 @@ def test_a_name_windows_can_hold_is_not_refused(path):
     assert file_transfer.unheld_on_windows(path) is None
 
 
+def test_a_space_at_the_end_of_the_stem_does_not_hide_a_reserved_name():
+    """Windows reads no space at the end of the stem as part of a name, so
+    `NUL .txt` is the device `NUL`, as a name alone or in a folder. Before,
+    the stem was compared with the reserved names as it stood, and `NUL `
+    was not one of them."""
+    assert file_transfer.unheld_on_windows("NUL .txt") == "NUL .txt"
+    assert file_transfer.unheld_on_windows("out/NUL  .txt") == "NUL  .txt"
+
+
+def test_the_names_of_the_console_input_and_output_are_kept_by_windows():
+    """`CONIN$` and `CONOUT$`, the input and the output of the console, are
+    names Windows keeps for devices, as a name alone or in a folder. Before,
+    they were not among the reserved names."""
+    assert file_transfer.unheld_on_windows("CONIN$") == "CONIN$"
+    assert file_transfer.unheld_on_windows("out/CONOUT$") == "CONOUT$"
+
+
 def test_on_windows_a_path_windows_cannot_hold_ends_the_download_before_a_folder_is_made(
     served,  # noqa: F811
     store,  # noqa: F811

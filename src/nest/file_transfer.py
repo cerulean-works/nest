@@ -138,12 +138,12 @@ _WINDOWS_FORBIDDEN = frozenset(r'<>:"\|?*')
 backslash and a colon that names a drive are refused with them."""
 
 _WINDOWS_RESERVED = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
     | {f"{kind}{number}" for kind in ("COM", "LPT") for number in range(1, 10)}
 )
 """The names Windows keeps for devices, in any case and also with an ending
-after a dot, as `NUL.txt`. A digit in the form of an exponent, as `COM¹`,
-stands for the digit."""
+after a dot, as `NUL.txt`, and with spaces before the dot, as `NUL .txt`. A
+digit in the form of an exponent, as `COM¹`, stands for the digit."""
 
 _WINDOWS_DIGITS = str.maketrans("¹²³", "123")
 """How the digits in the form of an exponent are read in a reserved name."""
@@ -163,7 +163,7 @@ def unheld_on_windows(path: str) -> str | None:
     gives `C:x`, which leaves the folder, and the colon is a forbidden
     character."""
     for part in path.split("/"):
-        stem = part.partition(".")[0]
+        stem = part.partition(".")[0].rstrip(" ")
         if (
             not part
             or any(letter in _WINDOWS_FORBIDDEN or ord(letter) < 32 for letter in part)
