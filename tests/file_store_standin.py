@@ -79,6 +79,10 @@ class FileStore:
     they were made: `{"key", "id", "body"}` with `body` `None` for a delete
     marker. `put` makes a version without a request, to prepare a state.
     `failures` holds the type names of the stand-in's own errors.
+
+    A test sets configuration while requests are quiescent. Request handlers
+    snapshot their knobs under `_lock`; bucket, region, signing keys and the
+    server lifecycle stay fixed for the server's life.
     """
 
     def __init__(
@@ -265,6 +269,9 @@ class FileStore:
         or `None`. The signature is made again from the request as it came: the
         method, the path, the query, the headers the request names as signed, and
         the body's hash."""
+        with self._lock:
+            unchecked = set(self.unchecked)
+            now = self.now
         # The query as the signature is made over it: every parameter but the
         # signature, each name and value URI-encoded, in order of the names.
         pairs = sorted(
@@ -328,7 +335,7 @@ class FileStore:
             )
         )
         made = hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(made, given) and "signature" not in self.unchecked:
+        if not hmac.compare_digest(made, given) and "signature" not in unchecked:
             return "SignatureDoesNotMatch"
         if "X-Amz-Algorithm" in query_values:
             try:
@@ -337,7 +344,7 @@ class FileStore:
                 )
             except ValueError:
                 return "AuthorizationQueryParametersError"
-            if self.now() > end:
+            if now() > end:
                 # A link that is too old is refused, like any other.
                 return "AccessDenied"
         return None
@@ -345,7 +352,8 @@ class FileStore:
     # The answers, as a service gives them.
 
     def bucket_answer(self, name: str, query: dict[str, str]) -> tuple[int, str]:
-        setting = getattr(self, {"object-lock": "object_lock"}.get(name, name))
+        with self._lock:
+            setting = getattr(self, {"object-lock": "object_lock"}.get(name, name))
         if setting == "error":
             return 503, _error("SlowDown", "Please reduce your request rate.")
         if setting == "unsupported":
@@ -535,7 +543,7 @@ class _Handler(BaseHTTPRequestHandler):
                 with store._lock:
                     latest = [w for w in store.versions if w["key"] == key][-1:]
                     body = latest[0]["body"][: int(what["short"])] if latest else b""
-                    length = len(latest[0]["body"]) if latest else 0
+                    length = len(latest[0]["body"])
                 self.send_response(200)
                 self.send_header("Content-Length", str(length))
                 self.send_header("Connection", "close")
@@ -578,17 +586,19 @@ class _Handler(BaseHTTPRequestHandler):
         if refused:
             self._send(403, _error("AccessDenied", "Access Denied."))
             return
+        with store._lock:
+            during_put = store.during_put
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if store.during_put is None or self.command != "PUT":
+            if during_put is None or self.command != "PUT":
                 body = self.rfile.read(length)
             else:
                 first = self.rfile.read(min(length, PUT_PART))
         except ValueError, OSError:
             body, length, first = b"", 0, b""
-        if store.during_put is not None and self.command == "PUT":
+        if during_put is not None and self.command == "PUT":
             key = unquote(urlsplit(self.path).path).split("/", 2)[-1]
-            store.during_put(key)
+            during_put(key)
             try:
                 body = first + self.rfile.read(length - len(first))
             except OSError:
@@ -604,7 +614,9 @@ class _Handler(BaseHTTPRequestHandler):
         if status in (400, 403, 412) and self.command == "PUT":
             # The status a test set for an upload refused with this error code.
             code = text.partition("<Code>")[2].partition("</Code>")[0]
-            status = cast(_Server, self.server).store.uploads.get(code, status)
+            store = cast(_Server, self.server).store
+            with store._lock:
+                status = store.uploads.get(code, status)
         data = text.encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -633,12 +645,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, _error(code, "The request is not signed right."))
             return
         listed = self.command == "GET" and not key and query.get("list-type") == "2"
-        if listed:
-            with store._lock:
+        with store._lock:
+            if listed:
                 store.listings.append((query.get("prefix", ""), query.get("start-after", "")))
-        if (key or listed) and store.refusal is not None:
-            code = "AccessDenied" if store.refusal == 403 else "SlowDown"
-            self._send(store.refusal, _error(code, "The request is refused."))
+            refusal = store.refusal
+        if (key or listed) and refusal is not None:
+            code = "AccessDenied" if refusal == 403 else "SlowDown"
+            self._send(refusal, _error(code, "The request is refused."))
             return
         if self.command == "GET" and key and "uploadId" not in query:
             self._get(store, key)

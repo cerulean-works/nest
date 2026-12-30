@@ -109,6 +109,26 @@ def test_a_correct_upload_is_taken(store):
     assert [(v["key"], v["body"]) for v in store.versions] == [("dir/file", body)]
 
 
+def test_a_scripted_short_get_of_a_missing_key_sends_no_response(store):
+    store.then(short=2, status=200)
+    target = urlsplit(client(store).download_link("missing"))
+    assert target.hostname is not None and target.port is not None
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=20)
+    try:
+        connection.request("GET", f"{target.path}?{target.query}")
+        with pytest.raises(http.client.RemoteDisconnected):
+            connection.getresponse()
+    finally:
+        connection.close()
+
+    store.put("dir/file", b"faces")
+    store.then(short=2, status=200)
+    with urllib.request.urlopen(client(store).download_link("dir/file"), timeout=20) as response:
+        assert response.status == 200
+        assert response.headers["Content-Length"] == "5"
+        assert response.read(2) == b"fa"
+
+
 def test_concurrent_uploads_keep_every_object(store):
     """Real simultaneous writes cannot overwrite one another's store additions."""
     calls = [(f"dir/{number:04}", str(number).encode()) for number in range(1008)]
@@ -130,6 +150,40 @@ def test_concurrent_uploads_keep_every_object(store):
         f"dir/{number:04}" for number in range(1008)
     }
     assert store.failures == []
+
+
+class LockCheckedVersions(list):
+    """A versions list that makes an unlocked snapshot or replacement fail."""
+
+    def __init__(self, lock):
+        super().__init__()
+        self._lock = lock
+
+    def _check(self):
+        assert self._lock._is_owned(), "versions touched without the store lock"
+
+    def __iter__(self):
+        self._check()
+        return super().__iter__()
+
+    def __setitem__(self, key, value):
+        self._check()
+        super().__setitem__(key, value)
+
+
+def test_store_read_modify_write_uses_the_owning_lock(store):
+    # On the base this adds an unused lock: the unchecked snapshot then fails.
+    lock = getattr(store, "_lock", threading.RLock())
+    store._lock = lock
+    store.versions = LockCheckedVersions(lock)
+
+    store.put("dir/file", b"faces")
+
+    assert store.keys() == ["dir/file"]
+    with pytest.raises(AssertionError, match="versions touched without the store lock"):
+        list(store.versions)
+    with pytest.raises(AssertionError, match="versions touched without the store lock"):
+        store.versions[:] = []
 
 
 def test_other_bytes_than_the_link_signed_are_refused(store):
@@ -163,10 +217,54 @@ def test_a_second_upload_of_the_key_is_refused(store):
     assert [(v["body"]) for v in store.versions] == [body]
 
 
+def test_during_put_is_read_once_under_lock_and_called_without_it(store):
+    reads, calls = [], []
+
+    def changing(key):
+        calls.append((key, store._lock._is_owned()))
+
+    def reading(self):
+        reads.append(self._lock._is_owned())
+        return changing
+
+    with mock.patch.object(FileStore, "during_put", new=property(reading), create=True):
+        assert answer(*link(client(store))) == (200, "")
+
+    assert reads == [True]
+    assert calls == [("dir/file", False)]
+
+
 def test_a_link_after_its_lifetime_is_refused(store):
     url, headers, body = link(client(store))
     store.now = lambda: datetime.now(UTC) + timedelta(days=2)
     assert answer(url, headers, body) == (403, "AccessDenied")
+
+
+def test_refusal_is_read_once_under_the_store_lock(store):
+    reads = []
+
+    def reading(self):
+        reads.append(self._lock._is_owned())
+        return 503
+
+    with mock.patch.object(FileStore, "refusal", new=property(reading), create=True):
+        assert answer(*link(client(store))) == (503, "SlowDown")
+
+    assert reads == [True]
+
+
+def test_upload_status_mapping_is_read_once_under_the_store_lock(store):
+    reads = []
+    url, headers, body = link(client(store))
+
+    def reading(self):
+        reads.append(self._lock._is_owned())
+        return {"BadDigest": 501}
+
+    with mock.patch.object(FileStore, "uploads", new=property(reading), create=True):
+        assert answer(url, headers, b"x" * len(body)) == (501, "BadDigest")
+
+    assert reads == [True]
 
 
 def test_an_access_key_the_store_does_not_know_is_refused(store):
