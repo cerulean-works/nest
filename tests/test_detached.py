@@ -607,6 +607,8 @@ class CancellationTests(_Limited):
             (unknown.state, unknown.acknowledgement, unknown.error_kind),
             ("UNKNOWN", "UNKNOWN", "submission_unknown"),
         )
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         requested = self.cancel(status.execution_id)
         self.assertEqual((requested.outcome, requested.signalled), ("CANCEL_REQUESTED", False))
         self.assertEqual(requested.execution.state, "UNKNOWN")

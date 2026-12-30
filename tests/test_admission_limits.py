@@ -408,6 +408,7 @@ class LifecycleTests(_LimitsBase):
         )
 
     def test_unknown_outcome_keeps_its_reservation_until_reconciled(self):
+        self.enterContext(self.hpc.timeout_from_hung_command())
         # The hung submission needs a short SSH timeout; normal submissions keep
         # the base timeout so load cannot turn a slow success into an unknown.
         hung = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=2.0))
@@ -415,6 +416,9 @@ class LifecycleTests(_LimitsBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(lambda: self.batch(stub=stub))
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
+        self.assertEqual(len(self.sbatch_calls()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
@@ -1392,6 +1396,8 @@ class SlurmPolicyTests(_LimitsBase):
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         error = self.refused(self.batch)
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
