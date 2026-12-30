@@ -344,11 +344,12 @@ def _frame(title: str, body: str, *, root: str = "") -> str:
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
-        f'<link rel="icon" href="{CONSOLE_PATH}/cerulean-mark.png" type="image/png">'
+        f'<link rel="icon" href="{CONSOLE_PATH}/favicon.svg" type="image/svg+xml">'
+        f'<link rel="icon" href="{CONSOLE_PATH}/favicon.ico" sizes="any">'
         f'<link rel="stylesheet" href="{CONSOLE_STYLESHEET}"></head>'
         '<body class="listener-page"><main class="page-main"><div class="page-card">'
         f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'
-        f'<img src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="32" height="32"></a>'
+        f'<img src="{CONSOLE_PATH}/favicon.svg" alt="" width="32" height="32"></a>'
         f"<h1>{title}</h1>{body}"
         '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
         "</div></main></body></html>"
