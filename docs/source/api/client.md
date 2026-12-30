@@ -454,7 +454,9 @@ A call does this, in this order:
    Two paths of the set that differ by case only, in the name of a file or
    in that of a folder of its way, are refused with `FileTransferError` only
    where the folder cannot tell them apart; the error names the two paths
-   that differ.
+   that differ. Two paths that differ only as `casefold()` folds them, as
+   `straße` and `strasse`, are refused where the folder does not tell them
+   apart, and may then be refused where it does.
 5. The files that are there already are found. A file that is there and is
    the same file, with the size and the SHA-256 of the set, is kept and
    counts as done. A link, a folder or another file in its place, or a file
