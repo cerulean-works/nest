@@ -1,6 +1,6 @@
 import { formatLocale } from './i18n.ts';
 import { m } from './paraglide/messages.js';
-import type { LimitCeiling, LimitName, LimitUsage, ProjectLimit, ProjectLimits } from './types.ts';
+import type { LimitCeiling, LimitName, LimitUsage, ProjectLimits } from './types.ts';
 
 /**
  * Project usage limits (F02c), for the *Usage limits* page and the Platform ceilings page.
@@ -163,5 +163,3 @@ export const typedOf = (name: LimitName, value: number | null | undefined) =>
 	value === null || value === undefined
 		? ''
 		: String(isWalltime(name) ? Math.ceil(value / 60) : value);
-
-export type { ProjectLimit };
