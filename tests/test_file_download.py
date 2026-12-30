@@ -561,17 +561,24 @@ def test_a_folder_is_listed_once_for_the_pages_with_files_in_it(
     assert len(files_in(out)) == 1001
 
 
+@pytest.mark.parametrize("without_handles", [False, True], ids=["with handles", "by path"])
 def test_an_old_temporary_file_is_taken_out_before_the_first_file_is_read(
     served,  # noqa: F811
     store,  # noqa: F811
     tmp_path,
     monkeypatch,
+    request,
+    without_handles,
 ):
     """In every folder of the paths, a regular file with a temporary name of
     this file set that is more than a day old is taken out before the first
     file is read. A younger one and one of another file set are left as they
     are. Each folder is swept once in the call. The age is read with the
-    clock of the module, which the test steps."""
+    clock of the module, which the test steps. The sweep is made through the
+    handles of the folders and, as on Windows, by the path of each file in
+    its folder."""
+    if without_handles:
+        opened, _ = request.getfixturevalue("as_windows")
     clock = file_transfer._now
     monkeypatch.setattr(file_transfer, "_now", lambda: clock() + 2 * 3600)
     made = sent(tmp_path)
@@ -614,6 +621,8 @@ def test_an_old_temporary_file_is_taken_out_before_the_first_file_is_read(
         [path for path, _ in FILES] + [str(young.relative_to(out)), str(other.relative_to(out))]
     )
     assert events.count("swept") == 3
+    if without_handles:
+        assert opened and not any(opened)
     assert "swept" not in events[events.index("read") :]
 
 
