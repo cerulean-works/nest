@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -48,6 +49,7 @@ from .errors import (
     FileSetStateError,
     FileSetUnavailableError,
     FileSetUnknownError,
+    FileTransferError,
     RemoteAccessDeniedError,
     RpcTimeoutError,
     UnsupportedFeatureError,
@@ -363,14 +365,16 @@ class FileSetPage:
 
 
 def _id(text: str) -> str:
-    """`text` as the ID of a file set. `ValueError` when it is no UUID; nothing
-    was sent then."""
+    """`text` as the ID of a file set, in the small letters and the short form
+    that `str` gives of a UUID however it was written: the names of the
+    temporary files of a download are made from it. `ValueError` when it is no
+    UUID; nothing was sent then."""
     try:
-        UUID(text)
+        found = UUID(text)
     except TypeError, ValueError, AttributeError:
         pass
     else:
-        return text
+        return str(found)
     # Raised outside the block of the `except`, so that the error handled there is
     # not the context of this one.
     raise ValueError("file_set_id is not a valid UUID")
@@ -960,6 +964,88 @@ def files(act: _Act, file_set_id: str, number: int) -> tuple[tuple[FileRecord, .
     return tuple(FileRecord._read(record) for record in answer.files), after
 
 
+def _not_listed(text: str, path: str | None = None, place: int | None = None) -> FileTransferError:
+    """The error that ends a download before anything is written because the
+    files of the file set, as the Controller lists them, are not the ones of
+    the manifest that it accepted."""
+    return FileTransferError(
+        f"The files of the file set, as the Controller lists them, are not those of the "
+        f"manifest that it accepted: {text} Nothing was written.",
+        path,
+        place,
+    )
+
+
+def listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
+    """Every file of the file set `file_set_id`, in the order of their places,
+    read and checked before the first byte of a download of it is written.
+
+    Every page of the files is read ([`files`]) until no page follows. A file
+    that is in parts ends the reading at its page. Each page is built again
+    from its records as [`manifest.page`] writes it, and its SHA-256 is
+    compared with the hash of that page in the answer of [`pages`], in the
+    order of the pages. The pages are then checked as a whole manifest is
+    ([`manifest.check_manifest`]). Each link to download a file is compared
+    with the result by its place, its path, its size and its SHA-256 before it
+    is used.
+
+    Raises:
+        `errors.FileTransferError`: A file of the set is in parts, which
+            cannot be downloaded yet; a page built again from its records is
+            not the page whose hash the Controller accepted; the answer holds
+            another number of pages than the hashes do; or the records are
+            not those of a manifest. The path of the file is named.
+        `ValueError`: The ID of the file set is not a UUID; nothing is sent.
+        The errors of the calls: a file set that is not there or is not ready.
+    """
+    try:
+        return sum(_listed(act, file_set_id), ())
+    except FileTransferError as error:
+        _names(error, file_set_id)
+        raise
+
+
+def _listed(act: _Act, file_set_id: str) -> tuple[tuple[manifest.Entry, ...], ...]:
+    """The work of [`listed`], for the file set whose ID [`listed`] puts on
+    each of its errors: the files of each page, by page, as a download asks
+    for its links page by page."""
+    hashes = pages(act, file_set_id)
+    whole = []  # the pages, as bytes
+    found = []  # the files of each page
+    number = 0
+    while True:
+        records, after = files(act, file_set_id, number)
+        for record in records:
+            if record.size > manifest.PART_BYTES:
+                raise _not_listed(
+                    f"the file {manifest.shown(record.path)} is in parts, and a file in "
+                    "parts cannot be downloaded yet.",
+                    record.path,
+                    record.place,
+                )
+        page = [manifest.Entry(record.path, record.size, record.sha256) for record in records]
+        data = manifest.page(page, number)
+        if number >= len(hashes) or manifest.page_hash(data) != hashes[number]:
+            raise _not_listed(f"page {number} is not the page whose hash it accepted.")
+        whole.append(data)
+        found.append(tuple(page))
+        if after is None:
+            break
+        if after != number + 1:
+            raise _not_listed(f"page {after} comes where page {number + 1} is due.")
+        number = after
+    if len(whole) != len(hashes):
+        raise _not_listed(
+            f"it accepted {len(hashes)} page{'' if len(hashes) == 1 else 's'} and lists "
+            f"the files of {len(whole)}."
+        )
+    try:
+        manifest.check_manifest(whole)
+    except manifest.InvalidManifest as refused:
+        raise _not_listed(f"{refused} This is not a manifest.") from None
+    return tuple(found)
+
+
 def _flag(name: str, value: object) -> bool:
     """`value` as a flag named `name`, or `ValueError`."""
     if not isinstance(value, bool):
@@ -1241,6 +1327,18 @@ def _no_store(number: int) -> FileSetBusyError:
     )
 
 
+def _no_bytes(number: int) -> FileSetBusyError:
+    """The error that ends the download of page `number` when [`EMPTY_ROUNDS`]
+    rounds in a row gave no byte of a file of it: each link of it ran out before
+    its file was read, or the store refused it, and no refusal counted. It is
+    [`_no_store`] with the words of a download."""
+    return FileSetBusyError(
+        f"The file store gave no byte of a file of page {number} in {EMPTY_ROUNDS} rounds in"
+        " a row, and no refusal of a link counted: the links run out before their files"
+        " are read, or the store refuses them. Ask again later."
+    )
+
+
 def _whole(name: str, value: object) -> int:
     """`value` as a whole number named `name`, or `TypeError`."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -1313,15 +1411,21 @@ def _put_pages(act: _Act, ident: str, made: Sequence[bytes], first: int) -> None
         raise error
 
 
+OnFile = Callable[[FileLink, Callable[[], bool]], None]
+"""What is done on one file of a page: given its link and a function that says
+whether the round stopped. An upload sends the file from its folder; a download
+writes it into its folder."""
+
+
 def _sent(
     links: Iterable[FileLink],
-    root: manifest.Root | Path,
+    done: manifest.Root | Path | OnFile,
     jobs: int,
     tries: dict[int, int],
     entries: Sequence[manifest.Entry],
     issued: dict[int, float],
 ) -> tuple[FileLink, ...]:
-    """Sends the files of `links` from `root`, at most `jobs` at a time, and
+    """Sends the files of `links` from `done`, at most `jobs` at a time, and
     answers the links of the files that were not stored: those whose link the
     store refused and those that did not start. The third refusal of a file
     that counts, any other error, and Ctrl+C in the thread of the caller end
@@ -1345,7 +1449,13 @@ def _sent(
     its error reaches the thread of the caller: no file starts after that
     refusal, whatever the thread of the caller does then. One lock holds
     while a file is checked against the gate and begun, and while the gate
-    is closed."""
+    is closed.
+
+    `done` is the folder the files of an upload are sent from, or what is
+    done on one file of another way, as a download gives it: its link
+    and a function that says whether the round stopped. A file counts
+    as stored when what was done on it ended well.
+    """
     from . import file_transfer
 
     for link in links:
@@ -1360,20 +1470,30 @@ def _sent(
     gate = Lock()
     last = {place for place, count in tries.items() if count == LINK_TRIES - 1}
 
+    if callable(done):
+        action = done
+    else:
+
+        def sending(link: FileLink, stop: Callable[[], bool]) -> None:
+            """The action of an upload: the file is sent from `done`."""
+            file_transfer.send_file(link, done, stop=stop)
+
+        action = sending
+
     def counts(place: int) -> bool:
         """Whether a refusal of the link of `place` counts: its request began
         soon after the link was given."""
         return began[place] - issued.get(place, began[place]) < LINK_COUNTED_SECONDS
 
     def send(link: FileLink) -> None:
-        """Sends one file, unless the round stopped, or the gate to start files
-        was closed, before it started."""
+        """Does the action on one file, unless the round stopped, or the
+        gate to start files was closed, before it began."""
         with gate:
             if stopped.is_set() or no_start.is_set():
                 return
             began[link.place] = _now()
         try:
-            file_transfer.send_file(link, root, stop=stopped.is_set)
+            action(link, stopped.is_set)
             stored.add(link.place)
         except file_transfer._Stopped:
             # The round stopped, as another file failed or Ctrl+C came: the error
@@ -1445,42 +1565,53 @@ def _files_sent(
     ident: str,
     number: int,
     absent: Iterable[FileRecord],
-    root: manifest.Root | Path,
+    done: manifest.Root | Path | OnFile,
     jobs: int,
     entries: Sequence[manifest.Entry],
+    *,
+    ask: Callable[..., tuple[tuple[FileLink, ...], int | None]] | None = None,
 ) -> None:
-    """Sends the files of page `number` that `absent`, the answer of the files
-    missing, names, through the links the Controller gives for the page, which
-    are a link for every file of it. The links are checked against `entries`,
-    the files of the folder as they were walked, before a file is opened.
+    """Does on the files of page `number` that `absent` names what `done`
+    says, through the links `ask` asks for, which are a link for every
+    file of the page. Given a folder, the files are sent to the store
+    from it: that is a send of a folder. The links are checked against
+    `entries`, the files of the page as they were listed, before anything
+    is done on a file.
 
     A round is one pass over the files still waiting on the page, from the
     first of them on, over each answer of the links. Every needed link of an
     answer is used before the next answer is asked for. The pass ends after
     the first answer after which a file was refused, whether that refusal
-    counts or not: going on after a refusal made a store that refuses
-    everything take 252 seconds instead of 26, and healthy sends gained
-    nothing. This replaces what was said of a pass in point 4 of ruling
-    8195343418. A file whose link the store refused, and one that did not
+    counts or not. The files that wait still got their links at the same
+    time and waited as long or longer, so they are likely to be refused for
+    the same reason. Going on with them after a refusal only spends time, and
+    a send in which nothing is refused gains nothing by going on. A file
+    whose link the store refused, and one that did not
     start, waits for the next round, which asks for new links from the
     first file waiting on. A refusal that comes
     soon after its link was given counts towards [`LINK_TRIES`]. When
     [`EMPTY_ROUNDS`] rounds in a row store no file and count no refusal, the
     send ends: a page whose links run out before its files are sent would
-    else be asked for without end."""
+    else be asked for without end.
+
+    `ask` is the call that asks for the links of the page, from a place
+    on: `upload_links` when it is left out, `download_links` for a
+    download."""
+    if ask is None:
+        ask = upload_links
     waiting = {record.place for record in absent}
     tries: dict[int, int] = {}
     issued: dict[int, float] = {}
     empty = 0
     while True:
         kept = counted = 0
-        links, after = upload_links(act, ident, number, after=min(waiting))
+        links, after = ask(act, ident, number, after=min(waiting))
         while True:
             for link in links:
                 issued[link.place] = _now()
             before = sum(tries.values())
             needed = [link for link in links if link.place in waiting]
-            again = _sent(needed, root, jobs, tries, entries, issued)
+            again = _sent(needed, done, jobs, tries, entries, issued)
             waiting -= {link.place for link in needed} - {link.place for link in again}
             kept += len(needed) - len(again)
             counted += sum(tries.values()) - before
@@ -1488,12 +1619,13 @@ def _files_sent(
                 # The last answer of the page, or one after a refusal that does
                 # not count: no more file starts with the links of that answer.
                 break
-            links, after = upload_links(act, ident, number, after=after)
+            links, after = ask(act, ident, number, after=after)
         if not waiting:
             return
         empty = empty + 1 if not kept and not counted else 0
         if empty == EMPTY_ROUNDS:
-            raise _no_store(number)
+            # The words of the error follow the way the links were asked for.
+            raise (_no_store if ask is upload_links else _no_bytes)(number)
 
 
 def _finished(
@@ -1639,3 +1771,154 @@ def send_files(
         raise
     finally:
         opened.close()
+
+
+def _made(directory) -> None:
+    """Makes the folder `directory`, and the folders above it, where it is not
+    there, with the usual rights of the user as the umask leaves them. What is
+    there already is left as it is. The errors that name the folder as it was
+    given are made when it is opened after ([`file_transfer.open_root`])."""
+    with contextlib.suppress(OSError, TypeError):
+        os.makedirs(directory, exist_ok=True)
+
+
+def _taking(root: manifest.Root, entries: Sequence[manifest.Entry], ident: str) -> OnFile:
+    """What is done on one file in a download: it is read through its link into
+    the folder `root` ([`file_transfer.receive_file`]) and put under its real
+    name ([`file_transfer.keep_file`]). `entries` is the list of every file of
+    the set, by place in the set, as every link names its file by that place."""
+
+    def take(link: FileLink, stop: Callable[[], bool]) -> None:
+        from . import file_transfer
+
+        written = file_transfer.receive_file(link, entries, root, ident, stop=stop)
+        file_transfer.keep_file(link, written, root, ident)
+
+    return take
+
+
+def _missing(page: Sequence[manifest.Entry], first: int, kept: set[int]) -> tuple[FileRecord, ...]:
+    """The records of the files of `page` that are not kept as those there
+    already, with their place in the set. `first` is the place of the first
+    file of the page in the file set."""
+    return tuple(
+        FileRecord(first + place, entry.path, entry.size, entry.sha256)
+        for place, entry in enumerate(page)
+        if first + place not in kept
+    )
+
+
+def download_files(file_set_id: str, directory, *, jobs: int = 4) -> FileSet:
+    """Downloads the files of the file set `file_set_id`, which is `ready`,
+    into the folder `directory` under their paths, and answers the file set
+    as it was read. A file that is there already and is the same file is kept
+    and counts as done; anything else in its place ends the download with
+    `FileExistsError`, and nothing of the user is replaced.
+
+    The arguments are checked first, before anything is asked: `file_set_id`,
+    `directory` (its type and that it is not an empty text) and `jobs`. Then
+    the file set is read and the list of its files is read and checked before
+    anything is written. On Windows, a path with a name Windows cannot hold ends the
+    download there too. The folder is made where it is not there, with the folders
+    above it. The folders of the paths are made, and each of them is swept once
+    before the first file is read: temporary files that an earlier call of this set
+    left there, more than a day old, are taken out. Every name is looked at, and two
+    paths that differ by case only, of files or of folders of their ways, are
+    refused where the folder that holds them cannot tell them apart; each such
+    folder is asked itself. The room free in the folder is
+    compared with the bytes still to download where the system says how much is
+    free; a quota is not seen by that. Then each page is asked for its links and its
+    files are read, at most `jobs` at a time, each into a temporary file that is
+    given its real name when it is whole. A new file has no right to be run and the
+    rights the umask of the user leaves.
+
+    An error after the arguments were checked carries the ID of the file set
+    as `file_set_id` and names it in its last sentence. No link and no text
+    of the store is in any error.
+
+    Args:
+        file_set_id (`str`): The file set to download, by its ID.
+        directory: The folder the files are written into, as text, as bytes
+            or as a path object. It is made where it is not there.
+        jobs (`int`, *optional*): How many files are read at once, from 1 to
+            [`LARGEST_JOBS`].
+
+    Returns:
+        `FileSet`: The file set, as it was read before the download.
+
+    Raises:
+        `TypeError`: If `file_set_id`, `directory` or `jobs` is of a wrong type;
+            nothing was asked then.
+        `ValueError`: If `file_set_id` is no UUID, `directory` is an empty
+            text or `jobs` is out of its bounds; nothing was asked then. Also
+            when `directory` is not a folder and cannot be made.
+        `KeyboardInterrupt`: When Ctrl+C ends the download. The files that are
+            whole are kept, and one line on stderr says how to take the
+            download up again: call this again with the same ID and folder.
+        `FileExistsError`: A file that is not the same is in the place of a
+            file of the set, or the place of a folder of a path is taken by a
+            file; the path in the folder is on it.
+        [`errors.FileTransferError`]: The system cannot hold a name of a path,
+            or, on Windows, a name of a path is one Windows does not allow; a
+            name of a path has the form of a temporary file of this file set;
+            the free room of the folder is less than the bytes still to
+            download; a file of the set is in parts; the list of the files is
+            not the manifest the Controller accepted; the store answered
+            another status than the one that gives the file, could not be
+            reached, or the answer is not the file.
+        [`errors.FileSetError`]: If the Controller refused a call; the class
+            says which. [`errors.FileSetBusyError`] also ends the download
+            when the file store refused the link of a file three times.
+        `ConnectionError`: If the Controller cannot be reached.
+    """
+    from . import file_transfer  # here: that module takes `FileLink` from this one
+
+    ident = _id(_text("file_set_id", file_set_id))
+    count = _whole("jobs", jobs)
+    if not 1 <= count <= LARGEST_JOBS:
+        raise ValueError(f"jobs is from 1 to {LARGEST_JOBS}.")
+    # The folder is checked before anything is asked: its type and its name.
+    file_transfer.named_folder(directory)
+    # The root is opened once the list was read, and its handle is kept for
+    # the download: it is closed when the download ends, however it ends.
+    opened = None
+    try:
+        with _Act() as act:
+            found = get(act, ident)
+            pages = _listed(act, ident)
+            entries = sum(pages, ())
+            file_transfer.refuse_unheld_on_windows(entries)
+            file_transfer.refuse_own_temporary(entries, ident)
+            _made(directory)
+            opened = file_transfer.open_root(directory)
+            file_transfer.make_folders(opened, entries)
+            file_transfer.sweep_folders(opened, entries, ident)
+            file_transfer.held_names(opened, entries)
+            file_transfer.case_apart(opened, ident, entries)
+            kept = file_transfer.files_there(opened, entries)
+            file_transfer.check_space(
+                opened, sum(entry.size for place, entry in enumerate(entries) if place not in kept)
+            )
+            for number, page in enumerate(pages):
+                absent = _missing(page, sum(len(before) for before in pages[:number]), kept)
+                if absent:
+                    _files_sent(
+                        act,
+                        ident,
+                        number,
+                        absent,
+                        _taking(opened, entries, ident),
+                        count,
+                        entries,
+                        ask=download_links,
+                    )
+        return found
+    except KeyboardInterrupt:
+        file_transfer.tell_download_stopped(ident)
+        raise
+    except Exception as error:
+        _names(error, ident)
+        raise
+    finally:
+        if opened is not None:
+            opened.close()

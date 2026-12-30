@@ -25,10 +25,15 @@ from test_file_set_rpc import LIMITS, PRINCIPAL, PROJECT, SET
 
 from nest import file_objects, manifest
 from nest.authz import FileSetService, FileSetView
-from nest.authz.file_sets import MissingFile
+from nest.authz.file_sets import FileRecord, MissingFile
 
 # The classes the service raises, which `FileSetRpc` ends as a refusal.
-from nest.db.file_sets import FileSetHashError, FileSetStateError, Page
+from nest.db.file_sets import (
+    FileSetHashError,
+    FileSetNotFoundError,
+    FileSetStateError,
+    Page,
+)
 from nest.errors import ERROR_KIND_METADATA
 from nest.file_set_rpc import FileSetRpc
 from nest.files import FileBucketClient
@@ -42,9 +47,11 @@ ACTS = {
     "GetFileSetMissingFiles": "missing",
     "SealFileSet": "seal",
     "GetFileSetPages": "pages",
+    "GetFileSetFiles": "files",
+    "GetFileSetDownloadLinks": "download_links",
 }
-"""The act of the service behind each call of the protocol a send makes; a test
-may end any of them by itself."""
+"""The act of the service behind each call of the protocol a send or a
+download makes; a test may end any of them by itself."""
 
 
 def client_of(store: FileStore) -> FileBucketClient:
@@ -68,6 +75,13 @@ _SEALED_ALREADY = (
     "A file set that is ready is sealed already: the hash or the mark of keeping asked "
     "is not the one it has; delete the set and start a new one"
 )
+_NO_READY = "gives no file list and no download link"
+"""The words of the service (`authz/file_sets.py`) for a call made on a file
+set that is not ready."""
+_NO_SET = "No file set with that ID"
+"""The words of the service for a call made on a file set that is not there."""
+_NO_PAGE = "of the manifest was not accepted"
+"""The words of the service for a page that the file set has not."""
 
 
 class TransferService(FileSetServiceStandIn):
@@ -154,6 +168,41 @@ class TransferService(FileSetServiceStandIn):
             (place, entry) for place, entry in enumerate(self.entries) if first <= place < last
         ]
         return self.objects_kept.upload_links(set_id, placed)
+
+    def _ready(self, file_set_id: Any, number: int) -> list[tuple[int, manifest.Entry]]:
+        """What the service reads before it answers the files or the links of
+        page `number`, in its order: the set is there, is `ready` and has that
+        page; then the records of the page with the place of each file in the
+        set, read from the records kept here and not from the bucket.
+        """
+        if str(file_set_id) != str(SET):
+            raise FileSetNotFoundError(_NO_SET)
+        if self.state != "ready":
+            raise FileSetStateError(f"A file set that is {self.state} {_NO_READY}")
+        if not 0 <= number < len(self.hashes):
+            raise FileSetStateError(f"Page {number} {_NO_PAGE}")
+        first = number * manifest.PAGE_FILES
+        return [
+            (place, entry)
+            for place, entry in enumerate(self.entries)
+            if first <= place < first + manifest.PAGE_FILES
+        ]
+
+    def manifest_page(self, principal: Any, file_set_id: Any, number: int) -> Any:
+        """`manifest_page`: the records of page `number` of a set that is
+        ready, each with the place of its file in the set."""
+        self._kept("manifest_page", principal, file_set_id, number)
+        return [
+            FileRecord(place, entry.path, entry.size, entry.sha256)
+            for place, entry in self._ready(file_set_id, number)
+        ]
+
+    def download_links(self, principal: Any, file_set_id: Any, number: int) -> Any:
+        """`download_links`: one link for each record of page `number`, signed for
+        its file in the bucket alone."""
+        self._kept("download_links", principal, file_set_id, number)
+        placed = self._ready(file_set_id, number)
+        return self.objects_kept.download_links(str(file_set_id), placed)
 
     def _open(self) -> None:
         """A call that the service answers only while the file set is `uploading`."""

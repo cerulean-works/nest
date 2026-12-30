@@ -264,13 +264,14 @@ When a file ends the send with an error, or you press Ctrl+C while the files
 are sent, the files being sent stop at their next block and the files of
 that round that have not started are not sent, so nothing half sent is left
 in the file store. A send that takes the file set up again sends them then.
-The SDK waits for an answer of the file store with no limit of its own: each
-wait on the connection, to send bytes of a file or to read an answer, is at
-most 30 seconds. With a store that is silent, whether after a file was sent
-or after one that failed, the send normally ends within about 30 seconds,
-also when you press Ctrl+C; a second Ctrl+C does not make it shorter. A store
-that keeps sending single bytes, each within those 30 seconds, keeps the
-send waiting longer, with no fixed maximum.
+The SDK waits for an answer of the file store in single waits: each single
+wait on the connection, to send bytes of a file or to read an answer, ends
+after 30 seconds. The whole wait for an answer has no limit: a store that
+keeps sending single bytes, each within those 30 seconds, keeps the send
+waiting, with no fixed maximum. With a store that is silent, whether after a
+file was sent or after one that failed, the send normally ends within about
+30 seconds, also when you press Ctrl+C; a second Ctrl+C does not make it
+shorter.
 Ctrl+C ends the send with `KeyboardInterrupt`. The SDK then writes one line
 to stderr, which names the file set and says how to take the send up again:
 
@@ -321,9 +322,10 @@ took the file: the send then ends with `FileTransferError`:
 > be reached.
 
 An answer of 401, 403, 412 or of another error is read after the body broke
-off as before. A file small enough to be handed over in its whole before the
-store answered cannot be told from one the store took: the seal of the file set
-then finds the file missing. A store that answers a refusal and then neither
+off too, and the send then ends as that answer says. A file small enough to be
+handed over in its whole before the store answered cannot be told from one the
+store took: the seal of the file set then finds the file missing. A store that
+answers a refusal and then neither
 reads on nor closes the connection is answered as one that refused: the SDK
 reads that answer once its call ran out of time.
 
@@ -392,6 +394,140 @@ The errors of the arguments end a send before any call. A `label`, a
 `file_set_id`, a `jobs` or an `exclude` of a wrong type is `TypeError`; a
 field over its bound, a folder that holds no file and a pattern that matches
 no file are `ValueError`.
+
+### Download a file set
+
+`nest.download_files(file_set_id, directory)` reads every file of a file set
+that is `ready` into the folder `directory` of your machine, each one under
+its path in the set, and answers the `FileSet` as it was read before the
+download. The maker of the file set, an Owner or an Admin of the Project may
+download it, and a Member who did not make it and a Viewer may not ([File
+sets](../projects#file-sets)). The call needs a session of a User and names
+the Project in its call as the calls above do; it opens one connection for
+the whole download and closes it at its end.
+
+```python
+import nest
+
+got = nest.download_files(file_set_id, "data", jobs=4)
+```
+
+[[autodoc]] file_set_calls.download_files
+
+A call does this, in this order:
+
+1. `file_set_id`, `directory` and `jobs` are checked: the types, that the ID
+   is a UUID, that `jobs` is in its bounds and that `directory` is not an
+   empty text. Nothing is asked before that.
+2. The file set is read, then the list of its files is read and checked before
+   anything is written. Every page of the list is built again from its
+   records, and its hash is compared with the one the Controller accepted;
+   the pages are then checked as one manifest. A list that is not that
+   manifest ends the download with `FileTransferError` and nothing is
+   written.
+
+   A file in parts cannot be downloaded yet. The download ends with
+   `FileTransferError` before anything is written:
+
+   > The files of the file set, as the Controller lists them, are not those of
+   > the manifest that it accepted: the file big.bin is in parts, and a file
+   > in parts cannot be downloaded yet. Nothing was written.
+
+   On Windows, before the first folder of the download is made, every path
+   is checked against the names Windows allows. A path with a part that has
+   a character Windows refuses (`<`, `>`, `:`, `"`, `\`, `|`, `?` or `*`), a
+   control character, a name Windows keeps for a device (`CON`, `NUL`,
+   `COM1`…), or a dot or a space at its end ends the download with
+   `FileTransferError`, which names the path and the part. On Linux and
+   macOS such names are allowed. On every system, a path with a name in the
+   form of a temporary file of the set itself ends the download the same
+   way, before anything is written: the sweep of a later call would take a
+   file under that name out.
+
+3. The folder is opened. Where it is not there, it is made, with the folders
+   above it.
+4. The folders of the paths of the set are made, and each of them is swept
+   once, before the first file is read: the temporary files of this file set
+   that an earlier call left there and that are more than one day old are
+   taken out. Every name is looked at: a name the system cannot hold ends
+   the download with `FileTransferError`, which names the first such path.
+   Two paths of the set that differ by case only, in the name of a file or
+   in that of a folder of its way, are refused with `FileTransferError` only
+   where the folder cannot tell them apart; the error names the two paths
+   that differ. Each folder that holds two such paths is asked itself, in
+   the folder of the file or of the folder of its way, before any file of
+   the set is written: that one folder tells them apart says nothing of
+   another. Two paths that differ only as `casefold()` folds them, as
+   `straße` and `strasse`, are refused where the folder does not tell them
+   apart, and may then be refused where it does.
+5. The files that are there already are found. A file that is there and is
+   the same file, with the size and the SHA-256 of the set, is kept and
+   counts as done. A link (also one that points nowhere), a junction, a
+   folder or another file in its place, or a file where the set has a
+   folder, ends the download with `FileExistsError` or `NotADirectoryError`;
+   the path in the folder is on the error. Nothing of yours is replaced or
+   deleted. Where no folder can be opened, as on Windows, a link or a
+   junction is refused by its path, before it is followed: at a file of the
+   set and at every folder of the way.
+6. The room free in the folder is compared with the bytes of the files still
+   to download, where the system says how much is free. When less is free
+   than they need, the download ends with `FileTransferError`, which names
+   the folder and both numbers. A quota that gives you less room than that
+   number says is not seen by this check; a write or a close of a file that
+   then fails for want of space, on a full device or over a full quota, ends
+   the download with `FileTransferError` in the same way.
+7. Each page of the set is asked for its links to download, in the order of
+   the pages, and each file is read through its link, at most `jobs` at a
+   time. Each link is compared with the list of the files by its place,
+   before it is used. The file store is asked to send the file as it is,
+   with no compression. At most the size of the file is written, and its
+   SHA-256 is made while it is. Each link must be an `http` or `https` link:
+   any other ends the download with `FileTransferError` before a request is
+   made, and no error of a download keeps the link of a file or its text.
+
+   A file is written under a temporary name in the folder of its path, of
+   the form `.nest-<ID of the set>-<place>-<random>.part`, and given its
+   real name only when it is whole. Where the system cannot make a second
+   name for a file, the real name is looked at first and the temporary file
+   is renamed: a file that appears under the real name between the two is
+   replaced there. A file is not forced to the disk before it is given its
+   real name: after a power cut a file may be shorter than its size, and the
+   next call then refuses it as another file.
+
+   A call removes only the temporary files of its own file set that are more
+   than one day old. A temporary file of another set, of another form, or a
+   link or a folder with such a name is left as it is.
+
+**Another program in the folder.** Do not let another program change the
+files in the folder during a download, as this is not guarded against. Two
+downloads of the same file set into one folder stay supported.
+
+**A download taken up again.** A download that ends before its end, by an
+error, by a lost connection or by Ctrl+C, leaves the files that are whole in
+the folder. Call `nest.download_files()` again with the same ID and the same
+folder: each file that is there and is the same is kept, and only the others
+are read. After Ctrl+C one line on stderr says so:
+
+```text
+nest: the download of the file set <ID> stopped before it ended. Take it up again with nest.download_files("<ID>", the same folder): the files that are whole are kept.
+```
+
+**Rights.** A new file is made with no right to be run and with the rights
+that the umask of your user leaves of those you may have; a folder that is
+made gets the same. Nothing is changed on a file that is kept.
+
+**The errors of a download.** The errors of the arguments end a download
+before any call: a `file_set_id`, a `directory` or a `jobs` of a wrong type
+is `TypeError`; a `file_set_id` that is no UUID, a `directory` that is an
+empty text or a `jobs` out of its bounds is `ValueError`. Every
+error after that carries the ID of the file set as `file_set_id`, as does
+`ValueError` when the folder is not one and cannot be made. The errors of
+the Controller are those of [the next section](#the-rate-of-the-calls).
+`FileSetBusyError` also ends a download when the file store refused the link
+of a file three times, as it ends a send. `FileTransferError` ends one when
+the file store answered another status than the one that gives the file,
+could not be reached, sent a file that is shorter than its size, longer or
+of another SHA-256, or when the folder has no space left for a file.
 
 ## Errors, the rate of calls and the seal on file sets
 
@@ -480,9 +616,10 @@ the audit log when it is allowed, as its answer holds no name of a file.
 
 ### What is not there yet
 
-A folder is sent from end to end by `nest.send_files()`. No command of
-`nest` sends one, and a file of a set that is `ready` cannot be read
-back through the SDK: both come with later parts of file transfer.
+A folder is sent from end to end by `nest.send_files()`, and a file set
+that is `ready` is read back by `nest.download_files()`. No command of
+`nest` sends one or reads one back: both come with later parts of file
+transfer.
 [File sets](../projects#file-sets) on the page of Projects says who may do
 what with one.
 

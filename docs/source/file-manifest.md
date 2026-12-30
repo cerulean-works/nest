@@ -69,8 +69,13 @@ A path is refused when it is:
 - over 1,024 bytes in UTF-8, or holding a name over 255 bytes.
 
 Two names that differ by case only are both allowed, and so is a name that
-starts with a dot. What a download does with such names on macOS or Windows is
-decided separately.
+starts with a dot. A download writes such names only into a folder that tells
+them apart: before the first file is written, it tries two of them once in each
+folder that holds two such paths, and where one of those folders does not tell
+them apart, as on most folders of macOS and Windows, the download ends with
+`FileTransferError` and nothing is written. A path with a name in the form of a temporary file of the set itself
+(`.nest-<ID>-<place>-<random>.part`) is refused by a download before anything is
+written.
 
 A path may not repeat in a file set, and two paths may not be the same text
 after Unicode normalization. A path may not be both a file and a directory: `a`

@@ -959,12 +959,19 @@ class FileSetBusyError(FileSetError):
     ask again later.
 
     The kind is `busy`. The error also ends a send of a folder
-    (`nest.send_files`) when the file store refused the link of a file three
-    times: its message then names the file and its place in the file set, and
-    no kind is given. It ends the send as well when three rounds in a row over
-    a page stored no file and counted no refusal: the message then names the
-    page, and no kind is given either.
+    (`nest.send_files`) or a download of a file set
+    (`nest.download_files`) when the file store refused the link of a file
+    three times: its message then names the file and its place in the file
+    set, and no kind is given. It ends the send as well when three rounds in
+    a row over a page stored no file, or gave no byte of one, and counted no
+    refusal: the message then names the page, and no kind is given either.
+
+    Attributes:
+        file_set_id (`str | None`): The ID of the file set on an error of a
+            send or of a download; `None` on an error the Controller answered.
     """
+
+    file_set_id: str | None = None
 
 
 class FileSetUnavailableError(FileSetError):
@@ -1023,10 +1030,12 @@ class FileChangedError(ValueError):
 
 class FileTransferError(OSError):
     """
-    A file could not be sent to the file store through its link: the store
-    answered another status than the one that takes the file, it could not be
-    reached, its answer could not be read, the link is one that `urllib` refuses,
-    or the link is not the link of a file of the folder as it was walked.
+    A file could not be sent to the file store through its link or read from
+    it: the store answered another status than the one that takes the file or
+    gives it, it could not be reached, its answer could not be read, the link
+    is one that `urllib` refuses, or the link is not the link of a file of the
+    folder as it was walked or of the page as the store has it. A file that is
+    read may also come shorter than its size, longer, or with another SHA-256.
     Nothing was changed in the file set by the error.
 
     The message names the file and its place in the file set, and says what
@@ -1036,8 +1045,11 @@ class FileTransferError(OSError):
     its answer.
 
     Attributes:
-        path (`str`): The path of the file as the caller gave it.
-        place (`int`): The place of the file in the file set.
+        path (`str | None`): The path of the file as the caller gave it, or
+            `None` when the error is about the list of the files of a
+            download, which names no one file.
+        place (`int | None`): The place of the file in the file set, or
+            `None` when the error names no one file.
         status (`int | None`): The HTTP status the store answered, or `None`
             when the store answered none.
         file_set_id (`str`): On an error of `nest.send_files` after the
@@ -1045,7 +1057,15 @@ class FileTransferError(OSError):
             the ID of that set.
     """
 
-    def __init__(self, message: str, path: str, place: int, status: int | None = None):
+    file_set_id: str | None
+
+    def __init__(
+        self,
+        message: str,
+        path: str | None,
+        place: int | None,
+        status: int | None = None,
+    ):
         super().__init__(message)
         self.path = path
         self.place = place

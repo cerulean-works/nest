@@ -877,7 +877,11 @@ def as_windows(monkeypatch) -> tuple[list[bool], list[str]]:
     real_open, real_scandir = os.open, os.scandir
 
     def opening(name, *args, **kwargs):
-        if stat.S_ISDIR(os.stat(name).st_mode):
+        try:
+            is_folder = stat.S_ISDIR(os.stat(name).st_mode)
+        except FileNotFoundError:
+            is_folder = False
+        if is_folder:
             raise PermissionError(errno.EACCES, "Opening a folder is not allowed")
         opened.append(kwargs.get("dir_fd") is not None)
         return real_open(name, *args, **kwargs)
@@ -1001,7 +1005,7 @@ def test_a_folder_given_as_an_empty_text_is_no_folder_before_anything_is_opened(
     with pytest.raises(ValueError) as refused:
         nest.send_files(empty)
 
-    assert str(refused.value) == "The folder to send is named by an empty text."
+    assert str(refused.value) == "The folder is named by an empty text."
     assert opened == []
 
 
@@ -1071,6 +1075,29 @@ def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_as_given(t
         f"exclude took every file of the folder {escaped(root)}, so there is no file to send."
     )
 
+
+@pytest.mark.parametrize(
+    "name", ["a\nb", "a\x07b\x1bc\x7f"], ids=["line break", "bell, escape, del"]
+)
+def test_the_name_of_the_folder_is_escaped_in_the_errors_that_name_it_by_path(
+    tmp_path, as_windows, name
+):
+    """As on Windows, where no handle can be used: the folder is resolved by
+    its path, and the errors that name it as it was given write its name in
+    the same escaped form as where a handle is used."""
+    root = tree(tmp_path / name, "a.txt")
+    empty = tree(tmp_path / (name + "-empty"), "empty/")
+    missing = tmp_path / (name + "-missing")
+
+    for folder, said in [
+        (empty, "holds no file to send."),
+        (missing, "is not a folder."),
+        (root / "a.txt", "is not a folder."),
+    ]:
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(folder)
+        assert str(refused.value) == f"The folder {escaped(folder)} {said}"
+
     closed = tree(tmp_path / (name + "-closed"), "a.txt")
     closed.chmod(0o000)
     try:
@@ -1105,6 +1132,27 @@ def test_a_folder_given_as_bytes_is_opened_by_that_path(tmp_path):
         assert [entry.path for entry in walked.entries] == ["a.txt"]
         assert (walked.root.path, walked.root.given) == (root, str(root))
         assert walked.root.closed
+        with pytest.raises(ValueError) as refused:
+            file_transfer.walk(missing)
+        assert str(refused.value) == f"The folder {root / 'missing'} is not a folder."
+
+
+def test_a_folder_given_as_bytes_is_reached_by_its_path_where_no_handle_can_be_used(
+    tmp_path, as_windows
+):
+    """As on Windows: no folder is opened, and the files are reached by their
+    paths under the folder resolved once. A folder given as bytes, or by a path
+    object that answers bytes, is walked as when it is given as text, and an
+    error names it as text."""
+    opened, _ = as_windows
+    root = tree(tmp_path / "folder", "a.txt")
+    raw = os.fsencode(root)
+    for given, missing in [(raw, raw + b"/missing"), (AsPath(raw), AsPath(raw + b"/missing"))]:
+        walked = file_transfer.walk(given)
+
+        assert [entry.path for entry in walked.entries] == ["a.txt"]
+        assert (walked.root.path, walked.root.given) == (root, str(root))
+        assert opened and not any(opened)
         with pytest.raises(ValueError) as refused:
             file_transfer.walk(missing)
         assert str(refused.value) == f"The folder {root / 'missing'} is not a folder."

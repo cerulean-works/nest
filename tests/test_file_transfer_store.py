@@ -493,6 +493,46 @@ def test_a_store_that_takes_anything_keeps_the_bytes_of_a_file_that_did_not_chan
     assert keeping.length == str(len(body))
 
 
+class _Taking:
+    """An opener of a test that answers that the file was taken without reading
+    one byte of the body."""
+
+    status = 204
+
+    def open(self, request: urllib.request.Request, timeout: float) -> _Taking:
+        return self
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def test_an_opener_that_answers_the_file_taken_without_the_body_is_no_send(store, tmp_path):
+    """The ways of the SDK itself cannot reach the guard that says a 2xx answer
+    is no send when the body was not sent whole: a 2xx read after the body broke
+    off ends as "could not be reached", and the ordinary answer comes after the
+    body was read to its end. An opener of a caller that answers without
+    reading the body reaches it: the file does not count as sent."""
+    body = body_of(BLOCK)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.send_file(
+            link_for(store, body),
+            where.parent,
+            opener=cast(urllib.request.OpenerDirector, _Taking()),
+        )
+
+    assert str(failed.value) == (
+        "The file a.bin (place 0) could not be sent: the file store answered HTTP 204 before "
+        "the whole file was sent."
+    )
+    assert (failed.value.path, failed.value.place, failed.value.status) == ("a.bin", 0, 204)
+
+
 def test_a_file_changed_while_it_is_sent_leaves_no_whole_object_in_a_store_that_takes_anything(
     store, tmp_path
 ):
@@ -1724,6 +1764,222 @@ def test_no_file_starts_after_a_refusal_that_does_not_count_while_the_caller_wai
     assert held_bodies(store) == sorted(name.encode() for name in names)
 
 
+def test_the_lock_holds_the_gate_from_its_check_to_the_beginning_of_a_file(
+    store, tmp_path, monkeypatch
+):
+    """Two files, sent by two workers. The first file began and is being sent.
+    The worker of the second file then checks the gate and is about to note
+    that the file began. Only then does the first file refuse: a refusal that
+    does not count, and the worker that sees it closes the gate. One lock
+    holds from the check to the note and around the closing, so the gate is
+    not closed in between: the second file began before the gate was closed,
+    and it is sent."""
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b.bin", b"other"))
+    walked = file_transfer.walk(where)
+    links = [
+        link_for(store, body, name, place)
+        for place, (name, body) in enumerate([("a.bin", b"faces"), ("b.bin", b"other")])
+    ]
+    # The links ran out before their files began: no refusal counts.
+    issued = {place: file_set_calls._now() - 31.0 for place in (0, 1)}
+    inside, checking, closed = Event(), Event(), Event()
+    seen, asked = [], []
+    real_now, real_send = file_set_calls._now, file_transfer.send_file
+
+    class Noted(Event):
+        """An event of the round that tells when it was set."""
+
+        def set(self) -> None:
+            closed.set()
+            super().set()
+
+    class Second(ThreadPoolExecutor):
+        """A pool whose task of the second file starts only when the first file
+        is being sent."""
+
+        def submit(self, fn, /, *args, **kwargs):
+            if args[0].place != 1:
+                return super().submit(fn, *args, **kwargs)
+
+            def after():
+                assert inside.wait(5.0)
+                return fn(*args, **kwargs)
+
+            return super().submit(after)
+
+    def now() -> float:
+        # Called when a file is noted as begun, with the lock of the gate held.
+        # The call of the first file passes. That of the second file lets the
+        # first refuse from here, and waits to see whether the gate can be
+        # closed meanwhile.
+        if not inside.is_set():
+            return real_now()
+        checking.set()
+        seen.append(closed.wait(1.0))
+        return real_now()
+
+    def send(link, path, **kwargs):
+        asked.append(link.path)
+        if link.place == 0:
+            inside.set()
+            assert checking.wait(5.0)
+            raise file_transfer._refused(link, 1)
+        return real_send(link, path, **kwargs)
+
+    monkeypatch.setattr(file_set_calls, "_now", now)
+    monkeypatch.setattr(file_transfer, "send_file", send)
+    monkeypatch.setattr(file_set_calls, "Event", Noted)
+    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Second)
+
+    again = file_set_calls._sent(links, where, 2, {}, walked.entries, issued)
+
+    assert again == (links[0],)
+    assert sorted(asked) == ["a.bin", "b.bin"]
+    assert (seen, closed.is_set()) == ([False], True)
+
+
+def test_the_third_refusal_that_counts_stops_the_round_before_the_caller_knows(
+    store, tmp_path, monkeypatch
+):
+    """Two files, one at a time. The store refused the first file twice before;
+    its third refusal that counts ends the send. The worker that sees it stops
+    the round itself, before the thread of the caller reads that answer: the
+    second file, which waits in the queue, does not start. The caller gets its
+    first answer only after the task of the second file ended."""
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b.bin", b"other"))
+    walked = file_transfer.walk(where)
+    links = [
+        link_for(store, body, name, place)
+        for place, (name, body) in enumerate([("a.bin", b"faces"), ("b.bin", b"other")])
+    ]
+    issued = {place: file_set_calls._now() for place in (0, 1)}
+    tries = {0: file_set_calls.LINK_TRIES - 1}
+    ended, asked = Event(), []
+    real_done, real_send = file_set_calls.as_completed, file_transfer.send_file
+
+    def held(futures):
+        """`as_completed` of the round: the caller gets the first future only
+        after the task of the second file ended."""
+        done = real_done(futures)
+        first = next(done)
+        assert ended.wait(5.0), "The task of the second file did not end."
+        yield first
+        yield from done
+
+    def send(link, path, **kwargs):
+        asked.append(link.path)
+        return real_send(link, path, **kwargs)
+
+    class Ended(ThreadPoolExecutor):
+        """A pool that tells when the task of the second file ended."""
+
+        def submit(self, fn, /, *args, **kwargs):
+            if args[0].place != 1:
+                return super().submit(fn, *args, **kwargs)
+
+            def ended_task():
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    ended.set()
+
+            return super().submit(ended_task)
+
+    monkeypatch.setattr(file_transfer, "send_file", send)
+    monkeypatch.setattr(file_set_calls, "as_completed", held)
+    monkeypatch.setattr(file_set_calls, "ThreadPoolExecutor", Ended)
+    store.refuse_links = 1
+
+    with pytest.raises(FileSetBusyError, match="a.bin .* refused 3 times"):
+        file_set_calls._sent(links, where, 1, tries, walked.entries, issued)
+
+    assert asked == ["a.bin"]
+
+
+class Asked:
+    """The call that asks for the links of a page, for a test: the links of
+    `links` from the place `after` on, and where each ask began, with the
+    number of the page it names."""
+
+    def __init__(self, links):
+        self.links = links
+        self.after = []
+
+    def __call__(self, act, ident, number, *, after=0):
+        del act, ident
+        self.after.append((number, after))
+        return tuple(link for link in self.links if link.place >= after), None
+
+
+def test_the_loop_takes_the_action_on_a_file(tmp_path):
+    """A second action goes through the way of a page, in the place of the
+    folder of a send, as a download gives one. No store is here: no link is
+    made by one, no file is sent and none is written. One file at a time, so
+    the files are taken in the order of the page.
+
+    1. Each link of the files that wait is handed to the action, with a
+       function that says whether the round stopped.
+    2. A file whose action ends with `FileSetBusyError` waits for the next
+       round: the links are asked for from its place on, and the file is
+       handed to the action again.
+    3. An action that ends with an error of the system ends the page with
+       that error.
+    4. A file whose action ends with `FileSetBusyError` three times ends the
+       page with the error of a link that was refused three times.
+    """
+    where = folder(tmp_path, ("a.bin", b"faces"), ("b.bin", b"other"), ("c.bin", b"third"))
+    walked = file_transfer.walk(where)
+    links = [
+        FileLink(place, entry.path, entry.size, entry.sha256, "https://store.invalid/link", {})
+        for place, entry in enumerate(walked.entries)
+    ]
+    absent = tuple(
+        FileRecord(place, entry.path, entry.size, entry.sha256)
+        for place, entry in enumerate(walked.entries)
+    )
+
+    def page(asked, action):
+        """The way over the page with `action` on each file. No call leaves
+        the test: `asked` stands in for the call that asks for the links."""
+        return file_set_calls._files_sent(
+            file_set_calls._Act(), SET, 0, absent, action, 1, walked.entries, ask=asked
+        )
+
+    seen: list[tuple[int, bool]] = []
+    refused: list[int] = []
+
+    def once(link, stopped):
+        """Notes each call, and ends with `FileSetBusyError` on the second
+        file the first time it is handed to it."""
+        seen.append((link.place, stopped()))
+        if link.place == 1 and not refused:
+            refused.append(link.place)
+            raise FileSetBusyError("The store is busy.")
+
+    asked = Asked(links)
+    page(asked, once)
+
+    assert seen == [(0, False), (1, False), (2, False), (1, False)]
+    assert asked.after == [(0, 0), (0, 1)]
+
+    def no_space(link, stopped):
+        del link, stopped
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with pytest.raises(OSError, match="No space left on device") as failed:
+        page(Asked(links), no_space)
+    assert failed.value.errno == errno.ENOSPC
+
+    def busy(link, stopped):
+        del link, stopped
+        raise FileSetBusyError("The store is busy.")
+
+    asked = Asked(links)
+    with pytest.raises(FileSetBusyError, match="a.bin .* refused 3 times"):
+        page(asked, busy)
+    assert asked.after == [(0, 0), (0, 0), (0, 0)]
+
+
 def test_nest_send_files_sends_a_folder_and_is_the_call_of_the_module(store, served, tmp_path):
     where = folder(tmp_path, ("a.bin", b"faces"))
 
@@ -2081,6 +2337,32 @@ def test_an_answer_that_the_file_was_taken_after_the_body_broke_off_is_no_answer
     where.write_bytes(body)
     link = link_for(store, body)
     store.early = (200, BLOCK, held)
+
+    with pytest.raises(FileTransferError) as refused:
+        file_transfer.send_file(link, where.parent)
+
+    assert str(refused.value) == (
+        "The file a.bin (place 0) could not be sent: the file store could not be reached."
+    )
+    assert (refused.value.status, store.made) == (None, 0)
+    assert versions_at(store, link) == []
+
+
+@pytest.mark.parametrize("status", [200, 201, 204])
+def test_an_answer_of_201_or_204_after_the_body_broke_off_is_no_answer(
+    store, tmp_path, monkeypatch, status
+):
+    """The store answers 200, 201 or 204 after it read the first block of a
+    large file, and closes the connection at once, so that the body breaks off
+    while it is sent. Each answer that says the file was taken, whatever its
+    status, is no answer after that: the call ends as one the store could not
+    be reached, and the file is not taken as sent."""
+    monkeypatch.setattr(file_transfer, "SEND_SECONDS", 1.0)
+    body = body_of(40 * 1024 * 1024)
+    where = tmp_path / "a.bin"
+    where.write_bytes(body)
+    link = link_for(store, body)
+    store.early = (status, BLOCK, 0.0)
 
     with pytest.raises(FileTransferError) as refused:
         file_transfer.send_file(link, where.parent)
