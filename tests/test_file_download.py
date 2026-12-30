@@ -1565,3 +1565,38 @@ def test_a_close_that_fails_after_the_create_of_a_name_of_the_case_takes_the_fil
     assert failed.value.errno == errno.EIO
     assert asking_for == {"GET": 0}
     assert files_in(out) == []
+
+
+@pytest.mark.parametrize(
+    ("paths", "first", "second"),
+    [(("A/x.txt", "a/y.txt"), "A", "a"), (("sub/A.txt", "sub/a.txt"), "sub/A.txt", "sub/a.txt")],
+)
+def test_a_file_under_the_capital_name_of_the_try_of_the_case_is_left_as_it_is(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    paths,
+    first,
+    second,
+):
+    """A file is there already under the capital name that the try of two
+    paths which differ by case only would make, and under no other: the
+    download ends with `FileTransferError`. No file was written and none
+    was asked for, and the file that was there is left as it was."""
+    sent = nest.send_files(folder(tmp_path, (paths[0], b"faces"), (paths[1], b"of the test")))
+    out = tmp_path / "out"
+    (out / os.path.dirname(first)).mkdir(parents=True)
+    name = file_transfer.TEMPORARY.format(
+        ident=sent.file_set_id, place=0, random="0123456789abcdef"
+    ).upper()
+    (out / os.path.dirname(first) / name).write_bytes(b"of another call")
+    monkeypatch.setattr(file_transfer.secrets, "token_hex", lambda width: "0123456789abcdef")
+    asking_for, _ = told(monkeypatch)
+
+    with pytest.raises(FileTransferError) as refused:
+        nest.download_files(sent.file_set_id, out)
+
+    assert (refused.value.path, refused.value.place) == (first, 0)
+    assert asking_for == {"GET": 0}
+    assert files_in(out) == [(os.path.join(os.path.dirname(first), name), b"of another call")]
