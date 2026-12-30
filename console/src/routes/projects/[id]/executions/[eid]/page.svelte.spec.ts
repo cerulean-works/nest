@@ -167,6 +167,36 @@ async function open(eid: string, state?: string) {
 	};
 }
 
+/** What the page copies; null when it offers nothing to copy. Once used, the button says so. */
+async function copied(page: Awaited<ReturnType<typeof open>>) {
+	const button = page.view.container.querySelector<HTMLButtonElement>(
+		'button:is([aria-label="Copy log"], [aria-label="Copied"])'
+	);
+	if (!button) return null;
+	const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	button.click();
+	await settled();
+	const text = write.mock.lastCall?.[0] ?? null;
+	write.mockRestore();
+	return text;
+}
+
+/** Cancels the run of `page`; its state is only read again when `reloaded` is called. */
+async function cancelHeld(page: Awaited<ReturnType<typeof open>>) {
+	let done!: () => void;
+	navigation.reload = () => new Promise<void>((resolve) => (done = resolve));
+	await page.press('Cancel run');
+	await page.press('Cancel run');
+	await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+	return async () => {
+		await page.view.rerender({ data: opened(FIRST, 'CANCELLED') } as PageProps);
+		done();
+		await settled();
+	};
+}
+
+const FAILURE = { error: 'x', reason: 'x', message: 'the older failure' };
+
 beforeEach(() => {
 	asked = holdRequests();
 });
@@ -395,6 +425,20 @@ describe('a refresh of the run', () => {
 		}
 	);
 
+	it('that ended before the run was cancelled does not hide its new state', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('printed'));
+		await page.press('Refresh');
+		await runs()[0].answer(detail(FIRST, 'RUNNING'));
+		await of('output')[1].answer(log('printed'));
+		await (
+			await cancelHeld(page)
+		)();
+		const summary = page.view.container.querySelector('[aria-label="Execution summary"]')!;
+		expect(summary.textContent).toContain('Cancelled');
+		expect(summary.textContent).not.toContain('Running');
+	});
+
 	it('can be made again at once after the run was cancelled', async () => {
 		const page = await cancelled();
 		expect(page.refreshing()).toBe(false);
@@ -558,6 +602,55 @@ describe('a read that never ends', () => {
 			expect(page.text()).toContain('Cancelled');
 		}
 	);
+
+	it('after a cancellation leaves nothing from before it, on show or to copy', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		// The first read of the output is still on its way, with the build log on show.
+		await page.tab('build');
+		await of('build')[0].answer(log('built before'));
+		expect(await copied(page)).toBe('built before');
+		const reloaded = await cancelHeld(page);
+		await reloaded();
+		await of('output')[0].answer(log('printed before'));
+		expect(await copied(page)).toBeNull();
+		await page.tab('output');
+		expect(await copied(page)).toBeNull();
+		await pass(120_000);
+		for (const which of ['output', 'build'] as const) {
+			await page.tab(which);
+			expect(of(which)).toHaveLength(2);
+			expect(page.text()).toContain('Nest couldn’t be reached');
+			expect(page.text()).not.toMatch(/(built|printed) before/);
+			expect(await copied(page)).toBeNull();
+		}
+	});
+
+	it.each(['output', 'worker', 'build'] as const)(
+		'leaves the page usable when a poll reads the %s log while a cancelled run is read again',
+		async (which) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('printed'));
+			if (which !== 'output') {
+				await page.tab(which);
+				await of(which)[0].answer(log('the older text'));
+			}
+			const reloaded = await cancelHeld(page);
+			await pass(10_000);
+			await runs()[0].answer(detail(FIRST, 'RUNNING'));
+			expect(of(which)).toHaveLength(2);
+			await reloaded();
+			expect(of(which)).toHaveLength(3);
+			await of(which)[1].answer(log('the older text'));
+			// With the build log on show, the poll goes on to the output.
+			if (which === 'build') await of('output').at(-1)!.answer(log('printed'));
+			expect(page.refreshing()).toBe(false);
+			expect(page.text()).not.toContain('the older text');
+			expect(await copied(page)).toBeNull();
+			await of(which)[2].answer(log('the newer text'));
+			expect(page.text()).toContain('the newer text');
+			expect(await copied(page)).toBe('the newer text');
+		}
+	);
 });
 
 describe.each(['cancel', 'refresh'] as const)('another log opened during a %s', (how) => {
@@ -622,3 +715,50 @@ describe('the cancel dialog', () => {
 		await expect.poll(() => document.querySelector('[role=alertdialog]')).toBeNull();
 	});
 });
+
+describe.each(['output', 'worker', 'build'] as const)(
+	'the %s log on show when the run is cancelled',
+	(which) => {
+		it.each(['answered', 'failed', 'is still on its way'])(
+			'is read again when its first read %s',
+			async (how) => {
+				const page = await open(FIRST, 'RUNNING');
+				if (which !== 'output') await page.tab(which);
+				const first = of(which)[0];
+				if (how === 'answered') await first.answer(log('the older text'));
+				if (how === 'failed') {
+					await first.answer(FAILURE, 503);
+					expect(page.text()).toContain('the older failure');
+				}
+				const reloaded = await cancelHeld(page);
+				expect(of(which)).toHaveLength(1);
+				await reloaded();
+				expect(of(which)).toHaveLength(2);
+				expect(page.text()).toContain('Reading');
+				if (how === 'is still on its way') await first.answer(log('the older text'));
+				expect(page.text()).not.toContain('the older');
+				expect(await copied(page)).toBeNull();
+				await of(which)[1].answer(log('the newer text'));
+				expect(page.text()).toContain('the newer text');
+				expect(await copied(page)).toBe('the newer text');
+				expect(of(which)).toHaveLength(2);
+			}
+		);
+
+		it('is not read when the page is left before the run is read again', async () => {
+			const page = await open(FIRST, 'RUNNING');
+			if (which !== 'output') await page.tab(which);
+			await of(which)[0].answer(log('printed'));
+			let done!: () => void;
+			navigation.reload = () => new Promise<void>((resolve) => (done = resolve));
+			await page.press('Cancel run');
+			await page.press('Cancel run');
+			await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+			const before = asked.length;
+			page.view.unmount();
+			done();
+			await settled();
+			expect(asked).toHaveLength(before);
+		});
+	}
+);

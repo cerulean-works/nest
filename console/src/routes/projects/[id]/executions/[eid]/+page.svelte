@@ -206,26 +206,12 @@
 		buildLogLoading = false;
 	}
 
-	/** Reads the log on show again; the others are read again when they are next shown. */
-	async function readLogs(current: () => boolean) {
-		if (!current()) return;
-		// Decided once: the reader may open another tab while a log is being read.
-		if (logTab !== 'build') clearBuildLog();
-		else if (readsBuildLog) await readBuildLog();
-		if (current() && reads(shown)) {
-			clearLog(shown === 'output' ? 'worker' : 'output');
-			await readLog(shown);
-		}
-	}
-
 	/** Cancels the run, then reads the page and the logs again: what was read before is out of date. */
 	async function cancel() {
-		let current = () => false;
 		await change(
 			async () => {
 				const outcome = await post<CancelOutcome>(`${path}/cancel`);
-				// Left meanwhile: there is no page to read again.
-				if (!left) current = newest.run.start();
+				newest.run.drop();
 				refreshing = false;
 				fresh = null;
 				return outcome;
@@ -233,8 +219,11 @@
 			(r) =>
 				(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
 		);
-		// Not waited for: the dialog closes now.
-		void readLogs(current);
+		// Emptied once the page has the new state: each log is read again when it is shown, the one
+		// on show at once. Nothing from before the cancellation is left, also if that read fails.
+		clearLog('output');
+		clearLog('worker');
+		clearBuildLog();
 	}
 
 	async function refresh() {
@@ -265,7 +254,14 @@
 				}
 				refreshError = describe(error);
 			}
-			await readLogs(current);
+			// Decided once: the reader may open another tab while a log is being read. A log not on
+			// show is read again when it is next shown.
+			if (logTab !== 'build') clearBuildLog();
+			else if (readsBuildLog) await readBuildLog();
+			if (current() && reads(shown)) {
+				clearLog(shown === 'output' ? 'worker' : 'output');
+				await readLog(shown);
+			}
 		} finally {
 			if (current()) refreshing = false;
 		}
@@ -297,9 +293,7 @@
 			}, 10_000);
 		return () => clearInterval(timer);
 	});
-	let left = false;
 	onDestroy(() => {
-		left = true;
 		for (const read of Object.values(newest)) read.drop();
 		clearInterval(timer);
 	});
