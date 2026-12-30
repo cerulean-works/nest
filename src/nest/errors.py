@@ -320,9 +320,12 @@ class RemoteCommandError(InfrastructureError):
 
     Attributes:
         returncode (`int`, *optional*): Exit status reported by SSH.
+        before_sbatch (`bool`): The command was to run `sbatch` and ended before it, so no
+            Slurm job was started. Known only in the Controller.
     """
 
     kind = "remote_command_error"
+    before_sbatch = False
 
     def __init__(self, message: str, *, returncode: int | None = None, job_id: int | None = None):
         """
@@ -339,11 +342,11 @@ class RemoteCommandError(InfrastructureError):
 
 class SlurmSubmissionRefusedError(RemoteCommandError):
     """
-    Slurm refused the job at submission on a CPU-only Platform, for example because
-    the partition's QoS denies a job above a limit (`DenyOnLimit`). Nothing was
-    submitted. The message carries Slurm's own reason with every host, address,
-    path, account and partition name removed (see
-    [`backends.slurm.submission_refusal`]). Also a [`errors.RemoteCommandError`].
+    `sbatch` failed on a CPU-only Platform, for example because the partition's QoS denies a
+    job above a limit (`DenyOnLimit`). The run has no Slurm job if the message names Slurm's
+    reason; otherwise nothing is known about the job. In the Controller the message is the
+    output of `sbatch`, for its log ([`error_texts.call_text`]). Also a
+    [`errors.RemoteCommandError`].
     """
 
     kind = "slurm_submission_refused"
@@ -377,8 +380,8 @@ class SubmissionUnknownError(InfrastructureError):
     """
     `sbatch` may or may not have submitted a job; Nest did not receive a job ID.
 
-    Raised when SSH times out during submission, SSH disconnects after the remote
-    command started, or `sbatch` succeeds without printing a job ID. Nest never
+    Raised when SSH times out during submission, is ended by a signal or loses its
+    connection, or `sbatch` succeeds without printing a job ID. Nest never
     resubmits automatically. Check the queue and the execution directory named
     in the message before submitting again.
     """
@@ -476,8 +479,8 @@ class DatabaseUnavailableError(InfrastructureError):
     """
     The Controller's PostgreSQL database could not record the request.
 
-    Raised before any SSH or Slurm side effect, so nothing was submitted and the
-    request can be retried once the database is reachable again.
+    Raised before the run's `sbatch`, so the request can be retried once the database is
+    reachable again.
     """
 
     kind = "database_unavailable"

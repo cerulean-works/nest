@@ -136,7 +136,9 @@ reference to check, never as authority.
 - **No existence leaks.** The Project check comes first, so a non-member learns
   nothing about a Project's Platforms. A Platform the caller may not use is
   answered exactly like one that does not exist, and no host, port, host key or
-  SSH option is ever returned to a caller.
+  SSH option is ever returned to a caller. An error message is the text of the error's
+  kind; the full error is in the Controller log and, for a run, in its record, which a
+  Platform administrator who may read the run's output sees.
 - **Separate authorities.** No Project role, Organization role or `platform_admin`
   makes a Platform eligible, changes the catalog through an API, or grants a UNIX
   account, a Slurm account or any other HPC identity. Catalog changes are

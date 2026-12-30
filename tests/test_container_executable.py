@@ -687,13 +687,16 @@ def test_a_remote_error_still_reports_under_singularity(start, hpc):
     assert caught.value.remote_message == "bad shard"
 
 
-def test_worker_protocol_error_is_the_refusal_type():
+def test_worker_protocol_error_is_the_refusal_type(caplog):
     backend = _backend("singularity")
     with (
+        caplog.at_level("ERROR", logger="nest"),
         mock.patch.object(backend, "_worker_declares", return_value=False),
-        pytest.raises(WorkerProtocolError, match="CONTAINER_EXECUTABLE"),
+        pytest.raises(WorkerProtocolError, match="CONTAINER_EXECUTABLE") as caught,
     ):
         backend.require_worker_features(distributed=False, source=False)
+    # The program is the operator's setting, so it is named in the log.
+    assert "singularity" in caplog.text and "singularity" not in str(caught.value)
     with mock.patch.object(backend, "_worker_declares") as declares:
         _backend().require_worker_features(distributed=False, source=False)
         declares.assert_not_called()

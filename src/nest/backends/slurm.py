@@ -4,7 +4,7 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -35,6 +35,7 @@ from ..config import (
     slurm_job_name,
 )
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
+from ..error_texts import BEFORE_SBATCH, BUILD_NOT_READY, CANCEL_FAILED, CONTAINER_TEXT
 from ..errors import (
     ExecutionTimeoutError,
     InfrastructureError,
@@ -157,7 +158,63 @@ _KEPT_SCHEDULER_VARIABLE = "SLURM_CONF"
 _SCHEDULER_NAME = "(" + "|".join(_SCHEDULER_VARIABLES) + ")_[A-Za-z0-9_]*"
 
 _SUBMIT_MARKER = "nest-sbatch-started"
-"""Printed before `sbatch` so an SSH failure can show whether submission began."""
+"""Printed before `sbatch`. In the output, it shows that the submission began. Missing, it
+only shows that it did not when the command itself ended, not when SSH did."""
+
+_NO_SESSION = re.compile(
+    r"(?:^|\n)(?:"
+    r"ssh: connect to host \S+ port \S+: [^\n]+"
+    r"|ssh: Could not resolve hostname [^\n]+"
+    r"|(?:kex_exchange_identification|banner exchange): [^\n]+"
+    r"(?:\nConnection (?:closed|reset) by [^\n]+)?"
+    r"|Connection timed out during banner exchange(?:\nConnection to [^\n]+ timed out)?"
+    r"|Unable to negotiate with [^\n]+"
+    r"|Host key verification failed\."
+    r"|\S+@\S+: Permission denied \([a-z,-]+\)\."
+    r"|Received disconnect from [^\n]+: Too many authentication failures"
+    r"(?:\nDisconnected from [^\n]+)?"
+    r"|\S+: terminating, [0-9]+ bad configuration options"
+    r")\n*\Z"
+)
+"""How the errors of `ssh` end when it never had a session, so no remote command started
+(OpenSSH 9.6: `ssh.c`, `sshconnect.c`, `sshconnect2.c`, `kex.c` and `readconf.c`). A session
+that is lost can end with `Connection reset by ...`, which a login can too, or with nothing,
+when it is that of a control socket (`packet.c`, `clientloop.c`, `mux.c`). If the last thing a
+login script prints is one of these lines, a session lost without a line of its own looks
+the same."""
+
+_NO_CONTROL_SOCKET = "Connection closed by UNKNOWN port 65535"
+"""All that `ssh` prints when the control socket of
+[`backends.transport.LocalOpenSSHTransport`] is gone, or a `ProxyCommand` ended without a
+word."""
+
+_PROXY_REFUSED = re.compile(
+    r"(?:^|\n)nc: (?:"
+    r"connection failed, SOCKSv5 error: [^\n]+"
+    r"|authentication method negotiation failed"
+    r"|read failed \([0-9]+/(?:3|4|6|18)\): [^\n]+"
+    r"|getaddrinfo for host \"[^\n]+\" port [^\n]+: [^\n]+"
+    r")\nConnection closed by UNKNOWN port 65535\n*\Z"
+)
+"""How the errors of `ssh` end when its `ProxyCommand` is `nc -X 5` and `nc` got no connection
+from the proxy. `nc` prints these lines only before it passes data on (netcat-openbsd 1.219
+to 1.229: `socks.c`, and `remote_connect` in `netcat.c`). It says nothing about a proxy that
+refuses the connection itself, which leaves only the last line."""
+
+_MASTER_LOST = "read from master failed: "
+"""`ssh` asked the master of a control socket for a session and got no answer (`mux.c`). It
+then connects by itself, so its last line says nothing about the first session."""
+
+
+def _never_connected(stderr: str) -> bool:
+    """Whether the errors of `ssh`, after exit status 255, show that it had no session."""
+    text = stderr.replace("\r", "")
+    if text.strip() == _NO_CONTROL_SOCKET:
+        return True
+    if _MASTER_LOST in text:
+        return False
+    return _NO_SESSION.search(text) is not None or _PROXY_REFUSED.search(text) is not None
+
 
 _SQUEUE_FORMAT = "%T|%r|%P|%q|%a|%N"
 """`squeue` fields: state, reason, partition, QoS, account, and allocated nodes
@@ -655,8 +712,63 @@ class LogWindow:
         return self.offset + len(self.data) if self.end is None else self.end
 
 
+UNKNOWN_STATE = "UNKNOWN"
+"""The state of a job neither `squeue` nor `sacct` knows, or whose state has no usual form."""
+
+_STATE = re.compile(r"[A-Z][A-Z_]{1,31}\+?(?: by [0-9]{1,10})?")
+"""A state as `squeue` and `sacct` print it, such as `CANCELLED by 1234` or `CANCELLED+`."""
+
+_REASON = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}|\([A-Za-z][A-Za-z0-9_]{0,63}\)")
+_NODES_UNAVAILABLE = "ReqNodeNotAvail"
+_REASON_SENTENCES = frozenset(
+    {
+        (
+            "Nodes required for job are DOWN, DRAINED or reserved for jobs in higher "
+            "priority partitions"
+        ),
+    }
+)
+"""Slurm's only usual pending reason that isn't one word."""
+
+_DETAIL = re.compile(r"[A-Za-z0-9_.,:/=+@*-]{1,200}")
+"""A partition, QoS, account or resource list."""
+
+
+def shown_state(state: str) -> str:
+    """`state` as a caller sees it: [`backends.slurm.UNKNOWN_STATE`] unless it has the form
+    of a Slurm state. Whether a job has ended is decided from the state as it was read."""
+    return state if _STATE.fullmatch(state) else UNKNOWN_STATE
+
+
+def shown_reason(reason: str) -> str:
+    """`reason` as a caller sees it: `unknown` unless it is one word or a sentence of
+    Slurm's. Of `ReqNodeNotAvail, UnavailableNodes:...` only the first word is shown."""
+    if _REASON.fullmatch(reason) or reason in _REASON_SENTENCES:
+        return reason
+    head, found, _ = reason.partition(",")
+    return head if found and head == _NODES_UNAVAILABLE else "unknown"
+
+
+def _shown(info: SlurmJobInfo) -> SlurmJobInfo:
+    """`info` as a caller sees it. The log has it as it was read."""
+
+    def detail(value: str | None) -> str | None:
+        return value if value is not None and _DETAIL.fullmatch(value) else None
+
+    return replace(
+        info,
+        state=shown_state(info.state),
+        reason=shown_reason(info.reason) if info.reason else info.reason,
+        partition=detail(info.partition),
+        qos=detail(info.qos),
+        account=detail(info.account),
+        requested=detail(info.requested),
+    )
+
+
 def _pending_detail(info: SlurmJobInfo) -> str:
     """Returns a message fragment naming a pending job's reason, context, and fix."""
+    info = _shown(info)
     if info.state != "PENDING" or not info.reason:
         return ""
     context = " ".join(
@@ -672,6 +784,8 @@ def _pending_detail(info: SlurmJobInfo) -> str:
     detail = f" Pending reason: {info.reason}"
     if context:
         detail += f" ({context})"
+    if info.reason == "unknown":
+        return f"{detail}."
     return f"{detail}. {info.hint()}"
 
 
@@ -679,7 +793,8 @@ def _pending_history(reasons: list[str]) -> str:
     """Returns a message fragment listing the pending reasons seen, oldest first."""
     if not reasons:
         return ""
-    return f" Pending reasons seen: {', '.join(reasons)}."
+    shown = dict.fromkeys(map(shown_reason, reasons))
+    return f" Pending reasons seen: {', '.join(shown)}."
 
 
 REQUEUED_JOB_STATES = ("REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED")
@@ -942,6 +1057,77 @@ def operator_side_build_failure(reason: str | None) -> bool:
     return bool(reason) and reason.endswith((OPERATOR_SIDE_BUILD_REASON, BUILD_NODE_FAILED_REASON))
 
 
+def _wait_forms() -> dict[str, re.Pattern[str]]:
+    """The messages of [`backends.slurm.SlurmBackend._wait_job`] by their kind."""
+    job = r"(?:Slurm job|Environment build) (?P<job>[0-9]{1,19})"
+    seconds = r"[0-9][0-9.e+-]{0,30} seconds"
+    state = rf"(?:{_STATE.pattern})"
+    reason = f"(?:{'|'.join([_REASON.pattern, *map(re.escape, sorted(_REASON_SENTENCES))])})"
+    seen = rf"(?: Pending reasons seen: {reason}(?:, {reason})*\.)?"
+    context = " ?".join(
+        rf"(?:{key}=(?P<{key}>{_DETAIL.pattern}))?"
+        for key in ("partition", "qos", "account", "requested")
+    )
+    # `is_wait_message` compares the spaces and the advice.
+    pending = (
+        rf"(?P<pending> Pending reason: (?P<reason>{reason})(?: \({context}\))?\."
+        r"(?: [^\n]{1,900}?)??)?"
+    )
+    kept = r" The job was not cancelled\."
+    ends = "|".join(
+        (
+            r"Nest requested its cancellation and will not resubmit it\.",
+            re.escape(f"{CANCEL_FAILED}."),
+            r"The job was not cancelled; cancel it with `scancel (?P=job)` or fix the cause\.",
+        )
+    )
+    why = "on a QoS or association limit|for a reason it cannot outwait"
+    operator = "|".join(re.escape(end[2]) for end in _OPERATOR_SIDE_BUILDS)
+    offline = re.escape(f": {OFFLINE_BUILD_MESSAGE}{OFFLINE_BUILD_REASON}")
+    return {
+        "slurm_job_failed": re.compile(
+            rf"{job} failed: {state}{seen}(?:{operator})?(?:{offline})?"
+        ),
+        "execution_timeout": re.compile(
+            rf"{job} (?:exceeded its Slurm time limit: {state}{seen}"
+            rf"|did not finish within {seconds}\. Last state: {state}\.{seen}{kept})"
+        ),
+        "queue_timeout": re.compile(
+            rf"{job} did not start within {seconds}\. Last state: {state}\.{pending}{seen}{kept}"
+        ),
+        "job_blocked": re.compile(
+            rf"{job} stopped waiting after {seconds} pending (?:{why}): {reason}\."
+            rf"{pending} (?:{ends})"
+        ),
+    }
+
+
+_WAIT_FORMS = _wait_forms()
+
+
+def is_wait_message(kind: str, message: str) -> bool:
+    """
+    Whether `message` has exactly the form in which a wait for a job writes the messages of
+    `kind`: `slurm_job_failed`, `execution_timeout`, `queue_timeout` or `job_blocked`.
+    """
+    found = _WAIT_FORMS[kind].fullmatch(message)
+    if found is None:
+        return False
+    fields = found.groupdict()
+    if not fields.get("pending"):
+        return True
+    info = SlurmJobInfo(
+        job_id=int(fields["job"]),
+        state="PENDING",
+        reason=fields["reason"],
+        partition=fields["partition"],
+        qos=fields["qos"],
+        account=fields["account"],
+        requested=fields["requested"],
+    )
+    return fields["pending"] == _pending_detail(info)
+
+
 def member_build_log(log_tail: str | None) -> str | None:
     """
     A failed build's log excerpt as a Project member may see it (#427): without the lines
@@ -1054,6 +1240,24 @@ class ShapeMemoryUnsetError(InvalidShapeError):
 BATCH_SCRIPT_LIMIT = 4 * 1024 * 1024
 """The largest batch script, in bytes, a CPU-only Platform reads and checks: Slurm's
 own default `max_script_size`."""
+
+BATCH_COMMAND_LIMIT = 100 * 1024
+"""Most bytes of a batch job's command that come from its caller
+([`backends.slurm.batch_command_bytes`]). Linux takes 128 KiB in one argument, which the
+whole command is to `ssh`; the rest is for what Nest adds."""
+
+
+def batch_command_bytes(
+    workdir: str, script: str, script_args: Iterable[str], options: Iterable[str]
+) -> int:
+    """
+    The bytes a caller's values take in the remote command of a batch job, quoted as
+    [`backends.slurm.SlurmBackend.submit`] quotes them. A CPU-only Platform's command names
+    the script twice.
+    """
+    values = (workdir, script, script, *script_args, *options)
+    return sum(len(shlex.quote(value).encode()) + 1 for value in values)
+
 
 # The comment prefixes sbatch reads options from: `#SBATCH`, and the deprecated
 # `#SLURM` it still parses (with a warning).
@@ -1370,49 +1574,6 @@ def _scheduler_scrub() -> str:
         'command [ "$nest_verdict" = clear ]; } '
         f"|| {{ command printf '%s\\n' {refused} >&2; command false; }}; }} && "
     )
-
-
-_REFUSAL_LINE = re.compile(r"^\s*(?:sbatch:\s*)?error:\s*(?P<reason>.+?)\s*$", re.IGNORECASE)
-_REDACTIONS = (
-    (re.compile(r"(?<![\w.-])/[^\s'\"]*"), "<path>"),
-    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<address>"),
-    (re.compile(r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.[A-Za-z]{2,}\b"), "<host>"),
-    (
-        re.compile(r"\b(?:uid|gid|user|account|partition|qos|job ?id)[=:]\s*\S+", re.IGNORECASE),
-        "<name>",
-    ),
-)
-_REFUSAL_LINES = 3
-_REFUSAL_CHARS = 300
-
-
-def submission_refusal(stderr: str, *, names: tuple[str, ...] = ()) -> str:
-    """
-    Slurm's reason for refusing a job, safe to show a user: only its `error:` lines
-    (at most three, each at most 300 characters), with every host, address and
-    path, every `key=value` naming a user, account, partition, QoS or job ID, and
-    each of `names` (such as the call's account and partition) removed. Nothing
-    else of `stderr` (warnings, the login banner, the command) is kept.
-
-    Returns:
-        `str`: The sanitized reason, or `Slurm gave no reason` when none is left.
-    """
-    reasons: list[str] = []
-    for line in stderr.splitlines():
-        match = _REFUSAL_LINE.match(line)
-        if match is None:
-            continue
-        reason = match.group("reason")
-        for name in sorted((n for n in names if n), key=len, reverse=True):
-            reason = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", "<name>", reason)
-        for pattern, replacement in _REDACTIONS:
-            reason = pattern.sub(replacement, reason)
-        reason = " ".join(reason.split())[:_REFUSAL_CHARS].strip(" ,;:")
-        if reason and reason not in reasons:
-            reasons.append(reason)
-        if len(reasons) == _REFUSAL_LINES:
-            break
-    return "; ".join(reasons) or "Slurm gave no reason"
 
 
 def worker_shape(
@@ -2487,10 +2648,10 @@ class SlurmBackend:
             `ValueError`: If the GPU or CPU count is negative, `job_name` is not a
                 valid job name, or a Platform without GPUs is asked for GPUs or a
                 GPU type.
-            [`errors.SubmissionUnknownError`]: If SSH times out during submission,
-                disconnects after `sbatch` started, or `sbatch` succeeds without a
+            [`errors.SubmissionUnknownError`]: If SSH times out during submission, is
+                ended by a signal or loses its connection, or `sbatch` succeeds without a
                 decimal job ID. A job may exist.
-            [`errors.SSHError`]: If SSH fails before the remote command starts.
+            [`errors.SSHError`]: If SSH reports that it could not connect or log in.
             [`errors.RemoteCommandError`]: If `cd` or `sbatch` exits unsuccessfully.
                 Slurm did not accept the job.
         """
@@ -2655,33 +2816,29 @@ class SlurmBackend:
 
         stdout = result.stdout.decode(errors="replace")
 
+        if result.returncode < 0:
+            # A signal ended the local `ssh`. The remote command may go on, and what it
+            # printed may be lost, so a missing marker shows nothing.
+            raise SubmissionUnknownError(
+                f"Signal {-result.returncode} ended SSH during the submission. {unknown}"
+            )
         if result.returncode != 0:
             error = self.transport.error(result)
-            if isinstance(error, SSHError) and _SUBMIT_MARKER in stdout:
+            if isinstance(error, SSHError) and (
+                _SUBMIT_MARKER in stdout
+                or not _never_connected(result.stderr.decode(errors="replace"))
+            ):
                 raise SubmissionUnknownError(f"SSH disconnected during sbatch: {error}. {unknown}")
             if (
                 self.config.shape.no_gpus
                 and isinstance(error, RemoteCommandError)
                 and _SUBMIT_MARKER in stdout
             ):
-                # sbatch itself refused the job: only Slurm's sanitized reason is
-                # shown; the Controller log keeps the full output.
-                logger.warning("sbatch refused the job: %s", error)
-                reason = submission_refusal(
-                    result.stderr.decode(errors="replace"),
-                    names=(
-                        account or self.config.account,
-                        partition or self.config.partition,
-                        self.config.platform_id,
-                        self.config.ssh_host,
-                        *self.config.allowed_hosts,
-                        *((self.config.ssh_user,) if self.config.ssh_user else ()),
-                    ),
-                )
-                raise SlurmSubmissionRefusedError(
-                    f"Slurm refused the job: {reason}. Nothing was submitted",
-                    returncode=result.returncode,
-                )
+                raise SlurmSubmissionRefusedError(str(error), returncode=result.returncode)
+            if isinstance(error, RemoteCommandError) and _SUBMIT_MARKER not in stdout:
+                message = f"{BEFORE_SBATCH}{error}"
+                error = RemoteCommandError(message, returncode=result.returncode)
+                error.before_sbatch = True
             raise error
 
         lines = [line.strip() for line in stdout.splitlines()]
@@ -4026,11 +4183,8 @@ class SlurmBackend:
         """
         container = self.config.container_executable
         if container != DEFAULT_CONTAINER_EXECUTABLE and not self.worker_container_executable():
-            raise WorkerProtocolError(
-                f"The Platform runs containers with {container!r} (CONTAINER_EXECUTABLE), but "
-                "the deployed worker script always runs apptainer; update the Platform's Nest "
-                "checkout. Nothing was staged or submitted"
-            )
+            logger.error("The deployed worker script does not run %r", container)
+            raise WorkerProtocolError(CONTAINER_TEXT)
         if step_options and not self.worker_step_options():
             raise WorkerProtocolError(
                 "The call sets structured Slurm step options (slurm={'srun': ...}), but the "
@@ -4606,6 +4760,7 @@ class SlurmBackend:
                 raise
 
             state = info.state
+            shown = shown_state(state)
             allocation = (info.partition, info.qos, info.account, info.node_list)
             if on_observed is not None and any(allocation) and allocation != observed:
                 observed = allocation
@@ -4645,12 +4800,12 @@ class SlurmBackend:
 
             if state.startswith("TIMEOUT"):
                 raise ExecutionTimeoutError(
-                    f"{label} {job_id} exceeded its Slurm time limit: {state}{history}",
+                    f"{label} {job_id} exceeded its Slurm time limit: {shown}{history}",
                     job_id=job_id,
                 )
 
             if state.startswith(_FAILED_STATES):
-                error = SlurmJobError(f"{label} {job_id} failed: {state}{history}", job_id=job_id)
+                error = SlurmJobError(f"{label} {job_id} failed: {shown}{history}", job_id=job_id)
                 # The final state Slurm reported, so a cancellation is recorded as one.
                 error.slurm_state = state.split()[0]
                 raise error
@@ -4677,15 +4832,15 @@ class SlurmBackend:
                 if started:
                     raise ExecutionTimeoutError(
                         f"{label} {job_id} did not finish within {timeout:g} seconds. "
-                        f"Last state: {state}.{history} The job was not cancelled.",
+                        f"Last state: {shown}.{history} The job was not cancelled.",
                         job_id=job_id,
                     )
                 raise QueueTimeoutError(
                     f"{label} {job_id} did not start within {timeout:g} seconds. "
-                    f"Last state: {state}.{_pending_detail(info)}{history} "
+                    f"Last state: {shown}.{_pending_detail(info)}{history} "
                     "The job was not cancelled.",
                     job_id=job_id,
-                    pending_reason=info.reason,
+                    pending_reason=shown_reason(info.reason) if info.reason else None,
                 )
 
             time.sleep(poll_interval)
@@ -4712,7 +4867,7 @@ class SlurmBackend:
                 outcome = "Nest requested its cancellation and will not resubmit it."
             except InfrastructureError as exc:
                 logger.error("Cancelling blocked job failed job_id=%s error=%s", job_id, exc)
-                outcome = f"Cancelling it failed, so it may still be queued: {exc}"
+                outcome = f"{CANCEL_FAILED}."
         else:
             outcome = (
                 f"The job was not cancelled; cancel it with `scancel {job_id}` or fix the cause."
@@ -4722,11 +4877,12 @@ class SlurmBackend:
             why = "on a QoS or association limit"
         else:
             why = "for a reason it cannot outwait"
+        reason = shown_reason(info.reason) if info.reason else None
         return JobBlockedError(
             f"{label} {job_id} stopped waiting after {waited:g} seconds pending {why}: "
-            f"{info.reason}.{_pending_detail(info)} {outcome}",
+            f"{reason}.{_pending_detail(info)} {outcome}",
             job_id=job_id,
-            pending_reason=info.reason,
+            pending_reason=reason,
         )
 
     @operation(logger, "Slurm wait_result")
@@ -6056,7 +6212,7 @@ class SlurmBackend:
             progress.finished()
 
         if not self.environment_ready(env_dir, architecture=architecture):
-            message = "Environment build completed but cache is not ready"
+            message = BUILD_NOT_READY
             if architecture is None:
                 message += (
                     "; the runtime is named after the login node's CPU architecture, so if "

@@ -183,6 +183,41 @@
   sign-in origin; never with `--json` or a CI service identity. `nest auth status`
   shows the end in local time and that using Nest doesn't extend it. Its `--json`
   output is unchanged.
+- **Every failed call gets the text of its error's kind and an ID.** A failure that Nest
+  itself doesn't describe, such as a failed SSH command, a failed command on the login node
+  or an internal error, has a fixed text and the request ID; one shown by `nest execution
+  status`, `nest.Execution` or the Console has the execution ID. The Controller log has the
+  full error under the same ID. This covers every recorded run. A Platform administrator
+  who may read a run's output sees its recorded error. Status
+  codes, `nest-error-kind`, job IDs and exception classes stay the same; code that searches
+  a message for its old text has to use the exception class or its attributes. The message
+  says what is known about the submission, and "Try again later" appears only when another
+  run can't start a second job. See
+  [Request and execution IDs in messages](../source/remote-errors.md#request-and-execution-ids-in-messages).
+- **When Slurm refuses a job, the message has Slurm's reason if it is one of its known
+  sentences**, for example an invalid account, partition or QoS, a time limit, a node,
+  memory, CPU or GPU request, or a submit limit. That is the same on every Platform. For
+  any other line of `sbatch` the message is "The submission failed", and the Controller log
+  has the line under the request ID. CPU-only Platforms are included.
+- **`SubmitJob` names what you can correct:** a directory or script that could not be opened,
+  an empty script, one without a first line such as `#!/bin/sh`, or an option in the script
+  that `sbatch` doesn't accept.
+- **A job state or pending reason that doesn't have Slurm's usual form** is shown as
+  `UNKNOWN` or `unknown`, also in the answer of `GetJobStatus`. When a run ends stays the
+  same. A recorded message about a job that failed, timed out or stayed in the queue has a
+  fixed text if it doesn't have the form Nest writes.
+- **A submission whose SSH command is ended by a signal or loses its connection** raises
+  `SubmissionUnknownError`, and its run is `unknown`: Slurm may have the job. The same applies
+  to a login that is cut off, which mostly concerns `SubmitJob`, because `sbatch` can be its
+  first command. Only when SSH itself, or `nc` as its SOCKS proxy command, says that there
+  was no connection or login is the error `SSHError`. An `unknown` run keeps its reservation; if the Controller finds no job for it, an
+  operator has to settle it. See
+  [Ambiguous submissions](../source/remote-errors.md#ambiguous-submissions).
+- **`SubmitJob` refuses with `INVALID_ARGUMENT`** a directory, script or option with a NUL
+  byte, and a directory, script, options and arguments that are together longer than
+  100 KiB as they are sent. Nothing is recorded or counted for such a call.
+- **A Controller with the local executor** names the Python module or the name that a call
+  needs and that its Python doesn't have.
 
 ## Sign-in
 
@@ -971,7 +1006,7 @@
   [Enabling a CPU-only Platform](../source/configuration.md#enabling-a-cpu-only-platform)). A Slurm profile whose exclusive nodes declare GPUs refuses
   startup. `memory=` above CPUs times
   `MEMORY_PER_CPU` is refused (`shape_memory_per_cpu`), and a job `sbatch` refuses
-  fails with `slurm_submission_refused` and Slurm's sanitized reason. Database
+  fails with `slurm_submission_refused` and Slurm's reason. Database
   migration `0050_platform_gpu` adds `hpc_platforms.gpu` (`available` for every
   existing row); the Platforms API, `nest platforms` and the Console show "CPU
   only". GPU Platforms submit exactly as before.

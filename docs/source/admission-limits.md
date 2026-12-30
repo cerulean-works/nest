@@ -82,8 +82,9 @@ administrator stored in the database still apply; see
 no Platform default) is reserved with no walltime, and the partition's
 `DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
 store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
-Job violates accounting/QOS policy`), the call fails with Slurm's message, the
-attempt is recorded `failed`, and its reservation is released. A job Slurm
+Job violates accounting/QOS policy`), the call fails with that sentence when it is one of
+Slurm's known ones, otherwise with `The submission failed`. The attempt is recorded
+`failed`, and its reservation is released. A job Slurm
 queues is reported `PENDING` until Slurm runs it.
 
 `slurm` is not unrestricted access to the cluster. Under either policy:

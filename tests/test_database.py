@@ -828,7 +828,6 @@ class ControllerDatabaseTests(PostgresTestCase):
             )
         error = caught.exception
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)  # ty: ignore[missing-attribute]
-        self.assertIn("SSH disconnected during sbatch", error.details())  # ty: ignore[missing-attribute]
         # sbatch ran once and was never retried; the Controller got no job ID.
         self.assertEqual(len(hpc.calls("sbatch")), 1)
         [job] = self.worker_jobs(hpc)
@@ -837,11 +836,19 @@ class ControllerDatabaseTests(PostgresTestCase):
         self.assertEqual(row["status"], "unknown")
         self.assertEqual(row["error_kind"], "submission_unknown")
         self.assertIsNone(row["slurm_job_id"])
+        # Why is in the record; the caller gets the text of the kind.
+        self.assertIn("SSH disconnected during sbatch", row["error_message"])
+        details = error.details() or ""  # ty: ignore[missing-attribute]
+        self.assertNotIn("SSH disconnected", details)
+        self.assertTrue(
+            details.startswith("Nest could not confirm whether Slurm accepted the job"), details
+        )
         # The record alone is enough to find the execution directory and its output.
         self.assertEqual(row["execution_id"], execution_id)
         self.assertEqual(row["job_dir"], str(hpc.base / "jobs" / execution_id))
         self.assertTrue((hpc.base / "jobs" / execution_id / "input.pkl").exists())
-        self.assertIn(f"Execution ID: {execution_id}", error.details())  # ty: ignore[missing-attribute]
+        # The caller has the ID of the record and of the log line that names the directory.
+        self.assertIn(f"Request ID: {row['request_id']}.", details)
 
     def test_failure_before_submission_is_recorded_without_a_slurm_job(self):
         url, hpc, settings = self.slurm_controller_settings()

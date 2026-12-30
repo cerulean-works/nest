@@ -39,8 +39,9 @@ from urllib.parse import unquote
 import grpc
 from google.protobuf.message import DecodeError
 
-from ._logging import client_context, current_client, get_logger
+from ._logging import client_context, current_client, get_logger, request_context
 from .config import Network, RpcPolicy, default_grpc_burst
+from .error_texts import internal_text
 from .errors import ERROR_KIND_METADATA
 
 logger = get_logger("nest.rpc_guard")
@@ -232,6 +233,12 @@ def _abort_limited(context, message: str, retry_after: float) -> None:
     context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, message)
 
 
+def _request_id(context) -> str | None:
+    """The request ID the client sent, as the RPC's own log lines have it."""
+    metadata = context.invocation_metadata() or ()
+    return next((value for key, value in metadata if key == "x-nest-request-id"), None)
+
+
 class RpcGuard(grpc.ServerInterceptor):
     """
     Origin, address and rate checks before a request is decoded. See the module
@@ -289,7 +296,7 @@ class RpcGuard(grpc.ServerInterceptor):
         behavior = handler.unary_unary
         decode = handler.request_deserializer
 
-        def guarded(raw: bytes, context):
+        def checked(raw: bytes, context):
             client = self._admit(context)
             try:
                 request = decode(raw) if decode is not None else raw
@@ -298,6 +305,18 @@ class RpcGuard(grpc.ServerInterceptor):
                 raise AssertionError("context.abort raises") from None
             with client_context(client):
                 return behavior(request, context)
+
+        def guarded(raw: bytes, context):
+            try:
+                return checked(raw, context)
+            except Exception:
+                if context.code() not in (None, grpc.StatusCode.OK):
+                    raise  # It has an answer.
+                # The answer never has the exception's own text.
+                with request_context(_request_id(context)) as request_id:
+                    logger.exception("RPC failed method=%s", handler_call_details.method)
+                context.abort(grpc.StatusCode.UNKNOWN, internal_text(request_id))
+                raise AssertionError("context.abort raises") from None
 
         return grpc.unary_unary_rpc_method_handler(
             guarded,

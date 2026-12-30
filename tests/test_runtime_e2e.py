@@ -255,7 +255,8 @@ def test_slurm_unreachable_host_surfaces_ssh_error(start_slurm_controller, hpc):
     error = caught.value
     assert not isinstance(error, TimeoutError)
     assert error.code() == grpc.StatusCode.UNAVAILABLE
-    assert "Could not resolve hostname unknown-hpc" in error.details()
+    assert "could not connect to the Platform's login node. Nothing was sub" in error.details()
+    assert "unknown-hpc" not in error.details()
     assert _worker_jobs(hpc) == []
 
 
@@ -1164,7 +1165,7 @@ def test_ssh_timeout_while_staging_is_an_ssh_timeout(start_slurm_controller, hpc
     error = caught.value
     assert isinstance(error, TimeoutError)
     assert error.code() == grpc.StatusCode.DEADLINE_EXCEEDED
-    assert "timed out after 1 seconds" in error.details()
+    assert "did not answer in time. Nothing was submitted." in error.details()
     assert hpc.calls("sbatch") == []
 
 
@@ -1354,8 +1355,8 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
     execution_id = job["args"][0]
-    assert f"releases/{hpc.bundle_id}/scripts/worker.sbatch is unknown" in error.details()
-    assert f"Execution ID: {execution_id}" in error.details()
+    assert error.details().startswith("Nest could not confirm whether Slurm accepted the job")
+    assert hpc.bundle_id not in error.details() and execution_id not in error.details()
     # Exactly one submission, and no polling or download afterward.
     assert len(hpc.calls("sbatch")) == 1
     last_ssh = hpc.calls("ssh")[-1]["argv"][-1]
@@ -1415,9 +1416,36 @@ def test_ssh_drop_after_sbatch_started_is_ambiguous(slurm_controller, hpc):
 
     with pytest.raises(SubmissionUnknownError) as caught:
         noop.remote()
-    assert "SSH disconnected during sbatch" in caught.value.details()
-    assert "closed by remote host" in caught.value.details()
+    details = caught.value.details()
+    assert details.startswith("Nest could not confirm whether Slurm accepted the job")
+    assert "closed by remote host" not in details and hpc.host not in details
     assert len(hpc.calls("sbatch")) == 1
+
+
+UNEXPLAINED = "A command on the Platform's login node failed. Ask your operator. Request ID: "
+
+
+def test_an_unexplained_sbatch_failure_claims_nothing_about_the_run(slurm_controller, hpc):
+    _fail_noisily(hpc, "sbatch", "an unknown end")
+
+    @nest.remote()
+    def noop():
+        return None
+
+    with pytest.raises(RemoteCommandError) as caught:
+        noop.remote()
+    assert (caught.value.details() or "").startswith(UNEXPLAINED)
+
+
+def test_an_unexplained_sbatch_failure_of_a_batch_job(slurm_controller, hpc, tmp_path):
+    (tmp_path / "hello.sbatch").write_text("#!/bin/bash\nexit 0\n")
+    _fail_noisily(hpc, "sbatch", "an unknown end")
+    with pytest.raises(grpc.RpcError) as caught:
+        slurm_controller.SubmitJob(
+            execution_pb2.SubmitJobRequest(workdir=str(tmp_path), script="hello.sbatch"),
+            timeout=30,
+        )
+    assert (cast(grpc.Call, caught.value).details() or "").startswith(UNEXPLAINED)
 
 
 def test_ambiguous_submit_job_rpc_reports_unknown_kind(start_slurm_controller, hpc, tmp_path):
@@ -1464,14 +1492,14 @@ def _fail_noisily(hpc, tool: str, last_line: str) -> None:
 
 
 def _assert_bounded(error: grpc.Call, status: grpc.StatusCode, last_line: str) -> None:
-    """Checks that an oversized remote error kept its status, kind, and cause."""
+    """Checks that an oversized remote error kept its status and kind, with a text of Nest's."""
     details = error.details() or ""
     assert error.code() == status
     assert _metadata(error)[ERROR_KIND_METADATA] == "remote_command_error"
     assert _encoded_size(details) <= MAX_STATUS_DETAILS_BYTES
-    assert details.startswith("Remote command failed:\n")
-    assert "characters omitted; see the Controller log" in details
-    assert details.endswith(last_line)
+    assert details.startswith(("A command on the Platform's login", "The submission failed."))
+    assert "Request ID: " in details
+    assert "noise" not in details and last_line not in details
 
 
 # Unbounded stderr must not push the status trailer past gRPC's trailer size limits.
@@ -1505,7 +1533,7 @@ def test_huge_stderr_from_execute_keeps_internal_and_error_kind(slurm_controller
     # The client rebuilt the typed error from the kind; check the RPC it came from.
     assert isinstance(caught.value.__cause__, grpc.Call)
     _assert_bounded(caught.value.__cause__, grpc.StatusCode.INTERNAL, last_line)
-    assert caught.value.details().endswith(last_line)
+    assert caught.value.details().startswith("The submission failed. Ask your operator.")
 
 
 def test_huge_stderr_from_get_job_status_keeps_internal(slurm_controller, hpc):

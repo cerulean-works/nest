@@ -30,7 +30,7 @@ from nest.backends.slurm import (
 from nest.client import _controller_error
 from nest.config import JobShapePolicy
 from nest.controller import _abort_infrastructure
-from nest.detached import operator_detail_in, withhold_operator_detail
+from nest.detached import withhold_operator_detail
 from nest.errors import InfrastructureError, SlurmJobError
 from nest.proto import execution_pb2
 
@@ -49,6 +49,13 @@ LONG_SPOOF = (
     + "error: apptainer not found on gpu07 (looked for 'apptainer').\n"
     + "Downloading torch\n"
 )
+
+
+def operator_detail_in(status: execution_pb2.ExecutionStatus) -> bool:
+    """Whether a member sees less of `status` than it has."""
+    copy = execution_pb2.ExecutionStatus()
+    copy.CopyFrom(status)
+    return withhold_operator_detail(copy) != status
 
 
 def _no_operator_detail(text: str) -> None:

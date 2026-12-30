@@ -646,11 +646,12 @@ mirrors it for display. On `none`:
   the account's own shell: its rc files (`.bashrc`, `.zshenv`, ...) run before
   any Nest command and are outside Nest's trust boundary, since anyone who can
   write them can request GPUs directly as that account.
-- **Slurm's refusal reaches the user, sanitized.** When `sbatch` itself refuses
+- **Slurm's refusal reaches the user in its known sentences.** When `sbatch` itself refuses
   the job (a partition QoS with `DenyOnLimit`, for example), the call fails with
-  `FAILED_PRECONDITION` (`slurm_submission_refused`) and Slurm's `error:` lines
-  only, with hosts, addresses, paths, user, account, QoS, partition and job IDs
-  removed. The Controller log keeps the full output. Nothing was submitted.
+  `FAILED_PRECONDITION` (`slurm_submission_refused`) and those of Slurm's `error:`
+  lines that are one of
+  [the sentences Nest knows](remote-errors#request-and-execution-ids-in-messages).
+  The Controller log keeps the full output under the request ID in the message.
 
 Startup fails closed rather than ignore a setting that only applies to GPUs:
 `MEMORY_PER_GPU` and `MAX_GPUS` (also a partition's own), `GPU_TYPES` and
@@ -1141,7 +1142,9 @@ delay.
 `ssh -o BatchMode=yes [-p port] [-l user] <host>`, so the host is resolved through
 the Controller user's SSH configuration: aliases, `ProxyCommand`, and the optional
 Tailscale sidecar ([Deploy with Docker Compose](docker-compose)) all work. That
-configuration must keep `StrictHostKeyChecking yes`.
+configuration must keep `StrictHostKeyChecking yes`. Leave out `LogLevel QUIET`: SSH then
+doesn't say why it failed, so every failed connection leaves a submission
+[`unknown`](remote-errors#ambiguous-submissions) until an operator settles it.
 
 **Mode B, managed SSH**, builds the whole command line from the environment:
 

@@ -311,6 +311,9 @@ Every class is a `RuntimeError` and a `grpc.RpcError`, so existing
 `except grpc.RpcError` handlers and `exc.code()` keep working. The timeout classes
 are also `TimeoutError`s.
 
+The message depends on the kind, and is the same text for every failure of that kind. See
+[Request and execution IDs in messages](#request-and-execution-ids-in-messages).
+
 | Exception | `nest-error-kind` | gRPC status | Meaning | Safe to call again? |
 | --- | --- | --- | --- | --- |
 | `SSHTimeoutError` | `ssh_timeout` | `DEADLINE_EXCEEDED` | An SSH command or file transfer took longer than `NEST_SSH_TIMEOUT` (60 s). | Yes if `exc.job_id` is `None`: nothing was submitted. Otherwise the job was submitted and SSH failed while Nest waited for it. Check that job first. |
@@ -318,17 +321,63 @@ are also `TimeoutError`s.
 | `JobBlockedError` | `job_blocked` | `FAILED_PRECONDITION` | The job stayed pending for a reason it cannot outwait, such as `PartitionConfig`, so Nest stopped waiting early. A `QueueTimeoutError` subclass. See [Pending jobs](#pending-jobs). | Fix the cause first. The job is still queued unless the message says Nest cancelled it. |
 | `ExecutionTimeoutError` | `execution_timeout` | `DEADLINE_EXCEEDED` | The job started but did not finish before the polling deadline, or Slurm ended it with `TIMEOUT`. | Check `exc.job_id` first. It may still be running. |
 | `RpcTimeoutError` | (client-side) | `DEADLINE_EXCEEDED`, or an `INTERNAL` stream reset with HTTP/2 code 0 (`RST_STREAM with error code 0`), at the deadline or at the gateway's 1200 s limit | The client's `Execute` deadline (`NEST_RPC_TIMEOUT`, 900 s) expired. Through the public gateway, the gateway can end the call at that same deadline by resetting the stream with code 0, which grpc reports as `INTERNAL`; the SDK reports that reset as this error too. The gateway also ends every call after 1200 s; a reset or `DEADLINE_EXCEEDED` there while `NEST_RPC_TIMEOUT` was longer is this error too, and its message says to set `NEST_RPC_TIMEOUT` to at most 1200 s. Any other `INTERNAL`, including a reset with another code or one whose details grpc words differently, stays a plain `grpc.RpcError`, even at the deadline. | Not blindly. The Controller may still have submitted or be waiting for a job. |
-| `SubmissionUnknownError` | `submission_unknown` | `UNKNOWN` | `sbatch` may have submitted a job, but Nest got no job ID: SSH timed out or dropped after `sbatch` started, or `sbatch` printed no ID. | Not blindly. See below. |
+| `SubmissionUnknownError` | `submission_unknown` | `UNKNOWN` | `sbatch` may have submitted a job, but Nest got no job ID: SSH timed out, was ended by a signal or lost its connection during the submission, or `sbatch` printed no ID. | Not blindly. See below. |
 | `SSHError` | `ssh_error` | `UNAVAILABLE` | SSH could not reach or log in to the login node before running the command. | Yes, after fixing connectivity, unless `exc.job_id` names a job that was already submitted. |
-| `RemoteCommandError` | `remote_command_error` | `INTERNAL` (`FAILED_PRECONDITION` for `SubmitJob` and `CancelJob`) | A remote command, such as a rejected `sbatch`, exited unsuccessfully. | Yes, after fixing the cause. |
-| `SlurmSubmissionRefusedError` | `slurm_submission_refused` | `FAILED_PRECONDITION` | On a [CPU-only Platform](configuration#cpu-only-platforms), `sbatch` refused the job, for example over a partition QoS limit. The message is Slurm's reason with hosts, addresses, paths and names removed. A `RemoteCommandError` subclass. Nothing was submitted. | Yes, after fixing the cause (fewer CPUs, a shorter time, fewer jobs at once). |
-| `DatabaseUnavailableError` | `database_unavailable` | `UNAVAILABLE` | The Controller's PostgreSQL database could not record the request, so it was refused before anything ran. | Yes. Nothing was submitted. |
+| `RemoteCommandError` | `remote_command_error` | `INTERNAL` (`FAILED_PRECONDITION` for `SubmitJob` and `CancelJob`) | A remote command, such as a rejected `sbatch`, exited unsuccessfully. When Slurm refused the job with one of its known sentences, such as `Invalid qos specification`, the message has that sentence. | Yes when the message says that nothing, or not the run, was submitted. Otherwise ask your operator first. |
+| `SlurmSubmissionRefusedError` | `slurm_submission_refused` | `FAILED_PRECONDITION` | On a [CPU-only Platform](configuration#cpu-only-platforms), `sbatch` failed, for example over a partition QoS limit. The message has Slurm's reason when it is one of its known sentences. A `RemoteCommandError` subclass. | Yes when the message says that the run was not submitted, after fixing the cause (fewer CPUs, a shorter time, fewer jobs at once). |
+| `DatabaseUnavailableError` | `database_unavailable` | `UNAVAILABLE` | The Controller's PostgreSQL database could not record the request, so it was refused. | Yes. |
 | `SlurmJobError` | `slurm_job_failed` | `INTERNAL` | The job ended in a failure state such as `FAILED`, `NODE_FAIL`, or `OUT_OF_MEMORY`. | Yes, after reading the job's output file. |
 
 A Controller that has not been upgraded sends no `nest-error-kind`. Its timeouts
 arrive as plain `grpc.RpcError`s with `INTERNAL` status.
 
 Timeouts never cancel Slurm jobs. Nest never retries an RPC or a submission.
+
+### Request and execution IDs in messages
+
+For a failure that Nest itself doesn't describe, such as a failed SSH command, the message
+is a fixed text for its kind, followed by an ID:
+
+```text
+Nest could not connect to the Platform's login node. Nothing was submitted. Try again
+later. Request ID: 4f0c2b7d9a1e4c5f8b6a3d2e1f0c9b8a.
+```
+
+An error of a call ends with the call's request ID, and one shown by `nest execution
+status`, `nest.Execution` or the Console with the execution ID. The Controller log has the
+full error under the same ID, so give the ID to your operator. A Platform administrator who
+may read the run's output sees the recorded error on the run's page in the Console and
+with `nest execution status`.
+
+The message says what is known about the submission:
+
+| Message | Meaning |
+| --- | --- |
+| `Nothing was submitted.` | No Slurm job was started. |
+| `The run was not submitted.` | The run has no Slurm job. Its environment build may have had one. |
+| `Slurm job N was submitted: check it before you run the call again.` | The run's job may still be running, or may have finished. |
+| None of these | Nest can't tell. Ask your operator before you run the call again. |
+
+`Try again later` appears only when another run can't start a second job.
+
+When `sbatch` refuses a job, the message has Slurm's reason if it is one of the sentences
+Nest knows, compared as a whole; it then begins with `Slurm refused the job`. They cover what a caller can change: the account,
+partition, QoS and time limit, the node count, the memory, CPU and GPU request, and the
+submit and resource limits of an account or QoS. After anything else, such as the text of a
+site's own submission plugin, the message is `The submission failed`, which says nothing
+about the job; the Controller log has the text.
+
+For `SubmitJob` the message also names what you can correct: a directory or script that
+could not be opened, an empty script, one without a first line such as `#!/bin/sh`, or an
+option in the script that `sbatch` doesn't accept. It doesn't repeat the path. The directory
+is only named when `sbatch` was not reached.
+
+A job's state and pending reason appear in a message only in the form Slurm gives them, such
+as `CANCELLED by 1234` or `QOSMaxGRESPerUser`. Any other state is `UNKNOWN`, in the answer of
+`GetJobStatus` too, and any other reason is `unknown`. That changes only what is shown, never
+when a wait or a run ends. A recorded message about a job that failed, timed out or stayed in
+the queue is shown when it has the form Nest writes; otherwise it has a fixed text for its
+kind.
 
 ### Follow a blocking call by its execution ID
 
@@ -428,10 +477,12 @@ cancels it with `scancel`. Nest never resubmits it either way.
 
 ### Ambiguous submissions
 
-An SSH timeout during `sbatch` does not tell Nest whether Slurm accepted the job.
+An SSH command that times out, is ended by a signal or loses its connection during
+`sbatch` does not tell Nest whether Slurm accepted the job.
 Nest raises `SubmissionUnknownError` and does **not** resubmit, because a retry
-could run the function twice. The message names the execution ID and the
-`output.pkl` path that a submitted worker writes. Before calling again:
+could run the function twice. `exc.execution_id` is the run's execution ID, and the
+Controller log has the path of the `output.pkl` that a submitted worker writes. Before
+calling again:
 
 1. Run `squeue --me --name=nest-worker` on the login node, or check
    `worker-<job_id>.out` files in `NEST_SLURM_WORKDIR` (or, with the Execution
@@ -439,9 +490,14 @@ could run the function twice. The message names the execution ID and the
 2. If a job exists, wait for it or `scancel` it.
 3. Call `.remote()` again only once no job is running for that execution.
 
-`SSHError` (SSH failed before the remote command started) and
-`RemoteCommandError` (`sbatch` rejected the job) are not ambiguous: no job was
-submitted.
+`SSHError` (SSH could not connect or log in) is not ambiguous: no job was submitted. Nest
+raises it for a submission only when the last line of SSH's own errors says so, such as
+`Connection refused` or `Permission denied`. After any other failure of SSH the run is
+`unknown`, even if the login itself was cut off. It keeps its reservation: if the Controller
+finds no job for it, an operator has to settle it, as
+[Automatic reconciliation](execution-registry#automatic-reconciliation-from-slurm-accounting)
+describes. For a `RemoteCommandError`, read the message: Slurm can also fail to answer
+after it accepted the job, and the message then says so.
 
 See [Errors](api/errors), [Client execution](api/client), and
 [Environment variables and defaults](configuration).

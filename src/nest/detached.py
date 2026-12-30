@@ -69,6 +69,7 @@ from .db.executions import (
     ListedExecution,
     SlurmObservation,
 )
+from .error_texts import build_reason, stored_text
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .package_status import active_downloads, download_message
@@ -211,11 +212,37 @@ def withhold_operator_detail(
     return status
 
 
-def operator_detail_in(status: execution_pb2.ExecutionStatus) -> bool:
-    """Whether [`detached.withhold_operator_detail`] would change `status`."""
-    copy = execution_pb2.ExecutionStatus()
-    copy.CopyFrom(status)
-    return withhold_operator_detail(copy) != status
+def _nobody() -> bool:
+    return False
+
+
+def caller_texts(
+    status: execution_pb2.ExecutionStatus,
+    attempt: Attempt,
+    execution_kind: str,
+    operator: Callable[[], bool] = _nobody,
+) -> execution_pb2.ExecutionStatus:
+    """
+    `status`, which has the recorded texts of `attempt` and its build, with the texts its
+    caller sees. Every reader of an attempt goes through here: `GetExecution`,
+    `ListExecutions`, `CancelExecution`, the reply to a submission and the Console.
+
+    The error message is that of its kind ([`error_texts.stored_text`]), and what is meant
+    for operators in a build goes ([`detached.withhold_operator_detail`], #427). Where that
+    changes something, `operator` is asked whether the caller is a Platform administrator
+    who may read the run's output. Only they keep the recorded texts, on the run's page in
+    the Console and in `GetExecution`.
+    """
+    shown = execution_pb2.ExecutionStatus()
+    shown.CopyFrom(status)
+    if not operator_side_build_failure(status.error_message):
+        shown.error_message = stored_text(attempt, execution_kind)
+    if shown.HasField("environment_build"):
+        shown.environment_build.failure_reason = (
+            build_reason(shown.environment_build.failure_reason) or ""
+        )
+    withhold_operator_detail(shown)
+    return status if shown != status and operator() else shown
 
 
 def execution_summary(
@@ -249,9 +276,6 @@ def execution_summary(
     member = execution.owner_user_id if owners_visible and listed.owner_member else None
     status = execution_status(execution, attempt, "recorded", download=download)
     kind = "user" if execution.owner_user_id is not None else "service"
-    if operator_side_build_failure(status.error_message):
-        # A listing names no build detail; who may see it opens the execution (#427).
-        status.error_message = operator_side_build_message(status.execution_id)
     return execution_pb2.ExecutionSummary(
         status=status if output else withhold_output(status),
         stage=status.stage,
@@ -297,6 +321,7 @@ def execution_status(
     build: EnvironmentBuild | None = None,
     observation: SlurmObservation | None = None,
     download: PackageDownload | None = None,
+    operator: Callable[[], bool] = _nobody,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -320,6 +345,8 @@ def execution_status(
             part of the reply, only whether it matches.
         download ([`db.packages.PackageDownload`], *optional*): The package download the
             latest attempt waits for now ([`package_status.active_downloads`]).
+        operator (`Callable[[], bool]`, *optional*): Whether the caller keeps the recorded
+            error texts ([`detached.caller_texts`]). Unset, nobody does.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -351,7 +378,7 @@ def execution_status(
     else:
         acknowledgement = "ACCEPTED"
     stage = preparation_stage(execution.kind, attempt, download)
-    return execution_pb2.ExecutionStatus(
+    status = execution_pb2.ExecutionStatus(
         execution_id=execution.execution_id,
         state=state,
         acknowledgement=acknowledgement,
@@ -396,6 +423,7 @@ def execution_status(
             else None
         ),
     )
+    return caller_texts(status, attempt, execution.kind, operator)
 
 
 def _optional_int(target: Any, name: str, value: Any) -> None:
@@ -710,7 +738,11 @@ def latest_attempt(admission: RegistryAdmission, record: Mapping[str, Any]):
 
 
 def observed_status(
-    admission: RegistryAdmission, record: Mapping[str, Any], *, exit_code: bool = True
+    admission: RegistryAdmission,
+    record: Mapping[str, Any],
+    *,
+    exit_code: bool = True,
+    operator: Callable[[], bool] = _nobody,
 ) -> execution_pb2.ExecutionStatus:
     """
     An authorized execution's state, refreshed from Slurm through the Controller's
@@ -725,6 +757,7 @@ def observed_status(
         admission ([`admission.RegistryAdmission`]): The Controller's admission.
         record (`Mapping`): The execution's record, already authorized.
         exit_code (`bool`, *optional*): Also read a final job's exit code.
+        operator (`Callable[[], bool]`, *optional*): As for [`detached.execution_status`].
 
     Raises:
         [`errors.DatabaseUnavailableError`]: If the registry cannot be read.
@@ -783,6 +816,7 @@ def observed_status(
         admission.registry.environment_build(attempt.id) if attempt is not None else None,
         admission.registry.slurm_observation(attempt.id) if attempt is not None else None,
         downloads.get(attempt.id) if attempt is not None else None,
+        operator,
     )
 
 
