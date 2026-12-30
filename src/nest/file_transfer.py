@@ -1351,20 +1351,28 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
         link.url, headers={"Accept-Encoding": "identity"}, method="GET"
     )
     answer: IO[bytes] | None = None
-    status, failed, again, unread = None, False, False, False
+    status, failed, again, unread, refused = None, False, False, False, False
     try:
         answer = ask.open(request, timeout=SEND_SECONDS)
     except urllib.error.HTTPError as error:
         status = error.code
         error.close()
+    except http.client.InvalidURL:
+        # `http.client` refuses the link before it sends anything.
+        refused = True
     except http.client.HTTPException:
         again = True
-    except ValueError:
-        # A link that `urllib` refuses, before any request was made.
-        failed = True
+    except ValueError as error:
+        # A link that `urllib` refuses, before any request was made. An error
+        # of `ssl` is a `ValueError` too: it is one of the store, as in a send.
+        failed, refused = isinstance(error, OSError), not isinstance(error, OSError)
     except OSError as error:
         failed, again = _certificate(error), not _certificate(error)
     # The errors are made here and not in the blocks above, as in `_send_file`.
+    if refused:
+        raise _received(
+            link, ident, "its link is one that no request can be made for, so no request was made."
+        )
     if failed:
         raise _received(link, ident, "the file store could not be reached.")
     if again:

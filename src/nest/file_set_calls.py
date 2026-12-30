@@ -1788,11 +1788,12 @@ def send_files(
         [`errors.FileSetError`]: If the Controller refused a call; the class
             says which. [`errors.FileSetBusyError`] also ends the send when the
             file store refused the link of a file three times.
-        [`errors.FileTransferError`]: If the file store answered a status
-            that neither takes the file nor says to ask again, or when each
-            of the tries of a file could not be reached, ran out of time,
-            broke off or got a status that says to ask again: the text then
-            says how many tries were made.
+        [`errors.FileTransferError`]: If a file could not be read during its
+            send, or its link is one that no request can be made for; if the
+            file store answered a status that neither takes the file nor says
+            to ask again; or when each of the tries of a file could not be
+            reached, ran out of time, broke off or got a status that says to
+            ask again: the text then says how many tries were made.
         `ConnectionError`: If the Controller cannot be reached.
     """
 

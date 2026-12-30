@@ -530,6 +530,9 @@ def test_a_file_that_changes_while_it_is_sent_makes_one_request(
     with pytest.raises(FileChangedError, match="a.bin changed while the folder was sent"):
         nest.send_files(where)
 
+    noted_by = time.monotonic() + 5.0
+    while not store.link_requests and time.monotonic() < noted_by:
+        time.sleep(0.01)
     assert store.link_requests == ["PUT"]
     assert held(store) == []
     assert pauses.lengths == []
@@ -669,6 +672,7 @@ REFUSED_LINK = "its link is one that no request can be made for, so no request w
         "http://of.the test/of/the/link",
         "http://of.the.test/of\x1fthe/link",
         "http://of.the\x1ftest/of/the/link",
+        "http://of.the\x7ftest/of/the/link",
     ],
     ids=[
         "no scheme",
@@ -680,6 +684,7 @@ REFUSED_LINK = "its link is one that no request can be made for, so no request w
         "a space in the host",
         "a control character in the path",
         "a control character in the host",
+        "DEL in the host",
     ],
 )
 def test_a_link_that_no_request_can_be_made_for_ends_the_file(
@@ -766,6 +771,47 @@ def test_a_link_that_http_client_refuses_before_it_sends_anything_ends_the_file(
 
     assert str(refused.value) == f"The file a.bin (place 0) could not be sent: {REFUSED_LINK}"
     assert "the/link" not in str(refused.value) + repr(vars(refused.value))
+    assert store.link_requests == [] and pauses.lengths == []
+
+
+@pytest.mark.parametrize(
+    "call", [file_set_calls.upload_links, file_set_calls.download_links], ids=["send", "download"]
+)
+@pytest.mark.parametrize(
+    "url",
+    ["http://a%20b/", "http://127.0.0.1%3A12x/", "http://of.the.test/of/é"],
+    ids=["a decoded space in the host", "a decoded bad port", "a non-ASCII path"],
+)
+def test_a_link_refused_after_the_first_look_makes_no_request(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    pauses,
+    call,
+    url,
+):
+    """A bad host appears only after percent decoding, or a path cannot be
+    encoded. `urllib` or `http.client` refuses before any request: both calls
+    say so, without trying again or looking up a name."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    sha = walked.entries[0].sha256
+    link = FileLink(0, "a.bin", len(BODY), sha, url, {})
+    absent = (FileRecord(0, "a.bin", len(BODY), sha),)
+
+    def looking(*given, **named):
+        del given, named
+        raise AssertionError("a name was looked up")
+
+    monkeypatch.setattr(socket, "getaddrinfo", looking)
+    done = where if call is file_set_calls.upload_links else _taking(where, walked.entries)
+    with pytest.raises(FileTransferError) as refused:
+        file_set_calls._files_sent(
+            OnTheWire([link]), SET, 0, absent, done, 1, walked.entries, ask=call
+        )
+
+    assert REFUSED_LINK in str(refused.value)
+    assert url not in said_of(refused.value)
     assert store.link_requests == [] and pauses.lengths == []
 
 
@@ -1231,3 +1277,22 @@ def test_the_real_pause_between_two_tries_waits_and_ends_at_once_when_stopped(mo
     began = time.monotonic()
     assert halt(stopped, 30.0)
     assert time.monotonic() - began < 1.0
+
+    stopped = Event()
+    timer = threading.Timer(0.05, stopped.set)
+    began = time.monotonic()
+    timer.start()
+    try:
+        assert halt(stopped, 30.0)
+        assert time.monotonic() - began < 5.0
+    finally:
+        timer.join(timeout=1.0)
+
+
+def test_send_files_documents_a_file_not_read_and_a_link_not_sent():
+    """The two `FileTransferError` cases of one try are in the public docstring."""
+    documented = nest.send_files.__doc__
+    assert documented is not None
+    documented = " ".join(documented.split())
+    assert "a file could not be read during its send" in documented
+    assert "its link is one that no request can be made for" in documented
