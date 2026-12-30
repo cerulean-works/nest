@@ -48,6 +48,7 @@ from .errors import (
     FileSetStateError,
     FileSetUnavailableError,
     FileSetUnknownError,
+    FileTransferError,
     RemoteAccessDeniedError,
     RpcTimeoutError,
     UnsupportedFeatureError,
@@ -958,6 +959,86 @@ def files(act: _Act, file_set_id: str, number: int) -> tuple[tuple[FileRecord, .
     answer = act.send("GetFileSetFiles", asked)
     after = answer.next_number if answer.HasField("next_number") else None
     return tuple(FileRecord._read(record) for record in answer.files), after
+
+
+def _not_listed(text: str, path: str | None = None, place: int | None = None) -> FileTransferError:
+    """The error that ends a download before anything is written because the
+    files of the file set, as the Controller lists them, are not the ones of
+    the manifest that it accepted."""
+    return FileTransferError(
+        f"The files of the file set, as the Controller lists them, are not those of the "
+        f"manifest that it accepted: {text} Nothing was written.",
+        path,
+        place,
+    )
+
+
+def listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
+    """Every file of the file set `file_set_id`, in the order of their places,
+    read and checked before the first byte of a download of it is written.
+
+    Every page of the files is read ([`files`]) until no page follows. A file
+    that is in parts ends the reading at its page. Each page is built again
+    from its records as [`manifest.page`] writes it, and its SHA-256 is
+    compared with the hash of that page in the answer of [`pages`], in the
+    order of the pages. The pages are then checked as a whole manifest is
+    ([`manifest.check_manifest`]). Each link to download a file is compared
+    with the result by its place, its path, its size and its SHA-256 before it
+    is used.
+
+    Raises:
+        `errors.FileTransferError`: A file of the set is in parts, which
+            cannot be downloaded yet; a page built again from its records is
+            not the page whose hash the Controller accepted; the answer holds
+            another number of pages than the hashes do; or the records are
+            not those of a manifest. The path of the file is named.
+        `ValueError`: The ID of the file set is not a UUID; nothing is sent.
+        The errors of the calls: a file set that is not there or is not ready.
+    """
+    try:
+        return _listed(act, file_set_id)
+    except FileTransferError as error:
+        _names(error, file_set_id)
+        raise
+
+
+def _listed(act: _Act, file_set_id: str) -> tuple[manifest.Entry, ...]:
+    """The work of [`listed`], for the file set whose ID [`listed`] puts on
+    each of its errors."""
+    hashes = pages(act, file_set_id)
+    whole = []  # the pages, as bytes
+    number = 0
+    while True:
+        records, after = files(act, file_set_id, number)
+        for record in records:
+            if record.size > manifest.PART_BYTES:
+                raise _not_listed(
+                    f"the file {manifest.shown(record.path)} is in parts, and a file in "
+                    "parts cannot be downloaded yet.",
+                    record.path,
+                    record.place,
+                )
+        data = manifest.page(
+            [manifest.Entry(record.path, record.size, record.sha256) for record in records],
+            number,
+        )
+        if number >= len(hashes) or manifest.page_hash(data) != hashes[number]:
+            raise _not_listed(f"page {number} is not the page whose hash it accepted.")
+        whole.append(data)
+        if after is None:
+            break
+        if after != number + 1:
+            raise _not_listed(f"page {after} comes where page {number + 1} is due.")
+        number = after
+    if len(whole) != len(hashes):
+        raise _not_listed(
+            f"it accepted {len(hashes)} page{'' if len(hashes) == 1 else 's'} and lists "
+            f"the files of {len(whole)}."
+        )
+    try:
+        return tuple(manifest.check_manifest(whole))
+    except manifest.InvalidManifest as refused:
+        raise _not_listed(f"{refused} This is not a manifest.") from None
 
 
 def _flag(name: str, value: object) -> bool:

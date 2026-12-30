@@ -1038,8 +1038,11 @@ class FileTransferError(OSError):
     its answer.
 
     Attributes:
-        path (`str`): The path of the file as the caller gave it.
-        place (`int`): The place of the file in the file set.
+        path (`str | None`): The path of the file as the caller gave it, or
+            `None` when the error is about the list of the files of a
+            download, which names no one file.
+        place (`int | None`): The place of the file in the file set, or
+            `None` when the error names no one file.
         status (`int | None`): The HTTP status the store answered, or `None`
             when the store answered none.
         file_set_id (`str`): On an error of `nest.send_files` after the
@@ -1049,7 +1052,13 @@ class FileTransferError(OSError):
 
     file_set_id: str | None
 
-    def __init__(self, message: str, path: str, place: int, status: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        path: str | None,
+        place: int | None,
+        status: int | None = None,
+    ):
         super().__init__(message)
         self.path = path
         self.place = place

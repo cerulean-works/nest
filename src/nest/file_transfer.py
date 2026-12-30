@@ -1378,3 +1378,93 @@ def _still_written(link: FileLink, written: _Written, folder: int | str, ident: 
         raise _received(
             link, ident, "the temporary file made for it is no longer the file that was written."
         )
+
+
+def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
+    """Shows that the system can hold the name of every path of `entries`
+    under the folder `root`, where the folders of the paths are there
+    ([`make_folders`]) and nothing is written yet: the name of each file is
+    looked at in its folder, through the handle of it where handles can be
+    used, without following a link.
+
+    Raises:
+        [`errors.FileTransferError`]: The system cannot hold the name of a
+            path, as one that is too long for it. The first such path in the
+            order of the files is named.
+        `FileExistsError`: A link is in the place of a file.
+    """
+    for place, entry in enumerate(entries):
+        above, _, name = entry.path.rpartition("/")
+        folder = _folder_of(root, above)
+        try:
+            os.stat(name, follow_symlinks=False, **_through(folder))
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise _exists(root, entry.path, "a link is in its place.") from None
+            reason = error.strerror or type(error).__name__
+            raise FileTransferError(
+                f"The path {manifest.shown(entry.path)} cannot be held by this system: "
+                f"{reason[0].lower() + reason[1:]}. Nothing was written.",
+                entry.path,
+                place,
+            ) from None
+        finally:
+            if isinstance(folder, int):
+                os.close(folder)
+
+
+def _by_case(entries: Sequence[manifest.Entry]) -> tuple[int, str, str] | None:
+    """The place and the two paths of the first two files of `entries` whose
+    paths differ by case only, or `None` when no two do."""
+    firsts: dict[str, tuple[int, str]] = {}
+    for place, entry in enumerate(entries):
+        first = firsts.setdefault(entry.path.lower(), (place, entry.path))
+        if first[1] != entry.path:
+            return first[0], first[1], entry.path
+    return None
+
+
+def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry]) -> None:
+    """Shows that the folder `root` tells apart the names of the files of
+    `entries` that differ by case only, where nothing is written yet. Two
+    such files are refused only where the folder really cannot tell them
+    apart: it is tried once, with a file made under a name of the form
+    [`TEMPORARY`] written with small letters and asked for again with capital
+    letters. The file is removed after the try.
+
+    Raises:
+        [`errors.FileTransferError`]: Two files of the set have paths that
+            differ by case only and the folder does not tell them apart. The
+            first of the two paths is named, and nothing was written.
+        `OSError`: The folder `root` cannot be opened, or no file can be made
+            in it.
+    """
+    alike = _by_case(entries)
+    if alike is None:
+        return
+    place, first, second = alike
+    random = secrets.token_hex(8)
+    while not set(random) & set("abcdef"):
+        random = secrets.token_hex(8)
+    small = TEMPORARY.format(ident=ident, place=0, random=random)
+    capital = TEMPORARY.format(ident=ident, place=0, random=random).upper()
+    folder = _folder_of(root, "")
+    try:
+        os.close(os.open(_held(folder, small), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder)))
+        try:
+            again = os.open(_held(folder, capital), _NEW_FILE_FLAGS, NEW_FILE, **_through(folder))
+        except FileExistsError:
+            raise FileTransferError(
+                f"The paths {manifest.shown(first)} and {manifest.shown(second)} differ by "
+                "case only, and this folder does not tell them apart. Nothing was written.",
+                first,
+                place,
+            ) from None
+        os.close(again)
+        _removed(folder, capital)
+    finally:
+        _removed(folder, small)
+        if isinstance(folder, int):
+            os.close(folder)
