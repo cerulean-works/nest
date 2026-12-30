@@ -373,6 +373,8 @@ DIRECTIVE = (
         (f"sbatch: unrecognized option '--{SHORT}'\nTry \"sbatch --help\"", DIRECTIVE),
         ("sbatch: option '--time' requires an argument", DIRECTIVE),
         ("sbatch: invalid option -- 'y'", DIRECTIVE),
+        # This names the text of the script, not an option Nest can point to.
+        (f"sbatch: error: Invalid directive found in batch script: {SHORT}", UNEXPLAINED),
         # Slurm's own sentence says more.
         (
             (
