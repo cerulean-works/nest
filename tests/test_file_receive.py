@@ -1197,6 +1197,85 @@ def test_a_file_is_not_closed_a_second_time_after_a_close_that_failed(store, tmp
         assert len(calls[reading]) == 1
 
 
+def failing_close(monkeypatch, number: int) -> list[int]:
+    """Closes each regular file, then reports `number`; notes every file call."""
+    real, calls = os.close, []
+
+    def closing(fd: int) -> None:
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            calls.append(fd)
+            raise
+        if not regular:
+            return real(fd)
+        calls.append(fd)
+        real(fd)
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(os, "close", closing)
+    return calls
+
+
+@pytest.mark.parametrize("answer", ["short", "broken"])
+@pytest.mark.parametrize(
+    "number, ended",
+    [(errno.ENOSPC, FileTransferError), (errno.EIO, OSError)],
+    ids=["no room", "another local error"],
+)
+def test_a_close_error_ends_a_download_whose_try_would_be_repeated(
+    store, tmp_path, monkeypatch, answer, number, ended
+):
+    """A short or broken answer could be tried again, but the close also
+    fails. Its local error ends the file, with no room mapped as today; the
+    temporary file is removed and its handle is not closed twice."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    if answer == "short":
+        store.then(short=2)
+    else:
+        store.then(drop="read")
+    calls = failing_close(monkeypatch, number)
+
+    with pytest.raises(ended) as caught:
+        file_transfer._receive_file(link, entries(), root, SET)
+
+    if ended is FileTransferError:
+        assert "has no space left" in str(caught.value)
+        assert caught.value.file_set_id == SET
+    else:
+        assert caught.value.errno == number
+    assert left(where) == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "primary",
+    [OSError(errno.EIO, "Input/output error"), KeyboardInterrupt()],
+    ids=["a terminal error", "an interruption"],
+)
+def test_a_close_error_does_not_replace_a_terminal_error_or_interrupt(
+    store, tmp_path, monkeypatch, primary
+):
+    """A close that says no room follows a terminal write error or Ctrl+C.
+    The first error stays the one raised, and cleanup still closes just once."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+
+    def failing(out: int, block: bytes) -> None:
+        raise primary
+
+    monkeypatch.setattr(file_transfer, "_write", failing)
+    calls = failing_close(monkeypatch, errno.ENOSPC)
+
+    with pytest.raises(type(primary)) as caught:
+        file_transfer._receive_file(link, entries(), root, SET)
+
+    assert caught.value is primary
+    assert left(where) == []
+    assert len(calls) == 1
+
+
 class Answering(urllib.request.BaseHandler):
     """A part of an opener that answers each request with an error of HTTP
     as `urllib` raises one: it holds the link it was asked for and the

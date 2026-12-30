@@ -22,11 +22,19 @@ import urllib.request
 from threading import Event
 
 import pytest
+from file_transfer_service_standin import client_of
 from test_file_transfer_download import OnTheWire
-from test_file_transfer_store import IDENT, SET, folder, served, store  # noqa: F401 (fixtures)
+from test_file_transfer_store import (  # noqa: F401 (fixtures)
+    IDENT,
+    SET,
+    folder,
+    served,
+    store,
+)
+from test_file_transfer_store import link_for as upload_link
 
 import nest
-from nest import file_set_calls, file_transfer
+from nest import file_set_calls, file_transfer, manifest
 from nest.errors import FileChangedError, FileTransferError
 from nest.file_set_calls import FileLink, FileRecord
 
@@ -335,6 +343,25 @@ def waiting_in_the_pause(monkeypatch) -> Event:
     return paused
 
 
+def stop_after_pause(monkeypatch) -> None:
+    """Sets the stop from another thread as the pause result is evaluated."""
+
+    def halt(stopped: Event, seconds: float):
+        del seconds
+
+        class Ended:
+            def __bool__(self) -> bool:
+                setter = threading.Thread(target=stopped.set)
+                setter.start()
+                setter.join(timeout=1.0)
+                assert not setter.is_alive()
+                return False
+
+        return Ended()
+
+    monkeypatch.setattr(file_set_calls, "_halt", halt)
+
+
 def test_ctrl_c_during_a_pause_between_two_tries_ends_the_file_at_once(
     store,  # noqa: F811
     served,  # noqa: F811
@@ -398,6 +425,36 @@ def test_another_file_that_fails_during_a_pause_ends_the_pause_at_once(
 
     assert store.link_requests == ["PUT"]
     assert held(store) == []
+
+
+@pytest.mark.parametrize("way", ["send", "download"])
+def test_a_try_does_not_start_when_the_round_stops_after_the_pause(
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    way,
+):
+    """The pause has ended, but another thread stops the round before the
+    next try records its start. Neither a send nor a download asks again."""
+    where = folder(tmp_path, ("a.bin", BODY))
+    walked = file_transfer.walk(where)
+    if way == "send":
+        link, done = upload_link(store, BODY), where
+    else:
+        key = manifest.object_key(SET, 0)
+        store.put(key, BODY)
+        url = client_of(store).download_link(key)
+        link = FileLink(0, "a.bin", len(BODY), walked.entries[0].sha256, url, {})
+        out = tmp_path / "out"
+        out.mkdir()
+        done = _taking(out, walked.entries)
+    stop_after_pause(monkeypatch)
+    store.then(status=503)
+
+    left = file_set_calls._sent((link,), done, 1, {}, walked.entries, {0: 1000.0})
+
+    assert left == (link,)
+    assert store.link_requests == [METHOD[way]]
 
 
 @pytest.mark.parametrize("way", ["send", "download"])

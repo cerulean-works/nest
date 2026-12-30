@@ -1471,13 +1471,20 @@ def _receive_file(
             _answered(link, ident, out, opener, stop)
             after = os.fstat(out)
         except BaseException as error:
-            # The close may fail too, as where the write failed for want of
-            # room: the error of the close is not put over the first error,
-            # and the file is still taken out. The handle is let go even
-            # where the close fails, and is not closed a second time.
-            with contextlib.suppress(OSError):
+            # A close error replaces only an error whose try could be repeated;
+            # a terminal error or an interruption stays the one that is raised.
+            # The file is still taken out, and the handle is not closed twice.
+            close_error = None
+            try:
                 os.close(out)
+            except OSError as error_of_close:
+                if isinstance(error, _Again):
+                    close_error = error_of_close
             _removed(folder, name)
+            if close_error is not None:
+                if close_error.errno in NO_ROOM:
+                    raise _no_room(link, ident, root) from None
+                raise close_error from None
             if isinstance(error, OSError) and error.errno in NO_ROOM:
                 raise _no_room(link, ident, root) from None
             raise

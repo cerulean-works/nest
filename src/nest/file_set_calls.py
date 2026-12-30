@@ -1552,6 +1552,8 @@ def _sent(
             if number > 1 and _halt(stopped, _pause(number)):
                 return
             with gate:
+                if stopped.is_set() or (number == 1 and no_start.is_set()):
+                    return
                 began[link.place] = _now()
             try:
                 action(link, stopped.is_set)
