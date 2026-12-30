@@ -1118,6 +1118,40 @@ def test_what_the_system_tells_at_the_close_of_the_file_ends_the_read(store, tmp
     assert left(where) == []
 
 
+def test_a_close_that_fails_after_a_write_that_failed_keeps_the_error_of_the_write(
+    store, tmp_path, monkeypatch
+):
+    """A write that fails and a close of the file that fails too, as where the
+    device is full: the error raised is that of the write, not that of the
+    close, and the file made in the folder is taken out. Before, the error of
+    the close was raised in the place of the error of the write and the file
+    stayed in the folder."""
+    link = link_for(store)
+    where, root = out_folder(tmp_path)
+    real = os.close
+
+    def writing(out: int, block: bytes) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    def closing(fd: int) -> None:
+        """`os.close` of a system that closes the file and then tells that the
+        device is full; it is told for a file only, not for a folder."""
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return real(fd)
+        real(fd)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(file_transfer, "_write", writing)
+    monkeypatch.setattr(os, "close", closing)
+
+    with pytest.raises(OSError) as failed:
+        file_transfer.receive_file(link, entries(), root, SET)
+
+    assert failed.value.errno == errno.EIO
+    assert (failed.value.__context__, failed.value.__cause__) == (None, None)
+    assert left(where) == []
+
+
 class Answering(urllib.request.BaseHandler):
     """A part of an opener that answers each request with an error of HTTP
     as `urllib` raises one: it holds the link it was asked for and the
