@@ -17,7 +17,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from .._logging import get_logger, register_secret
-from ..config import DatabaseConfig
+from ..config import DatabaseConfig, database_url_secrets, read_secret_line
 from ..runtime_files import private_directory, write_private_file
 
 logger = get_logger("nest.db")
@@ -118,15 +118,19 @@ class Database:
         if config.password is not None:
             self._password = config.password.reveal()
         elif config.password_file:
-            with open(config.password_file) as handle:
-                self._password = handle.read().strip()
+            self._password = read_secret_line("NEST_DATABASE_PASSWORD_FILE", config.password_file)
         self._ssl_files = self._ssl_paths(config)
         parts = urlsplit(config.url.reveal())
-        self._secrets = [
+        passwords = [
             value
-            for value in (self._password, parts.password, *(v for _, v in parse_qsl(parts.query)))
+            for value in (
+                self._password,
+                parts.password,
+                *database_url_secrets(config.url.reveal()).values(),
+            )
             if value
         ]
+        self._secrets = [*passwords, *(value for _, value in parse_qsl(parts.query))]
         # Quoted strings libpq may echo that are not secret: query keys, the host
         # and port, and file paths from the NEST_DATABASE_* variables.
         self._safe = {key for key, _ in parse_qsl(parts.query)} | {
@@ -139,9 +143,8 @@ class Database:
             )
             if value
         }
-        for secret in (self._password, parts.password):
-            if secret:
-                register_secret(secret)
+        for secret in passwords:
+            register_secret(secret)
         if config.sslkey_data is not None:
             register_secret(config.sslkey_data.reveal())
         self._pool_filter = _ScrubFilter(self.scrub)

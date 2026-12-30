@@ -135,6 +135,8 @@ files the settings name exist, so check a candidate file in the Controller's
 environment. `config show` prints, for each setting, the file key, the variable,
 the source (`file`, `env`, or `env (overrides file)`) and the value. Secrets are
 always shown as `<redacted>`, and the database URL's password and query as `***`.
+The path of a secret's file, or of the TLS or database client certificate's, is shown only if that file exists, otherwise
+`<set, but no such file>` or `<set, but not an absolute path>`.
 
 `config show --database` also reads the stored runtime settings from
 `NEST_DATABASE_URL`, read-only (see [Runtime settings](database#runtime-settings)).

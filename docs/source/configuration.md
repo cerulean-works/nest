@@ -41,6 +41,8 @@ environment value or a file. The two forms of a pair are mutually exclusive:
 | `NEST_DATABASE_PASSWORD` | `NEST_DATABASE_PASSWORD_FILE` | One-line secret |
 | `NEST_GOOGLE_CLIENT_SECRET` | `NEST_GOOGLE_CLIENT_SECRET_FILE` | One-line secret |
 | `NEST_SMTP_PASSWORD` | `NEST_SMTP_PASSWORD_FILE` | One-line secret |
+| `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY` | `NEST_ARCHIVE_S3_SECRET_ACCESS_KEY_FILE` | One-line secret |
+| `NEST_FILES_S3_SECRET_ACCESS_KEY` | `NEST_FILES_S3_SECRET_ACCESS_KEY_FILE` | One-line secret |
 | `NEST_TLS_CERT`, `NEST_TLS_KEY` | `NEST_TLS_CERT_FILE`, `NEST_TLS_KEY_FILE` | PEM |
 | `NEST_DATABASE_SSLROOTCERT_DATA`, `NEST_DATABASE_SSLCERT_DATA`, `NEST_DATABASE_SSLKEY_DATA` | `NEST_DATABASE_SSLROOTCERT`, `NEST_DATABASE_SSLCERT`, `NEST_DATABASE_SSLKEY` | PEM |
 | `NEST_SMTP_CA` | `NEST_SMTP_CA_FILE` | PEM |
@@ -56,6 +58,12 @@ after a libpq or OpenSSH option has no `_FILE`, so its direct form adds `_DATA`.
 - **Both forms set** is an error naming both variables; the value is never shown.
 - **Files** must be absolute, readable, UTF-8 and not empty. A private key file
   must not be readable by group or others.
+- **Nest's own messages about the file of a secret or of the TLS or database client
+  certificate** name the setting and leave its value out. A message of libpq or OpenSSH
+  about a file they read later can have its path. `nest-controller config show` shows the path only if that file exists, otherwise
+  `<set, but no such file>` or `<set, but not an absolute path>`.
+- **A one-line secret of fewer than 8 characters,** or such a `password` or `sslpassword`
+  in `NEST_DATABASE_URL` (counted as libpq decodes it), can't be masked in the logs. The Controller warns at startup and names the setting.
 - **One-line secrets** are trimmed. A line break inside one is an error. Any
   other character is allowed: the database password goes to libpq as its own
   keyword, never spliced into `NEST_DATABASE_URL`.
