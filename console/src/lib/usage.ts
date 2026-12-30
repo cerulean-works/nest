@@ -187,6 +187,11 @@ export function uncountedText(left: Uncounted): string | null {
 	return left.total === 1 ? m.usage_uncounted_one(inputs) : m.usage_uncounted_other(inputs);
 }
 
+/** What the CPU-hours leave out, or null when what the GPU-hours beside them leave out says it. */
+export function cpuUncountedText(cpu: Uncounted, gpu: Uncounted): string | null {
+	return leftOutDifferently(cpu, gpu) ? uncountedText(cpu) : null;
+}
+
 /** Several figures' left-out attempts together. */
 export function sumUncounted(parts: Uncounted[]): Uncounted {
 	const sum = { running: 0, pending: 0, unavailable: 0, incomplete: 0, total: 0 };
@@ -202,10 +207,16 @@ export function sumUncounted(parts: Uncounted[]): Uncounted {
 
 /** The caller's figures in Projects they no longer belong to, or null when there are none. */
 export function elsewhereText(elsewhere: Figures): string | null {
-	const left = uncountedText(elsewhere.uncounted);
-	if (!elsewhere.gpu_seconds && !left) return null;
-	const used = m.usage_elsewhere({ hours: hours(elsewhere.gpu_hours) });
-	return left ? m.usage_elsewhere_there({ used, left }) : used;
+	const { uncounted, cpu_uncounted } = elsewhere;
+	const left = uncountedText(uncounted);
+	const cpuLeft = cpuUncountedText(cpu_uncounted, uncounted);
+	if (!elsewhere.gpu_seconds && !elsewhere.cpu_seconds && !left && !cpuLeft) return null;
+	const used = m.usage_elsewhere({
+		gpu: hours(elsewhere.gpu_hours),
+		cpu: hours(elsewhere.cpu_hours)
+	});
+	const said = left ? m.usage_elsewhere_there({ used, left }) : used;
+	return cpuLeft ? m.usage_elsewhere_cpu({ said, left: cpuLeft }) : said;
 }
 
 /** Who a member row is. */

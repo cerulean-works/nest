@@ -1,7 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- malformed fixtures assign wrong JSON types */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from './api.ts';
 import { m } from './paraglide/messages.js';
+import { overwriteGetLocale } from './paraglide/runtime.js';
 import {
 	elsewhereText,
 	hours,
@@ -107,15 +108,64 @@ describe('left-out work', () => {
 		).toEqual({ running: 2, pending: 1, unavailable: 0, incomplete: 1, total: 4 });
 	});
 
-	it('mentions Projects one left when they hold hours or unsettled work only', () => {
-		expect(elsewhereText(figures(0, 0))).toBeNull();
-		expect(elsewhereText(figures(2, 0))).toBe(
-			'And 2 GPU-hours in Projects you no longer belong to.'
-		);
-		expect(elsewhereText(figures(0, 1))).toBe(
-			'And 0 GPU-hours in Projects you no longer belong to. ' +
-				'There: 1 attempt isn’t counted: 1 waiting for Slurm accounting.'
-		);
+	describe('in Projects one left', () => {
+		afterEach(() => overwriteGetLocale(() => 'en'));
+		const pending = { ...none, pending: 1, total: 1 };
+		const incomplete = { ...none, incomplete: 2, total: 2 };
+		const used = (gpu: number, cpu: number, left: Partial<Figures> = {}): Figures => ({
+			...figures(gpu, 0),
+			cpu_hours: cpu,
+			cpu_seconds: cpu * 3600,
+			...left
+		});
+		const both = 'And 2 GPU-hours and 5 CPU-hours in Projects you no longer belong to.';
+		const nothing = 'And 0 GPU-hours and 0 CPU-hours in Projects you no longer belong to.';
+
+		it.each([
+			['nothing', used(0, 0), null, null],
+			[
+				'CPU-hours only',
+				used(0, 5),
+				'And 0 GPU-hours and 5 CPU-hours in Projects you no longer belong to.',
+				'另有 0 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。'
+			],
+			[
+				'GPU-hours only',
+				used(2, 0),
+				'And 2 GPU-hours and 0 CPU-hours in Projects you no longer belong to.',
+				'另有 2 GPU 小時和 0 CPU 小時來自你已不再隸屬的專案。'
+			],
+			['both', used(2, 5), both, '另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。'],
+			[
+				'work both figures leave out, said once',
+				used(0, 0, { uncounted: pending, cpu_uncounted: pending }),
+				`${nothing} There: 1 attempt isn’t counted: 1 waiting for Slurm accounting.`,
+				'另有 0 GPU 小時和 0 CPU 小時來自你已不再隸屬的專案。其中有 1 次嘗試未計入，其中 1 次在等待 Slurm 資源使用紀錄。'
+			],
+			[
+				'work only the CPU-hours leave out',
+				used(0, 0, { cpu_uncounted: incomplete }),
+				`${nothing} For the CPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record.`,
+				'另有 0 GPU 小時和 0 CPU 小時來自你已不再隸屬的專案。就 CPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+			],
+			[
+				'work only the GPU-hours leave out',
+				used(2, 5, { uncounted: incomplete }),
+				`${both} There: 2 attempts aren’t counted: 2 without a complete Slurm record.`,
+				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。其中有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+			],
+			[
+				'work each leaves out by its own rule',
+				used(2, 5, { uncounted: pending, cpu_uncounted: incomplete }),
+				`${both} There: 1 attempt isn’t counted: 1 waiting for Slurm accounting. ` +
+					'For the CPU-hours: 2 attempts aren’t counted: 2 without a complete Slurm record.',
+				'另有 2 GPU 小時和 5 CPU 小時來自你已不再隸屬的專案。其中有 1 次嘗試未計入，其中 1 次在等待 Slurm 資源使用紀錄。就 CPU 小時而言：有 2 次嘗試未計入，其中 2 次沒有完整的 Slurm 紀錄。'
+			]
+		])('names %s', (_, elsewhere, en, zh) => {
+			expect(elsewhereText(elsewhere)).toBe(en);
+			overwriteGetLocale(() => 'zh-TW');
+			expect(elsewhereText(elsewhere)).toBe(zh);
+		});
 	});
 });
 
