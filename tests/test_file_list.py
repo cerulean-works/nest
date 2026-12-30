@@ -11,7 +11,7 @@ import os
 import re
 
 import pytest
-from test_file_receive import SET, out_folder
+from test_file_receive import SET, left, out_folder
 from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 from test_file_transfer_store import folder, served, store  # noqa: F401 (fixtures)
 
@@ -398,3 +398,25 @@ def test_the_paths_of_the_folders_of_a_way_are_told_apart_as_those_of_files(
         assert (failed.value.path, failed.value.place) == (first, 0)
     assert len(made) == (2 if told_apart else 1)
     assert (os.listdir(where), os.listdir(where / "b")) == (["b"], ["c"])
+
+
+def test_two_paths_that_are_the_same_after_case_folding_end_where_they_cannot_be_told_apart(
+    tmp_path, monkeypatch
+):
+    """Two paths that are the same after case folding but not after each letter
+    was changed to its small one, as `Straße/one.txt` and `STRASSE/two.txt`,
+    are found as two paths that differ by case only. In a folder that does not
+    tell two such names apart the download ends with `FileTransferError`
+    naming the first two folders of their ways that differ by case only, with
+    the place of the first file, and no file is left."""
+    made = telling_apart_or_not(monkeypatch, False)
+    where, root = out_folder(tmp_path)
+    files = (kept("Straße/one.txt", b"one"), kept("STRASSE/two.txt", b"two"))
+
+    with pytest.raises(FileTransferError) as failed:
+        file_transfer.case_apart(root, SET, files)
+
+    assert str(failed.value).startswith("The paths Straße and STRASSE differ by case only, ")
+    assert (failed.value.path, failed.value.place) == ("Straße", 0)
+    assert len(made) == 1
+    assert left(where) == []

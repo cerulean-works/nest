@@ -1640,17 +1640,19 @@ def held_names(root: manifest.Root, entries: Sequence[manifest.Entry]) -> None:
 
 def _by_case(entries: Sequence[manifest.Entry]) -> tuple[int, str, str] | None:
     """The place and the two paths of the first two of the paths of `entries`
-    that differ by case only, or `None` when no two do. The path of a file is
-    compared with the path of every other file, and the path of each folder
-    of the way to it with every other such path: `A/x` and `a/y` differ in the
-    name of a folder. The place is that of the first file whose path holds the
-    first of the two."""
+    that differ by case only, or `None` when no two do. Two paths differ by
+    case only when they are the same after case folding ([`str.casefold`]) and
+    are not the same text, as `A/x` and `a/y`, or `eins/ß` and `EINS/ss`. The
+    path of a file is compared with the path of every other file, and the path
+    of each folder of the way to it with every other such path: `A/x` and
+    `a/y` differ in the name of a folder. The place is that of the first file
+    whose path holds the first of the two."""
     firsts: dict[str, tuple[int, str]] = {}
     for place, entry in enumerate(entries):
         parts = entry.path.split("/")
         for depth in range(1, len(parts) + 1):
             path = "/".join(parts[:depth])
-            first = firsts.setdefault(path.lower(), (place, path))
+            first = firsts.setdefault(path.casefold(), (place, path))
             if first[1] != path:
                 return first[0], first[1], path
     return None
