@@ -183,8 +183,6 @@ describe.each(['output', 'worker', 'build'] as const)('the %s log: an older read
 		expect(of(which)).toHaveLength(1);
 		await page.press('Refresh');
 		await runs()[0].answer(detail(FIRST));
-		// With the build log on show, the refresh reads the output again first.
-		if (which === 'build') await of('output').at(-1)!.answer(log('printed'));
 		expect(of(which)).toHaveLength(2);
 		return page;
 	}
@@ -226,6 +224,8 @@ describe.each(['output', 'worker', 'build'] as const)('the %s log: an older read
 			expect(of(which)).toHaveLength(2);
 			await of(which)[1].answer(log('the newer text'));
 			expect(page.text()).toContain('the newer text');
+			// With the build log on show, the refresh reads the output after it.
+			if (which === 'build') await of('output').at(-1)!.answer(log('printed'));
 			expect(page.refreshing()).toBe(false);
 			expect(of(which)).toHaveLength(2);
 		}
@@ -407,15 +407,22 @@ describe('a refresh of the run', () => {
 		expect(page.refreshing()).toBe(false);
 	});
 
-	it('reads no log after a cancellation once the page is left', async () => {
-		const page = await open(FIRST, 'RUNNING');
-		await of('output')[0].answer(log('printed'));
-		await page.press('Cancel run');
-		await page.press('Cancel run');
-		page.view.unmount();
-		await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
-		expect(of('output')).toHaveLength(1);
-	});
+	it.each(['output', 'build'] as const)(
+		'reads no log after a cancellation once the page is left with the %s log on show',
+		async (which) => {
+			const page = await open(FIRST, 'RUNNING');
+			await of('output')[0].answer(log('printed'));
+			await page.tab('build');
+			await of('build')[0].answer(log('built'));
+			await page.tab(which);
+			await page.press('Cancel run');
+			await page.press('Cancel run');
+			page.view.unmount();
+			await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+			expect(of('output')).toHaveLength(1);
+			expect(of('build')).toHaveLength(1);
+		}
+	);
 
 	it('reads no further log once the page is left', async () => {
 		const page = await open(FIRST);
@@ -424,9 +431,10 @@ describe('a refresh of the run', () => {
 		await of('build')[0].answer(log('built'));
 		await page.press('Refresh');
 		await runs()[0].answer(detail(FIRST));
+		expect(of('build')).toHaveLength(2);
 		page.view.unmount();
-		await of('output')[1].answer(log('printed'));
-		expect(of('build')).toHaveLength(1);
+		await of('build')[1].answer(log('built'));
+		expect(of('output')).toHaveLength(1);
 	});
 });
 
@@ -445,20 +453,16 @@ describe.each(['output', 'worker', 'build'] as const)(
 				// The refresh has the run, still running, and waits for its log.
 				await page.press('Refresh');
 				await runs()[0].answer(detail(FIRST, 'RUNNING'));
-				if (which === 'build') await of('output').at(-1)!.answer(log('before'));
 				expect(of(which)).toHaveLength(2);
 				let reloaded!: () => void;
 				navigation.reload = () => new Promise<void>((resolve) => (reloaded = resolve));
 				await page.press('Cancel run');
 				await page.press('Cancel run');
 				await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
-				const outputs = of('output').length;
 				expect(of(which)).toHaveLength(2);
 				await page.view.rerender({ data: opened(FIRST, 'CANCELLED') } as PageProps);
 				reloaded();
 				await settled();
-				// With the build log on show, the output is read again first.
-				if (which === 'build') await of('output')[outputs].answer(log('after'));
 				expect(of(which)).toHaveLength(3);
 				if (how === 'answers') await of(which)[1].answer(log('the older text'));
 				else await of(which)[1].answer({ error: 'x', reason: 'x', message: 'older failure' }, 503);
@@ -479,15 +483,16 @@ describe('the build log on show, when the run is cancelled while a refresh reads
 		await of('build')[0].answer(log('before'));
 		await page.press('Refresh');
 		await runs()[0].answer(detail(FIRST, 'RUNNING'));
+		await of('build')[1].answer(log('before'));
 		expect(of('output')).toHaveLength(2);
 		await page.press('Cancel run');
 		await page.press('Cancel run');
 		await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
 		await of('output')[1].answer(log('the older text'));
-		await of('output')[2].answer(log('the newer text'));
-		expect(of('build')).toHaveLength(2);
-		await of('build')[1].answer(log('after'));
+		expect(of('build')).toHaveLength(3);
+		await of('build')[2].answer(log('after'));
 		expect(page.text()).toContain('after');
+		await of('output')[2].answer(log('the newer text'));
 		await page.tab('output');
 		expect(page.text()).toContain('the newer text');
 	});
@@ -538,14 +543,13 @@ describe('a read that never ends', () => {
 			}
 			await page.press('Refresh');
 			if (which !== 'run') await runs()[0].answer(detail(FIRST, 'RUNNING'));
-			if (which === 'build') await of('output').at(-1)!.answer(log('printed'));
 			await pass(119_999);
 			expect(page.refreshing()).toBe(true);
 			expect(runs()).toHaveLength(1);
 			await pass(1);
 			expect(page.text()).toContain('Nest couldn’t be reached');
-			// After a run that couldn't be read, the log is still read.
-			if (which === 'run') await of('output').at(-1)!.answer(log('printed'));
+			// After a run or a build log that couldn't be read, the output is still read.
+			if (which !== 'output') await of('output').at(-1)!.answer(log('printed'));
 			expect(page.refreshing()).toBe(false);
 			await pass(10_000);
 			expect(runs()).toHaveLength(2);
@@ -554,4 +558,67 @@ describe('a read that never ends', () => {
 			expect(page.text()).toContain('Cancelled');
 		}
 	);
+});
+
+describe.each(['cancel', 'refresh'] as const)('another log opened during a %s', (how) => {
+	/** A running run with the log of `on` on show, both logs read, and then the action begun. */
+	async function begun(on: 'output' | 'build') {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('output before'));
+		await page.tab('build');
+		await of('build')[0].answer(log('build before'));
+		await page.tab(on);
+		if (how === 'cancel') {
+			await page.press('Cancel run');
+			await page.press('Cancel run');
+			await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+		} else {
+			await page.press('Refresh');
+			await runs()[0].answer(detail(FIRST, 'RUNNING'));
+		}
+		return page;
+	}
+
+	it('leaves no older build log when the reader goes to the output and back', async () => {
+		const page = await begun('build');
+		await page.tab('output');
+		// Whichever of the two is read first.
+		for (let i = 1; i < asked.length; i++) {
+			if (asked[i] === of('output')[1]) await asked[i].answer(log('output after'));
+			if (asked[i] === of('build')[1]) await asked[i].answer(log('build after'));
+		}
+		expect(page.text()).toContain('output after');
+		await page.tab('build');
+		expect(of('build')).toHaveLength(2);
+		expect(page.text()).toContain('build after');
+		expect(page.text()).not.toContain('build before');
+	});
+
+	it('leaves no older output when the reader goes to the build log and back', async () => {
+		const page = await begun('output');
+		expect(of('output')).toHaveLength(2);
+		await page.tab('build');
+		// Cleared, so opening it reads it at once, beside the output.
+		expect(of('build')).toHaveLength(2);
+		await of('build')[1].answer(log('build after'));
+		expect(page.text()).toContain('build after');
+		await of('output')[1].answer(log('output after'));
+		await page.tab('output');
+		expect(page.text()).toContain('output after');
+		expect(of('output')).toHaveLength(2);
+		expect(of('build')).toHaveLength(2);
+	});
+});
+
+describe('the cancel dialog', () => {
+	it('closes while the log is still being read', async () => {
+		const page = await open(FIRST, 'RUNNING');
+		await of('output')[0].answer(log('printed'));
+		await page.press('Cancel run');
+		expect(document.querySelector('[role=alertdialog]')).not.toBeNull();
+		await page.press('Cancel run');
+		await asked.find((a) => a.method === 'POST')!.answer({ outcome: 'CANCELLED' });
+		expect(of('output')).toHaveLength(2);
+		await expect.poll(() => document.querySelector('[role=alertdialog]')).toBeNull();
+	});
 });

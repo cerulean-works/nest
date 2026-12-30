@@ -209,12 +209,13 @@
 	/** Reads the log on show again; the others are read again when they are next shown. */
 	async function readLogs(current: () => boolean) {
 		if (!current()) return;
+		// Decided once: the reader may open another tab while a log is being read.
 		if (logTab !== 'build') clearBuildLog();
-		if (reads(shown)) {
+		else if (readsBuildLog) await readBuildLog();
+		if (current() && reads(shown)) {
 			clearLog(shown === 'output' ? 'worker' : 'output');
 			await readLog(shown);
 		}
-		if (current() && readsBuildLog && logTab === 'build') await readBuildLog();
 	}
 
 	/** Cancels the run, then reads the page and the logs again: what was read before is out of date. */
