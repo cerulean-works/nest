@@ -564,14 +564,6 @@ class HPCAccessStore:
             ).fetchone()
         return _binding(row) if row else None
 
-    def get_binding(self, binding_id: UUID | str) -> HPCBinding | None:
-        bid = as_uuid(binding_id, "binding_id")
-        with transaction(self.database, None, "read an HPC account binding") as cursor:
-            row = cursor.execute(
-                f"SELECT {_BINDING_COLUMNS} FROM hpc_account_bindings WHERE id = %s", (bid,)
-            ).fetchone()
-        return _binding(row) if row else None
-
     def bindings(
         self, *, user_id: UUID | str | None = None, platform: UUID | str | None = None
     ) -> list[HPCBinding]:

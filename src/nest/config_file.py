@@ -359,9 +359,6 @@ SETTINGS: tuple[FileKey, ...] = (
 BY_KEY = {s.key: s for s in SETTINGS}
 BY_ENV = {s.env: s for s in SETTINGS}
 
-PLATFORM_ENV = ("NEST_PLATFORMS", "NEST_PLATFORM_")
-"""The variables `[[platforms]]` produces: the ID list and the per-Platform fields."""
-
 REPLACED_BY_PLATFORMS = (PLATFORMS_ENV, "NEST_PROVIDERS", "NEST_DEFAULT_PROVIDER")
 """Older Platform forms the `[[platforms]]` tables replace (`NEST_PROVIDER_<ID>_*` too)."""
 
