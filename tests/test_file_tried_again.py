@@ -1047,12 +1047,11 @@ def test_no_other_file_starts_while_the_caller_does_not_have_the_error_yet(
             yield future
 
     monkeypatch.setattr(file_set_calls, "as_completed", holding)
-    store.then(status=503, times=3)
     if way == "download":
         nest.send_files(where)
         store.link_requests.clear()
-        store.answers.clear()
-        store.then(status=503, times=3)
+        pauses.lengths.clear()
+    store.then(status=503, times=3)
 
     with pytest.raises(FileTransferError, match=" HTTP 503. It was tried 3 times.") as failed:
         if way == "send":
