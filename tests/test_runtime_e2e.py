@@ -77,11 +77,15 @@ def slurm_controller(monkeypatch, hpc):
 @pytest.fixture
 def start_slurm_controller(monkeypatch, hpc):
     """Starts a FakeHpc Controller with extra settings, such as short timeouts."""
+    launcher = Path(__file__).with_name("hung_command_controller.py")
     with ExitStack() as stack:
 
-        def start(**settings):
+        def start(*, timeout_from_hung_command=False, **settings):
+            entrypoint = [sys.executable, str(launcher)] if timeout_from_hung_command else None
             _, stub, address = stack.enter_context(
-                controller_at_free_port(**{**hpc.controller_settings(), **settings})
+                controller_at_free_port(
+                    entrypoint=entrypoint, **{**hpc.controller_settings(), **settings}
+                )
             )
             monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", address)
             return stub
@@ -1330,7 +1334,7 @@ def test_timeout_kinds_are_distinct():
 
 
 def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_controller, hpc):
-    start_slurm_controller(NEST_SSH_TIMEOUT="1", **FAST_POLLING)
+    start_slurm_controller(NEST_SSH_TIMEOUT="1", timeout_from_hung_command=True, **FAST_POLLING)
     hpc.hang_ssh("sbatch --parsable", after=True)
 
     @nest.remote()
@@ -1344,6 +1348,7 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     # SSH timeout can fire before the fake sbatch has even logged the submission, or
     # while it still runs the job: wait for it before reading either.
     assert hpc.wait_for_hung_command() == 0
+    assert len(hpc.sbatch_ssh_attempts()) == 1
     [job] = _worker_jobs(hpc)
     assert hpc.job_state(job["job_id"]) == "COMPLETED"
     assert error.code() == grpc.StatusCode.UNKNOWN
@@ -1416,7 +1421,7 @@ def test_ssh_drop_after_sbatch_started_is_ambiguous(slurm_controller, hpc):
 
 
 def test_ambiguous_submit_job_rpc_reports_unknown_kind(start_slurm_controller, hpc, tmp_path):
-    stub = start_slurm_controller(NEST_SSH_TIMEOUT="1")
+    stub = start_slurm_controller(NEST_SSH_TIMEOUT="1", timeout_from_hung_command=True)
     (tmp_path / "hello.sbatch").write_text("#!/bin/bash\nexit 0\n")
     hpc.hang_ssh("sbatch --parsable", after=True)
 
@@ -1428,6 +1433,8 @@ def test_ambiguous_submit_job_rpc_reports_unknown_kind(start_slurm_controller, h
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert _metadata(error)[ERROR_KIND_METADATA] == "submission_unknown"
+    assert hpc.wait_for_hung_command() == 0
+    assert len(hpc.sbatch_ssh_attempts()) == 1
     assert len(hpc.calls("sbatch")) == 1
 
 

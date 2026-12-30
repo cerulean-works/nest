@@ -477,6 +477,7 @@ class UnknownAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.stub = self.serve(self.admission)
 
     def test_a_lost_sbatch_response_is_unknown_and_never_resubmitted(self):
+        self.enterContext(self.hpc.timeout_from_hung_command())
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         request = execution_pb2.ExecuteRequest(
             payload=cloudpickle.dumps((lambda: 42, (), {})),
@@ -494,6 +495,8 @@ class UnknownAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "unknown")
+        self.assertEqual(self.hpc.wait_for_hung_command(), 0)
+        self.assertEqual(len(self.hpc.sbatch_ssh_attempts()), 1)
         self.assertEqual(len(self.sbatch_calls()), 1)
         (self.hpc.state / "ssh-fault.json").unlink()
         retry = self.refused(call)

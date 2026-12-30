@@ -103,6 +103,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import weakref
 from collections.abc import Generator
@@ -275,9 +276,12 @@ if fault and fault["match"] in command:
         # client's pipes (which close when the client dies), then announce its exit
         # status on the FIFO `FakeHpc.wait_for_hung_command` reads. `1<>` opens the
         # FIFO read-write, so the write never waits for a reader. The `.running` file
-        # lets `FakeHpc` kill a command a failed test left behind.
+        # lets `FakeHpc` kill a command a failed test left behind. The ready marker,
+        # named after this SSH process, is written just before the command starts, so
+        # the caller's timeout can only begin once it has.
         notify = (
-            'run="$3/after-$$"; : > "$run.running"; '
+            'run="$3/after-$$"; marker="$FAKE_SSH_READY"; unset FAKE_SSH_READY; '
+            ': > "$run.running"; : > "$marker"; '
             'bash -c "$1" > "$run.out" 2> "$run.err"; status=$?; '
             'rm -f "$run.running"; echo $status 1<>"$2"'
         )
@@ -285,6 +289,7 @@ if fault and fault["match"] in command:
             ["bash", "-c", notify, "remote", command, str(STATE / "after-done"), str(STATE)],
             stdin=sys.stdin,
             start_new_session=True,
+            env={**os.environ, "FAKE_SSH_READY": str(STATE / f"ssh-ready-{os.getpid()}")},
         )
         remote.wait()
         # While the client lives, it sees the output as before.
@@ -295,13 +300,18 @@ if fault and fault["match"] in command:
             except BrokenPipeError:
                 pass
     elif fault["mode"] == "drop":
+        (STATE / f"ssh-ready-{os.getpid()}").touch()
         subprocess.run(["bash", "-c", command], stdin=sys.stdin)
         sys.stdout.flush()
     if fault["mode"] == "drop":
         print(f"Connection to {host} closed by remote host.", file=sys.stderr)
         sys.exit(255)
+    if fault["mode"] == "before":
+        (STATE / f"ssh-ready-{os.getpid()}").touch()
     # The caller's SSH timeout kills this process.
     time.sleep(3600)
+with open(os.environ["FAKE_HPC_STATE"] + "/ssh-ready-" + str(os.getpid()), "w"):
+    pass
 os.execvp("bash", ["bash", "-c", command])
 """,
     "sbatch": """
@@ -1331,6 +1341,101 @@ def _kill_hung_commands(state: Path) -> None:
             pass
 
 
+def _is_fake_ssh(process: subprocess.Popen, state: Path) -> bool:
+    """Whether `process` runs the fake `ssh` shim of the fake cluster at `state`."""
+    args = process.args
+    if not isinstance(args, (list, tuple)) or not args:
+        return False
+    command = os.fsdecode(args[0])
+    fake_ssh = os.path.abspath(state.parent / "bin" / "ssh")
+    if os.path.abspath(command) == fake_ssh:
+        return True
+    if Path(command).name != "ssh":
+        return False
+    resolved = shutil.which(command, path=os.environ.get("PATH"))
+    return resolved is not None and os.path.abspath(resolved) == fake_ssh
+
+
+def _kill_and_reap_process(process: subprocess.Popen) -> None:
+    """Kills and reaps a process the guard cannot return, closing its pipes."""
+    try:
+        if process.poll() is None:
+            process.kill()
+    finally:
+        try:
+            process.wait()
+        finally:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+
+
+def _wait_for_ssh_ready(
+    process: subprocess.Popen, state: Path, *, ready_timeout: float = 60.0
+) -> float:
+    """Waits for a fake SSH process's ready marker; returns the seconds waited."""
+    started = time.monotonic()
+    if _is_fake_ssh(process, state):
+        marker = state / f"ssh-ready-{process.pid}"
+        if not marker.exists() and process.poll() is None:
+            deadline = started + ready_timeout
+            while process.poll() is None and not marker.exists():
+                if time.monotonic() > deadline:
+                    raise AssertionError(
+                        f"the fake SSH command did not start in {ready_timeout:g}s"
+                    )
+                time.sleep(0.01)
+    return time.monotonic() - started
+
+
+@contextlib.contextmanager
+def timeout_from_ssh_ready(state: Path, *, ready_timeout: float = 60.0) -> Generator[None]:
+    """
+    Within it, a fake SSH command's timeout starts when its ready marker exists.
+
+    The marker is named for the fake SSH process's PID and written at command start
+    for normal and dropped commands, at remote command start for `hang_ssh(after=True)`,
+    and when parked for `hang_ssh(after=False)`. Creating a fake SSH process waits for
+    its marker, up to `ready_timeout` seconds; any other process is not delayed, nor is
+    a fake SSH process that exits before writing its marker.
+
+    Each thread's transport clock is shifted by that thread's waits, because a bounded
+    command (`run_bounded`) sets its deadline before it starts the process.
+    """
+    from nest.backends import transport as transport_module
+
+    popen = subprocess.Popen
+
+    class ThreadOffsets(threading.local):
+        seconds: float = 0.0
+
+    offsets = ThreadOffsets()
+
+    class ReadyPopen(popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            try:
+                offsets.seconds += _wait_for_ssh_ready(self, state, ready_timeout=ready_timeout)
+            except BaseException:
+                _kill_and_reap_process(self)
+                raise
+
+    class TransportTime:
+        def __init__(self):
+            self._module = transport_module.time
+
+        def monotonic(self):
+            return self._module.monotonic() - offsets.seconds
+
+        def __getattr__(self, name):
+            return getattr(self._module, name)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(subprocess, "Popen", ReadyPopen))
+        stack.enter_context(mock.patch.object(transport_module, "time", TransportTime()))
+        yield
+
+
 class FakeHpc:
     """A fake Slurm login node rooted in a temporary directory.
 
@@ -1689,35 +1794,20 @@ class FakeHpc:
         return int(line)
 
     @contextlib.contextmanager
-    def timeout_from_hung_command(self) -> Generator[None]:
+    def timeout_from_hung_command(self, *, ready_timeout: float = 60.0) -> Generator[None]:
         """
-        Within it, the timeout of an SSH command that `hang_ssh(match, after=True)`
-        intercepts counts from the start of the command on the fake login node. A
-        short timeout could otherwise kill the fake SSH, a Python script, before it has
-        started the command, which then never runs.
+        Within it, a short SSH timeout starts only once each fake SSH command is at a
+        point where it may fire: at the start of a normal or dropped command, once the
+        remote command has started for `hang_ssh(match, after=True)`, and when the fake
+        SSH is parked before the command for `hang_ssh(match, after=False)`. Without
+        this a short timeout could kill the fake SSH, a Python script, before it has
+        started the command, which then never runs. Only a process running this fake
+        cluster's `ssh` is waited for: any other process is not delayed, nor is a fake
+        SSH process that exits before its marker appears. `ready_timeout` bounds the
+        wait for a fake SSH marker.
         """
-        communicate = subprocess.Popen.communicate
-
-        def after_the_start(process, input=None, timeout=None):
-            path = self.state / "ssh-fault.json"
-            fault = json.loads(path.read_text()) if path.exists() else {}
-            if fault.get("mode") == "after" and fault["match"] in str(process.args):
-                deadline = time.monotonic() + 60
-                # The process of the command names its files.
-                while process.poll() is None and not self._hung_commands() - known:
-                    if time.monotonic() > deadline:
-                        raise AssertionError("the hung SSH command did not start in 60s")
-                    time.sleep(0.01)
-                known.update(self._hung_commands())
-            return communicate(process, input, timeout)
-
-        known = self._hung_commands()
-        with mock.patch.object(subprocess.Popen, "communicate", after_the_start):
+        with timeout_from_ssh_ready(self.state, ready_timeout=ready_timeout):
             yield
-
-    def _hung_commands(self) -> set[Path]:
-        """The output files of the commands `hang_ssh(match, after=True)` has started."""
-        return set(self.state.glob("after-*.out"))
 
     def drop_ssh(self, match: str) -> None:
         """Runs SSH commands containing `match`, then fails with SSH's exit status 255."""
@@ -1906,6 +1996,18 @@ class FakeHpc:
         """SSH calls other than worker bundle staging, which a Controller starts on
         its own at startup (see `nest.controller.stage_worker_bundle`)."""
         return [c for c in self.calls("ssh") if "nest-bundle:" not in c["argv"][-1]]
+
+    def sbatch_ssh_attempts(self) -> list[dict]:
+        """SSH commands that tried an `sbatch --parsable` submission, oldest first.
+
+        The ssh shim logs each invocation before any fault detaches it, so a hung
+        submission and any automatic retry are each counted once.
+        """
+        return [
+            call
+            for call in self.calls("ssh")
+            if call["argv"] and "sbatch --parsable" in call["argv"][-1]
+        ]
 
     def job_output(self, job_id: int) -> str:
         """Returns the captured stdout and stderr of a batch job."""

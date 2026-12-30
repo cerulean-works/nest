@@ -238,7 +238,7 @@ class _ControllerOutput:
 
 
 @contextmanager
-def controller_at_free_port(**settings):
+def controller_at_free_port(*, entrypoint=None, **settings):
     """
     Starts `nest.controller` and yields its process, stub, and address.
 
@@ -246,10 +246,14 @@ def controller_at_free_port(**settings):
     `Controller listening` line. Choosing a free port here and handing it over would
     leave a gap in which another test's Controller can take the port: this one then
     fails to bind, and the stub reaches the other Controller instead.
+
+    Args:
+        entrypoint (`list[str]`, *optional*): Command that runs the Controller,
+            instead of `python -m nest.controller`.
     """
     env = controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0", **settings)
     process = subprocess.Popen(
-        [sys.executable, "-m", "nest.controller"],
+        entrypoint or [sys.executable, "-m", "nest.controller"],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
