@@ -452,6 +452,11 @@ def _error(code: str, message: str) -> str:
 class _Server(ThreadingHTTPServer):
     """The stand-in's server: it holds the store, and prints no traceback."""
 
+    # The queue of 5 that is the default is shorter than the 16 connections
+    # that a send with jobs=16 opens at once, so a connection was reset or
+    # timed out at times on a busy machine.
+    request_queue_size = 128
+
     store: FileStore
 
     def handle_error(self, request: Any, client_address: Any) -> None:
