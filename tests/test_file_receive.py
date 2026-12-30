@@ -24,9 +24,9 @@ from file_store_standin import FileStore
 from file_transfer_service_standin import client_of
 from test_file_transfer import as_windows  # noqa: F401 (fixtures)
 
-from nest import file_transfer, manifest
-from nest.errors import FileTransferError
-from nest.file_set_calls import FileLink
+from nest import file_set_calls, file_transfer, manifest
+from nest.errors import FileSetBusyError, FileTransferError
+from nest.file_set_calls import FileLink, FileRecord, _Act
 
 SET = "00000000-0000-4000-8000-000000000007"
 """The ID of the file set of every link; no file set is made for them."""
@@ -215,30 +215,54 @@ def test_no_byte_over_the_size_of_the_file_is_written(store, tmp_path, monkeypat
     assert left(where) == []
 
 
-def test_an_old_link_and_a_refusing_store_end_with_the_status(store, tmp_path):
-    """A link that is too old is refused by the store with 403, and a store
-    that refuses its objects answers 503. Each ends with `FileTransferError`
-    that carries the status, names the file and its place, and holds no word
-    of the store. No file is left in the folder."""
+def test_an_old_link_and_a_refusing_store(store, tmp_path):
+    """A link that ran out is refused by the store with 403: that ends as the
+    refusal of a link to upload does, with `FileSetBusyError` that names the
+    file and its place, carries the ID of the set and holds no word of the
+    store. A store that refuses its objects answers 503, which ends with
+    `FileTransferError` that carries the status. No file is left in the
+    folder in either case."""
     where, root = out_folder(tmp_path)
     link = link_for(store)
     real = store.now
     store.now = lambda: real() + datetime.timedelta(days=2)
 
-    old = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
+    with pytest.raises(FileSetBusyError) as old:
+        file_transfer.receive_file(link, entries(), root, SET)
 
     store.now = real
     store.refusal = 503
     refused = take_error(lambda: file_transfer.receive_file(link, entries(), root, SET))
 
-    assert (old.status, refused.status) == (403, 503)
-    for error in (old, refused):
-        text = str(error)
-        words = f"(at place 2) could not be received: the file store answered HTTP {error.status}."
-        assert words in text
-        assert "refused" not in text
-        assert (error.path, error.file_set_id) == (NAMED, SET)
+    assert str(old.value) == (
+        f"The link of the file {NAMED} (place 2) was refused once by the file store; "
+        "ask again later."
+    )
+    assert old.value.file_set_id == SET
+    assert link.url not in repr(vars(old.value)) + str(old.value)
+    assert refused.status == 503
+    assert "(at place 2) could not be received: the file store answered HTTP 503." in str(refused)
+    assert (refused.path, refused.file_set_id) == (NAMED, SET)
     assert left(where) == []
+
+
+def test_a_link_refused_once_ends_with_busy_and_the_next_link_is_answered(store, tmp_path):
+    """The store refuses one link and then answers it: the first reading ends
+    with `FileSetBusyError`, with no file left in the folder, and the next one
+    reads the file whole under its temporary name."""
+    where, root = out_folder(tmp_path)
+    link = link_for(store)
+    store.refuse_links = 1
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_transfer.receive_file(link, entries(), root, SET)
+
+    assert str(refused.value).startswith(f"The link of the file {NAMED} (place 2) was refused once")
+    assert left(where) == []
+    written = file_transfer.receive_file(link, entries(), root, SET)
+    assert left(where) == [f"b/c/{written.name}"]
+    assert (where / "b/c" / written.name).read_bytes() == BODY
+    assert store.refuse_links == 0
 
 
 def test_a_store_that_cannot_be_reached_ends_with_an_error(store, tmp_path):
@@ -722,3 +746,95 @@ def test_a_file_or_a_link_where_a_folder_is_wanted_ends_before_anything_is_made(
     assert manifest.shown(told) in str(failed.value)
     assert sorted(os.listdir(where)) == ["a.txt"]
     assert os.listdir(target) == []
+
+
+def Record(place: int) -> FileRecord:
+    """The record of the file of the page, at its place in the page."""
+    return FileRecord(place, NAMED, len(BODY), hashlib.sha256(BODY).hexdigest())
+
+
+def taking(root: manifest.Root):
+    """The action on one file of a download under the folder `root`: the file
+    is read through its link and put under its real name."""
+
+    def take(link: FileLink, stop) -> None:
+        written = file_transfer.receive_file(link, entries(), root, SET, stop=stop)
+        file_transfer.keep_file(link, written, root, SET)
+
+    return take
+
+
+def asked(store, link: FileLink):
+    """A stand-in of the call that asks for the links of a page: it notes each
+    asking and answers the one link of the file every time."""
+    places = []
+
+    def ask(act, ident, number, *, after=0):
+        del act, ident, number
+        places.append(after)
+        return (link,), None
+
+    return places, ask
+
+
+def test_a_link_refused_once_is_taken_in_the_next_round_of_a_download(store, tmp_path):
+    """The store refuses the first link and answers the next: the round that
+    was refused ends, a new round asks for its links from the first file
+    waiting on, and the file is put under its name then."""
+    where, root = out_folder(tmp_path)
+    link = dataclasses.replace(link_for(store), place=2)
+    store.refuse_links = 1
+    places, ask = asked(store, link)
+
+    file_set_calls._files_sent(_Act(), SET, 0, [Record(2)], taking(root), 4, entries(), ask=ask)
+
+    assert places == [2, 2]
+    assert left(where) == [NAMED]
+    assert real(where).read_bytes() == BODY
+    assert store.refuse_links == 0
+
+
+def test_a_link_refused_three_times_over_the_rounds_of_a_download_ends_it(store, tmp_path):
+    """Each of three rounds has its link refused soon after it was given: the
+    third ends the download with the error of an upload, which names the file
+    and its place. No file is left in the folder."""
+    where, root = out_folder(tmp_path)
+    link = dataclasses.replace(link_for(store), place=2)
+    store.refuse_links = 3
+    places, ask = asked(store, link)
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_set_calls._files_sent(_Act(), SET, 0, [Record(2)], taking(root), 4, entries(), ask=ask)
+
+    assert str(refused.value) == (
+        f"The link of the file {NAMED} (place 2) was refused 3 times by the file store; "
+        "ask again later."
+    )
+    assert places == [2, 2, 2]
+    assert left(where) == []
+    assert store.refuse_links == 0
+
+
+def giving_as_it_is() -> urllib.request.OpenerDirector:
+    """An opener that gives the answer of the store as it is, also one with
+    a status that the opener of the SDK raises instead."""
+    ask = urllib.request.OpenerDirector()
+    ask.add_handler(urllib.request.HTTPHandler())
+    return ask
+
+
+def test_a_refusal_that_an_opener_gives_as_an_answer_ends_with_busy(store, tmp_path):
+    """The store answers 403 and an opener gives that answer as it is, without
+    raising: the reading ends with `FileSetBusyError` all the same, and no
+    file is left in the folder."""
+    where, root = out_folder(tmp_path)
+    link = link_for(store)
+    store.refuse_links = 1
+
+    with pytest.raises(FileSetBusyError) as refused:
+        file_transfer.receive_file(link, entries(), root, SET, opener=giving_as_it_is())
+
+    assert str(refused.value).startswith(
+        f"The link of the file {NAMED} (place 2) was refused once by the file store"
+    )
+    assert left(where) == []

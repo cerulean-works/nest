@@ -693,14 +693,25 @@ class _Body:
         return take
 
 
-def _refused(link: FileLink, times: int) -> FileSetBusyError:
+REFUSED = (401, 403)
+"""The statuses with which the store refuses a link, as it answers 401 or 403
+to a link that ran out or was not signed right. A send and a download read them
+the same way: the file waits for a new round with a new link."""
+
+
+def _refused(link: FileLink, times: int, ident: str | None = None) -> FileSetBusyError:
     """The error of a file whose link the store refused `times` times. It names
-    the file and its place, and it never holds the link or a part of it."""
+    the file and its place, and it never holds the link or a part of it. With
+    `ident`, the ID of the file set of a download is on it, as on every error
+    of a file that is read."""
     said = "once" if times == 1 else f"{times} times"
-    return FileSetBusyError(
+    error = FileSetBusyError(
         f"The link of the file {link.path} (place {link.place}) was refused {said}"
         " by the file store; ask again later."
     )
+    if ident is not None:
+        error.file_set_id = ident
+    return error
 
 
 def send_file(
@@ -782,7 +793,7 @@ def send_file(
             raise FileTransferError(
                 f"{place}: the file store could not be reached.", link.path, link.place
             )
-        if status in (401, 403):
+        if status in REFUSED:
             raise _refused(link, 1)
         if status == 412:
             # The link does not let its file be replaced, and is signed for the
@@ -1026,6 +1037,8 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     change of its bytes: the request says that no compression is wanted.
 
     Raises:
+        [`errors.FileSetBusyError`]: The store refused the link, as it answers
+            [`REFUSED`]. The file waits for a new round with a new link.
         [`errors.FileTransferError`]: The store answered another status than
             one that takes the file, could not be reached, or its answer could
             not be read to the end.
@@ -1034,17 +1047,24 @@ def _answered(link: FileLink, ident: str, out: int, opener, stop) -> None:
     request = urllib.request.Request(
         link.url, headers={"Accept-Encoding": "identity"}, method="GET"
     )
+
+    def refused(code: int) -> Exception:
+        """The error of a status `code` the store answered before any byte."""
+        if code in REFUSED:
+            return _refused(link, 1, ident)
+        return _received(link, ident, f"the file store answered HTTP {code}.", code)
+
     try:
         answer = ask.open(request, timeout=SEND_SECONDS)
     except urllib.error.HTTPError as error:
         error.close()
-        raise _received(link, ident, f"the file store answered HTTP {error.code}.", error.code)
+        raise refused(error.code) from None
     except http.client.HTTPException, ValueError, OSError:
         raise _received(link, ident, "the file store could not be reached.") from None
     with answer:
         status = answer.status
         if not 200 <= status < 300:
-            raise _received(link, ident, f"the file store answered HTTP {status}.", status)
+            raise refused(status)
         try:
             _receive(answer, out, link, ident, stop)
         except _Unread:
@@ -1087,6 +1107,9 @@ def receive_file(
         What was left in the folder: where, under which name, and which file.
 
     Raises:
+        [`errors.FileSetBusyError`]: The store refused the link ([`REFUSED`]),
+            as it does to one that ran out. The file waits for a new round
+            with a new link.
         [`errors.FileTransferError`]: The link is not one of the list, the
             store answered another status than one that takes the file, could
             not be reached, or its answer could not be read; or the answer is

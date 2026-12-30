@@ -130,9 +130,10 @@ class FileStore:
         self.now = _now
         """The clock; a test sets it to make a link expired."""
         self.refuse_links = 0
-        """How many requests through a link are refused next, each with the 403
-        a store answers to a link that ran out or was not signed right; each
-        such request takes one off the count."""
+        """How many requests through a link are refused next, be it one to upload
+        or one to download, each with the 403 a store answers to a link that
+        ran out or was not signed right; each such request takes one off the
+        count."""
         self.during_put: Callable[[str], None] | None = None
         """A call made after the first `PUT_PART` bytes of the body of a `PUT`
         were read and before the rest, with the key of the object: a test
@@ -540,7 +541,7 @@ class _Handler(BaseHTTPRequestHandler):
         if bucket != store.bucket:
             self._send(404, _error("NoSuchBucket", "The specified bucket does not exist."))
             return
-        if store.refuse_links and self.command == "PUT" and "X-Amz-Algorithm" in query:
+        if store.refuse_links and "X-Amz-Algorithm" in query:
             store.refuse_links -= 1
             self._send(403, _error("AccessDenied", "Access Denied."))
             return

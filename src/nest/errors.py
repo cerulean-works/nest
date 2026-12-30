@@ -959,12 +959,19 @@ class FileSetBusyError(FileSetError):
     ask again later.
 
     The kind is `busy`. The error also ends a send of a folder
-    (`nest.send_files`) when the file store refused the link of a file three
-    times: its message then names the file and its place in the file set, and
-    no kind is given. It ends the send as well when three rounds in a row over
-    a page stored no file and counted no refusal: the message then names the
-    page, and no kind is given either.
+    (`nest.send_files`) or a download of a file set
+    (`nest.download_files`) when the file store refused the link of a file
+    three times: its message then names the file and its place in the file
+    set, and no kind is given. It ends the send as well when three rounds in
+    a row over a page stored no file, or gave no byte of one, and counted no
+    refusal: the message then names the page, and no kind is given either.
+
+    Attributes:
+        file_set_id (`str | None`): The ID of the file set on an error of a
+            send or of a download; `None` on an error the Controller answered.
     """
+
+    file_set_id: str | None
 
 
 class FileSetUnavailableError(FileSetError):
