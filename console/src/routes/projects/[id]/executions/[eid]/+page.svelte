@@ -55,6 +55,7 @@
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import Rich from '#lib/components/Rich.svelte';
+	import { Newest } from '#lib/newest.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import InterconnectPreflight from '#lib/components/executions/InterconnectPreflight.svelte';
 	import LogText from '#lib/components/executions/LogText.svelte';
@@ -70,10 +71,22 @@
 		{ label, href: resolve('/projects/[id]', { id: data.id }) },
 		{ label: m.exec_title(), href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
-	// Fixed for this page: the layout gives each run its own page, so an answer that arrives
-	// after leaving it (`gone`) is dropped and never shows in, or acts on, another run.
+	// Fixed for this page: the layout gives each run its own page, and leaving it drops every read
+	// still on its way, so a late answer never shows in, or acts on, another run.
 	const path = untrack(() => `/api/projects/${q(data.id)}/executions/${q(data.eid)}`);
-	let gone = false;
+	/**
+	 * How long a read of the run or of a log may take. While one is on its way the run isn't
+	 * polled, so one that never ends must not stop the polling for good. Longer than Nest itself
+	 * waits for the HPC system (`NEST_SSH_TIMEOUT`, 60 seconds unless set).
+	 */
+	const READ_TIMEOUT_MS = 120_000;
+	/** The reads of the run and of each of its logs: only the newest of each may change the page. */
+	const newest = {
+		run: new Newest(),
+		output: new Newest(),
+		worker: new Newest(),
+		build: new Newest()
+	};
 	// A refresh is read in place: a failed one (a 429, Nest unreachable) keeps the run last
 	// shown and its polling, and says why beside it.
 	let fresh = $state<ExecutionDetail | null>(null);
@@ -117,18 +130,31 @@
 	const logError = $derived(logErrors[shown]);
 
 	async function readLog(which: LogStream) {
+		const current = newest[which].start();
 		logLoading[which] = true;
 		try {
-			const read = await get<ExecutionLog>(`${path}/logs?stream=${which}`);
-			if (gone) return;
+			const read = await get<ExecutionLog>(
+				`${path}/logs?stream=${which}`,
+				undefined,
+				READ_TIMEOUT_MS
+			);
+			if (!current()) return;
 			logs[which] = read;
 			logErrors[which] = null;
 		} catch (error) {
-			if (gone) return;
+			if (!current()) return;
 			logErrors[which] = describe(error);
 		} finally {
-			logLoading[which] = false;
+			if (current()) logLoading[which] = false;
 		}
+	}
+
+	/** Empties a log, for a new read: one still on its way brings nothing back. */
+	function clearLog(which: LogStream) {
+		newest[which].drop();
+		logs[which] = null;
+		logErrors[which] = null;
+		logLoading[which] = false;
 	}
 
 	// The environment build log: platform administrators only, read when its tab opens.
@@ -157,30 +183,60 @@
 	);
 
 	async function readBuildLog() {
+		const current = newest.build.start();
 		buildLogLoading = true;
 		try {
-			const read = await get<ExecutionLog>(`${path}/build-log`);
-			if (gone) return;
+			const read = await get<ExecutionLog>(`${path}/build-log`, undefined, READ_TIMEOUT_MS);
+			if (!current()) return;
 			buildLog = read;
 			buildLogError = null;
 		} catch (error) {
-			if (gone) return;
+			if (!current()) return;
 			buildLogError = describe(error);
 		} finally {
-			buildLogLoading = false;
+			if (current()) buildLogLoading = false;
 		}
 	}
 
+	/** Empties the build log, as `clearLog` does the others. */
+	function clearBuildLog() {
+		newest.build.drop();
+		buildLog = null;
+		buildLogError = null;
+		buildLogLoading = false;
+	}
+
+	/** Cancels the run, then reads the page and the logs again: what was read before is out of date. */
+	async function cancel() {
+		await change(
+			async () => {
+				const outcome = await post<CancelOutcome>(`${path}/cancel`);
+				newest.run.drop();
+				refreshing = false;
+				fresh = null;
+				return outcome;
+			},
+			(r) =>
+				(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
+		);
+		// Emptied once the page has the new state: each log is read again when it is shown, the one
+		// on show at once. Nothing from before the cancellation is left, also if that read fails.
+		clearLog('output');
+		clearLog('worker');
+		clearBuildLog();
+	}
+
 	async function refresh() {
+		const current = newest.run.start();
 		refreshing = true;
 		try {
 			try {
-				const read = withInterconnectShape(await readExecution(path));
-				if (gone) return;
+				const read = withInterconnectShape(await readExecution(path, undefined, READ_TIMEOUT_MS));
+				if (!current()) return;
 				fresh = read;
 				refreshError = null;
 			} catch (error) {
-				if (gone) return;
+				if (!current()) return;
 				// Only a passing failure keeps the run last read. A session that ended
 				// reads the shell again (sign-in); lost access reads the page again, which
 				// then shows it as gone.
@@ -190,23 +246,24 @@
 				}
 				if (error instanceof ApiError && [403, 404, 410].includes(error.status)) {
 					fresh = null;
-					logs = { output: null, worker: null };
-					buildLog = null;
+					clearLog('output');
+					clearLog('worker');
+					clearBuildLog();
 					await invalidateAll();
 					return;
 				}
 				refreshError = describe(error);
 			}
-			if (reads(shown) && !gone) {
-				// The other log is read again when it is next shown.
-				const other: LogStream = shown === 'output' ? 'worker' : 'output';
-				logs[other] = null;
-				logErrors[other] = null;
+			// Decided once: the reader may open another tab while a log is being read. A log not on
+			// show is read again when it is next shown.
+			if (logTab !== 'build') clearBuildLog();
+			else if (readsBuildLog) await readBuildLog();
+			if (current() && reads(shown)) {
+				clearLog(shown === 'output' ? 'worker' : 'output');
 				await readLog(shown);
 			}
-			if (readsBuildLog && logTab === 'build' && !gone) await readBuildLog();
 		} finally {
-			refreshing = false;
+			if (current()) refreshing = false;
 		}
 	}
 
@@ -237,7 +294,7 @@
 		return () => clearInterval(timer);
 	});
 	onDestroy(() => {
-		gone = true;
+		for (const read of Object.values(newest)) read.drop();
 		clearInterval(timer);
 	});
 
@@ -747,16 +804,7 @@
 		confirmLabel={m.exec_detail_cancel_run()}
 		cancelLabel={m.exec_detail_keep_running()}
 		danger
-		onconfirm={() =>
-			change(
-				async () => {
-					const outcome = await post<CancelOutcome>(`${path}/cancel`);
-					fresh = null; // The page is read again with the run's new state.
-					return outcome;
-				},
-				(r) =>
-					(Object.hasOwn(CANCELLED, r.outcome) ? CANCELLED[r.outcome] : m.exec_detail_cancel_sent)()
-			)}
+		onconfirm={cancel}
 	/>
 {/if}
 
