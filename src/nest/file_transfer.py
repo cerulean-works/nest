@@ -1032,6 +1032,21 @@ def _removed(folder: int | str, name: str) -> None:
         os.unlink(_held(folder, name), **_through(folder))
 
 
+def _placed(error: OSError, where: str) -> OSError:
+    """The error of the system with the path in the folder on it. A call made
+    through the handle of a folder names only the last part of a path or the
+    temporary name of a file, and the system puts that name on its error; the
+    path of that name in the folder `where`, as the folder was given, is put
+    on the error in its place, as on the other errors of a download. A name
+    with a separator in it is a path already, and an error that names nothing,
+    as one of a write, is left as it is."""
+    for attribute in ("filename", "filename2"):
+        named = getattr(error, attribute)
+        if named is not None and os.sep not in named:
+            setattr(error, attribute, os.path.join(where, named))
+    return error
+
+
 def _created(folder: int | str, ident: str, place: int) -> tuple[str, int]:
     """A file made in the open folder `folder` under a name of the form
     [`TEMPORARY`] that was free, and its open handle. The caller writes through
@@ -1239,7 +1254,8 @@ def receive_file(
             at a write or at the close of the file: the folder is named with
             the file.
         `OSError`: The folder of the path could not be opened, or the file
-            could not be made in it or written.
+            could not be made in it or written; where the system named only
+            the temporary name, the path in the folder is on it.
         `KeyboardInterrupt`: The user ended the reading.
 
     In each of these endings the file made in the folder is removed again.
@@ -1252,6 +1268,8 @@ def receive_file(
             name, out = _created(folder, ident, link.place)
         except FileExistsError:
             raise _received(link, ident, "no temporary name was free in the folder of its path.")
+        except OSError as error:
+            raise _placed(error, os.path.join(root.given, where)) from None
         try:
             _answered(link, ident, out, opener, stop)
             after = os.fstat(out)
@@ -1480,6 +1498,8 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
             file. Where no folder can be opened and another call made the
             folder first, it is looked at again the same way, without
             following a link.
+        `OSError`: The folder cannot be made or opened; where the system named
+            only its name, the path in the folder is on it.
     """
     folder = _folder_of(root, above)
     told = os.path.join(root.given, relative)
@@ -1512,7 +1532,7 @@ def _folder_made(root: manifest.Root, above: str, part: str, relative: str) -> N
         os.close(below)
     except OSError as error:
         if error.errno not in (errno.ELOOP, errno.ENOTDIR):
-            raise
+            raise _placed(error, os.path.join(root.given, above)) from None
         raise NotADirectoryError(errno.ENOTDIR, said, told) from None
     finally:
         if isinstance(folder, int):
@@ -1574,7 +1594,7 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
         [`errors.FileTransferError`]: The temporary file is no longer the file
             that was written.
         `OSError`: The folder of the path cannot be opened, or the system
-            refuses the name.
+            refuses the name; the path in the folder is on it.
     """
     entry = manifest.Entry(link.path, link.size, link.sha256)
     name = link.path.rpartition("/")[2]
@@ -1601,6 +1621,8 @@ def keep_file(link: FileLink, written: _Written, root: manifest.Root, ident: str
                     dst_dir_fd=giving.get("dir_fd"),
                 )
             return True
+        except OSError as error:
+            raise _placed(error, os.path.join(root.given, written.where)) from None
         finally:
             _removed(folder, written.name)
     finally:
@@ -1723,6 +1745,8 @@ def case_apart(root: manifest.Root, ident: str, entries: Sequence[manifest.Entry
             ) from None
         os.close(again)
         _removed(folder, capital)
+    except OSError as error:
+        raise _placed(error, root.given) from None
     finally:
         _removed(folder, small)
         if isinstance(folder, int):

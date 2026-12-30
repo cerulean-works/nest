@@ -859,6 +859,95 @@ def test_two_paths_that_differ_by_case_only_end_the_download_where_they_cannot_b
         assert files_in(out) == []
 
 
+def refusing(monkeypatch, call: str, names: str, said: int) -> None:
+    """Stands in the call `call` of the system, one of `os.open`, `os.link`
+    and `os.rename`, by one that answers the error `said` for what `names`
+    names and lets each other call go on: "a folder" is the folder `inner`
+    opened through the handle of its folder, "a temporary name" is a file
+    made through the handle of a folder under a name of the temporary form,
+    and "each call" is every call. The error is made as the system makes it,
+    with the names given to the call on it."""
+    real = getattr(os, call)
+
+    def asked(first: str, named: dict) -> bool:
+        if names == "each call":
+            return True
+        if names == "a folder":
+            return first == "inner" and "dir_fd" in named
+        return "dir_fd" in named and file_transfer._OLD.fullmatch(first) is not None
+
+    def standing_in(first, *args, **named):
+        if asked(first, named):
+            error = OSError(said, os.strerror(said), first)
+            error.filename2 = args[0] if call in ("link", "rename") else None
+            raise error
+        return real(first, *args, **named)
+
+    monkeypatch.setattr(os, call, standing_in)
+
+
+@pytest.mark.parametrize(
+    ("case", "path", "calls", "said"),
+    [
+        ("a folder is opened", "data/inner/x.txt", (("open", "a folder"),), errno.EACCES),
+        ("a file is made", "data/x.txt", (("open", "a temporary name"),), errno.EACCES),
+        ("a link is made", "data/x.txt", (("link", "each call"),), errno.EROFS),
+        (
+            "a file is renamed",
+            "data/x.txt",
+            (("link", "each call"), ("rename", "each call")),
+            errno.EACCES,
+        ),
+        (
+            "a file is made to tell two names apart",
+            "A/x.txt",
+            (("open", "a temporary name"),),
+            errno.EACCES,
+        ),
+    ],
+)
+def test_an_error_of_the_system_on_a_name_names_the_path_in_the_folder(
+    served,  # noqa: F811
+    store,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    case,
+    path,
+    calls,
+    said,
+):
+    """An error of the system on a call made through the handle of a folder
+    names only the last part of a path or the temporary name of a file, as a
+    `PermissionError` does. The path in the folder, as the folder was given,
+    is put on it in place, as on the other errors of a download: where a
+    folder of the way is opened, where the file is made, where a link is made
+    or the file is renamed, and where a file is made to tell two names apart.
+    The download ends and no file is left. Before, the error named `inner` or
+    the temporary name alone."""
+    alike = case == "a file is made to tell two names apart"
+    files = ((path, b"faces"),) + ((("a/y.txt", b"of the test"),) if alike else ())
+    made = nest.send_files(folder(tmp_path, *files))
+    out = tmp_path / "out"
+    for call, names in calls:
+        refusing(monkeypatch, call, names, said)
+
+    with pytest.raises(OSError) as refused:
+        nest.download_files(made.file_set_id, out)
+
+    error = refused.value
+    assert error.errno == said
+    if case == "a folder is opened":
+        assert (error.filename, error.filename2) == (str(out / "data/inner"), None)
+    else:
+        found = file_transfer._OLD.fullmatch(os.path.basename(error.filename))
+        where = str(out) if alike else str(out / "data")
+        assert os.path.dirname(error.filename) == where
+        assert found is not None and found["place"] == "0"
+        named = str(out / "data/x.txt") if calls[0][0] == "link" else None
+        assert error.filename2 == named
+    assert files_in(out) == []
+
+
 def test_a_name_the_system_cannot_hold_ends_the_download_before_anything_is_written(
     served,  # noqa: F811
     store,  # noqa: F811
