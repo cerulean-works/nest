@@ -814,9 +814,12 @@ class ControllerDatabaseTests(PostgresTestCase):
 
     def test_ambiguous_submission_record_names_its_execution_directory(self):
         url, hpc, settings = self.slurm_controller_settings()
-        hpc.hang_ssh("sbatch --parsable", after=True)
+        # The fake SSH runs the command to its end before exiting 255, so the one
+        # sbatch call has finished before the Controller reports the lost connection;
+        # no wall-clock timeout races starting the fake SSH.
+        hpc.drop_ssh("sbatch --parsable")
         with (
-            controller_at_free_port(**settings, NEST_SSH_TIMEOUT="1") as (_, stub, _a),
+            controller_at_free_port(**settings) as (_, stub, _a),
             self.assertRaises(grpc.RpcError) as caught,
         ):
             stub.Execute(
@@ -825,6 +828,7 @@ class ControllerDatabaseTests(PostgresTestCase):
             )
         error = caught.exception
         self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)  # ty: ignore[missing-attribute]
+        self.assertIn("SSH disconnected during sbatch", error.details())  # ty: ignore[missing-attribute]
         # sbatch ran once and was never retried; the Controller got no job ID.
         self.assertEqual(len(hpc.calls("sbatch")), 1)
         [job] = self.worker_jobs(hpc)
