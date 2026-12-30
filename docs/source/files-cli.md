@@ -43,14 +43,14 @@ Only pages the Controller did not accept and files the store does not have
 are sent again. Repeat the same folder and every original exclude: only
 already accepted pages are compared. Before the first accepted page there is
 no accepted selection to compare, so a manual `--resume ID` that omits the
-original excludes can select and send additional files. No all-selection
-mismatch refusal is promised for later or new selections. For printable folder
-and pattern names, the continuation is a complete command on its own
-standard-error line, with the same jobs, JSON choice and every `--exclude` in
-order. Shell quoting preserves
-each argument; `--` separates the folder from options. If a folder or pattern
-contains a control character, no command is printed: the diagnostic says in
-words what to repeat instead.
+original excludes can select and send additional files. Files on later pages
+are not compared, so without the same patterns they can be sent too. For
+printable folder and pattern names, the continuation is a complete command on
+its own standard-error line, with the same jobs, JSON choice and every
+`--exclude` in order. Shell quoting preserves each argument; `--` separates the
+folder from options. If a folder or pattern cannot be shown exactly, including
+when it contains non-UTF-8 bytes/surrogates or control characters, no command
+is printed: the diagnostic says in words what to repeat instead.
 
 ## Download a file set
 
@@ -75,11 +75,12 @@ One list page contains at most 100 sets, newest first. When another page
 exists, the last text line gives its `--page` option. Repeat the command with
 that option and every other option unchanged. `show` and each listed set
 report its state, file and byte counts, manifest SHA-256, kept mark and
-expiry. An unsealed, non-ready set without a hash says `not sealed yet`,
-whether it has a label or not. A ready set without a hash says `not reported or
-not allowed to read names`: an older Controller may not report it, or the
-caller may lack the name-read right. Label presence does not determine which
-reason applies. Kept and expiry remain visible to every member. A set without
+expiry. An unsealed set in `uploading` or `collecting` says `not sealed yet`,
+whether it has a label or not. In every other state, including `ready`,
+`deleting` and `deleted`, a missing hash says `not reported or not allowed to
+read names`: an older Controller may not report it, or the caller may lack the
+name-read right. Label presence does not determine which reason applies. Kept
+and expiry remain visible to every member. A set without
 an expiry has `-`; a Controller that predates the kept field is reported as
 `unknown`. Labels are shown with control characters
 escaped, so a name from another member cannot write control sequences to

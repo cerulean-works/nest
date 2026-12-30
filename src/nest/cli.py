@@ -125,7 +125,13 @@ from .config import (
     load_client_profiles,
     save_client_profile,
 )
-from .errors import AuthenticationRequiredError, FileSetNotFoundError, ProjectSelectionError
+from .errors import (
+    AuthenticationRequiredError,
+    FileSetBusyError,
+    FileSetUnavailableError,
+    FileTransferError,
+    ProjectSelectionError,
+)
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
     AuthError,
@@ -141,7 +147,7 @@ from .login import (
     status,
 )
 from .login_notice import remaining_text, show_login_warning, write_line
-from .manifest import has_control, shown
+from .manifest import shown
 from .package_status import EnvironmentRebuildWarning, download_text, notice_text
 from .platforms import (
     PlatformInfo,
@@ -1544,7 +1550,9 @@ def _file_set_json(found) -> dict[str, object]:
 def _file_command(args, ident: str) -> str:
     """A replayable command for printable names, else safe repeat instructions."""
     patterns = tuple(getattr(args, "exclude", []))
-    if has_control(args.directory) or any(has_control(pattern) for pattern in patterns):
+    if shown(args.directory) != args.directory or any(
+        shown(pattern) != pattern for pattern in patterns
+    ):
         excluded = "the same --exclude options in their original order, " if patterns else ""
         as_json = ", and --json" if args.json else ""
         if args.action == "upload":
@@ -1570,7 +1578,7 @@ def _manifest_text(found, *, compact: bool = False) -> str:
     """The hash, or a truthful state/metadata reason it is absent."""
     if found.manifest_sha256 is not None:
         return found.manifest_sha256
-    if found.state != "ready":
+    if found.state in ("uploading", "collecting"):
         text = "not sealed yet"
     else:
         text = "not reported or not allowed to read names"
@@ -1825,6 +1833,28 @@ def _warn_login_ends(args, code: int) -> None:
         return
 
 
+_DOWNLOAD_AGAIN_TEXT = (
+    "the file store could not be reached.",
+    "the answer of the file store could not be read.",
+    "bytes fewer than the size of the file.",
+)
+
+
+def _download_again(error: BaseException) -> bool:
+    """Whether another download can mend this error, not a permanent refusal."""
+    if isinstance(error, (ConnectionError, FileSetBusyError)):
+        return True
+    if isinstance(error, FileSetUnavailableError):
+        return error.reason == "file_store"
+    if not isinstance(error, FileTransferError):
+        return False
+    if error.status is not None:
+        from . import file_transfer
+
+        return error.status in file_transfer.AGAIN
+    return any(said in str(error) for said in _DOWNLOAD_AGAIN_TEXT)
+
+
 def _print_failure(args, error: BaseException) -> None:
     """Prints an error, adding useful CLI-specific file-transfer advice."""
     plain = isinstance(error, grpc.RpcError) and not isinstance(error, RuntimeError)
@@ -1832,7 +1862,17 @@ def _print_failure(args, error: BaseException) -> None:
     ident = getattr(error, "file_set_id", None) if args.command == "files" else None
     continued = False
     if args.command == "files" and args.action == "upload":
-        text = text.replace("`nest.file_sets()`", "`nest files list`")
+        replacements = (
+            (
+                "label names a new file set, so it is not given with file_set_id.",
+                "--label names a new file set, so it is not given with --resume.",
+            ),
+            (" of exclude ", " of --exclude "),
+            ("exclude took every file", "--exclude took every file"),
+            ("`nest.file_sets()`", "`nest files list`"),
+        )
+        for old, new in replacements:
+            text = text.replace(old, new)
         if ident is not None:
             text = text.replace(f"`nest.file_set({ident!r})`", f"`nest files show {ident}`")
             old = f'Send the folder again with file_set_id="{ident}" to take the send up again.'
@@ -1841,12 +1881,15 @@ def _print_failure(args, error: BaseException) -> None:
             old = f"To go on from what was sent, run `nest files upload DIR --resume {ident}`."
             continued = continued or old in text
             text = text.replace(old, "To go on from what was sent, take it up again as follows")
+    elif args.command == "files" and args.action == "download":
+        text = text.replace("file_set_id is not a valid UUID", "ID is not a valid UUID")
+    elif args.command == "files" and args.action == "list":
+        text = text.replace(
+            "after is the file_set_id of the last file set of the page before.",
+            "--page is the ID of the last file set of the page before.",
+        )
     print(f"nest: {text}", file=sys.stderr)
-    if (
-        ident is not None
-        and args.action == "download"
-        and not isinstance(error, (FileSetNotFoundError, FileExistsError))
-    ):
+    if ident is not None and args.action == "download" and _download_again(error):
         print(
             "nest: the files that are whole are kept. Take the download up again as follows",
             file=sys.stderr,

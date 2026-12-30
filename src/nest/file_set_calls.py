@@ -1871,9 +1871,8 @@ def send_files(
                 # is one the set accepted, and it has them all. No page is put,
                 # no file is sent and the seal is not asked.
                 return found
-            if not accepted:
-                command = None if _command is None else _command(taken)
-                file_transfer.tell(walked, taken, command=command)
+            command = None if _command is None else _command(taken)
+            file_transfer.tell(walked, taken, command=command)
             return _finished(act, taken, walked.pages, len(accepted), root, count, walked.entries)
     except KeyboardInterrupt:
         # A set that is ready already is not one to take up again.
