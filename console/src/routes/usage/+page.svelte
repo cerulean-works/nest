@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { invalidateAll } from '$app/navigation';
-	import { Button, Section, StatTile } from '@cerulean-works/ui';
+	import { Button, hint, Section, StatTile } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
@@ -17,11 +17,13 @@
 		elsewhereText,
 		hours,
 		leftOutDifferently,
+		rangeQuery,
 		readOwnUsage,
 		sumUncounted,
 		uncountedText,
 		type OwnUsage
 	} from '#lib/usage.ts';
+	import { downloadCsv, ownUsageCsv, ownUsageCsvFilename } from './usage-csv.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -32,6 +34,13 @@
 		(_, query, timeoutMs) => readOwnUsage(undefined, timeoutMs, query)
 	);
 	const usage = $derived(view.value);
+	// The successful answer on screen is the one for the range picked; export it in the browser.
+	const canExport = $derived(!!usage && view.current);
+	const incompleteRange = $derived(view.range.kind === 'custom' && rangeQuery(view.range) === null);
+	function exportCsv() {
+		if (!usage || !view.current) return;
+		downloadCsv(ownUsageCsvFilename(usage), ownUsageCsv(usage));
+	}
 
 	type Row = OwnUsage['projects'][number];
 	const COLUMNS: Column<Row>[] = [
@@ -99,6 +108,16 @@
 <Page title={m.nav_gpu_usage()}>
 	{#snippet actions()}
 		<RangePicker bind:range={view.range} />
+		<Button
+			variant="quiet"
+			size="bar"
+			icon="download"
+			disabled={!canExport}
+			{@attach hint(canExport ? '' : m.usage_export_unavailable())}
+			onclick={exportCsv}
+		>
+			{m.usage_export_csv()}
+		</Button>
 	{/snippet}
 	{#if usage}
 		<div class="grid gap-6">
@@ -114,13 +133,19 @@
 					unit={m.usage_cpu_hours()}
 				/>
 			</div>
-			<UsageFacts
-				uncounted={usage.own.uncounted}
-				cpuUncounted={usage.own.cpu_uncounted}
-				failed={view.failed}
-				stale={view.stale}
-				retry={() => view.retry()}
-			/>
+			<div class="grid max-w-2xl gap-2">
+				{#if incompleteRange}
+					<Notice tone="warn">{m.usage_range_incomplete()}</Notice>
+				{/if}
+				<UsageFacts
+					uncounted={usage.own.uncounted}
+					cpuUncounted={usage.own.cpu_uncounted}
+					failed={view.failed}
+					stale={view.stale}
+					retry={() => view.retry()}
+				/>
+				<p class="text-body text-muted-foreground">{m.usage_not_billing()}</p>
+			</div>
 			<Breakdown rows={usage.own.breakdown} label={m.usage_your_by_platform()} />
 			<CpuBreakdown rows={usage.own.cpu_breakdown} label={m.usage_cpu_by_platform()} />
 			<Section title={m.usage_your_projects()} id="usage-projects">

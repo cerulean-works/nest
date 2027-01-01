@@ -959,8 +959,9 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
         # title: at 768 px with `Custom` picked, the actions used to reach past the
         # edge of the screen and the title was cut to nothing. From 1024 px up the
         # header keeps the row of the title, and only the picker wraps where it does
-        # not fit beside the title (#538): at 1024 px on a Project's usage page, which
-        # has the Export CSV link too, the title used to be cut short.
+        # not fit beside the title (#538): at 1024 px on the personal GPU usage page
+        # and on a Project's usage page, which both have Export CSV too (#610), the
+        # title used to be cut short.
         self.scenario()
         measure = """(() => {
             const header = document.querySelector('[data-slot=page-header]');
@@ -1040,10 +1041,12 @@ class UsageBrowserTests(_ExecutionsBrowserBase, _UsageBase):
                             # where it fits: the header is one row of 44 px. Where it
                             # does not fit, only the picker wraps: the dates stay on
                             # the line of the title, the choice is below them, and the
-                            # row is taller by the choice's line. On a Project's usage
-                            # page the picker does not fit beside the crumbs at 1024 px.
+                            # row is taller by the choice's line. On the personal GPU
+                            # usage page the picker does not fit beside its Export CSV
+                            # button at 1024 px (#610), and on a Project's usage page
+                            # it does not fit beside the crumbs and its Export CSV link.
                             wrapped = m["choice"]["top"] >= m["fields"][0]["bottom"] - 1
-                            self.assertEqual(wrapped, name == "project-usage", name)
+                            self.assertEqual(wrapped, name in ("usage", "project-usage"), name)
                             self.assertAlmostEqual(
                                 line(m["fields"][0]), m["row"]["top"] + 21.5, delta=0.25
                             )

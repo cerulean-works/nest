@@ -111,6 +111,14 @@ export class UsageView<T> {
 		return this.#picked !== null && this.#picked !== this.#loaded;
 	}
 
+	/**
+	 * The figures shown are the successful answer for the range picked: not a pending or failed
+	 * read, and not custom dates that ask for nothing.
+	 */
+	get current(): boolean {
+		return this.#picked !== null && this.#picked === this.#loaded;
+	}
+
 	/** Reads the range picked again, after a read that failed. */
 	retry(): void {
 		this.#again += 1;
