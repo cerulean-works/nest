@@ -276,6 +276,15 @@
 
 ## Console
 
+- **Search the execution log that is loaded (#608).** The execution detail page's
+  Output, Worker log and Environment build log tabs have a search button for the
+  log window on screen. It finds literal text, ignoring case, across ANSI spans
+  while keeping the log's colouring; shows the current match and total, a
+  no-match state, previous and next buttons, and Enter, Shift+Enter and Escape
+  shortcuts; and says only the loaded text is searched, not the full log. It sends
+  no request and stores no query, caps at 500 matches, closes on a stream or
+  execution switch, and recomputes from the first match when refreshed or
+  truncated text arrives.
 - **The header's actions wrap below the title on a narrow screen (#460).** In
   a viewport below 1024 px, when the actions in a page's header (a range picker,
   an export button) do not fit beside the title, they take a row of their own

@@ -5,6 +5,7 @@
 		CopyBlock,
 		CopyButton,
 		EmptyState,
+		hint,
 		Properties,
 		Property,
 		Section,
@@ -183,6 +184,27 @@
 	const readsBuildLog = $derived(
 		!!detail && detail.permissions.build_log && latestBuild?.source === 'build'
 	);
+
+	let searchOpen = $state(false);
+	let searchToggle = $state<HTMLButtonElement | null>(null);
+
+	function closeSearch() {
+		searchOpen = false;
+		searchToggle?.focus();
+	}
+
+	// Search belongs to the loaded window on show: another stream or tab, or an empty log, closes
+	// it, so no query or match from another window lingers.
+	let searchTab = '';
+	$effect(() => {
+		if (logTab !== searchTab) {
+			searchTab = logTab;
+			searchOpen = false;
+		}
+	});
+	$effect(() => {
+		if (!logText) searchOpen = false;
+	});
 
 	async function readBuildLog() {
 		const current = newest.build.start();
@@ -711,6 +733,16 @@
 						</h3>
 					{/if}
 					{#if logText}
+						<Button
+							bind:ref={searchToggle}
+							size="icon-bar"
+							variant={searchOpen ? 'quiet-on' : 'quiet'}
+							icon="search"
+							aria-label={m.exec_detail_search()}
+							aria-expanded={searchOpen}
+							onclick={() => (searchOpen = !searchOpen)}
+							{@attach hint(m.exec_detail_search())}
+						/>
 						<label class="flex items-center gap-1.5 text-small text-muted-foreground">
 							<input
 								type="checkbox"
@@ -777,7 +809,8 @@
 							log.text,
 							shown === 'worker' ? m.exec_detail_worker_log() : m.exec_detail_function_output(),
 							'max-h-128',
-							shown === 'worker'
+							shown === 'worker',
+							true
 						)}
 					{:else}
 						<p class="text-body text-muted-foreground">
@@ -815,8 +848,23 @@
 {/snippet}
 
 <!-- Text, never markup: LogText renders text nodes and classes only. -->
-{#snippet output(text: string, name: string, height = 'max-h-128', platform = false)}
-	<LogText {text} {name} {height} {platform} />
+{#snippet output(
+	text: string,
+	name: string,
+	height = 'max-h-128',
+	platform = false,
+	searchable = false
+)}
+	<LogText
+		{text}
+		{name}
+		{height}
+		{platform}
+		{searchable}
+		searchOpen={searchable && searchOpen}
+		source={logTab}
+		onsearchclose={closeSearch}
+	/>
 {/snippet}
 
 <!-- The listener's own file download, not a Console page. -->
@@ -852,7 +900,7 @@
 			</p>
 		{/if}
 		{#if buildLog.text}
-			{@render output(buildLog.text, m.exec_detail_tab_build())}
+			{@render output(buildLog.text, m.exec_detail_tab_build(), 'max-h-128', false, true)}
 		{:else}
 			<p class="text-body text-muted-foreground">{m.exec_detail_log_empty()}</p>
 		{/if}

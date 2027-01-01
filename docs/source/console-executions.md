@@ -271,6 +271,22 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   in the Worker log. **Copy log** and the downloads give the log as written,
   escape sequences included. A failed build's excerpt on the run page keeps colour
   the same way.
+- **Search the loaded log.** The magnifier button above the Output, Worker log or
+  Environment build log opens a search bar for the log window currently shown.
+  It matches literal text, ignoring case, across ANSI spans (a match may start in
+  one colour and end in another) and never across lines; regular-expression and
+  HTML characters have no special meaning. Every match is underlined and the
+  current one is also outlined, so the log's own colours and contrast stay as
+  they are. The bar shows the current match out of the total or **No matches**,
+  offers previous and next buttons, and takes Enter for next, Shift+Enter for
+  previous and Escape to close. It says **Only the loaded text is searched, not
+  the full log.** Search sends no request, adds no server indexing or telemetry,
+  keeps no query in storage or the address, and stops after 500 matches with a
+  note to narrow the search. New text from a refresh or truncation recomputes
+  the same query from its first match; switching stream or tab, closing the
+  search, or losing the log closes it and forgets the query, and switching
+  execution starts a fresh page. The failed build's excerpt on the run page is
+  not the log window and is not searched.
 - Both logs are shown as text, never as markup. Every secret the Controller
   has registered for masking is replaced with `***`: its SSH key line by line, its TLS key, its database and OAuth
   secrets, its S3 secret access keys, and its SMTP password. This is the masking Nest's own log output
