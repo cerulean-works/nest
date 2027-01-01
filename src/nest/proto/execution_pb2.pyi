@@ -598,7 +598,7 @@ class CancelExecutionResponse(_message.Message):
     def __init__(self, outcome: _Optional[str] = ..., signalled: _Optional[bool] = ..., execution: _Optional[_Union[ExecutionStatus, _Mapping]] = ...) -> None: ...
 
 class ListExecutionsRequest(_message.Message):
-    __slots__ = ("states", "limit", "created_after", "created_before", "page_token", "query", "slurm_job_id", "name", "partition", "submitter")
+    __slots__ = ("states", "limit", "created_after", "created_before", "page_token", "query", "slurm_job_id", "name", "partition", "submitter", "gpu_type", "environment_digest")
     STATES_FIELD_NUMBER: _ClassVar[int]
     LIMIT_FIELD_NUMBER: _ClassVar[int]
     CREATED_AFTER_FIELD_NUMBER: _ClassVar[int]
@@ -609,6 +609,8 @@ class ListExecutionsRequest(_message.Message):
     NAME_FIELD_NUMBER: _ClassVar[int]
     PARTITION_FIELD_NUMBER: _ClassVar[int]
     SUBMITTER_FIELD_NUMBER: _ClassVar[int]
+    GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_DIGEST_FIELD_NUMBER: _ClassVar[int]
     states: _containers.RepeatedScalarFieldContainer[str]
     limit: int
     created_after: str
@@ -619,7 +621,9 @@ class ListExecutionsRequest(_message.Message):
     name: str
     partition: str
     submitter: str
-    def __init__(self, states: _Optional[_Iterable[str]] = ..., limit: _Optional[int] = ..., created_after: _Optional[str] = ..., created_before: _Optional[str] = ..., page_token: _Optional[str] = ..., query: _Optional[str] = ..., slurm_job_id: _Optional[int] = ..., name: _Optional[str] = ..., partition: _Optional[str] = ..., submitter: _Optional[str] = ...) -> None: ...
+    gpu_type: str
+    environment_digest: str
+    def __init__(self, states: _Optional[_Iterable[str]] = ..., limit: _Optional[int] = ..., created_after: _Optional[str] = ..., created_before: _Optional[str] = ..., page_token: _Optional[str] = ..., query: _Optional[str] = ..., slurm_job_id: _Optional[int] = ..., name: _Optional[str] = ..., partition: _Optional[str] = ..., submitter: _Optional[str] = ..., gpu_type: _Optional[str] = ..., environment_digest: _Optional[str] = ...) -> None: ...
 
 class ExecutionSummary(_message.Message):
     __slots__ = ("status", "stage", "owner_kind", "owner_user_id", "owner_name", "kind", "gpu", "nodes", "matched_attempt")

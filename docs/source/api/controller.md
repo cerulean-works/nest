@@ -20,7 +20,7 @@ are set, bounded and guarded as described in
 | `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
-| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `execution_search`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, including `distributed`, `execution_search`, `execution_search_gpu_environment`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
 | `ListPartitions` | Empty, in the `x-nest-project-id` Project | `platform`, `partitions` (repeated `PartitionInfo`: `name`, `is_default`, `entitled`, `cpus_per_node`, `max_gpus`, `max_nodes` (int32, 0 when unset), `max_time` (empty when unset)) |
 | `GetProjectLimits` | Empty, in the `x-nest-project-id` Project | `platform`, `admission_policy`, `limits` (repeated `ProjectLimit`: `name`, `limit` (int64), `scope`, `source`, optional `in_use` (int64)), `usage` and `platform_usage` (`ResourceUsage`: `active_runs`, `cpus`, `gpus`) |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
@@ -29,7 +29,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded, `observed_slurm` (26), `placement` (27) and `interconnect` (28, the validated, sanitized per-attempt preflight report: status, constant `reason` and closed `reason_code`, Controller collection time `recorded_at`, per-node details by node number, `NCCL_*` variable names only, image SHA-256 only — never hostnames, image paths, interface names, NVLink topology lines or `NCCL_*` values; unset when none was stored; a troubleshooting hint written inside the job's container, not evidence); on a Platform with a wheel store also `package_download` (29) and `rebuild_notice` (30), see [Packages of a run](#packages-of-a-run) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
-| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, and the run search `query`, `name`, `partition` and `submitter` (strings) and `slurm_job_id` (int64), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`, `matched_attempt`), `next_page_token` |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, and the run search `query`, `name`, `partition`, `submitter`, `gpu_type` and `environment_digest` (strings) and `slurm_job_id` (int64), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`, `matched_attempt`), `next_page_token` |
 | `CreateFileSet` | `kind` (`inputs`), `label` (at most 200 characters), in the `x-nest-project-id` Project | `FileSet`: `file_set_id`, `project_id`, `kind`, `state`, `files`, `bytes` (int64), `pages` (int32), `manifest_bytes` (int64), `created_at` (ISO 8601 text), optional `label`, `manifest_sha256`, `kept` and `expires_at` |
 | `GetFileSet` | `file_set_id` | `FileSet` |
 | `PutFileSetPage` | `file_set_id`, `data` (bytes): the next page of the manifest, at most 1 MiB | `FileSet`, as it stands after the page was accepted |
@@ -74,7 +74,8 @@ same request.
 `GetCapabilities` lists the request features this Controller honors: fields an
 older Controller would drop without an error (`distributed` for `nodes`,
 `walltime` for `time`, `memory` for `memory`, `job_name` for `job_name`, `source`
-for a source archive). The SDK asks it once per connection, only before a call
+for a source archive, `execution_search_gpu_environment` for the recorded
+`gpu_type` and `environment_digest` filters of `ListExecutions`). The SDK asks it once per connection, only before a call
 that sets one of them, and raises `UnsupportedFeatureError` before submitting
 when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
 with session authentication, like every execution RPC, and counts against the
@@ -170,9 +171,10 @@ also bounds how much history is read, so a dashboard should pass it: a listing w
 query runs past 10 seconds is `DEADLINE_EXCEEDED`. An execution whose admission
 was refused, and so has no attempt, is not listed. An unknown state, a `limit`
 outside 0 to 200, a `created_after` or `created_before` that is not RFC 3339 with a
-UTC offset, or a `page_token` this call did not return, or did not return for the
-request's filters once a run search filter is set, is
-`INVALID_ARGUMENT`.
+UTC offset, a `gpu_type` that is not a lowercase type name of at most 32 characters
+or an `environment_digest` that is not canonical, or a `page_token` this call did
+not return, or did not return for the request's complete filter set once a run
+search filter is set, is `INVALID_ARGUMENT` without echoing the invalid value.
 See [List executions](../detached-executions#list-executions).
 
 The run search narrows the listing to runs that match every filter it sets, each
@@ -182,15 +184,26 @@ the latest attempt's function or Slurm job name, `partition` is a Slurm partitio
 of the latest attempt, and `query` is read as a job ID (all digits), as the first
 characters of an Execution ID (8 to 32 hexadecimal characters) and as such a
 name, so that a run matching any of them is listed, the job ID and Execution ID
-matches first. `matched_attempt` is the number of the attempt that had the
-searched job ID, 0 when none was searched. `submitter` is a User ID; a session
-that may not list the
+matches first. `gpu_type` is the latest attempt's recorded resolved logical GPU
+type (its `gpu_type` option), or the call's recorded requested type when the
+attempt recorded none; it is never inferred from measured accounting hardware, a
+node or a partition. `environment_digest` is the exact canonical `sha256:` digest
+recorded on the latest attempt. A run whose latest attempt recorded neither value,
+or recorded a different one, never matches. `matched_attempt` is the number of
+the attempt that had the searched job ID, 0 when none was searched. `submitter` is
+a User ID; a session that may not list the
 Project's members (`member.list`) may name only its own, and is refused with
 `PERMISSION_DENIED` for any other. A listing that uses a search filter honors a
-`page_token` only with the same search filters, states and time bounds; a listing
-without one still honors a token from before the run search, whatever the states
-and time bounds. A Controller that predates the search ignores its fields, so a
-client sends them only after `GetCapabilities` lists `execution_search`.
+`page_token` only with the same search filters (including `gpu_type` and
+`environment_digest`), states and time bounds; a listing without one still honors
+a token from before the run search, whatever the states and time bounds. A
+Controller that predates the search ignores its fields, so a client sends them
+only after `GetCapabilities` lists `execution_search`; a Controller from #491
+lists that but ignores fields 11 and 12, so `gpu_type` and `environment_digest`
+are sent only after `GetCapabilities` lists `execution_search_gpu_environment`.
+Every Controller with this release lists that feature, and the SDK refuses either
+recorded filter with `UnsupportedFeatureError` against one that does not, before
+listing anything.
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's

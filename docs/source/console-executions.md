@@ -106,9 +106,11 @@ On narrow screens the table drops columns as the width shrinks, until only
   attempt than its latest one says which attempt matched.
 - Filter by state (several at once), by the time Nest accepted the run, by
   **Only mine**, a toggle button that shows a check while it's on, by **Submitter**
-  (one of the Project's members) and by **Partition** (the partition's exact name,
-  as Slurm reports it). The filters are kept in the page's address, so a link can
-  be shared and Back steps through earlier choices; **Clear all** removes them all.
+  (one of the Project's members), by **Partition** (the partition's exact name,
+  as Slurm reports it), by **GPU type** and by **Environment digest**. The
+  filters are combined before the list is paged, and are kept in the page's
+  address, so a link can be shared and Back steps through earlier choices;
+  **Clear all** removes them all.
 - **Accepted** offers the last 24 hours, 7 days or 30 days, or **Custom** for a
   range of your own. With Custom, a **Start** and an **End** appear; either may
   be left empty, for no bound on that side. The times are in your browser's own
@@ -124,8 +126,16 @@ On narrow screens the table drops columns as the width shrinks, until only
   submitter**, clears the filter. The menu is offered only when the Console could
   read the Project's members. A **Submitter** in a shared link who isn't among the
   members any more is still shown as chosen, so it can be cleared.
-- **Partition** is applied once you stop typing, or at once on Enter; Escape clears
-  the field, as it does the search box.
+- **Partition**, **GPU type** and **Environment digest** are applied once you stop
+  typing, or at once on Enter; Escape clears the field, as it does the search box.
+- **GPU type** takes the logical type recorded for the run's latest attempt (or
+  the type its call requested when the attempt recorded none), the same value the
+  **Resources** column shows; it is never inferred from measured hardware, a node
+  or a partition. It is a lowercase name of letters, digits, `_`, `.` or `-`, at
+  most 32 characters. **Environment digest** takes the exact canonical digest
+  recorded on the latest attempt, as the run page's **Environment** shows it:
+  `sha256:` followed by 64 lowercase hexadecimal characters. A run whose latest
+  attempt recorded no value, or another value, doesn't match.
 - The list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
   call (`__module__`, `__qualname__` and the interpreter's major.minor). The
@@ -797,7 +807,8 @@ are off. To stop a task, unset its setting and restart.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `q`, `state`, `created_after`, `created_before`, `mine`, `submitter`,
-`partition`, `limit` and `page_token`), and the submitter menu's names come from
+`partition`, `gpu_type`, `environment_digest`, `limit` and `page_token`), and the
+submitter menu's names come from
 `GET /api/projects/<id>/members`,
 `GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
 (with `download=1` for the file), `GET .../executions/<execution ID>/build-log`

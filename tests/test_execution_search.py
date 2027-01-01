@@ -20,7 +20,9 @@ from nest.execution_search import (
     Position,
     QueryTerms,
     Search,
+    environment_digest_filter,
     filters_digest,
+    gpu_type_filter,
     like_pattern,
     page_position,
     page_token,
@@ -32,6 +34,7 @@ DIGEST = "0123456789abcdef"
 CREATED = datetime(2026, 3, 4, 5, 6, 7, 890123, tzinfo=UTC)
 SUBMITTER = UUID("11111111-1111-4111-8111-111111111111")
 OWNER = UUID("22222222-2222-4222-8222-222222222222")
+ENVIRONMENT = "sha256:" + "ab" * 32
 
 
 def _encode(text: str) -> str:
@@ -215,6 +218,8 @@ class SearchTests(_Case):
             name="",
             partition="",
             owner_user_id=None,
+            gpu_type="",
+            environment_digest="",
         )
         self.assertEqual(search, Search())
         self.assertFalse(search)
@@ -224,6 +229,8 @@ class SearchTests(_Case):
             name=" \n ",
             partition="",
             owner_user_id="",
+            gpu_type="",
+            environment_digest="",
         )
         self.assertEqual(blank, Search())
         self.assertFalse(blank)
@@ -235,6 +242,8 @@ class SearchTests(_Case):
             name="  train  ",
             partition="gpu-a_1.2",
             owner_user_id=str(SUBMITTER),
+            gpu_type="h200",
+            environment_digest=ENVIRONMENT,
         )
         self.assertEqual(
             search,
@@ -244,6 +253,8 @@ class SearchTests(_Case):
                 name="%train%",
                 partition="gpu-a_1.2",
                 owner_user_id=SUBMITTER,
+                gpu_type="h200",
+                environment_digest=ENVIRONMENT,
             ),
         )
         self.assertTrue(search)
@@ -314,6 +325,70 @@ class SearchTests(_Case):
                 )
                 self.assertNotIn(bad, str(error))
 
+    def test_gpu_type_is_a_recorded_logical_type_name(self):
+        for valid in ("h200", "a100", "gpu-1_a.2", "0", "a" * 32):
+            with self.subTest(valid=valid):
+                self.assertEqual(Search.build(gpu_type=valid).gpu_type, valid)
+                self.assertEqual(gpu_type_filter(valid), valid)
+        self.assertIsNone(Search.build(gpu_type="").gpu_type)
+        self.assertIsNone(gpu_type_filter(""))
+        for bad in (
+            "H200",
+            " h200",
+            "h200 ",
+            "h200/1",
+            "h200 1",
+            "h200\n",
+            "a" * 33,
+            "gpu-type-canary!",
+            "h200' OR '1'='1",
+            "h200'; DROP TABLE executions; --",
+            "h200\x00x",
+        ):
+            with self.subTest(bad=bad):
+                error = self.assertValueError(
+                    "gpu_type must be a lowercase GPU type name of at most 32 characters",
+                    Search.build,
+                    gpu_type=bad,
+                )
+                self.assertNotIn(bad, str(error))
+                self.assertNotIn("canary", str(error))
+                self.assertValueError(
+                    "gpu_type must be a lowercase GPU type name of at most 32 characters",
+                    gpu_type_filter,
+                    bad,
+                )
+
+    def test_environment_digest_is_exact_and_canonical(self):
+        self.assertEqual(
+            Search.build(environment_digest=ENVIRONMENT).environment_digest, ENVIRONMENT
+        )
+        self.assertIsNone(Search.build(environment_digest="").environment_digest)
+        self.assertIsNone(environment_digest_filter(""))
+        for bad in (
+            "sha256:" + "AB" * 32,
+            "SHA256:" + "ab" * 32,
+            "sha256:" + "ab" * 31,
+            "sha256:" + "ab" * 32 + "0",
+            "sha256:" + "0" * 64 + "' OR '1'='1",
+            "' OR '1'='1",
+            "sha256:" + "z" * 64,
+            "sha256:" + "ab" * 32 + "\x00",
+        ):
+            with self.subTest(bad=bad):
+                error = self.assertValueError(
+                    "environment_digest must be sha256: followed by 64 lowercase hexadecimal characters",
+                    Search.build,
+                    environment_digest=bad,
+                )
+                self.assertNotIn(bad, str(error))
+                self.assertNotIn("1'='1", str(error))
+                self.assertValueError(
+                    "environment_digest must be sha256: followed by 64 lowercase hexadecimal characters",
+                    environment_digest_filter,
+                    bad,
+                )
+
     def test_nul_in_query_or_name_is_rejected(self):
         query_error = self.assertValueError(
             "query must not contain a NUL character",
@@ -360,6 +435,8 @@ class SearchTests(_Case):
             Search.build(name="a"),
             Search.build(partition="gpu"),
             Search.build(owner_user_id=str(SUBMITTER)),
+            Search.build(gpu_type="h200"),
+            Search.build(environment_digest=ENVIRONMENT),
         )
         for search in searches:
             with self.subTest(search=search):
@@ -471,6 +548,37 @@ class FiltersDigestTests(unittest.TestCase):
         for name, args in mutations.items():
             with self.subTest(filter=name):
                 self.assertNotEqual(base_digest, filters_digest(**args))
+        # The #609 filters join the digest only when set.
+        self.assertEqual(filters_digest(), "98895f103297270b")
+        typed = filters_digest(
+            states=base["states"],
+            created_after=base["created_after"],
+            created_before=base["created_before"],
+            search=replace(base_search, gpu_type="h200", environment_digest=ENVIRONMENT),
+            owner=OWNER,
+        )
+        self.assertNotEqual(typed, base_digest)
+        for change in (
+            replace(base_search, gpu_type="a100", environment_digest=ENVIRONMENT),
+            replace(base_search, gpu_type="h200", environment_digest="sha256:" + "cd" * 32),
+            replace(base_search, gpu_type="h200", environment_digest=None),
+            replace(base_search, gpu_type=None, environment_digest=ENVIRONMENT),
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(
+                    typed,
+                    filters_digest(
+                        states=base["states"],
+                        created_after=base["created_after"],
+                        created_before=base["created_before"],
+                        search=change,
+                        owner=OWNER,
+                    ),
+                )
+        self.assertNotEqual(
+            filters_digest(search=Search(gpu_type="h200")),
+            filters_digest(search=Search(environment_digest=ENVIRONMENT)),
+        )
 
 
 class PageTokenTests(_Case):

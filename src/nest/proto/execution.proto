@@ -169,6 +169,11 @@ message Capabilities {
     // operator's partition_auto grant. "gpu_type/v1" (ExecuteRequest.gpu_type)
     // is listed only by a Controller that enforces GPU types against a verified
     // operator capability inventory (<prefix>GPU_TYPES).
+    // "execution_search" (ListExecutionsRequest fields 6 to 10) is listed by a
+    // Controller with run search (#491), and
+    // "execution_search_gpu_environment" (ListExecutionsRequest.gpu_type and
+    // environment_digest, fields 11 and 12) by one whose run search also filters
+    // on those recorded values (#609).
     repeated string features = 1;
 
     // The slug of the HPC Platform this Controller runs calls on, when it admits
@@ -820,12 +825,14 @@ message ListExecutionsRequest {
     // answer's last, with the same filters; empty (unset) starts from the newest.
     string page_token = 5;
 
-    // The run search filters below (#491) narrow the runs that match, each
-    // combined with the others, with `states` and with the time bounds. A
-    // Controller that does not list "execution_search" in Capabilities.features
-    // ignores them and lists as if they were unset, so a client sends any of
-    // them only after GetCapabilities lists "execution_search". An invalid one
-    // is INVALID_ARGUMENT.
+    // The run search filters below (#491, #609) narrow the runs that match,
+    // each combined with the others, with `states` and with the time bounds, on
+    // the server before it pages the answer. A Controller that does not list
+    // "execution_search" in Capabilities.features ignores fields 6 to 10 and
+    // lists as if they were unset; one that does not list
+    // "execution_search_gpu_environment" ignores fields 11 and 12. A client
+    // sends a filter only after GetCapabilities lists the feature that honors
+    // it. An invalid one is INVALID_ARGUMENT with a fixed message.
     //
     // Free text, at most 200 characters: only runs it matches, listed as
     // follows. All digits: a Slurm job ID, matched exactly by any of the run's
@@ -850,6 +857,18 @@ message ListExecutionsRequest {
     // Project's members (member.list) may name only its own User. Empty (unset)
     // is no filter.
     string submitter = 10;
+    // Only runs whose latest attempt recorded this resolved logical GPU type
+    // (its `gpu_type` option; else the execution's requested `gpu_type` for
+    // records from before types were resolved), as the run's resources show
+    // it. Never measured hardware, a node name or a partition. A run with none
+    // recorded matches no value. Lowercase letters, digits, `_`, `.` or `-`, at
+    // most 32 characters. Empty (unset) is no filter.
+    string gpu_type = 11;
+    // Only runs whose latest attempt recorded exactly this canonical
+    // environment digest: "sha256:" followed by 64 lowercase hexadecimal
+    // characters. A run with none recorded matches no value. Empty (unset) is
+    // no filter.
+    string environment_digest = 12;
 }
 
 // One listed execution.

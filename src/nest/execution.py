@@ -72,10 +72,16 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    UnsupportedFeatureError,
     check_executions_hint,
     failed_rpc,
     rpc_context,
     unsupported_features,
+)
+from .execution_search import (
+    GPU_ENVIRONMENT_CAPABILITY,
+    environment_digest_filter,
+    gpu_type_filter,
 )
 from .gpu_type_selection import GpuTypeChoice
 from .outcome import MAX_RANK
@@ -911,6 +917,8 @@ def list_executions(
     name: str = "",
     partition: str = "",
     submitter: str = "",
+    gpu_type: str = "",
+    environment_digest: str = "",
 ) -> execution_pb2.ListExecutionsResponse:
     """
     The newest executions of the selected Project on the Controller's Platform, as
@@ -945,18 +953,35 @@ def list_executions(
             `GetExecution` or an `ExecutionSummary` gives as `owner_user_id`;
             `"me"` is the signed-in User. It needs a User session: there is no
             "me" to a Controller used without signing in.
+        gpu_type (`str`): Only runs whose latest attempt recorded this resolved
+            logical GPU type (a lowercase name of letters, digits, `_`, `.` or
+            `-`, at most 32 characters), else whose requested GPU type is this
+            for a run from before types were resolved; as the run's resources
+            show it, never measured hardware or a partition name. A run with
+            none recorded matches no value. Empty is no filter.
+        environment_digest (`str`): Only runs whose latest attempt recorded
+            exactly this canonical environment digest (`sha256:` and 64
+            lowercase hexadecimal characters). A run with none recorded matches
+            no value. Empty is no filter.
 
     A search filter (`query`, `slurm_job_id`, `name`, `partition`, `submitter`) is
     sent only to a Controller that lists `execution_search` in `GetCapabilities`,
-    on the connection of the listing: an older one would ignore the filter and
-    answer with every run. A listing that uses none makes no `GetCapabilities` call.
+    on the connection of the listing, and `gpu_type` or `environment_digest` only
+    to one that also lists `execution_search_gpu_environment` (#609): an older
+    one would ignore the filter it does not know and answer with every run. A
+    listing that uses none makes no `GetCapabilities` call. `gpu_type` and
+    `environment_digest` are validated before anything is sent.
 
     Raises:
         ValueError: A filter is only blanks, `slurm_job_id` is not between 1 and
-            2**63 - 1, or `submitter="me"` without a User session. Nothing is sent.
+            2**63 - 1, `gpu_type` is not a GPU type name, `environment_digest` is
+            not a canonical `sha256:` digest, or `submitter="me"` without a User
+            session. Nothing is sent.
         TypeError: A filter or time bound is of another type than documented.
         UnsupportedFeatureError: A search filter was given and the Controller does
-            not list `execution_search`. Nothing was listed.
+            not list `execution_search`, or `gpu_type` or `environment_digest`
+            was given and it does not list `execution_search_gpu_environment`.
+            Nothing was listed.
     """
     # Refused before anything is sent: the Controller would read each as no filter.
     filters = {
@@ -966,8 +991,13 @@ def list_executions(
             ("name", name),
             ("partition", partition),
             ("submitter", submitter),
+            ("gpu_type", gpu_type),
+            ("environment_digest", environment_digest),
         )
     }
+    # Refused before anything is sent: the Controller would refuse the shape too.
+    gpu_type_filter(filters["gpu_type"])
+    environment_digest_filter(filters["environment_digest"])
     if slurm_job_id is not None and not 1 <= slurm_job_id <= 2**63 - 1:
         raise ValueError(f"slurm_job_id must be between 1 and {2**63 - 1}, or None")
     bounds = {
@@ -994,6 +1024,7 @@ def list_executions(
         searched = bool(
             filters["query"] or filters["name"] or filters["partition"] or who or slurm_job_id
         )
+        recorded = bool(filters["gpu_type"] or filters["environment_digest"])
         with _channel(config) as channel:
             choice = select_project(config, channel, token, user_id, submits=False)
         project = choice.project_id if choice is not None else None
@@ -1001,6 +1032,22 @@ def list_executions(
         if searched:
             # Never send a filter an older Controller would drop: check it honors them.
             features.require(stub, ("execution_search",), metadata=metadata, listed=True)
+        if recorded:
+            # A Controller from #491 lists execution_search but ignores fields 11
+            # and 12: only the feature that names them honors the new filters.
+            missing, reason = features.missing(
+                stub, (GPU_ENVIRONMENT_CAPABILITY,), metadata=metadata
+            )
+            if missing:
+                raise UnsupportedFeatureError(
+                    f"Nest Controller at {config.address} does not support the recorded "
+                    f"GPU type and environment digest filters: {reason}. gpu_type and "
+                    f"environment_digest filters need a Nest Controller that lists "
+                    f"{GPU_ENVIRONMENT_CAPABILITY}. Nothing was listed; ask the "
+                    f"Controller's operator to upgrade it, or list without gpu_type or "
+                    f"environment_digest.",
+                    features=missing,
+                )
         with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
             return stub.ListExecutions(
                 execution_pb2.ListExecutionsRequest(
@@ -1014,6 +1061,8 @@ def list_executions(
                     name=filters["name"],
                     partition=filters["partition"],
                     submitter=who,
+                    gpu_type=filters["gpu_type"],
+                    environment_digest=filters["environment_digest"],
                 ),
                 timeout=STATUS_TIMEOUT,
                 metadata=metadata,

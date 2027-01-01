@@ -253,6 +253,21 @@ def _search_sql(search: Search | None, params: dict[str, Any]) -> _SearchSql:
             "WHERE o.attempt_id = latest.latest_attempt_id AND o.name = 'partition' "
             "AND %(search_partition)s = ANY(string_to_array(o.value #>> '{}', ',')))"
         )
+    if search.gpu_type is not None:
+        params["search_gpu_type"] = search.gpu_type
+        # The latest attempt's recorded resolved type, else the execution's
+        # requested type for older records: the same value a row's resources
+        # show. Measured hardware (accounting) and partition names are never read.
+        conditions.append(
+            "COALESCE("
+            "NULLIF((SELECT o.value #>> '{}' FROM execution_attempt_options o "
+            "WHERE o.attempt_id = latest.latest_attempt_id AND o.name = 'gpu_type'), ''), "
+            "executions.requested_options ->> 'gpu_type') = %(search_gpu_type)s"
+        )
+    if search.environment_digest is not None:
+        params["search_environment_digest"] = search.environment_digest
+        # The latest attempt's recorded digest; a missing one (NULL) matches nothing.
+        conditions.append("latest.latest_environment_digest = %(search_environment_digest)s")
     if search.owner_user_id is not None:
         params["search_user"] = search.owner_user_id
         # A former member's runs name no owner in a listing, so none is found by one.
@@ -3824,7 +3839,9 @@ class ExecutionRegistry:
             owner_user_id (`UUID`, *optional*): Only those this User owns.
             search ([`execution_search.Search`], *optional*): Only the runs it
                 matches, in its order when it is ranked; combined with every other
-                filter by AND.
+                filter by AND, before the limit or page. Its recorded GPU type and
+                environment digest read the latest attempt (see
+                [`execution_search`]).
             older_rank (`int`): The rank of the row `older_than` names (0 without
                 a ranked search).
 
@@ -3898,6 +3915,8 @@ class ExecutionRegistry:
             or search.name is not None
             or search.partition is not None
             or search.owner_user_id is not None
+            or search.gpu_type is not None
+            or search.environment_digest is not None
         ):
             raise ValueError("Runs are found across Projects by job ID or Execution ID only")
         projects = [as_uuid(project, "project_id") for project in project_ids]
@@ -3951,7 +3970,8 @@ class ExecutionRegistry:
                     f"{found.rank}, {found.matched} "
                     "FROM executions JOIN LATERAL ("
                     "SELECT id AS latest_attempt_id, status AS latest_status, "
-                    "platform_id AS latest_platform_id FROM execution_attempts "
+                    "platform_id AS latest_platform_id, "
+                    "environment_digest AS latest_environment_digest FROM execution_attempts "
                     "WHERE execution_id = executions.execution_id "
                     "ORDER BY attempt_number DESC LIMIT 1"
                     ") latest ON true "

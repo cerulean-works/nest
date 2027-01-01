@@ -25,6 +25,8 @@ from nest.execution_search import QueryTerms, Search, like_pattern, parse_query
 LIMIT = 100
 CREATED = datetime(2026, 1, 1, tzinfo=UTC)
 ID_ONLY = {"names": False}
+DIGEST_A = "sha256:" + "ab" * 32
+DIGEST_B = "sha256:" + "cd" * 32
 
 
 class SearchTests(_Base):
@@ -376,6 +378,233 @@ class SearchTests(_Base):
             autumn[2:],
         )
 
+    # Recorded GPU type and environment digest (#609) ----------------------------
+
+    def record_run(
+        self,
+        *,
+        gpu_type=None,
+        requested_gpu_type=None,
+        environment_digest=DIGEST_A,
+        partition=None,
+        job=None,
+        state="succeeded",
+        function=None,
+        requested_extra=None,
+        project=None,
+        user=None,
+        created_at=None,
+    ) -> str:
+        """A run with one attempt recording `gpu_type` (as a resolved option),
+        `environment_digest`, and the other requested/displayed values given."""
+        self.made += 1
+        job = job or 5000 + self.made
+        requested = {"gpu": 1, **(requested_extra or {})}
+        if requested_gpu_type is not None:
+            requested["gpu_type"] = requested_gpu_type
+        execution, _ = self.registry.register(
+            project or self.project, user or self.owner, "execution", requested
+        )
+        options = {"gpu": ResolvedOption.requested(1)}
+        if gpu_type is not None:
+            options["gpu_type"] = ResolvedOption.defaulted(gpu_type, "inventory")
+        if partition is not None:
+            options["partition"] = ResolvedOption.defaulted(partition, "platform")
+        named = {"options": options, "environment_digest": environment_digest}
+        if function is not None:
+            named["call"] = CallIdentity("3.14", *function)
+        self.attempt(execution.execution_id, job, state=state, user=user, **named)
+        self.set_created(
+            execution.execution_id, created_at or CREATED + timedelta(minutes=self.made)
+        )
+        return execution.execution_id
+
+    def test_a_gpu_type_matches_the_latest_attempts_recorded_resolved_type(self):
+        h200 = self.record_run(gpu_type="h200")
+        a100 = self.record_run(gpu_type="a100")
+        missing = self.record_run()
+        self.assertEqual(self.ids(Search(gpu_type="h200")), [h200])
+        self.assertEqual(self.ids(Search(gpu_type="a100")), [a100])
+        self.assertEqual(self.ids(Search(gpu_type="H200")), [])
+        self.assertEqual(self.ids(Search(gpu_type="l40")), [])
+        # Every run is still listed without the filter; a missing type matches
+        # no supplied value.
+        self.assertEqual(len(self.ids()), 3)
+        self.assertIn(missing, self.ids())
+        # A partition name is not a GPU type, nor is measured accounting hardware.
+        by_partition = self.record_run(partition="h200")
+        self.assertNotIn(by_partition, self.ids(Search(gpu_type="h200")))
+        attempt_id, slurm_job_id = self.conn.execute(
+            "SELECT a.id, a.slurm_job_id FROM execution_attempts a "
+            "JOIN executions e ON e.execution_id = a.execution_id "
+            "WHERE e.execution_id = %s",
+            (missing,),
+        ).fetchone()
+        with self.conn.transaction():
+            self.conn.execute(
+                "INSERT INTO execution_attempt_accounting ("
+                "attempt_id, platform_id, slurm_job_id, status, settled_at, slurm_state, "
+                "gpu_type, observed_gpu_type, observed_inventory_version"
+                ") VALUES (%s, %s, %s, 'recorded', now(), 'COMPLETED', 'h200', 'h200', 1)",
+                (attempt_id, self.alpha.id, slurm_job_id),
+            )
+        self.assertEqual(self.ids(Search(gpu_type="h200")), [h200])
+
+    def test_a_run_from_before_types_were_resolved_falls_back_to_its_requested_type(self):
+        requested_only = self.record_run(requested_gpu_type="h100")
+        resolved_wins = self.record_run(gpu_type="a100", requested_gpu_type="h100")
+        self.assertEqual(self.ids(Search(gpu_type="h100")), [requested_only])
+        self.assertEqual(self.ids(Search(gpu_type="a100")), [resolved_wins])
+        self.assertEqual(
+            self.ids(Search.build(gpu_type="h100", environment_digest=DIGEST_A)),
+            [requested_only],
+        )
+
+    def test_only_the_latest_attempts_recorded_gpu_type_and_digest_are_searched(self):
+        both, _ = self.registry.register(self.project, self.owner, "execution", {"gpu": 1})
+        self.attempt(
+            both.execution_id,
+            5101,
+            state="failed",
+            options={
+                "gpu": ResolvedOption.requested(1),
+                "gpu_type": ResolvedOption.requested("h100"),
+            },
+            environment_digest=DIGEST_A,
+        )
+        self.attempt(
+            both.execution_id,
+            5102,
+            state="succeeded",
+            options={
+                "gpu": ResolvedOption.requested(1),
+                "gpu_type": ResolvedOption.requested("h200"),
+            },
+            environment_digest=DIGEST_B,
+        )
+        self.assertEqual(self.ids(Search(gpu_type="h100")), [])
+        self.assertEqual(self.ids(Search(gpu_type="h200")), [both.execution_id])
+        self.assertEqual(self.ids(Search(environment_digest=DIGEST_A)), [])
+        self.assertEqual(self.ids(Search(environment_digest=DIGEST_B)), [both.execution_id])
+
+    def test_an_environment_digest_matches_exactly_and_a_missing_one_matches_nothing(self):
+        first = self.record_run(environment_digest=DIGEST_A)
+        second = self.record_run(environment_digest=DIGEST_B)
+        missing = self.record_run(environment_digest=None)
+        self.assertEqual(self.ids(Search(environment_digest=DIGEST_A)), [first])
+        self.assertEqual(self.ids(Search(environment_digest=DIGEST_B)), [second])
+        self.assertEqual(self.ids(Search(environment_digest="sha256:" + "AB" * 32)), [])
+        self.assertEqual(self.ids(Search(environment_digest="sha256:" + "ab" * 31)), [])
+        self.assertEqual(len(self.ids()), 3)
+        self.assertIn(missing, self.ids())
+        # The exact recorded value is what the registry returns for the attempt.
+        [recorded] = self.conn.execute(
+            "SELECT environment_digest FROM execution_attempts a "
+            "JOIN executions e ON e.execution_id = a.execution_id WHERE e.execution_id = %s",
+            (second,),
+        ).fetchone()
+        self.assertEqual(recorded, DIGEST_B)
+
+    def test_recorded_filters_combine_with_every_other_filter_by_and(self):
+        at = CREATED + timedelta(minutes=30)
+
+        def other(**difference):
+            fields = {
+                "gpu_type": "h200",
+                "environment_digest": DIGEST_A,
+                "partition": "gpu",
+                "function": ("m", "train_4401"),
+                "job": 4401,
+                "state": "succeeded",
+                "created_at": at,
+                "user": self.owner,
+                **difference,
+            }
+            return self.record_run(**fields)
+
+        wanted = other()
+        others = {
+            "gpu type": other(gpu_type="a100"),
+            "environment digest": other(environment_digest=DIGEST_B),
+            "partition": other(partition="cpu"),
+            "name": other(function=("m", "eval_4401")),
+            "job ID": other(job=4402),
+            "submitter": other(user=self.other_user),
+            "state": other(state="failed"),
+            "created after": other(created_at=CREATED + timedelta(minutes=10)),
+            "created before": other(created_at=CREATED + timedelta(minutes=50)),
+        }
+        search = Search.build(
+            gpu_type="h200",
+            environment_digest=DIGEST_A,
+            partition="gpu",
+            name="TRAIN_4401",
+            slurm_job_id=4401,
+            owner_user_id=self.owner,
+        )
+        minutes = lambda n: CREATED + timedelta(minutes=n)
+        kept = {"created_after": minutes(29), "created_before": minutes(31)}
+        request = {"search": search, "statuses": ["succeeded"], **kept}
+        self.assertEqual(self.ids(**request), [wanted])
+        for what in ("gpu type", "environment digest", "partition", "name", "job ID", "submitter"):
+            with self.subTest(what=what):
+                # Without the search filter entirely, the differing run appears.
+                self.assertIn(others[what], self.ids(**kept))
+                # With the combined search, it does not.
+                self.assertNotIn(others[what], self.ids(search))
+        for failed, without in (
+            (others["state"], {"search": search, **kept}),
+            (
+                others["created after"],
+                {"search": search, "statuses": ["succeeded"], "created_before": minutes(31)},
+            ),
+            (
+                others["created before"],
+                {"search": search, "statuses": ["succeeded"], "created_after": minutes(29)},
+            ),
+        ):
+            with self.subTest(without=sorted(without)):
+                self.assertEqual(set(self.ids(**without)), {wanted, failed})
+
+    def test_recorded_filters_apply_before_the_limit_and_across_pages(self):
+        wanted_old = self.record_run(gpu_type="h200", environment_digest=DIGEST_A)
+        wanted_new = self.record_run(gpu_type="h200", environment_digest=DIGEST_A)
+        # Newer runs that fail either recorded filter come first in an unfiltered
+        # listing, but must neither fill nor hide a page of matches.
+        self.record_run(gpu_type="a100", environment_digest=DIGEST_A)
+        self.record_run(gpu_type="h200", environment_digest=DIGEST_B)
+        self.record_run(gpu_type=None, environment_digest=None)
+        search = Search.build(gpu_type="h200", environment_digest=DIGEST_A)
+        first = self.rows(search, limit=1)
+        self.assertEqual([r.execution.execution_id for r in first], [wanted_new])
+        older_than = (first[0].execution.created_at, first[0].execution.execution_id)
+        second = self.rows(search, limit=1, older_than=older_than)
+        self.assertEqual([r.execution.execution_id for r in second], [wanted_old])
+        self.assertEqual(len(self.ids(search)), 2)
+        self.assertEqual(len(self.ids(search, limit=1)), 1)
+
+    def test_recorded_filters_stay_inside_the_project_and_parameterize_values(self):
+        mine = self.record_run(gpu_type="h200", environment_digest=DIGEST_A)
+        theirs = self.record_run(
+            gpu_type="h200", environment_digest=DIGEST_A, project=self.other_project
+        )
+        search = Search.build(gpu_type="h200", environment_digest=DIGEST_A)
+        self.assertEqual(self.ids(search), [mine])
+        self.assertNotIn(theirs, self.ids(search))
+        # Values built directly (bypassing validation) are bound parameters: a
+        # quote, wildcard or statement never widens the listing.
+        for bad in (
+            Search(gpu_type="h200' OR '1'='1"),
+            Search(gpu_type="%"),
+            Search(gpu_type="h200'; DROP TABLE executions; --"),
+            Search(environment_digest="' OR '1'='1"),
+            Search(environment_digest="%"),
+            Search(environment_digest=DIGEST_A + "' OR '1'='1"),
+        ):
+            with self.subTest(search=bad):
+                self.assertEqual(self.ids(bad), [])
+        self.assertEqual(self.ids(search), [mine])
+
     # Rank and order ------------------------------------------------------------
 
     def test_a_ranked_query_lists_exact_matches_before_name_matches(self):
@@ -627,6 +856,8 @@ class SearchTests(_Base):
             "name filter": Search(query=exact, name=like_pattern("x")),
             "partition filter": Search(query=exact, partition="gpu"),
             "submitter filter": Search(query=exact, owner_user_id=self.owner),
+            "gpu_type filter": Search(query=exact, gpu_type="h200"),
+            "environment_digest filter": Search(query=exact, environment_digest=DIGEST_A),
         }
         for what, search in refused.items():
             with self.subTest(what=what), self.assertRaises(ValueError):

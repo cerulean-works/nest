@@ -265,7 +265,7 @@ class _Base(PostgresTestCase):
                 },
             ),
             source_digest=DIGEST,
-            environment_digest=DIGEST,
+            environment_digest=kw.pop("environment_digest", DIGEST),
             runtime_digest=DIGEST,
             **kw,
         )

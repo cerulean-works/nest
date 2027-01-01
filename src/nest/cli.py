@@ -33,6 +33,7 @@ Usage:
     nest files days [--json]
     nest execution list [--limit N] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE]
                          [--since TIME] [--until TIME] [--partition NAME] [--submitter ID|me]
+                         [--gpu-type TYPE] [--environment-digest DIGEST]
                          [--page CURSOR] [--json]
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
@@ -441,6 +442,18 @@ def _parser() -> argparse.ArgumentParser:
         default="",
         metavar="ID|me",
         help="only runs this Nest User submitted; me is the signed-in User",
+    )
+    list_runs.add_argument(
+        "--gpu-type",
+        default="",
+        metavar="TYPE",
+        help="only runs whose latest attempt recorded GPU type TYPE",
+    )
+    list_runs.add_argument(
+        "--environment-digest",
+        default="",
+        metavar="DIGEST",
+        help="only runs whose latest attempt recorded environment digest DIGEST",
     )
     list_runs.add_argument("--json", action="store_true", help="print JSON")
     show_execution = execution_actions.add_parser(
@@ -1528,6 +1541,8 @@ def _list_executions(args) -> int:
         "name": args.name,
         "partition": args.partition,
         "submitter": args.submitter,
+        "gpu_type": args.gpu_type,
+        "environment_digest": args.environment_digest,
     }
     since = _listing_time("--since", args.since)
     until = _listing_time("--until", args.until)

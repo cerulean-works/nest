@@ -184,6 +184,23 @@
   shows the end in local time and that using Nest doesn't extend it. Its `--json`
   output is unchanged.
 
+## Execution history
+
+- **Execution history filters by recorded GPU type and environment digest (#609).**
+  `nest execution list` (`--gpu-type`, `--environment-digest`),
+  `execution.list_executions`, `ListExecutions` (additive fields 11 and 12) and
+  the Console's Executions page take `gpu_type` and `environment_digest` and
+  combine them with the existing run search filters, states and time bounds before
+  the listing is paged. `gpu_type` matches the latest attempt's recorded resolved
+  logical GPU type (or the recorded requested type when the attempt resolved
+  none), never measured hardware, a node or a partition; `environment_digest`
+  matches the exact canonical `sha256:` digest recorded on the latest attempt. A
+  missing value never matches. Page tokens are bound to the complete filter set,
+  and invalid values are refused without being echoed. Clients send the recorded
+  filters only after `GetCapabilities` lists `execution_search_gpu_environment`
+  and fail explicitly against a Controller that does not; clients that send
+  neither filter are unchanged.
+
 ## Sign-in
 
 - **Logins last 30 days by default (#506).** `NEST_AUTH_REFRESH_TTL` was 24 hours and

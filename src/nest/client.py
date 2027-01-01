@@ -1017,6 +1017,31 @@ class ControllerFeatures:
         self._ask(stub, metadata)
         return self._platform
 
+    def missing(
+        self, stub: Any, features: tuple[str, ...], *, metadata: Any
+    ) -> tuple[tuple[str, ...], str]:
+        """
+        The features among `features` the Controller does not honor, and why: it
+        answered `GetCapabilities` with `UNIMPLEMENTED` (it predates them), or it
+        does not list them. Empty when it honors every one. Asks `GetCapabilities`
+        at most once.
+
+        Raises:
+            `grpc.RpcError`: If `GetCapabilities` fails other than `UNIMPLEMENTED`.
+        """
+        if not features:
+            return (), ""
+        self._ask(stub, metadata)
+        assert self._honored is not None
+        if self._unimplemented is not None:
+            return tuple(features), (
+                "it answered GetCapabilities with UNIMPLEMENTED, so it predates them"
+            )
+        missing = tuple(f for f in features if f not in self._honored)
+        if missing:
+            return missing, f"its GetCapabilities does not list {', '.join(missing)}"
+        return (), ""
+
     def require(
         self, stub: Any, features: tuple[str, ...], *, metadata: Any, listed: bool = False
     ) -> None:
@@ -1033,23 +1058,15 @@ class ControllerFeatures:
         """
         if not features:
             return
-        self._ask(stub, metadata)
-        assert self._honored is not None
+        missing, reason = self.missing(stub, features, metadata=metadata)
+        if not missing:
+            return
+        # A Controller that predates GetCapabilities honors none of them.
+        named = features if self._unimplemented is not None else missing
+        error = unsupported_features(self.address, named, reason, listed=listed)
         if self._unimplemented is not None:
-            raise unsupported_features(
-                self.address,
-                features,
-                "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
-                listed=listed,
-            ) from self._unimplemented
-        missing = tuple(f for f in features if f not in self._honored)
-        if missing:
-            raise unsupported_features(
-                self.address,
-                missing,
-                f"its GetCapabilities does not list {', '.join(missing)}",
-                listed=listed,
-            )
+            raise error from self._unimplemented
+        raise error
 
 
 def choose_partition(
