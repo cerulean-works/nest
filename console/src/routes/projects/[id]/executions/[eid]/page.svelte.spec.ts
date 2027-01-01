@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
+import { page as appPage } from '$app/state';
+import ExecutionPage from '../../../../../test-stubs/ExecutionPage.svelte';
 import { holdRequests, settled, type Asked } from '../../../../../test-stubs/requests.ts';
 import Page from './+page.svelte';
 import type { PageProps } from './$types';
@@ -863,5 +865,273 @@ describe('the text that Copy gives', () => {
 		await page.tab('build');
 		await of('build')[0].answer(log('built'));
 		expect(await copied(page)).toBe('built');
+	});
+});
+
+describe('search in the loaded log', () => {
+	const E = '\x1b';
+
+	afterEach(() => {
+		document.documentElement.lang = 'en';
+		document.documentElement.dataset.locales = 'en';
+	});
+
+	function ui(page: Awaited<ReturnType<typeof open>>) {
+		const container = page.view.container;
+		const toggle = () => container.querySelector<HTMLButtonElement>('button[aria-expanded]');
+		const input = () => container.querySelector<HTMLInputElement>('input[type="search"]');
+		const status = () => container.querySelector('[role=status]')?.textContent?.trim() ?? '';
+		const marks = (selector = '[data-match]') => [
+			...container.querySelectorAll<HTMLElement>(selector)
+		];
+		const search = async () => {
+			toggle()!.click();
+			await settled();
+		};
+		const type = async (text: string) => {
+			const field = input()!;
+			field.value = text;
+			field.dispatchEvent(new Event('input', { bubbles: true }));
+			await settled();
+		};
+		const key = async (name: string, shiftKey = false) => {
+			input()!.dispatchEvent(
+				new KeyboardEvent('keydown', { key: name, shiftKey, bubbles: true, cancelable: true })
+			);
+			await settled();
+		};
+		const next = async () => {
+			container.querySelector<HTMLButtonElement>('button[aria-label="Next match"]')!.click();
+			await settled();
+		};
+		return { toggle, input, status, marks, search, type, key, next };
+	}
+
+	it('searches only the loaded window: no new requests, stored query or raw markup', async () => {
+		const page = await open(FIRST);
+		const { toggle, input, status, marks, search, type, key, next } = ui(page);
+		expect(toggle()).toBeNull();
+		await of('output')[0].answer(
+			log(`${E}[31mer${E}[0m${E}[32mror${E}[0m here and error again <b>bold</b>`)
+		);
+		await settled();
+		const askedBefore = asked.length;
+		const hashBefore = location.hash;
+		expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+
+		await search();
+		expect(toggle()!.getAttribute('aria-expanded')).toBe('true');
+		expect(document.activeElement).toBe(input());
+		expect(page.text()).toContain('Only the loaded text is searched, not the full log.');
+		expect(asked).toHaveLength(askedBefore);
+
+		await type('error');
+		expect(status()).toBe('1 of 2');
+		const current = marks('[data-match="current"]');
+		expect(current.map((el) => el.textContent).join('')).toBe('error');
+		expect(current.some((el) => el.classList.contains('text-ansi-red'))).toBe(true);
+		expect(current.some((el) => el.classList.contains('text-ansi-green'))).toBe(true);
+		expect(page.view.container.querySelector('pre b')).toBeNull();
+		expect(page.view.container.querySelector('pre')!.textContent).toContain('<b>bold</b>');
+
+		await next();
+		expect(status()).toBe('2 of 2');
+		expect(marks('[data-match="current"]')[0].textContent).toBe('error');
+		expect(asked).toHaveLength(askedBefore);
+		expect(location.hash).toBe(hashBefore);
+		const stored = [...Object.values(localStorage), ...Object.values(sessionStorage)].join('\n');
+		expect(stored).not.toContain('error');
+
+		await key('Enter');
+		expect(status()).toBe('1 of 2');
+		await key('Enter', true);
+		expect(status()).toBe('2 of 2');
+		await key('Escape');
+		expect(input()).toBeNull();
+		expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+		expect(document.activeElement).toBe(toggle());
+		expect(marks()).toHaveLength(0);
+		expect(asked).toHaveLength(askedBefore);
+	});
+
+	it('recomputes on refresh and truncation, resets the current match and closes on an empty log', async () => {
+		const page = await open(FIRST);
+		await of('output')[0].answer(log('error one\nerror two\nerror three'));
+		const { input, status, marks, search, type, next } = ui(page);
+		await search();
+		await type('error');
+		await next();
+		await next();
+		expect(status()).toBe('3 of 3');
+
+		await page.press('Refresh');
+		await runs()[0].answer(detail(FIRST));
+		await of('output')[1].answer({
+			...log('new error\nsecond error'),
+			truncated: true,
+			offset: 200,
+			size: 1200
+		});
+		expect(page.text()).toContain('Showing the last');
+		expect(input()?.value).toBe('error');
+		expect(status()).toBe('1 of 2');
+		expect(marks('[data-match="current"]')[0].textContent).toBe('error');
+		expect(page.text()).toContain('new error');
+		expect(page.text()).not.toContain('error three');
+
+		await page.press('Refresh');
+		await runs()[1].answer(detail(FIRST));
+		await of('output')[2].answer(log(''));
+		expect(input()).toBeNull();
+		expect(marks()).toHaveLength(0);
+		expect(page.text()).toContain('The function printed nothing.');
+	});
+
+	it.each(['answers', 'fails'] as const)(
+		'keeps its state when a late older read of the same log %s',
+		async (how) => {
+			// The initial read is still on its way when a refresh begins and its own read lands.
+			const page = await open(FIRST);
+			expect(of('output')).toHaveLength(1);
+			await page.press('Refresh');
+			await runs()[0].answer(detail(FIRST));
+			expect(of('output')).toHaveLength(2);
+			await of('output')[1].answer(log('error newer\nerror newer 2\nerror newer 3'));
+			const { input, status, marks, search, type, next } = ui(page);
+			await search();
+			await type('error');
+			expect(status()).toBe('1 of 3');
+			await next();
+			expect(status()).toBe('2 of 3');
+
+			if (how === 'answers') await of('output')[0].answer(log('older error only'));
+			else await of('output')[0].answer({ error: 'x', reason: 'x', message: 'older failure' }, 503);
+			expect(status()).toBe('2 of 3');
+			expect(input()?.value).toBe('error');
+			expect(marks()).toHaveLength(3);
+			expect(page.text()).not.toContain('older error');
+			expect(page.text()).not.toContain('older failure');
+			expect(page.text()).toContain('error newer 2');
+		}
+	);
+
+	it('closes the search and clears matches on a stream or tab switch', async () => {
+		const page = await open(FIRST);
+		await of('output')[0].answer(log('error output\nerror output 2'));
+		const { toggle, input, status, marks, search, type } = ui(page);
+		await search();
+		await type('error');
+		expect(status()).toBe('1 of 2');
+
+		// Worker log not read yet: the search closes at once and stays closed when it arrives.
+		await page.tab('worker');
+		expect(input()).toBeNull();
+		expect(marks()).toHaveLength(0);
+		await of('worker')[0].answer(log('error worker'));
+		expect(page.text()).toContain('error worker');
+		expect(input()).toBeNull();
+		expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+
+		// Back to the cached output: a fresh search starts empty.
+		await page.tab('output');
+		await search();
+		expect(input()!.value).toBe('');
+		await type('error');
+		expect(status()).toBe('1 of 2');
+
+		// Switching to the cached worker log closes it without carrying the old query over.
+		await page.tab('worker');
+		expect(input()).toBeNull();
+		expect(marks()).toHaveLength(0);
+		await search();
+		expect(input()!.value).toBe('');
+		expect(status()).toBe('');
+
+		// The build tab behaves the same.
+		await page.tab('build');
+		expect(input()).toBeNull();
+		await of('build')[0].answer(log('error build'));
+		await search();
+		expect(input()!.value).toBe('');
+		expect(status()).toBe('');
+	});
+
+	it('renders the search in Traditional Chinese when the page language is zh-TW', async () => {
+		document.documentElement.lang = 'zh-TW';
+		document.documentElement.dataset.locales = 'en zh-TW';
+		const page = await open(FIRST);
+		await of('output')[0].answer(log('alpha error\nerror beta'));
+		await settled();
+		const toggle = page.view.container.querySelector<HTMLButtonElement>(
+			'button[aria-label="搜尋已載入的記錄檔"]'
+		)!;
+		expect(toggle).not.toBeNull();
+		toggle.click();
+		await settled();
+		const input = page.view.container.querySelector<HTMLInputElement>('input[type="search"]')!;
+		expect(input.placeholder).toBe('搜尋已載入的文字');
+		expect(page.text()).toContain('只搜尋已載入的文字，不會搜尋完整記錄檔。');
+		expect(page.view.container.querySelector('button[aria-label="下一個相符結果"]')).not.toBeNull();
+		expect(page.view.container.querySelector('button[aria-label="上一個相符結果"]')).not.toBeNull();
+		expect(page.view.container.querySelector('button[aria-label="關閉搜尋"]')).not.toBeNull();
+		input.value = 'error';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await settled();
+		const status = () => page.view.container.querySelector('[role=status]')!.textContent?.trim();
+		expect(status()).toBe('第 1 筆，共 2 筆');
+		input.value = 'none';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await settled();
+		expect(status()).toBe('沒有相符結果');
+	});
+
+	it('starts a fresh page on an execution switch and ignores the previous run’s late answer', async () => {
+		appPage.params = { id: 'p1', eid: FIRST };
+		const view = render(ExecutionPage, { data: opened(FIRST) } as { data: Data });
+		await settled();
+		await of('output')[0].answer(log('error first\nerror first 2'));
+		await settled();
+		const toggle = () => view.container.querySelector<HTMLButtonElement>('button[aria-expanded]');
+		const input = () => view.container.querySelector<HTMLInputElement>('input[type="search"]');
+		const status = () => view.container.querySelector('[role=status]')!.textContent?.trim();
+		toggle()!.click();
+		await settled();
+		input()!.value = 'error';
+		input()!.dispatchEvent(new Event('input', { bubbles: true }));
+		await settled();
+		view.container.querySelector<HTMLButtonElement>('button[aria-label="Next match"]')!.click();
+		await settled();
+		expect(status()).toBe('2 of 2');
+
+		// A refresh leaves a read of the first run on its way while the page moves to another run.
+		const refresh = [...view.container.querySelectorAll<HTMLButtonElement>('button')].find(
+			(button) => button.textContent?.trim() === 'Refresh'
+		)!;
+		refresh.click();
+		await settled();
+		await runs()[0].answer(detail(FIRST));
+		expect(of('output')).toHaveLength(2);
+
+		appPage.params = { id: 'p1', eid: SECOND };
+		await view.rerender({ data: opened(SECOND) } as { data: Data });
+		await settled();
+		expect(input()).toBeNull();
+		expect(view.container.querySelector('[data-match]')).toBeNull();
+		await of('output').at(-1)!.answer(log('second error'));
+		expect(view.container.textContent).toContain('second error');
+
+		await of('output')[1].answer(log('late first error'));
+		expect(view.container.textContent).not.toContain('late first error');
+		expect(view.container.textContent).toContain('second error');
+		expect(input()).toBeNull();
+
+		toggle()!.click();
+		await settled();
+		expect(input()!.value).toBe('');
+		input()!.value = 'error';
+		input()!.dispatchEvent(new Event('input', { bubbles: true }));
+		await settled();
+		expect(status()).toBe('1 of 1');
+		appPage.params = {};
 	});
 });
