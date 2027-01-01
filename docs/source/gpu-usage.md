@@ -123,7 +123,7 @@ figure to read; its GPU-hours show zero. Four limits:
 
 | Who | Where | Sees |
 | --- | --- | --- |
-| Any signed-in User | **GPU usage** in the sidebar | Your own GPU-hours, in total and in each Project you belong to, beside each Project's total; your hours in Projects you have left, together |
+| Any signed-in User | **GPU usage** in the sidebar | Your own GPU-hours and CPU-hours, in total and in each Project you belong to, beside each Project's total; your hours in Projects you have left, together; and *Export CSV* of your own figures, built in the browser |
 | Every member of a Project | The Project's **GPU usage** page | The Project's total, by Platform and GPU type, and your own. No other member's figure: the server leaves the field out of a Member's or Viewer's answer, it doesn't send zeros |
 | The Project's Owner and Admins | The same page | Also each member's GPU-hours, with name, email and role (the members listing's rules, [#447](console#last-sign-in-and-last-active)), members who have left together, CI identities together, and *Export CSV* |
 | A platform administrator with live support access to the Project | The same page | What its Owner and Admins see. Each read is recorded in the security audit log (`project.usage.read`, `support: true`) |
@@ -135,6 +135,8 @@ way in. Audit records hold the range and the format (`json` or `csv`), never a
 name, address or figure, and no figure is written to logs or metrics.
 
 ## Export
+
+### A Project's and the platform's CSV
 
 *Export CSV* downloads the range shown, one row per owner, Project, Platform and GPU
 type, with the columns `from`, `to`, `project_id`, `project`, `owner_kind` (`user`,
@@ -153,6 +155,68 @@ addresses appear only for current members (Project export) or for every User
 characters are removed from every cell, and a cell whose first visible character
 could start a formula (`=`, `+`, `-`, `@` or their full-width forms) is prefixed
 with `'`.
+
+### Your own CSV
+
+On **GPU usage** (`/console#/usage`), *Export CSV* downloads your own figures for
+the range whose answer is on screen. The file is built in the browser from the
+successful `/api/usage` answer already drawn on the page: it makes no new
+request, adds no server route, and its `from` and `to` are that answer's UTC
+interval (`to` exclusive). It holds only your own figures, never another
+member's, a Project's total or anyone's identity.
+
+The columns, in order, are `from`, `to`, `row_kind`, `breakdown_by`,
+`project_id`, `project`, `platform`, `gpu_type`, `gpu_hours`, `gpu_seconds`,
+`attempts`, `uncounted_running`, `uncounted_pending`, `uncounted_unavailable`,
+`uncounted_incomplete`, `cpu_hours`, `cpu_seconds`, `cpu_attempts`,
+`cpu_uncounted_running`, `cpu_uncounted_pending`, `cpu_uncounted_unavailable`
+and `cpu_uncounted_incomplete`.
+
+`row_kind` is `total` or `breakdown`, so a total and the rows that split it are
+not summed twice. Each file has exactly one `total` row: your whole own usage
+for the interval, including Projects you have left. Every other row has
+`row_kind` `breakdown` and names what it splits in `breakdown_by`:
+
+- `platform_gpu_type`: your GPU-hours, GPU-seconds and attempts by Platform and
+  GPU type, from the answer's `own.breakdown`. `platform` is the Platform's slug
+  (empty when none was recorded) and `gpu_type` is the reported type (empty when
+  none was reported).
+- `platform`: your CPU-hours, CPU-seconds and CPU attempts by Platform, from
+  `own.cpu_breakdown`; `gpu_type` is empty.
+- `project`: your own figures in one Project you belong to, with its
+  `project_id` and name; the Project's total is not exported.
+- `left_projects`: your own figures in Projects you no longer belong to or that
+  were deleted (the answer's `elsewhere`), present only when there is usage or
+  an attempt left out there.
+
+On a `total` row, `gpu_hours`, `gpu_seconds`, `cpu_hours` and `cpu_seconds` equal
+the sums of the same columns over the `platform_gpu_type` and `platform` rows,
+and `cpu_attempts` equals the sum of `cpu_attempts` in the `platform` rows. The
+`platform_gpu_type` rows' `attempts` count an attempt under each GPU type it
+used and can exceed the total row's `attempts`; the hours always add up. The
+`total` row's usage, attempts and uncounted counts equal the sums of the
+`project` rows together with `left_projects`, when present. Do not add the
+`total` row to its breakdown rows.
+
+A cell is empty when the value does not apply to that row or is missing from
+the answer: for example uncounted counts on a breakdown row by Platform or GPU
+type (the API does not break those out, so they are empty, not zero), CPU
+columns on a GPU breakdown row, or `platform` for a row with no Platform. A
+measured zero is `0`.
+
+Hours are decimal numbers as returned (at most three decimal places); seconds
+and attempt counts are whole numbers. Text cells are quoted as CSV requires,
+with CRLF line endings; control characters are removed, and a text cell whose
+first visible character could start a formula (`=`, `+`, `-`, `@` or their
+full-width forms, after any leading whitespace or invisible formatting) is
+prefixed with `'`. Numbers are never prefixed. The file is named
+`nest-usage-own-<from UTC day>-<to UTC day>.csv`.
+
+*Export CSV* stays disabled while the range picked has no successful matching
+answer: while another range is being read, after its read failed, when the
+page's first read failed, or while custom dates are incomplete or reversed. The
+page says why in each case. The figures and the CSV are read-only showback, not
+a billing statement.
 
 ## API
 

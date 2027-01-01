@@ -276,6 +276,21 @@
 
 ## Console
 
+- **Your own usage exports to CSV in the browser (#610).** The **GPU usage**
+  page (`/console#/usage`) has an *Export CSV* button that downloads your own
+  GPU-hours and CPU-hours for the UTC range whose answer is on screen. The file
+  is built in the browser from the successful `/api/usage` answer already
+  loaded: it makes no new request, adds no server route, and never includes
+  another member's figures, a Project's total or anyone's identity. The
+  `row_kind` and `breakdown_by` columns mark the single `total` row and the
+  `breakdown` rows (`platform_gpu_type`, `platform`, `project`,
+  `left_projects`) so totals and parts are not summed twice; empty cells mean
+  not applicable or absent, and `0` means zero. Text cells are quoted against
+  formula injection, as in the server CSV exports. The button stays disabled
+  with an explanation while another range is being read, after a failed read,
+  or while custom dates are incomplete or reversed. The page also says that the
+  figures are not a billing statement. Columns and rules are in *See GPU
+  usage*.
 - **The header's actions wrap below the title on a narrow screen (#460).** In
   a viewport below 1024 px, when the actions in a page's header (a range picker,
   an export button) do not fit beside the title, they take a row of their own

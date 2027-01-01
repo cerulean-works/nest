@@ -324,3 +324,118 @@ describe('UsageView: a month that ends while it is read', () => {
 		}
 	);
 });
+
+describe('UsageView: whether the figures shown are the answer for the range picked', () => {
+	const NO_QUERY = [
+		{ which: 'with a date missing', noQuery: { kind: 'custom', from: '2026-11-01', to: '' } },
+		{
+			which: 'with its dates reversed',
+			noQuery: { kind: 'custom', from: '2026-11-30', to: '2026-11-01' }
+		}
+	] as const;
+
+	it('is current for the load, not while another range is pending or failed, and again on its answer', async () => {
+		const { view, reads, pick, stop } = page();
+		expect(view.current).toBe(true);
+		expect(view.stale).toBe(false);
+		pick(MONTH);
+		expect(view.current).toBe(false);
+		expect(view.stale).toBe(true);
+		await reads[0].fail();
+		expect(view.current).toBe(false);
+		expect(view.failed).toBe(true);
+		view.retry();
+		flushSync();
+		expect(view.current).toBe(false);
+		await reads[1].answer('month');
+		expect(view.current).toBe(true);
+		expect(view.stale).toBe(false);
+		expect(view.failed).toBe(false);
+		stop();
+	});
+
+	it.each(NO_QUERY)(
+		'is false while custom dates have no query ($which), even though nothing is stale or failed',
+		async ({ noQuery }) => {
+			const { view, reads, pick, stop } = page();
+			pick(MONTH);
+			await reads[0].answer('month');
+			expect(view.current).toBe(true);
+			pick(noQuery);
+			expect(view.current).toBe(false);
+			expect(view.stale).toBe(false);
+			expect(view.failed).toBe(false);
+			expect(view.value).toBe('month');
+			pick(CUSTOM);
+			expect(view.current).toBe(false);
+			await reads[1].answer('custom');
+			expect(view.current).toBe(true);
+			stop();
+		}
+	);
+
+	it('is current again when the range shown is picked back, and a late answer changes nothing', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		await reads[0].answer('month');
+		const monthQuery = reads[0].query;
+		expect(monthQuery).toMatch(/^\?from=\d{4}-\d{2}-01$/);
+		expect(view.query).toBe(monthQuery);
+		expect(view.current).toBe(true);
+		pick(CUSTOM);
+		expect(view.current).toBe(false);
+		pick(MONTH);
+		expect(reads).toHaveLength(2);
+		expect(view.value).toBe('month');
+		expect(view.query).toBe(monthQuery);
+		expect(view.current).toBe(true);
+		expect(view.stale).toBe(false);
+		await reads[1].answer('custom, late');
+		expect(view.value).toBe('month');
+		expect(view.current).toBe(true);
+		stop();
+	});
+
+	it('is false while the load’s range is read again, and a late answer of another range changes nothing', async () => {
+		const { view, reads, pick, stop } = page();
+		pick(MONTH);
+		await reads[0].answer('month');
+		const monthQuery = reads[0].query;
+		expect(view.current).toBe(true);
+		pick(CUSTOM);
+		pick(LAST_30_DAYS);
+		expect(reads.map((read) => read.query)).toEqual([
+			monthQuery,
+			'?from=2026-11-01&to=2026-12-01',
+			''
+		]);
+		expect(view.current).toBe(false);
+		expect(view.stale).toBe(true);
+		expect(view.value).toBe('month');
+		// The abandoned custom read ends late: the figures shown are still not those asked for.
+		await reads[1].answer('custom, late');
+		expect(view.current).toBe(false);
+		expect(view.value).toBe('month');
+		await reads[2].answer('load again');
+		expect(view.current).toBe(true);
+		expect(view.stale).toBe(false);
+		expect(view.value).toBe('load again');
+		stop();
+	});
+
+	it('stays current for the month that ended while its answer is shown', async () => {
+		vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-31T23:59:59Z') });
+		try {
+			const { view, reads, pick, stop } = page();
+			pick(MONTH);
+			vi.setSystemTime(new Date('2027-01-01T00:00:00.100Z'));
+			await reads[0].answer('december');
+			expect(view.query).toBe('?from=2026-12-01');
+			expect(view.stale).toBe(false);
+			expect(view.current).toBe(true);
+			stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
