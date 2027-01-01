@@ -346,7 +346,7 @@ exit $status
 
 | Command | Prints | Exit status |
 | --- | --- | --- |
-| `nest execution list [--limit N] [--page CURSOR] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE] [--since TIME] [--until TIME] [--partition NAME] [--submitter ID\|me] [--json]` | The selected Project's newest executions on this Controller's Platform, or those matching the search options (see [Finding runs](#finding-runs)): ID, recorded state and Slurm job (default 20, at most 200). The same permission as `status`; a service principal sees only its own | `0` once listed; `1` when the Controller has no run search and a search option was given |
+| `nest execution list [--limit N] [--page CURSOR] [--search TEXT] [--job-id N] [--name TEXT] [--state STATE] [--since TIME] [--until TIME] [--partition NAME] [--submitter ID\|me] [--gpu-type TYPE] [--environment-digest DIGEST] [--json]` | The selected Project's newest executions on this Controller's Platform, or those matching the search options (see [Finding runs](#finding-runs)): ID, recorded state and Slurm job (default 20, at most 200). The same permission as `status`; a service principal sees only its own | `0` once listed; `1` when the Controller lacks a capability a given search option needs |
 | `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error, a failed environment build's last log lines (for who may read the output), and the latest attempt's interconnect preflight result (`interconnect: STATUS — reason (N nodes)`) when one was stored | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--rank N] [--tail BYTES] [--offset N] [--json]` | What the function printed, as raw bytes, or one JSON object with `text`, `data_base64`, `stream` and the offsets | `0` once read |
@@ -391,7 +391,8 @@ status read shows its earlier state until the Controller's settle sweep reaches 
 
 `nest execution list` takes options that narrow the listing to the runs you are
 after, and [`execution.list_executions`] the same arguments. Each combines with the
-others, with `--state` (repeatable) and with `--since` and `--until`.
+others, with `--state` (repeatable) and with `--since` and `--until`, before the
+listing is paged.
 
 | Option | Only the runs that ... |
 | --- | --- |
@@ -402,6 +403,14 @@ others, with `--state` (repeatable) and with `--since` and `--until`.
 | `--since TIME`, `--until TIME` | Nest accepted after, or before, `TIME`. `TIME` is ISO 8601: a date (`2026-03-01`, that day's local midnight) or a date-time, with an offset (`2026-03-01T09:30:00+02:00`) or in your local time. This is when Nest accepted the run, not when Slurm started it. |
 | `--partition NAME` | run their latest attempt on partition `NAME`. |
 | `--submitter ID\|me` | were submitted by this Nest User; `me` is the signed-in User. |
+| `--gpu-type TYPE` | have their latest attempt record resolved logical GPU type `TYPE` (the `gpu_type` the attempt resolved, including a default; for a run recorded before types were resolved, the type the call requested). It is the type the listing and run page show, never one inferred from measured hardware, a node or a partition. |
+| `--environment-digest DIGEST` | have their latest attempt record the exact canonical environment digest `DIGEST`: `sha256:` followed by 64 lowercase hexadecimal characters, as the run's environment shows it. |
+
+`--gpu-type` and `--environment-digest` read the latest attempt only. A run whose
+latest attempt recorded neither, or recorded a different value, never matches; a
+blank CLI option is refused instead of listing every run. A value that is not a
+lowercase GPU type name of at most 32 characters, or not a canonical digest, is
+refused with a fixed message that does not repeat it.
 
 When `--search TEXT` or `--job-id N` finds a run by the job ID of an earlier
 attempt, the row shows the latest attempt, so the text output adds
@@ -409,17 +418,24 @@ attempt, the row shows the latest attempt, so the text output adds
 
 When more runs matched than `--limit` prints, the note on the next page names
 `--page`: repeat the command with that option added and every other option
-unchanged, as the next page continues the same listing. With such options set
-and nothing matching, the command prints `No executions match.`
+unchanged, as the next page continues the same listing. A page token is bound to
+the complete filter set, including `--gpu-type` and `--environment-digest`, states
+and time bounds; using it with a filter changed or dropped is refused, never
+answered with another page. With such options set and nothing matching, the
+command prints `No executions match.`
 
 A Controller without run search ignores `--search`, `--job-id`, `--name`,
-`--partition` and `--submitter` and would answer with every run. So the SDK and
-the CLI ask `GetCapabilities` first, and refuse to list with one of them until it
-lists the `execution_search` feature. With any other Controller they fail with
-`UnsupportedFeatureError` (`Nest Controller at ... does not support run search
-filters ... Nothing was listed`), and the CLI exits 1 with that message. Ask the
-Controller's operator to upgrade it, or list without those options; a listing
-that uses none of them works with any Controller.
+`--partition` and `--submitter` and would answer with every run; a Controller from
+#491 has those but ignores `--gpu-type` and `--environment-digest`. So the SDK and
+the CLI ask `GetCapabilities` first, and refuse to list with a search option until
+the Controller lists the `execution_search` feature, and with either recorded
+filter until it also lists `execution_search_gpu_environment`. With any other
+Controller they fail with `UnsupportedFeatureError` (for recorded filters:
+`... does not support GPU type and environment digest filters ... Nothing was
+listed`), and the CLI exits 1 with that message. Ask the Controller's operator to
+upgrade it, or list without those options; a listing that uses none of them works
+with any Controller, and one that uses neither recorded filter works with a
+Controller from before #609.
 
 A `PREPARING` row also tells where the preparation is, from what the Controller has
 durably recorded for the attempt; nothing is guessed:

@@ -26,18 +26,24 @@ packages).
   a Project the served Platform is not granted to gets an empty page with
   `reason` `platform_not_granted`. Rows come from the registry only; nothing is
   asked of Slurm.
-- The listing takes the run search of `ListExecutions` (#491, see
+- The listing takes the run search of `ListExecutions` (#491, #609, see
   [`execution_search`]): `q` (a free-text query), `job_id`, `name`, `partition`
-  and `submitter` (a User ID), each combined with the others, with `state`, with
-  the time bounds and with `mine=1` by AND. Each row also says which attempt's
-  job ID matched (`matched_attempt`, 0 when none) beside the latest one
-  (`attempt`). An invalid filter is `400 invalid_request` with a fixed message:
-  a searched value is never echoed back or logged, and reaches the database only
-  as a bound parameter. A session that may not list the members may name only
-  itself in `submitter` (`403 forbidden`), once the Project is authorized.
-  Page tokens follow `ListExecutions` too: one made with a search filter is
-  honored only by a listing with the same filters (and the same `mine`), one
-  made without by any listing without them.
+  and `submitter` (a User ID), plus `gpu_type` (the latest attempt's recorded
+  resolved logical GPU type, else the execution's requested one for older
+  records, as the row's `resources.gpu_type` shows it; never measured hardware
+  or a partition name) and `environment_digest` (the latest attempt's exact
+  canonical `sha256:` digest, as the execution detail shows it). Each is
+  combined with the others, with `state`, with the time bounds and with `mine=1`
+  by AND, on the server before paging; a run with no recorded value matches no
+  value. Each row also says which attempt's job ID matched (`matched_attempt`,
+  0 when none) beside the latest one (`attempt`). An invalid filter is `400
+  invalid_request` with a fixed message: a searched value is never echoed back
+  or logged, and reaches the database only as a bound parameter. A session that
+  may not list the members may name only itself in `submitter` (`403
+  forbidden`), once the Project is authorized. Page tokens follow
+  `ListExecutions` too: one made with a search filter is honored only by a
+  listing with the same filters (and the same `mine`), one made without by any
+  listing without them.
 - The lookup searches, by Slurm job ID or Execution ID only, the Projects the
   caller could list runs in: decided by the server from the caller's current
   memberships, role, session and the served Platform's grants
@@ -346,9 +352,13 @@ class ExecutionConsole:
         the Project, and `mine=1` narrows it to the caller's own. Rows are run
         metadata only; opening a run's output still needs `artifact.read_sensitive`.
 
-        The run search (#491, see [`execution_search`]) narrows the page by
-        `search`, combined with the states, the time bounds and `mine` by AND. A
-        row whose job ID was searched reports the attempt that matched in
+        The run search (#491, #609, see [`execution_search`]) narrows the page by
+        `search`, combined with the states, the time bounds and `mine` by AND,
+        before the page is cut. `Search.gpu_type` and `Search.environment_digest`
+        read the latest attempt's recorded values (as the row's resources and the
+        execution detail show them); a run with none recorded matches no value,
+        and neither is inferred from measured hardware or a partition. A row
+        whose job ID was searched reports the attempt that matched in
         `matched_attempt`. A session that may not list the members may name only
         the caller in `search.owner_user_id` (`submitter`), decided once the
         Project is authorized. A page token made with a search filter is honored
@@ -1613,7 +1623,9 @@ def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUI
 def _search(handler: _Handler) -> Search:
     """
     The search filters of a listing request (`q`, `job_id`, `name`, `partition`,
-    `submitter`), validated. A `job_id` must be an integer in decimal.
+    `submitter`, `gpu_type`, `environment_digest`), validated. A `job_id` must be
+    an integer in decimal; `gpu_type` and `environment_digest` must be exact
+    recorded values (`Search.build` refuses the rest).
 
     Raises:
         ValueError: For an invalid filter, with a fixed message.
@@ -1627,6 +1639,8 @@ def _search(handler: _Handler) -> Search:
         name=handler._query_value("name") or "",
         partition=handler._query_value("partition") or "",
         owner_user_id=handler._query_value("submitter") or None,
+        gpu_type=handler._query_value("gpu_type") or "",
+        environment_digest=handler._query_value("environment_digest") or "",
     )
 
 

@@ -21,6 +21,20 @@ of them does:
 Runs that match by job ID or Execution ID come first, then those that match by
 name only, each newest first; a run that matches in more than one way is listed
 once, in the first group.
+
+Two filters added by #609 read what was recorded about the run, and nothing
+about the hardware it ran on:
+
+- `gpu_type`: the latest attempt's recorded resolved logical GPU type (its
+  `gpu_type` option), else the execution's recorded requested GPU type for a run
+  from before types were resolved, matching the run's displayed resources. It is
+  never read from measured hardware, nodes or a partition.
+- `environment_digest`: the latest attempt's recorded environment digest
+  (`sha256:` and 64 lowercase hexadecimal characters), exactly.
+
+Either is missing (`None`, or NULL in the registry) and matches no value. Both
+are gated by [`execution_search.GPU_ENVIRONMENT_CAPABILITY`] in
+`GetCapabilities`, as a Controller from before #609 would silently ignore them.
 """
 
 from __future__ import annotations
@@ -43,7 +57,15 @@ MIN_ID_PREFIX = 8
 MAX_SLURM_JOB_ID = 2**63 - 1
 """The largest job ID the registry can hold (PostgreSQL `bigint`)."""
 
+GPU_ENVIRONMENT_CAPABILITY = "execution_search_gpu_environment"
+"""The feature `GetCapabilities` lists when `ListExecutions` honors the recorded
+`gpu_type` and `environment_digest` filters (#609). A Controller with only
+`execution_search` (#491) ignores those fields, so a client sends either only
+after this feature is listed."""
+
 _PARTITION = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_GPU_TYPE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _HEX = re.compile(r"[0-9a-fA-F]+")
 _DIGITS = re.compile(r"[0-9]+")
 
@@ -106,11 +128,43 @@ def parse_query(text: str, *, names: bool = True) -> QueryTerms | None:
     return QueryTerms(job, prefix, name)
 
 
+def gpu_type_filter(value: str) -> str | None:
+    """
+    A `gpu_type` filter, validated as a recorded logical type name, or `None`
+    when empty.
+
+    Raises:
+        ValueError: With a fixed message that never repeats the value.
+    """
+    if not value:
+        return None
+    if not _GPU_TYPE.fullmatch(value):
+        raise ValueError("gpu_type must be a lowercase GPU type name of at most 32 characters")
+    return value
+
+
+def environment_digest_filter(value: str) -> str | None:
+    """
+    An `environment_digest` filter, validated as an exact canonical digest, or
+    `None` when empty.
+
+    Raises:
+        ValueError: With a fixed message that never repeats the value.
+    """
+    if not value:
+        return None
+    if not _DIGEST.fullmatch(value):
+        raise ValueError(
+            "environment_digest must be sha256: followed by 64 lowercase hexadecimal characters"
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class Search:
     """
-    Every listing filter added by #491, validated. Each is combined with the
-    others, and with the states and time bounds, by AND.
+    Every listing filter added by #491 and #609, validated. Each is combined with
+    the others, and with the states and time bounds, by AND.
 
     Attributes:
         query (`QueryTerms | None`): A free-text query (see the module docs).
@@ -121,6 +175,12 @@ class Search:
         partition (`str | None`): Only runs whose latest attempt is recorded on
             this Slurm partition.
         owner_user_id (`UUID | None`): Only runs this User submitted.
+        gpu_type (`str | None`): Only runs whose latest attempt recorded this
+            resolved logical GPU type (else whose requested GPU type is this);
+            a run with none recorded matches nothing.
+        environment_digest (`str | None`): Only runs whose latest attempt recorded
+            exactly this environment digest; a run with none recorded matches
+            nothing.
     """
 
     query: QueryTerms | None = None
@@ -128,6 +188,8 @@ class Search:
     name: str | None = None
     partition: str | None = None
     owner_user_id: UUID | None = None
+    gpu_type: str | None = None
+    environment_digest: str | None = None
 
     @property
     def ranked(self) -> bool:
@@ -149,6 +211,8 @@ class Search:
         name: str = "",
         partition: str = "",
         owner_user_id: UUID | str | None = None,
+        gpu_type: str = "",
+        environment_digest: str = "",
     ) -> Search:
         """
         Validates each filter; an empty one is no filter.
@@ -177,12 +241,22 @@ class Search:
             name=like_pattern(name) if name else None,
             partition=partition or None,
             owner_user_id=owner,
+            gpu_type=gpu_type_filter(gpu_type),
+            environment_digest=environment_digest_filter(environment_digest),
         )
 
     def __bool__(self) -> bool:
         return any(
             v is not None
-            for v in (self.query, self.slurm_job_id, self.name, self.partition, self.owner_user_id)
+            for v in (
+                self.query,
+                self.slurm_job_id,
+                self.name,
+                self.partition,
+                self.owner_user_id,
+                self.gpu_type,
+                self.environment_digest,
+            )
         )
 
 
@@ -227,6 +301,12 @@ def filters_digest(
         "submitter": str(search.owner_user_id) if search.owner_user_id else None,
         "owner": str(owner) if owner else None,
     }
+    # Added only when set, so the digest of a listing without the #609 filters
+    # (and every page token from before it) stays exactly as it was.
+    if search.gpu_type is not None:
+        canonical["gpu_type"] = search.gpu_type
+    if search.environment_digest is not None:
+        canonical["environment_digest"] = search.environment_digest
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 

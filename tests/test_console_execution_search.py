@@ -1,11 +1,16 @@
-"""Run search in the Console's HTTP API (#491): the filters and page tokens of
-`/api/projects/<id>/executions`, and `/api/executions/lookup` across Projects.
+"""Run search in the Console's HTTP API (#491, #609): the filters and page tokens
+of `/api/projects/<id>/executions`, and `/api/executions/lookup` across Projects.
 
 Served by the real auth listener on the Controller's own `ExecutionAccess` and
 `RegistryAdmission`, against a real PostgreSQL and the `FakeHpc` login node, with
 runs submitted through the real gRPC `SubmitExecution` (as
 `test_console_executions.py`). A run of a Project the caller may not list is as
 absent as one that does not exist, on both routes and for every caller.
+
+The recorded `gpu_type` and `environment_digest` filters (#609) match the latest
+attempt's resolved options and canonical digest, as a row's `resources.gpu_type`
+and the detail page's `environment_digest` show them; never measured accounting
+hardware, a partition name, or an unrecorded value.
 """
 
 import base64
@@ -21,6 +26,7 @@ from unittest import mock
 
 import cloudpickle
 from admin_fixture import owned_project
+from test_call_gpu_type import _GpuTypeMixin
 from test_call_partition import _PartitionMixin
 from test_console_executions import _ConsoleExecutionsBase
 from test_registry_admission import OPS, browser
@@ -30,6 +36,7 @@ from nest.admission import RegistryAdmission
 from nest.auth import INSECURE_SESSION_COOKIE
 from nest.auth.executions_api import LOOKUP_LIMIT
 from nest.authz import AllowedProjects, ExecutionAccess, ServiceAccess
+from nest.backends.slurm import environment_id
 from nest.db import ExecutionRegistry
 from nest.db.executions import ListingTimeoutError
 from nest.proto import execution_pb2
@@ -43,6 +50,14 @@ WAS = "was"
 """What a search names no run by."""
 WAYS = ("job ID", "query by job ID", "Execution ID", "Execution ID prefix", "name", "query by name")
 """The ways a run can be searched for."""
+ENVIRONMENT_A = (
+    b'[project]\nname = "demo"\nversion = "0"\nrequires-python = ">=3.10"\n',
+    b"version = 1\n",
+)
+ENVIRONMENT_B = (ENVIRONMENT_A[0], b"version = 1\n# a different lock\n")
+DIGEST_A = "sha256:" + environment_id(*ENVIRONMENT_A)
+DIGEST_B = "sha256:" + environment_id(*ENVIRONMENT_B)
+"""The exact canonical digests the Controller records for two environments."""
 
 
 def url(query: dict) -> str:
@@ -57,20 +72,38 @@ def body(raw: bytes) -> dict[str, Any]:
 
 class _SearchBase(_ConsoleExecutionsBase):
     def make_run(
-        self, user=None, name="train_step", *, job_name="", partition="", project=None
+        self,
+        user=None,
+        name="train_step",
+        *,
+        job_name="",
+        partition="",
+        project=None,
+        gpu=0,
+        gpu_type="",
+        environment=None,
     ) -> str:
         """
         A finished run submitted through `SubmitExecution` as `user` (the member
-        by default) in `project`, whose call is recorded as `searched.<name>` and
-        whose Slurm job name is `job_name`.
+        by default) in `project`, whose call is recorded as `searched.<name>`,
+        whose Slurm job name is `job_name`, and which asks for `gpu` GPUs of
+        `gpu_type` on `partition`. With `environment` (a `(pyproject, lock)` pair)
+        its environment files are staged and recorded.
         """
         token = self.token(user or self.member)
         request = execution_pb2.ExecuteRequest(
             payload=cloudpickle.dumps((lambda: 42, (), {})),
             partition=partition,
             job_name=job_name,
+            gpu=gpu,
+            gpu_type=gpu_type,
             function=execution_pb2.FunctionName(module=MODULE, qualname=name),
         )
+        if environment is not None:
+            pyproject, lock = environment
+            request.environment.CopyFrom(
+                execution_pb2.EnvironmentFiles(pyproject_toml=pyproject, uv_lock=lock)
+            )
         status = self.stub.SubmitExecution(
             request,
             timeout=30,
@@ -181,6 +214,7 @@ class ListingSearchTests(_SearchBase):
             "name no run has": ({"name": WAS}, []),
             "job ID no run had": ({"job_id": self.unused_job_id()}, []),
             "a blank filter": ({"q": "  ", "name": "", "partition": ""}, [other, named]),
+            "blank recorded filters": ({"gpu_type": "", "environment_digest": ""}, [other, named]),
         }.items():
             with self.subTest(what=what):
                 self.assertEqual(self.ids(**query), expected)
@@ -260,6 +294,16 @@ class ListingSearchTests(_SearchBase):
             ({"job_id": "+1"}, "+7"),
             ({"job_id": "1e3"}, "2e4"),
             ({"job_id": " "}, "  "),
+            ({"gpu_type": "H200"}, "A100"),
+            ({"gpu_type": "h200 "}, "h100 "),
+            ({"gpu_type": "h" * 33}, "a" * 33),
+            ({"gpu_type": "h200' OR '1'='1"}, "a100' OR '1'='1"),
+            ({"gpu_type": "h200\x00x"}, "a100\x00x"),
+            ({"environment_digest": "sha256:abc"}, "sha256:xyz"),
+            ({"environment_digest": DIGEST_A.upper()}, DIGEST_B.upper()),
+            ({"environment_digest": DIGEST_A + " "}, DIGEST_B + " "),
+            ({"environment_digest": DIGEST_A + "' OR '1'='1"}, DIGEST_B + "' OR '1'='1"),
+            ({"environment_digest": DIGEST_A + "\x00"}, DIGEST_B + "\x00"),
         ):
             with self.subTest(query=query):
                 refused = self._refused(query)
@@ -275,12 +319,34 @@ class ListingSearchTests(_SearchBase):
         self.assertIn("job_id", self._refused({"job_id": "abc"})["message"])
         self.assertIn("submitter", self._refused({"submitter": "me"})["message"])
         self.assertIn("job ID", self._refused({"job_id": "0"})["message"])
+        self.assertEqual(
+            self._refused({"gpu_type": "H200"})["message"],
+            "gpu_type must be a lowercase GPU type name of at most 32 characters",
+        )
+        self.assertEqual(
+            self._refused({"environment_digest": "sha256:abc"})["message"],
+            "environment_digest must be sha256: followed by 64 lowercase hexadecimal characters",
+        )
         # An invalid filter is refused before the caller is looked at, as the RPC does.
         self.assertEqual(
             self.send("GET", self.path() + "?name=" + long_value, user=self.outsider)[0], 400
         )
+        self.assertEqual(
+            self.send(
+                "GET",
+                self.path() + url({"gpu_type": "h200' OR '1'='1"}),
+                user=self.outsider,
+            )[0],
+            400,
+        )
         # Nothing that was searched for reached the audit log.
-        for value in ("q" * 40, "n" * 40, long_value):
+        for value in (
+            "q" * 40,
+            "n" * 40,
+            long_value,
+            "h200' OR '1'='1",
+            DIGEST_A + "' OR '1'='1",
+        ):
             self.assertEqual(
                 self.sql(
                     "SELECT 1 AS hit FROM security_audit_events WHERE details::text LIKE %s LIMIT 1",
@@ -358,6 +424,8 @@ class PageTokenTests(_SearchBase):
             {"job_id": self.job_ids(newer)[newer]},
             {"partition": "dev"},
             {"submitter": str(self.member)},
+            {"gpu_type": "h200"},
+            {"environment_digest": DIGEST_A},
         ):
             with self.subTest(added=added):
                 status, answer = self.listing(self.member, page_token=token, **added)
@@ -407,7 +475,13 @@ class PageTokenTests(_SearchBase):
         self.assertEqual([r["execution_id"] for r in answer["executions"]], [older])
         # No token from before #491 could have been made for a search.
         legacy = self.legacy_token(newer)
-        for added in ({"q": "train"}, {"name": "train"}, {"submitter": str(self.member)}):
+        for added in (
+            {"q": "train"},
+            {"name": "train"},
+            {"submitter": str(self.member)},
+            {"gpu_type": "h200"},
+            {"environment_digest": DIGEST_A},
+        ):
             with self.subTest(added=added):
                 status, answer = self.listing(self.member, page_token=legacy, **added)
                 self.assertEqual((status, answer["error"]), (400, "invalid_request"))
@@ -484,6 +558,344 @@ class PartitionSearchTests(_PartitionMixin, _SearchBase):
         # only the other run matches.
         self.assertEqual(self.ids(partition="16"), [])
         self.assertEqual(self.ids(partition="16gpus", q="score"), [])
+
+
+class RecordedSearchTests(_GpuTypeMixin, _SearchBase):
+    """The recorded `gpu_type` and `environment_digest` filters (#609)."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types()
+        self.entitle("proj", "16gpus")
+        for gpu_type in ("h200", "a100"):
+            self.grant_gpu_type("proj", "16gpus", gpu_type)
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.admission = RegistryAdmission(
+            self.db, self.backend, self.profile, self.platform_id, audit=self.audit
+        )
+        self.stub = self.serve(self.admission)
+        self.http.stop()
+        self.listen(registry=True)
+
+    def attempt_of(self, execution_id, project=None):
+        [attempt] = self.registry.attempts(execution_id, project_id=project or self.project)
+        return attempt
+
+    def detail(self, execution_id, user=None, project=None):
+        return self.ok("GET", self.path(execution_id, project=project), user or self.member)
+
+    def test_gpu_type_and_digest_match_rows_and_detail_and_never_inferred_values(self):
+        h200 = self.make_run(
+            name="train_step",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        h100 = self.make_run(
+            name="score_model",
+            gpu=1,
+            gpu_type="h100",
+            environment=ENVIRONMENT_B,
+        )
+        a100 = self.make_run(
+            name="eval_model",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="a100",
+            environment=ENVIRONMENT_A,
+        )
+        untyped_env = self.make_run(name="untyped_env", environment=ENVIRONMENT_A)
+        plain = self.make_run(name="untyped_work")
+        self.assertEqual(self.attempt_of(h200).environment_digest, DIGEST_A)
+        self.assertEqual(self.attempt_of(h100).environment_digest, DIGEST_B)
+        self.assertEqual(self.attempt_of(a100).environment_digest, DIGEST_A)
+        self.assertEqual(self.attempt_of(untyped_env).environment_digest, DIGEST_A)
+        self.assertIsNone(self.attempt_of(plain).environment_digest)
+
+        # GPU type narrows to the latest attempt's recorded resolved type, the
+        # same one the row and the detail show as resources.
+        [row] = self.rows(gpu_type="h200")
+        self.assertEqual(row["execution_id"], h200)
+        self.assertEqual(row["resources"]["gpu_type"], "h200")
+        self.assertEqual(self.ids(gpu_type="h100"), [h100])
+        self.assertEqual(self.ids(gpu_type="a100"), [a100])
+        self.assertEqual(self.ids(gpu_type="l40"), [])
+        self.assertEqual(self.ids(gpu_type="dev"), [])  # not a partition name
+        self.assertEqual(self.ids(gpu_type="16gpus"), [])
+        self.assertEqual(self.ids(gpu_type="untyped_work"), [])
+        detail_h200 = self.detail(h200)["attempts"][-1]
+        self.assertEqual(detail_h200["resources"]["gpu_type"], "h200")
+        self.assertEqual(detail_h200["environment_digest"], DIGEST_A)
+        self.assertEqual(
+            self.detail(untyped_env)["attempts"][-1]["resources"].get("gpu_type"), None
+        )
+
+        # Environment digest is exact and canonical, and each row's detail carries
+        # the very digest the filter matched.
+        self.assertEqual(set(self.ids(environment_digest=DIGEST_A)), {h200, a100, untyped_env})
+        self.assertEqual(self.ids(environment_digest=DIGEST_B), [h100])
+        self.assertEqual(self.ids(environment_digest="sha256:" + "0" * 64), [])
+        self.assertEqual(
+            self._refused({"environment_digest": DIGEST_A.upper()})["message"],
+            "environment_digest must be sha256: followed by 64 lowercase hexadecimal characters",
+        )
+        detail_h100 = self.detail(h100)["attempts"][-1]
+        self.assertEqual(detail_h100["environment_digest"], DIGEST_B)
+        self.assertEqual(self.detail(untyped_env)["attempts"][-1]["environment_digest"], DIGEST_A)
+        self.assertIsNone(self.detail(plain)["attempts"][-1]["environment_digest"])
+        # Missing values match no supplied filter, and empty filters list everything.
+        self.assertEqual(len(self.ids()), 5)
+        self.assertEqual(self.ids(gpu_type="", environment_digest=""), self.ids())
+        self.assertNotIn(plain, self.ids(gpu_type="h100", environment_digest=""))
+
+        # Both recorded filters AND together, with partition and every old filter.
+        self.assertEqual(self.ids(gpu_type="h200", environment_digest=DIGEST_A), [h200])
+        self.assertEqual(self.ids(gpu_type="h100", environment_digest=DIGEST_A), [])
+        self.assertEqual(self.ids(gpu_type="h200", environment_digest=DIGEST_B), [])
+        self.assertEqual(
+            self.ids(gpu_type="h200", environment_digest=DIGEST_A, partition="16gpus"),
+            [h200],
+        )
+        self.assertEqual(
+            self.ids(gpu_type="h200", environment_digest=DIGEST_A, partition="dev"), []
+        )
+
+        # Measured accounting hardware is never inferred as the recorded type.
+        self.sql(
+            "UPDATE execution_attempt_accounting SET status = 'recorded', "
+            "settled_at = now(), slurm_state = 'COMPLETED', gpu_type = 'h200', "
+            "observed_gpu_type = 'h200', observed_inventory_version = 1 "
+            "WHERE attempt_id = %s",
+            self.attempt_of(plain).id,
+        )
+        self.assertEqual(
+            self.detail(plain)["attempts"][-1]["accounting"]["observed_gpu_type"], "h200"
+        )
+        self.assertIsNone(self.detail(plain)["attempts"][-1]["resources"].get("gpu_type"))
+        self.assertEqual(self.ids(gpu_type="h200"), [h200])
+        self.assertEqual(self.ids(gpu_type="h200", environment_digest=DIGEST_A), [h200])
+
+    def test_recorded_filters_combine_with_search_mine_state_time_and_submitter_by_and(self):
+        wanted = self.make_run(
+            name="train_step",
+            job_name="alpha",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        other_type = self.make_run(
+            name="train_step",
+            job_name="alpha",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="a100",
+            environment=ENVIRONMENT_A,
+        )
+        other_digest = self.make_run(
+            name="train_step",
+            job_name="alpha",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_B,
+        )
+        other_name = self.make_run(
+            name="score_model",
+            job_name="beta",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        other_submitter = self.make_run(
+            self.owner,
+            "train_step",
+            job_name="alpha",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        job = self.job_ids(wanted)[wanted]
+        recorded = {"gpu_type": "h200", "environment_digest": DIGEST_A}
+        matching = {wanted, other_name, other_submitter}
+        self.assertEqual(set(self.ids(**recorded)), matching)
+        cases = {
+            "q": ({"q": "beta"}, {other_name}),
+            "name": ({"name": "TRAIN"}, matching - {other_name}),
+            "job_id": ({"job_id": job}, {wanted}),
+            "partition": ({"partition": "16gpus"}, matching),
+            "other partition": ({"partition": "dev"}, set()),
+            "submitter": ({"submitter": str(self.member)}, {wanted, other_name}),
+            "state": ({"state": "SUCCEEDED"}, matching),
+            "failed state": ({"state": "FAILED"}, set()),
+            "mine": ({"mine": "1"}, {wanted, other_name}),
+        }
+        for what, (extra, expected) in cases.items():
+            with self.subTest(what=what):
+                self.assertEqual(set(self.ids(**recorded, **extra)), expected)
+        self.assertIn(other_type, self.ids(name="train"))
+        self.assertIn(other_digest, self.ids(name="train"))
+        # Owner's browser session sees every matching run, and mine=1 sees only
+        # the owner's own matching run.
+        self.assertEqual(set(self.ids(self.owner, mine="1", **recorded)), {other_submitter})
+        # Time bounds combine with the recorded filters by AND.
+        between = datetime.now(UTC).isoformat()
+        newest = self.make_run(
+            name="train_step",
+            job_name="alpha",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        self.assertEqual(set(self.ids(created_after=between, **recorded)), {newest})
+        self.assertEqual(set(self.ids(created_before=between, **recorded)), matching)
+
+    def test_recorded_filters_apply_before_paging_and_bind_page_tokens(self):
+        older = self.make_run(
+            name="train_step", partition="16gpus", gpu=1, gpu_type="h200", environment=ENVIRONMENT_A
+        )
+        newer = self.make_run(
+            name="score_model",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        mismatch_digest = self.make_run(
+            name="unlisted_work",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_B,
+        )
+        self.make_run(
+            name="unlisted_work",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="a100",
+            environment=ENVIRONMENT_A,
+        )
+        recorded = {"gpu_type": "h200", "environment_digest": DIGEST_A}
+        self.assertEqual(len(self.ids()), 4)
+        self.assertNotEqual(self.ids(limit=1)[0], newer)
+        first = self.ok("GET", self.path() + url({"limit": 1, **recorded}), self.member)
+        self.assertEqual([r["execution_id"] for r in first["executions"]], [newer])
+        token = first["next_page_token"]
+        self.assertTrue(token)
+        second = self.ok(
+            "GET",
+            self.path() + url({"limit": 1, "page_token": token, **recorded}),
+            self.member,
+        )
+        self.assertEqual([r["execution_id"] for r in second["executions"]], [older])
+        self.assertIsNone(second["next_page_token"])
+        self.assertEqual(set(self.ids(**recorded)), {older, newer})
+        self.assertIn(mismatch_digest, self.ids())
+        # The token is refused when a recorded filter is dropped or changed, or
+        # when another filter (including mine) is added.
+        for changed in (
+            {},
+            {"gpu_type": "h200"},
+            {"environment_digest": DIGEST_A},
+            {"gpu_type": "a100", "environment_digest": DIGEST_A},
+            {"gpu_type": "h200", "environment_digest": DIGEST_B},
+            {**recorded, "name": "train"},
+            {**recorded, "state": "SUCCEEDED"},
+            {**recorded, "created_after": "2026-01-01T00:00:00+00:00"},
+            {**recorded, "mine": "1"},
+        ):
+            with self.subTest(changed=changed):
+                status, answer = self.listing(self.member, limit=1, page_token=token, **changed)
+                self.assertEqual((status, answer["error"]), (400, "invalid_request"))
+                self.assertIn("page_token", answer["message"])
+        # A token made with mine stays bound to both mine and recorded filters.
+        mine = self.ok(
+            "GET",
+            self.path() + url({"limit": 1, "mine": "1", **recorded}),
+            self.member,
+        )
+        self.assertTrue(mine["next_page_token"])
+        self.assertEqual(
+            self.ids(
+                self.member,
+                limit=1,
+                page_token=mine["next_page_token"],
+                mine="1",
+                **recorded,
+            ),
+            [older],
+        )
+        # A legacy two-field token cannot stand in for recorded filters.
+        legacy = self.legacy_token(newer)
+        for added in (
+            {"gpu_type": "h200"},
+            {"environment_digest": DIGEST_A},
+            recorded,
+        ):
+            with self.subTest(legacy=added):
+                status, answer = self.listing(self.member, page_token=legacy, **added)
+                self.assertEqual((status, answer["error"]), (400, "invalid_request"))
+
+    def test_recorded_filters_stay_inside_authorized_projects_and_refuse_unauthorized(self):
+        mine = self.make_run(
+            name="train_step",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        self.entitle("proj", "16gpus", project=self.other)
+        self.grant_gpu_type("proj", "16gpus", "h200", project=self.other)
+        theirs = self.make_run(
+            self.outsider,
+            "outsider_only",
+            project=self.other,
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        recorded = {"gpu_type": "h200", "environment_digest": DIGEST_A}
+        self.assertEqual(self.ids(**recorded), [mine])
+        self.assertEqual(self.ids(self.outsider, project=self.other, **recorded), [theirs])
+        # Every non-member sees not found, with no matching run in the answer.
+        for user in (self.member, self.owner, self.admin, self.viewer):
+            with self.subTest(role=user):
+                self.assertEqual(self.listing(user, project=self.other, **recorded), NOT_FOUND)
+        self.assertEqual(self.listing(self.outsider, **recorded), NOT_FOUND)
+        # A removed member can no longer list the Project's matching runs.
+        removed = self.identities.create_user(display_name="removed").id
+        self.projects.add_member(browser(self.owner), self.project, removed, "member")
+        removed_run = self.make_run(
+            removed,
+            "removed_only",
+            partition="16gpus",
+            gpu=1,
+            gpu_type="h200",
+            environment=ENVIRONMENT_A,
+        )
+        self.projects.remove_member(browser(self.owner), self.project, removed)
+        self.assertIn(removed_run, self.ids(**recorded))
+        self.assertEqual(self.listing(removed, **recorded), NOT_FOUND)
+        # A viewer and the member still see the runs they may list.
+        self.assertEqual(self.ids(self.viewer, **recorded), [removed_run, mine])
+        # Revoking the Platform grant withdraws the other Project's matches too:
+        # its Owner gets the same empty page as a Project with no matches, never
+        # the other run or the filter values.
+        self.platforms.revoke_project(self.platform_id, self.other, **OPS)
+        status, answer = self.listing(self.outsider, project=self.other, **recorded)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            (answer["reason"], answer["executions"], answer["next_page_token"]),
+            ("platform_not_granted", [], None),
+        )
+        self.assertNotIn(theirs, json.dumps(answer))
+        self.assertNotIn(DIGEST_A, json.dumps(answer))
+        self.assertIn(mine, self.ids(**recorded))
 
 
 class _IsolationBase(_SearchBase):
@@ -887,6 +1299,9 @@ class ServiceAndApiTokenTests(_ServiceBase, _SearchBase):
             self.path(),
             self.path() + url({"q": "train"}),
             self.path() + url({"job_id": job}),
+            self.path() + url({"gpu_type": "h200"}),
+            self.path() + url({"environment_digest": DIGEST_A}),
+            self.path() + url({"gpu_type": "h200", "environment_digest": DIGEST_A}),
             "/api/executions/lookup" + url({"q": str(job)}),
             "/api/executions/lookup" + url({"q": run}),
         ]

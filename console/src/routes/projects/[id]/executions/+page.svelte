@@ -150,12 +150,21 @@
 	 */
 	function choose(change: Partial<Filters>, replace = false) {
 		clearTimeout(timer);
-		// Both typed fields go along: the timer one of them was waiting on is gone.
-		const next = { ...filters, q: typed, partition: typedPartition, ...change };
+		// Every typed field goes along: the timer one of them was waiting on is gone.
+		const next = {
+			...filters,
+			q: typed,
+			partition: typedPartition,
+			gpu_type: typedGpuType,
+			environment_digest: typedDigest,
+			...change
+		};
 		// A filter given a new value is no longer the one that couldn't be used.
 		const invalid = { ...next.invalid };
 		if (next.q !== filters.q) delete invalid.q;
 		if (next.partition !== filters.partition) delete invalid.partition;
+		if (next.gpu_type !== filters.gpu_type) delete invalid.gpu_type;
+		if (next.environment_digest !== filters.environment_digest) delete invalid.environment_digest;
 		if ('states' in change) delete invalid.state;
 		if ('mine' in change) delete invalid.mine;
 		if ('submitter' in change) delete invalid.submitter;
@@ -171,9 +180,12 @@
 		const query = filtersToUrl(next).toString();
 		sent = next.q;
 		sentPartition = next.partition;
+		sentGpuType = next.gpu_type;
+		sentDigest = next.environment_digest;
 		// Against what was last asked for, which may still be loading: undoing that choice has to
 		// navigate too, or its listing lands over this one.
 		if (query === filtersToUrl(filters).toString()) return;
+		chosenAt = Date.now();
 		chosen = next;
 		void goto(
 			// eslint-disable-next-line svelte/no-navigation-without-resolve -- the query carries the filters
@@ -182,24 +194,32 @@
 		);
 	}
 
-	/** Clears every filter, the search term and the partition too. */
+	/** Clears every filter, the search term and the typed fields too. */
 	function clearAll() {
 		typed = '';
 		typedPartition = '';
+		typedGpuType = '';
+		typedDigest = '';
 		from = to = sentFrom = sentTo = '';
 		choose({ ...NO_FILTERS, exact: undefined, invalid: undefined });
 	}
 
-	/** The fields that are typed into: the search box, and the partition's exact name. */
-	type Field = 'q' | 'partition';
+	/** The fields that are typed into: search, partition, GPU type and environment digest. */
+	type Field = 'q' | 'partition' | 'gpu_type' | 'environment_digest';
 
 	/** What is typed in the search box. It follows the page URL once the search is not typing ahead of it. */
 	let typed = $state('');
 	/** What is typed in the partition field, likewise. */
 	let typedPartition = $state('');
-	/** The term and the partition last asked for from those fields: the page URL's own, until each differs from them. */
+	/** What is typed in the GPU type field, likewise. */
+	let typedGpuType = $state('');
+	/** What is typed in the environment digest field, likewise. */
+	let typedDigest = $state('');
+	/** The term and the other typed fields last asked for: the page URL's own, until each differs from them. */
 	let sent = '';
 	let sentPartition = '';
+	let sentGpuType = '';
+	let sentDigest = '';
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
 	/** The bounds typed in the custom range's fields. Each follows the page URL once that bound is not typing ahead of it. */
@@ -210,12 +230,18 @@
 	let sentTo = '';
 	/** When a bound was last typed. A listing read that began before then carries older bounds. */
 	let typedAt = 0;
+	/** When a filter choice was last sent. A listing read that began before then carries older filters. */
+	let chosenAt = 0;
 
 	// The page brings the filters of its URL: the controls follow them from now on.
 	$effect(() => {
 		const f = data.filters;
 		const now = data.now;
 		untrack(() => {
+			// A read still on its way from before a bound was typed or a filter chosen was asked for
+			// other filters (Back, a shared link and a newer choice began reading after it): it
+			// doesn't replace the controls or the choice being shown.
+			if (now < typedAt || now < chosenAt) return;
 			chosen = null;
 			if (f.q !== sent) {
 				sent = f.q;
@@ -225,9 +251,14 @@
 				sentPartition = f.partition;
 				typedPartition = f.partition;
 			}
-			// A read still on its way from before a bound was typed was asked for other bounds
-			// (Back, a shared link and a newer choice began reading after it): it doesn't replace them.
-			if (now < typedAt) return;
+			if (f.gpu_type !== sentGpuType) {
+				sentGpuType = f.gpu_type;
+				typedGpuType = f.gpu_type;
+			}
+			if (f.environment_digest !== sentDigest) {
+				sentDigest = f.environment_digest;
+				typedDigest = f.environment_digest;
+			}
 			// A field still holding what can't be used is emptied by a page that doesn't say so.
 			const stale = (side: 'from' | 'to', held: string) =>
 				held !== '' && !f.invalid?.[side] && !localToIso(held, side);
@@ -257,6 +288,7 @@
 
 	/** Searches once typing pauses. */
 	function paused() {
+		typing();
 		clearTimeout(timer);
 		timer = setTimeout(search, 300);
 	}
@@ -264,7 +296,7 @@
 	/** Whether an input method is composing in a field: its keys and interim text are not a search. */
 	let composing = false;
 
-	/** A key in the search box or the partition field: Enter searches now, Escape clears the field. */
+	/** A key in a typed filter field: Enter searches now, Escape clears the field. */
 	function pressed(event: KeyboardEvent, field: Field) {
 		// The key that ends a composition is not a search either.
 		if (composing || event.isComposing) return;
@@ -275,9 +307,15 @@
 			if (field === 'q') {
 				if (typed === '') return;
 				typed = '';
-			} else {
+			} else if (field === 'partition') {
 				if (typedPartition === '') return;
 				typedPartition = '';
+			} else if (field === 'gpu_type') {
+				if (typedGpuType === '') return;
+				typedGpuType = '';
+			} else {
+				if (typedDigest === '') return;
+				typedDigest = '';
 			}
 			event.preventDefault();
 			search();
@@ -347,6 +385,8 @@
 		const next: Filters = { ...filters, invalid: undefined };
 		if (bad.includes('q')) typed = next.q = '';
 		if (bad.includes('partition')) typedPartition = next.partition = '';
+		if (bad.includes('gpu_type')) typedGpuType = next.gpu_type = '';
+		if (bad.includes('environment_digest')) typedDigest = next.environment_digest = '';
 		if (bad.includes('state')) next.states = [];
 		if (bad.includes('mine')) next.mine = false;
 		if (bad.includes('submitter')) next.submitter = '';
@@ -380,7 +420,9 @@
 				(filters.range === 'custom' ? m.exec_list_range_bad_end() : m.exec_list_range_unused_end()),
 			bad('mine') && m.exec_list_bad_mine(),
 			bad('submitter') && m.exec_list_bad_submitter(),
-			bad('partition') && m.exec_list_bad_partition()
+			bad('partition') && m.exec_list_bad_partition(),
+			bad('gpu_type') && m.exec_list_bad_gpu_type(),
+			bad('environment_digest') && m.exec_list_bad_environment_digest()
 		].filter((p) => typeof p === 'string')
 	);
 	/** Nothing is read for these filters, so no result stands for them. */
@@ -437,7 +479,10 @@
 			rangeWords(filters),
 			filters.mine && m.exec_list_filter_mine(),
 			filters.submitter && m.exec_list_filter_submitter({ submitter: submitterName }),
-			filters.partition && m.exec_list_filter_partition({ partition: filters.partition })
+			filters.partition && m.exec_list_filter_partition({ partition: filters.partition }),
+			filters.gpu_type && m.exec_list_filter_gpu_type({ gpu_type: filters.gpu_type }),
+			filters.environment_digest &&
+				m.exec_list_filter_environment_digest({ digest: filters.environment_digest })
 		]
 			.filter(Boolean)
 			.join(m.exec_list_filter_join());
@@ -786,6 +831,54 @@
 						paused();
 					}}
 					onkeydown={(event) => pressed(event, 'partition')}
+				/>
+			</div>
+			<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+				<Label for="executions-gpu-type" class="text-small text-muted-foreground"
+					>{m.exec_list_gpu_type()}</Label
+				>
+				<Input
+					id="executions-gpu-type"
+					{...marked(bad('gpu_type'))}
+					type="text"
+					autocomplete="off"
+					spellcheck="false"
+					class="h-7 w-32"
+					placeholder={m.exec_list_gpu_type_placeholder()}
+					bind:value={typedGpuType}
+					oninput={() => {
+						if (!composing) paused();
+					}}
+					oncompositionstart={() => (composing = true)}
+					oncompositionend={() => {
+						composing = false;
+						paused();
+					}}
+					onkeydown={(event) => pressed(event, 'gpu_type')}
+				/>
+			</div>
+			<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+				<Label for="executions-environment-digest" class="text-small text-muted-foreground"
+					>{m.exec_list_environment_digest()}</Label
+				>
+				<Input
+					id="executions-environment-digest"
+					{...marked(bad('environment_digest'))}
+					type="text"
+					autocomplete="off"
+					spellcheck="false"
+					class="h-7 w-64 max-w-full"
+					placeholder={m.exec_list_environment_digest_placeholder()}
+					bind:value={typedDigest}
+					oninput={() => {
+						if (!composing) paused();
+					}}
+					oncompositionstart={() => (composing = true)}
+					oncompositionend={() => {
+						composing = false;
+						paused();
+					}}
+					onkeydown={(event) => pressed(event, 'environment_digest')}
 				/>
 			</div>
 		</div>

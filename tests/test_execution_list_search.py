@@ -1,10 +1,14 @@
-"""The run search filters of `list_executions` and `nest execution list` (#491):
-`ListExecutionsRequest.query`, `slurm_job_id`, `name`, `partition` and `submitter`.
+"""The run search filters of `list_executions` and `nest execution list`:
+`ListExecutionsRequest.query`, `slurm_job_id`, `name`, `partition` and `submitter`
+(#491), and the recorded `gpu_type` and `environment_digest` filters (#609).
 
 A Controller without run search ignores the five fields and answers with every run,
 so the SDK sends one only after `GetCapabilities` lists `execution_search`, on the
 listing's own channel and metadata, and a listing that uses none makes no
-`GetCapabilities` call. Served by a scripted in-process Controller.
+`GetCapabilities` call. A Controller from #491 lists `execution_search` but still
+ignores fields 11 and 12, so `gpu_type` and `environment_digest` are sent only to
+one that also lists `execution_search_gpu_environment`. Served by a scripted
+in-process Controller.
 """
 
 import json
@@ -23,13 +27,21 @@ import pytest
 from nest import cli
 from nest.errors import UnsupportedFeatureError
 from nest.execution import list_executions
+from nest.execution_search import GPU_ENVIRONMENT_CAPABILITY
 from nest.proto import execution_pb2
 
 SEARCH = ("execution_search",)
 """The feature a Controller lists when it honors the search filters."""
 
+RECORDED = (GPU_ENVIRONMENT_CAPABILITY,)
+"""The feature #609 adds when a Controller honors the recorded filters."""
+
+BOTH = ("execution_search", GPU_ENVIRONMENT_CAPABILITY)
+"""What a Controller that honors every listing filter lists."""
+
 EXECUTION_ID = "0f3a" + "0" * 28
 USER_ID = "11111111-2222-4333-8444-555555555555"
+ENVIRONMENT = "sha256:" + "ab" * 32
 FILTERS = [
     {"query": "12345"},
     {"slurm_job_id": 12345},
@@ -38,6 +50,12 @@ FILTERS = [
     {"submitter": USER_ID},
 ]
 """One call per search filter, each narrowing a listing."""
+
+RECORDED_FILTERS = [
+    {"gpu_type": "h200"},
+    {"environment_digest": ENVIRONMENT},
+]
+"""One call per recorded filter (#609), each narrowing a listing."""
 
 TIME_FILTERS = [
     {"states": ["RUNNING", "QUEUED"]},
@@ -171,6 +189,53 @@ def test_a_search_filter_is_never_sent_to_a_controller_without_run_search(serve,
 
 
 @pytest.mark.parametrize(
+    "features", [None, (), SEARCH], ids=["unimplemented", "not-listed", "old-search-only"]
+)
+@pytest.mark.parametrize("filters", RECORDED_FILTERS, ids=[next(iter(f)) for f in RECORDED_FILTERS])
+def test_a_recorded_filter_is_never_sent_to_a_controller_without_it(serve, features, filters):
+    """A #491 Controller lists `execution_search` but ignores fields 11 and 12, so
+    it would answer with every run instead of the requested GPU type or digest."""
+    old = serve(features)
+    with pytest.raises(UnsupportedFeatureError) as caught:
+        list_executions(10, "page", **filters)
+    error = caught.value
+    assert error.features == RECORDED
+    assert "does not support the recorded GPU type and environment digest filters" in str(error)
+    if features is None:
+        assert "UNIMPLEMENTED" in str(error)
+    else:
+        assert "its GetCapabilities does not list execution_search_gpu_environment" in str(error)
+    assert "Nothing was listed" in str(error)
+    assert "Nothing was submitted" not in str(error)
+    assert "without gpu_type or environment_digest" in str(error)
+    assert rpcs(old) == ["GetCapabilities"]
+    assert ("x-nest-project-id", _PROJECT) in old.metadata[0]
+    assert list_executions().executions[0].status.execution_id == EXECUTION_ID
+
+
+@pytest.mark.parametrize("filters", RECORDED_FILTERS, ids=[next(iter(f)) for f in RECORDED_FILTERS])
+def test_a_controller_with_recorded_search_receives_each_recorded_filter(serve, filters):
+    new = serve(BOTH)
+    assert list_executions(10, "page", **filters).executions
+    assert rpcs(new) == ["GetCapabilities", "ListExecutions"]
+    assert session_and_project(new.metadata[0]) == session_and_project(new.metadata[1])
+    [(_, request)] = new.calls[1:]
+    assert request.gpu_type == filters.get("gpu_type", "")
+    assert request.environment_digest == filters.get("environment_digest", "")
+    assert (request.query, request.slurm_job_id, request.name, request.partition) == ("", 0, "", "")
+    assert request.submitter == ""
+    assert (request.limit, request.page_token) == (10, "page")
+
+
+def test_a_narrower_server_that_lists_only_recorded_search_honors_it(serve):
+    """The SDK asks only for the capability its given filters need."""
+    new = serve(RECORDED)
+    list_executions(gpu_type="h200")
+    assert rpcs(new) == ["GetCapabilities", "ListExecutions"]
+    assert new.calls[1][1].gpu_type == "h200"
+
+
+@pytest.mark.parametrize(
     "filters", [{}] + TIME_FILTERS, ids=["none"] + [next(iter(f)) for f in TIME_FILTERS]
 )
 def test_a_listing_without_search_filters_asks_no_capabilities(serve, filters):
@@ -183,6 +248,12 @@ def test_a_listing_without_search_filters_asks_no_capabilities(serve, filters):
     assert request.query == ""
     assert request.slurm_job_id == 0
     assert (request.name, request.partition, request.submitter) == ("", "", "")
+    assert (request.gpu_type, request.environment_digest) == ("", "")
+
+
+def session_and_project(metadata):
+    """The session and Project of a call (the request ID is per call)."""
+    return sorted((k, v) for k, v in metadata if k != "x-nest-request-id")
 
 
 @pytest.mark.parametrize("filters", FILTERS, ids=[next(iter(f)) for f in FILTERS])
@@ -190,20 +261,16 @@ def test_a_controller_with_run_search_receives_each_filter(serve, filters):
     new = serve(SEARCH)
     assert list_executions(10, "page", **filters).executions
     assert rpcs(new) == ["GetCapabilities", "ListExecutions"]
-
-    # Both calls carry the same session and Project (the request ID is per call).
-    def session_and_project(metadata):
-        return sorted((k, v) for k, v in metadata if k != "x-nest-request-id")
-
     assert session_and_project(new.metadata[0]) == session_and_project(new.metadata[1])
     [(_, request)] = new.calls[1:]
     for field in ("query", "slurm_job_id", "name", "partition", "submitter"):
         assert getattr(request, field) == filters.get(field, 0 if field == "slurm_job_id" else "")
+    assert (request.gpu_type, request.environment_digest) == ("", "")
     assert (request.limit, request.page_token) == (10, "page")
 
 
 def test_every_filter_combines_in_one_request(serve):
-    new = serve(SEARCH)
+    new = serve(BOTH)
     list_executions(
         10,
         "page",
@@ -213,14 +280,41 @@ def test_every_filter_combines_in_one_request(serve):
         name="train",
         partition="long",
         submitter=USER_ID,
+        gpu_type="h200",
+        environment_digest=ENVIRONMENT,
         created_after="2026-03-01T00:00:00+01:00",
     )
     assert rpcs(new) == ["GetCapabilities", "ListExecutions"]  # asked once
+    assert session_and_project(new.metadata[0]) == session_and_project(new.metadata[1])
     [_, (_, request)] = new.calls
     assert request.states == ["FAILED"]
     assert request.query == "dead" and request.slurm_job_id == 42
     assert (request.name, request.partition, request.submitter) == ("train", "long", USER_ID)
+    assert (request.gpu_type, request.environment_digest) == ("h200", ENVIRONMENT)
     assert request.created_after == "2026-03-01T00:00:00+01:00"
+
+
+def test_old_and_recorded_filters_against_an_old_controller_refuse_both(serve):
+    """Adding a recorded filter to an old search must fail, never list unfiltered."""
+    old = serve(SEARCH)
+    with pytest.raises(UnsupportedFeatureError) as caught:
+        list_executions(query="dead", gpu_type="h200", environment_digest=ENVIRONMENT)
+    error = caught.value
+    assert error.features == RECORDED
+    assert "does not support the recorded GPU type and environment digest filters" in str(error)
+    assert "its GetCapabilities does not list execution_search_gpu_environment" in str(error)
+    assert "Nothing was listed" in str(error)
+    assert rpcs(old) == ["GetCapabilities"]
+
+
+def test_old_and_recorded_filters_against_a_controller_without_search_refuses_old_first(serve):
+    """A Controller that lacks `execution_search` is refused before the recorded check."""
+    old = serve(())
+    with pytest.raises(UnsupportedFeatureError) as caught:
+        list_executions(query="dead", gpu_type="h200")
+    assert caught.value.features == SEARCH
+    assert "does not support run search filters" in str(caught.value)
+    assert rpcs(old) == ["GetCapabilities"]
 
 
 def test_submitter_me_is_the_signed_in_user(serve):
@@ -249,14 +343,27 @@ def test_submitter_me_is_the_signed_in_user(serve):
         ({"slurm_job_id": 0}, "slurm_job_id"),
         ({"slurm_job_id": -1}, "slurm_job_id"),
         ({"slurm_job_id": 2**63}, "slurm_job_id"),
+        ({"gpu_type": "H200"}, "gpu_type must be a lowercase GPU type name"),
+        ({"gpu_type": " h200"}, "gpu_type must be a lowercase GPU type name"),
+        ({"gpu_type": "h200 "}, "gpu_type must be a lowercase GPU type name"),
+        ({"gpu_type": "h" * 33}, "gpu_type must be a lowercase GPU type name"),
+        ({"gpu_type": "h200' OR '1'='1"}, "gpu_type must be a lowercase GPU type name"),
+        ({"environment_digest": "sha256:abc"}, "environment_digest must be sha256:"),
+        ({"environment_digest": "sha256:" + "AB" * 32}, "environment_digest must be sha256:"),
+        ({"environment_digest": " " + ENVIRONMENT}, "environment_digest must be sha256:"),
+        ({"environment_digest": ENVIRONMENT + "' OR '1'='1"}, "environment_digest must be sha256:"),
     ],
 )
 def test_an_invalid_filter_is_refused_before_anything_is_sent(serve, filters, message):
     """The Controller would read each as no filter and answer with every run."""
-    for features in (None, SEARCH):
+    for features in (None, SEARCH, BOTH):
         controller = serve(features)
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as caught:
             list_executions(**filters)
+        # The message names the field without repeating the offending value.
+        value = next(iter(filters.values()))
+        if isinstance(value, str) and value.strip() and len(value.strip()) >= 8:
+            assert value.strip() not in str(caught.value)
         assert controller.calls == []
 
 
@@ -305,11 +412,13 @@ def tz(monkeypatch):
         (["--name", "train"], {"name": "train"}),
         (["--partition", "long"], {"partition": "long"}),
         (["--submitter", USER_ID], {"submitter": USER_ID}),
+        (["--gpu-type", "h200"], {"gpu_type": "h200"}),
+        (["--environment-digest", ENVIRONMENT], {"environment_digest": ENVIRONMENT}),
         (["--state", "FAILED", "--state", "CANCELLED"], {"states": ["FAILED", "CANCELLED"]}),
     ],
 )
 def test_each_option_reaches_the_request(serve, capsys, argv, expected):
-    new = serve(SEARCH)
+    new = serve(BOTH)
     code, out, _ = run(capsys, *argv)
     assert (code, out) == (0, f"{EXECUTION_ID}  RUNNING  job 77\n")
     [(request)] = [request for name, request in new.calls if name == "ListExecutions"]
@@ -331,9 +440,12 @@ def test_an_unknown_state_is_an_error_and_nothing_is_sent(serve, capsys):
     assert old.calls == []
 
 
-@pytest.mark.parametrize("option", ["--search", "--name", "--partition", "--submitter"])
+@pytest.mark.parametrize(
+    "option",
+    ["--search", "--name", "--partition", "--submitter", "--gpu-type", "--environment-digest"],
+)
 def test_a_blank_search_option_is_an_error_not_an_unfiltered_listing(serve, capsys, option):
-    new = serve(SEARCH)
+    new = serve(BOTH)
     code, out, err = run(capsys, option, "  ")
     assert code != 0 and out == ""
     assert "must not be only blanks" in err
@@ -385,14 +497,25 @@ def test_submitter_me_reaches_the_request_as_the_signed_in_user(serve, capsys):
     assert err.startswith("nest: ") and "me" in err
 
 
-def test_an_invalid_option_value_is_refused_before_anything_is_sent(serve, capsys):
+@pytest.mark.parametrize(
+    ("argv", "field"),
+    [
+        (["--job-id", "0"], "--job-id"),
+        (["--job-id", "-5"], "--job-id"),
+        (["--gpu-type", "H200"], "gpu_type"),
+        (["--gpu-type", "h200' OR '1'='1"], "gpu_type"),
+        (["--environment-digest", "sha256:abc"], "environment_digest"),
+        (["--environment-digest", "sha256:" + "AB" * 32], "environment_digest"),
+        (["--environment-digest", ENVIRONMENT + "' OR '1'='1"], "environment_digest"),
+    ],
+)
+def test_an_invalid_option_value_is_refused_before_anything_is_sent(serve, capsys, argv, field):
     """The Controller would read it as no filter and answer with every run."""
-    for argv in (["--job-id", "0"], ["--job-id", "-5"]):
-        controller = serve(SEARCH)
-        code, out, err = run(capsys, *argv)
-        assert (code, out) == (2, ""), argv
-        assert err.startswith("nest: ") and "--job-id" in err, argv
-        assert controller.calls == [], argv
+    controller = serve(BOTH)
+    code, out, err = run(capsys, *argv)
+    assert (code, out) == (2, "")
+    assert err.startswith("nest: ") and field in err
+    assert controller.calls == []
 
 
 def test_a_run_found_by_an_earlier_attempts_job_id_says_so(serve, capsys):
@@ -416,16 +539,23 @@ def test_a_run_found_by_an_earlier_attempts_job_id_says_so(serve, capsys):
 
 
 def test_the_next_page_hint_and_an_empty_listing(serve, capsys):
-    new = serve(SEARCH)
+    new = serve(BOTH)
     new.next_page_token = "abc"
     code, _, err = run(capsys, "--search", "123")
     assert code == 0
     assert "next page: --page abc" in err
     # It says to come back with the same listing, not a bare `--page`.
     assert "repeat" in err and "option" in err
+    code, _, err = run(capsys, "--gpu-type", "h200", "--environment-digest", ENVIRONMENT)
+    assert code == 0
+    assert "next page: --page abc" in err
     new.rows = []
     code, out, _ = run(capsys, "--search", "123")
     assert (code, out) == (0, "No executions match.\n")
+    code, out, _ = run(capsys, "--gpu-type", "h200")
+    assert out == "No executions match.\n"
+    code, out, _ = run(capsys, "--environment-digest", ENVIRONMENT)
+    assert out == "No executions match.\n"
     code, out, _ = run(capsys, "--state", "RUNNING")
     assert out == "No executions match.\n"
     code, out, _ = run(capsys, "--job-id", "77")
@@ -444,4 +574,31 @@ def test_a_controller_without_run_search_is_a_clear_cli_error(serve, capsys, fea
     assert "Traceback" not in err
     assert rpcs(old) == ["GetCapabilities"]
     # The same Controller still lists runs without a search filter.
+    assert run(capsys, "--state", "RUNNING")[0] == 0
+
+
+@pytest.mark.parametrize(
+    "features", [None, (), SEARCH], ids=["unimplemented", "not-listed", "old-search-only"]
+)
+def test_a_controller_without_recorded_search_is_a_clear_cli_error(serve, capsys, features):
+    old = serve(features)
+    for argv in (
+        ["--gpu-type", "h200"],
+        ["--environment-digest", ENVIRONMENT],
+        ["--search", "123", "--gpu-type", "h200"],
+    ):
+        old.calls.clear()
+        code, out, err = run(capsys, *argv)
+        assert (code, out) == (1, ""), argv
+        assert err.startswith("nest: Nest Controller at 127.0.0.1:")
+        if "--search" in argv and features != SEARCH:
+            # The old search filter is checked (and reported) before the recorded ones.
+            assert "run search filters" in err, argv
+        else:
+            assert "recorded GPU type and environment digest filters" in err, argv
+            assert "Nothing was listed" in err and "without gpu_type or environment_digest" in err
+        assert "Traceback" not in err
+        assert rpcs(old) == ["GetCapabilities"]
+    # The same Controller still lists runs without the new filters.
+    assert run(capsys, "--search", "123")[0] == (0 if features == SEARCH else 1)
     assert run(capsys, "--state", "RUNNING")[0] == 0

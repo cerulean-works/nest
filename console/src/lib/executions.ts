@@ -750,14 +750,16 @@ export const URL_FILTERS = [
 	'to',
 	'mine',
 	'submitter',
-	'partition'
+	'partition',
+	'gpu_type',
+	'environment_digest'
 ] as const;
 export type UrlFilter = (typeof URL_FILTERS)[number];
 
 /**
- * What narrows the listing (#491). `range` is one of `ranges()`'s values (hours back from now,
- * `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in the
- * browser's zone, either of which may be '' (no bound on that side).
+ * What narrows the listing (#491, #609). `range` is one of `ranges()`'s values (hours back from
+ * now, `0` every time) or `custom`, whose bounds `from` and `to` are `datetime-local` values in
+ * the browser's zone, either of which may be '' (no bound on that side).
  */
 export interface Filters {
 	q: string;
@@ -776,6 +778,10 @@ export interface Filters {
 	/** The User ID of the member whose runs are listed. */
 	submitter: string;
 	partition: string;
+	/** The recorded GPU type of the run's latest attempt, or the type it requested when none was resolved. */
+	gpu_type: string;
+	/** The exact environment digest recorded on the run's latest attempt. */
+	environment_digest: string;
 }
 
 /** No filter: every run of the Project. */
@@ -787,7 +793,9 @@ export const NO_FILTERS: Filters = {
 	to: '',
 	mine: false,
 	submitter: '',
-	partition: ''
+	partition: '',
+	gpu_type: '',
+	environment_digest: ''
 };
 
 /** Whether a listing with these filters shows fewer runs than one with none. */
@@ -799,6 +807,8 @@ export function isFiltered(f: Filters): boolean {
 		f.mine ||
 		f.submitter !== '' ||
 		f.partition !== '' ||
+		f.gpu_type !== '' ||
+		f.environment_digest !== '' ||
 		Object.keys(f.invalid ?? {}).length > 0 ||
 		unusable(f, 'from') ||
 		unusable(f, 'to')
@@ -858,6 +868,8 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 	if (f.mine) p.set('mine', '1');
 	if (f.submitter !== '') p.set('submitter', f.submitter);
 	if (f.partition !== '') p.set('partition', f.partition);
+	if (f.gpu_type !== '') p.set('gpu_type', f.gpu_type);
+	if (f.environment_digest !== '') p.set('environment_digest', f.environment_digest);
 	// What can't be used stays in the address as it was, so a reload or Back can't drop it.
 	for (const key of URL_FILTERS) {
 		const named = f.invalid?.[key];
@@ -872,6 +884,10 @@ export function filtersToUrl(f: Filters): URLSearchParams {
 const USER_ID = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 /** A Slurm partition's name, as the server takes one. */
 const PARTITION = /^[A-Za-z0-9_.-]{1,64}$/;
+/** A recorded logical GPU type, as the server takes one. */
+const GPU_TYPE = /^[a-z0-9][a-z0-9_.-]{0,31}$/;
+/** A canonical environment digest, as the server takes one. */
+const ENVIRONMENT_DIGEST = /^sha256:[0-9a-f]{64}$/;
 /** The most characters the server searches for. */
 const MAX_QUERY = 200;
 
@@ -907,6 +923,12 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 	if (submitter !== '' && !USER_ID.test(submitter)) refuse('submitter');
 	const partition = read('partition');
 	if (partition !== '' && !PARTITION.test(partition)) refuse('partition');
+	const gpu_type = read('gpu_type');
+	if (gpu_type !== '' && !GPU_TYPE.test(gpu_type)) refuse('gpu_type');
+	const environment_digest = read('environment_digest');
+	if (environment_digest !== '' && !ENVIRONMENT_DIGEST.test(environment_digest)) {
+		refuse('environment_digest');
+	}
 
 	const filters: Filters = {
 		q,
@@ -916,7 +938,9 @@ export function filtersFromUrl(params: URLSearchParams): Filters {
 		to: '',
 		mine: mine === '1' || mine === 'true',
 		submitter,
-		partition
+		partition,
+		gpu_type,
+		environment_digest
 	};
 	for (const side of ['from', 'to'] as const) {
 		const written = read(side);
@@ -974,6 +998,8 @@ export function listQuery(
 	if (f.mine) q.set('mine', '1');
 	if (f.submitter) q.set('submitter', f.submitter);
 	if (f.partition) q.set('partition', f.partition);
+	if (f.gpu_type) q.set('gpu_type', f.gpu_type);
+	if (f.environment_digest) q.set('environment_digest', f.environment_digest);
 	if (f.page) q.set('page_token', f.page);
 	const s = q.toString();
 	return s ? `?${s}` : '';

@@ -152,6 +152,7 @@ from .errors import (
     SubmissionUnknownError,
 )
 from .execution_search import (
+    GPU_ENVIRONMENT_CAPABILITY,
     PageTokenFiltersError,
     Position,
     Search,
@@ -2955,7 +2956,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         older than this RPC answers `UNIMPLEMENTED`. `gpu_type/v1` is listed only
         when explicit GPU types can be enforced (see `_gpu_type_inventory`), and
         `partition_auto` only when calls can be placed automatically (see
-        `_partition_auto`).
+        `_partition_auto`). `execution_search_gpu_environment` is listed whenever
+        `ListExecutions` honors its recorded `gpu_type` and `environment_digest`
+        filters (#609), which read the registry only.
 
         `platform` names the Platform calls run on when they are admitted through
         the Execution Registry (the SDK keys a saved partition choice by it), and
@@ -2967,7 +2970,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
-        features = set(REQUEST_FEATURES)
+        features = set(REQUEST_FEATURES) | {GPU_ENVIRONMENT_CAPABILITY}
         if self._gpu_type_inventory() is not None:
             features.add(GPU_TYPE_CAPABILITY)
         if self._partition_auto():
@@ -3916,16 +3919,23 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         filter over a long history) is `DEADLINE_EXCEEDED`: narrow it with
         `created_after`.
 
-        The run search (#491; see [`execution_search`]) narrows the listing, by
-        `query`, `slurm_job_id`, `name`, `partition` and `submitter`, each combined
-        with the others and with every filter above. A `query` that can match by
-        job ID or Execution ID and by name lists the exact matches first. A row
-        whose job ID was searched reports the attempt that matched in
-        `matched_attempt`. A User whose session may not list the members may name
-        only themself in `submitter` (`PERMISSION_DENIED` otherwise). A token from
-        a listing without the search filters is honored by one without them, even
-        when its states or time bounds changed; with a search filter, a token is
-        honored only with the very same filters.
+        The run search (#491, #609; see [`execution_search`]) narrows the listing,
+        on the server before it pages, by `query`, `slurm_job_id`, `name`,
+        `partition`, `submitter`, `gpu_type` and `environment_digest`, each
+        combined with the others and with every filter above by AND.
+        `gpu_type` is the latest attempt's recorded resolved logical GPU type,
+        else the execution's requested one for older records (as the run's
+        resources show it), never measured hardware or a partition name; a run
+        with none recorded matches no value. `environment_digest` is the latest
+        attempt's exact canonical recorded digest; a run with none recorded
+        matches no value. A `query` that can match by job ID or Execution ID and
+        by name lists the exact matches first. A row whose job ID was searched
+        reports the attempt that matched in `matched_attempt`. A User whose
+        session may not list the members may name only themself in `submitter`
+        (`PERMISSION_DENIED` otherwise). A token from a listing without the
+        search filters is honored by one without them, even when its states or
+        time bounds changed; with any search filter, a token is honored only
+        with the very same filters.
         """
         principal = self._authenticate(context, "ListExecutions")
         admission = self._require_registry(context, "ListExecutions")
@@ -3965,6 +3975,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 name=request.name,
                 partition=request.partition,
                 owner_user_id=request.submitter or None,
+                gpu_type=request.gpu_type,
+                environment_digest=request.environment_digest,
             )
         except ValueError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))

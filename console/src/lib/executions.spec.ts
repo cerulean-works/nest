@@ -641,6 +641,7 @@ describe('executions', () => {
 	});
 
 	describe('run search', () => {
+		const DIGEST = `sha256:${'ab'.repeat(32)}`;
 		const ALL: Filters = {
 			q: 'train',
 			states: ['FAILED', 'CANCELLED'],
@@ -649,7 +650,9 @@ describe('executions', () => {
 			to: '2026-12-09T18:00',
 			mine: true,
 			submitter: '0f8fad5b-d9cb-469f-a165-70867728950e',
-			partition: 'gpu'
+			partition: 'gpu',
+			gpu_type: 'h200',
+			environment_digest: DIGEST
 		};
 		/** The zone the process started in, put back after a test that names another. */
 		const original = process.env.TZ;
@@ -683,7 +686,9 @@ describe('executions', () => {
 				['to', { ...NO_FILTERS, range: 'custom', to: '2026-12-09T18:00' }],
 				['mine', { ...NO_FILTERS, mine: true }],
 				['submitter', { ...NO_FILTERS, submitter: 'u-1' }],
-				['partition', { ...NO_FILTERS, partition: 'gpu' }]
+				['partition', { ...NO_FILTERS, partition: 'gpu' }],
+				['gpu_type', { ...NO_FILTERS, gpu_type: 'h200' }],
+				['environment_digest', { ...NO_FILTERS, environment_digest: DIGEST }]
 			];
 			for (const [field, f] of narrowing) expect(isFiltered(f), field).toBe(true);
 			expect(isFiltered(ALL)).toBe(true);
@@ -937,10 +942,45 @@ describe('executions', () => {
 				[`submitter=${id}`, [], { submitter: id }],
 				['partition=a%20b', ['partition'], { partition: 'a b' }],
 				[`partition=${'p'.repeat(65)}`, ['partition'], {}],
+				['gpu_type=h200&gpu_type=a100', ['gpu_type'], {}],
+				['gpu_type=h200', [], { gpu_type: 'h200' }],
+				[`gpu_type=${'a'.repeat(32)}`, [], { gpu_type: 'a'.repeat(32) }],
+				[`gpu_type=${'a'.repeat(33)}`, ['gpu_type'], {}],
+				['gpu_type=H200', ['gpu_type'], {}],
+				['gpu_type=%2Dh200', ['gpu_type'], {}],
+				['gpu_type=h200%20x', ['gpu_type'], {}],
+				["gpu_type=h200'%3B%20DROP%20TABLE%20executions%3B--", ['gpu_type'], {}],
+				['environment_digest=sha256%3Aabc', ['environment_digest'], {}],
+				[`environment_digest=${encodeURIComponent(DIGEST)}`, [], { environment_digest: DIGEST }],
+				[
+					`environment_digest=${encodeURIComponent(DIGEST)}&environment_digest=${encodeURIComponent(DIGEST)}`,
+					['environment_digest'],
+					{}
+				],
+				[
+					`environment_digest=${encodeURIComponent(`sha256:${'AB'.repeat(32)}`)}`,
+					['environment_digest'],
+					{}
+				],
+				[
+					`environment_digest=${encodeURIComponent(`sha512:${'ab'.repeat(32)}`)}`,
+					['environment_digest'],
+					{}
+				],
+				[`environment_digest=${encodeURIComponent(`${DIGEST}0`)}`, ['environment_digest'], {}],
+				[
+					`environment_digest=${encodeURIComponent(`${DIGEST}'%3B%20DROP%20TABLE%20executions%3B--`)}`,
+					['environment_digest'],
+					{}
+				],
 				[`q=${'a'.repeat(201)}`, ['q'], {}],
 				[`q=${'a'.repeat(200)}`, [], {}],
 				['q=a%00b', ['q'], {}],
-				['state=&range=&from=&to=&mine=&submitter=&partition=&q=', [], NO_FILTERS as never]
+				[
+					'state=&range=&from=&to=&mine=&submitter=&partition=&gpu_type=&environment_digest=&q=',
+					[],
+					NO_FILTERS as never
+				]
 			];
 			for (const [query, marked, says] of table) {
 				const params = new URLSearchParams(query);
@@ -992,7 +1032,9 @@ describe('executions', () => {
 					`to=${localToIso(ALL.to)!.replace(/:/g, '%3A')}`,
 					'mine=1',
 					'submitter=0f8fad5b-d9cb-469f-a165-70867728950e',
-					'partition=gpu'
+					'partition=gpu',
+					'gpu_type=h200',
+					`environment_digest=${encodeURIComponent(DIGEST)}`
 				].join('&')
 			);
 			expect(filtersFromUrl(new URLSearchParams(url))).toEqual(ALL);
@@ -1019,7 +1061,18 @@ describe('executions', () => {
 			expect(
 				listQuery({ ...ALL, states: [], range: '0', from: '', to: '', page: 'abc=' }, now)
 			).toBe(
-				'?q=train&mine=1&submitter=0f8fad5b-d9cb-469f-a165-70867728950e&partition=gpu&page_token=abc%3D'
+				[
+					'?q=train',
+					'mine=1',
+					'submitter=0f8fad5b-d9cb-469f-a165-70867728950e',
+					'partition=gpu',
+					'gpu_type=h200',
+					`environment_digest=${encodeURIComponent(DIGEST)}`,
+					'page_token=abc%3D'
+				].join('&')
+			);
+			expect(listQuery({ gpu_type: 'h200', environment_digest: DIGEST }, now)).toBe(
+				`?gpu_type=h200&environment_digest=${encodeURIComponent(DIGEST)}`
 			);
 			expect(listQuery({ states: ['FAILED', 'QUEUED'], limit: 50 }, now)).toBe(
 				'?limit=50&state=FAILED%2CQUEUED'

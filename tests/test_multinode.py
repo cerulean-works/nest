@@ -838,6 +838,7 @@ def test_the_controller_lists_the_features_it_honors(start):
         == [
             "distributed",
             "execution_search",
+            "execution_search_gpu_environment",
             "job_name",
             "memory",
             "partition",
@@ -846,7 +847,7 @@ def test_the_controller_lists_the_features_it_honors(start):
             "source",
             "walltime",
         ]
-        == sorted(REQUEST_FEATURES)
+        == sorted([*REQUEST_FEATURES, "execution_search_gpu_environment"])
     )
 
 
