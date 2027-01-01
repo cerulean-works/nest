@@ -36,6 +36,7 @@ Usage:
                          [--page CURSOR] [--json]
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
+    nest execution cancel ID [--yes] [--json]
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
 Cerulean-hosted Nest at `https://nest.cerulean.works`. Its earlier origin,
@@ -93,12 +94,29 @@ only a Platform administrator may read; `--follow` keeps printing new output
 until the execution is final or `UNKNOWN`. `--json` prints machine-readable JSON (one object per
 read with `logs --follow`).
 
+`nest execution cancel` asks the Controller to cancel one execution by its Nest
+execution ID, never a Slurm job ID, pattern or several IDs. It asks on a terminal
+unless `--yes` is given; a non-interactive invocation without `--yes`, a no, EOF,
+an invalid answer or Ctrl+C sends no cancellation request. It reports the
+Controller's answer: `CANCEL_REQUESTED` (accepted; `scancel` is sent or pending,
+and the execution is cancelled only once Slurm reports it), `CANCELLED` (before
+`sbatch`; no Slurm job exists) or `ALREADY_FINAL` (nothing to cancel). `--json`
+prints one object with `outcome`, `signalled` and `status`; prompts and
+diagnostics go to standard error. A sent request whose reply is lost, timed out
+or interrupted is reported as unconfirmed: it is not retried automatically and
+it is not proof that a Slurm job stopped; check `nest execution status ID`.
+
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
 expired, the Platform, Project or execution is not available, or no Project can be
 chosen, 2 for invalid configuration or arguments, 3 when Nest is unreachable.
 `nest execution status` and `nest execution logs --follow` exit 0 only when the
 execution `SUCCEEDED`, 4 when it ended otherwise (`FAILED`, `CANCELLED` or
 `UNKNOWN`), and 5 when it is not final yet (or `--timeout` passed first).
+`nest execution cancel` exits 0 when the Controller accepted the request or the
+execution was already final, 1 when the request was refused or its outcome is
+unknown after a timeout or other error, 2 when it needs a terminal answer or
+`--yes`, 3 when the Controller is unreachable or the connection was lost, and
+130 when interrupted.
 """
 
 from __future__ import annotations
@@ -112,6 +130,7 @@ import shlex
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import cast
 from uuid import UUID
 
 try:
@@ -136,13 +155,18 @@ from .config import (
 )
 from .errors import (
     AuthenticationRequiredError,
+    ControllerRefusalError,
     FileSetBusyError,
     FileSetStateError,
     FileSetUnavailableError,
     FileSetUnknownError,
     FileTransferError,
+    InfrastructureError,
     ProjectSelectionError,
+    RemoteAccessDeniedError,
     RpcTimeoutError,
+    UnsupportedFeatureError,
+    never_sent,
 )
 from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
@@ -378,7 +402,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     file_actions.add_parser("days", parents=[as_json], help="show how long unkept file sets stay")
     execution = commands.add_parser(
-        "execution", help="list executions, or read one's status or log by its ID"
+        "execution", help="list executions, read one's status or log, or cancel one by its ID"
     )
     execution_actions = execution.add_subparsers(dest="action", required=True)
     target = argparse.ArgumentParser(add_help=False)
@@ -492,6 +516,15 @@ def _parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         default=5.0,
         help="with --follow, seconds between reads (default 5)",
+    )
+    cancel_execution = execution_actions.add_parser(
+        "cancel",
+        parents=[target],
+        help="ask the Controller to cancel it (asks first unless --yes)",
+        allow_abbrev=False,
+    )
+    cancel_execution.add_argument(
+        "--yes", action="store_true", help="do not ask before asking the Controller to cancel it"
     )
     return parser
 
@@ -1417,6 +1450,76 @@ def _print_status(status) -> None:
     print(f"  evidence:   {status.evidence}")
 
 
+_CANCEL_OUTCOMES = frozenset({"CANCELLED", "CANCEL_REQUESTED", "ALREADY_FINAL"})
+
+
+def _print_cancel(outcome) -> None:
+    """Prints what `Execution.cancel()` achieved, without overstating it."""
+    ident = outcome.status.execution_id
+    print(f"{ident}  cancel outcome: {outcome.outcome}")
+    if outcome.outcome == "CANCELLED":
+        print("  Nest cancelled it before it was submitted to Slurm; no Slurm job exists.")
+    elif outcome.outcome == "CANCEL_REQUESTED":
+        if outcome.signalled:
+            print("  Nest accepted the cancellation request and sent scancel for its Slurm job.")
+        else:
+            print(
+                "  Nest accepted the cancellation request; scancel was not sent now "
+                "(the Controller retries it, or no Slurm job exists yet)."
+            )
+        print(
+            "  The execution is cancelled only once Slurm reports it; a job that finished "
+            "first keeps its final state."
+        )
+        print(f"  Check `nest execution status {ident}` to confirm.")
+    else:
+        print("  The execution is already final; there is nothing to cancel.")
+    _print_status(outcome.status)
+
+
+def _print_cancel_unknown(ident: str) -> None:
+    """Says a sent cancellation request ended without a confirmed outcome."""
+    print(
+        f"nest: Nest could not confirm whether the cancellation request for execution {ident} "
+        "reached the Controller; it was not retried automatically. Check "
+        f"`nest execution status {ident}` to see its actual state. This is not confirmation "
+        "that its Slurm job stopped.",
+        file=sys.stderr,
+    )
+
+
+def _cancel_outcome_unknown(error: BaseException) -> bool:
+    """
+    Whether a failed `Execution.cancel()` may have reached the Controller. A
+    timeout, a connection lost after sending or an unclassified RPC error can
+    leave the request unconfirmed, so the CLI never retries it or calls the job
+    stopped.
+    """
+    if isinstance(error, RpcTimeoutError):
+        return True
+    if isinstance(error, ConnectionError):
+        cause = error.__cause__
+        # gRPC's pre-connection marker is the only proof the call was never sent.
+        return not (
+            isinstance(cause, grpc.RpcError) and never_sent(cast(grpc.Call, cause).details())
+        )
+    if isinstance(
+        error,
+        (
+            RemoteAccessDeniedError,
+            AuthenticationRequiredError,
+            ControllerRefusalError,
+            UnsupportedFeatureError,
+            InfrastructureError,
+        ),
+    ):
+        return False
+    if isinstance(error, grpc.RpcError):
+        # Only a method the Controller does not serve is a certain refusal.
+        return cast(grpc.Call, error).code() != grpc.StatusCode.UNIMPLEMENTED
+    return False
+
+
 _LOG_SOURCE_NOTES = {
     "archive": "nest: the cluster log is gone; reading the run archive's copy",
     "excerpt": (
@@ -1644,31 +1747,42 @@ def _file_id(text: str) -> str:
         raise ValueError("ID is not a valid UUID.") from None
 
 
-def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
-    """Whether an irreversible deletion was explicitly confirmed on a terminal."""
+def _confirmed_on_terminal(question: str, yes: bool, action: str) -> bool:
+    """Whether a disruptive action was explicitly confirmed on a terminal."""
     if yes:
         return True
     if not is_interactive() or getattr(sys.stdin, "closed", False):
-        raise ValueError("delete needs a terminal answer, or --yes without a terminal.")
+        raise ValueError(f"{action} needs a terminal answer, or --yes without a terminal.")
     if termios is not None:
         try:
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
         except termios.error:
             raise ValueError(
-                "delete cannot discard waiting terminal input; use --yes to skip the question."
+                f"{action} cannot discard waiting terminal input; use --yes to skip the question."
             ) from None
         except AttributeError, OSError, ValueError:
             # An in-memory terminal, or one without a descriptor, cannot be flushed.
             pass
-    names = " Its label and file names go too." if remove_names else ""
-    print(
-        f"Delete file set {ident}?{names} This cannot be undone. [y/N] ",
-        end="",
-        file=sys.stderr,
-        flush=True,
-    )
+    print(question, end="", file=sys.stderr, flush=True)
     answer = sys.stdin.readline()
     return answer.endswith("\n") and answer.strip().lower() in ("y", "yes")
+
+
+def _delete_confirmed(ident: str, yes: bool, remove_names: bool) -> bool:
+    """Whether an irreversible deletion was explicitly confirmed on a terminal."""
+    names = " Its label and file names go too." if remove_names else ""
+    return _confirmed_on_terminal(
+        f"Delete file set {ident}?{names} This cannot be undone. [y/N] ", yes, "delete"
+    )
+
+
+def _cancel_confirmed(ident: str, yes: bool) -> bool:
+    """Whether asking the Controller to cancel `ident` was explicitly confirmed."""
+    return _confirmed_on_terminal(
+        f"Cancel execution {ident}? Nest will ask the Controller to cancel it. [y/N] ",
+        yes,
+        "cancel",
+    )
 
 
 def _files(args) -> int:
@@ -1807,7 +1921,7 @@ def _files(args) -> int:
 
 
 def _execution(args) -> int:
-    """`nest execution list|status|logs`: detached executions, for scripts and CI."""
+    """`nest execution list|status|logs|cancel`: detached executions, for scripts and CI."""
     import warnings
 
     with warnings.catch_warnings():
@@ -1824,6 +1938,42 @@ def _execution_command(args) -> int:
     if args.action == "list":
         return _list_executions(args)
     job = Execution.attach(args.execution_id)
+    if args.action == "cancel":
+        if not _cancel_confirmed(args.execution_id, args.yes):
+            print("nest: cancellation not requested.", file=sys.stderr)
+            return 1
+        try:
+            outcome = job.cancel()
+        except KeyboardInterrupt:
+            _print_cancel_unknown(args.execution_id)
+            return 130
+        except Exception as exc:
+            if not _cancel_outcome_unknown(exc):
+                raise
+            _print_cancel_unknown(args.execution_id)
+            return 3 if isinstance(exc, ConnectionError) else 1
+        if outcome.outcome not in _CANCEL_OUTCOMES:
+            print(
+                f"nest: Nest reported an unknown cancellation outcome {outcome.outcome!r} for "
+                f"execution {args.execution_id}. Check "
+                f"`nest execution status {args.execution_id}` to see its actual state.",
+                file=sys.stderr,
+            )
+            return 1
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "outcome": outcome.outcome,
+                        "signalled": outcome.signalled,
+                        "status": outcome.status.as_dict(),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            _print_cancel(outcome)
+        return 0
     if args.action == "status":
         if args.wait:
             try:

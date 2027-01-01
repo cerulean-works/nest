@@ -184,6 +184,20 @@
   shows the end in local time and that using Nest doesn't extend it. Its `--json`
   output is unchanged.
 
+- **`nest execution cancel <ID>` asks the Controller to cancel one execution
+  (#607).** It takes one canonical Nest execution ID (no Slurm job ID, pattern or
+  bulk selection), asks for confirmation on a terminal unless `--yes` is given,
+  and sends no request after a non-interactive refusal, no, EOF, invalid answer
+  or Ctrl+C. It prints the Controller's answer — `CANCEL_REQUESTED` (with whether
+  `scancel` was sent now), `CANCELLED` before `sbatch` or `ALREADY_FINAL` — and
+  never claims Slurm stopped the job before the execution reports `CANCELLED`;
+  `--json` prints `outcome`, `signalled` and `status`, with prompts and
+  diagnostics on standard error. On a timeout, lost connection or interruption
+  after sending, it reports the outcome as unconfirmed, does not retry
+  automatically, and points to `nest execution status`. It uses the existing
+  `Execution.cancel()`/`CancelOutcome`; no Controller, protocol or migration
+  change. See *Use it in CI* on the detached executions page.
+
 ## Sign-in
 
 - **Logins last 30 days by default (#506).** `NEST_AUTH_REFRESH_TTL` was 24 hours and
