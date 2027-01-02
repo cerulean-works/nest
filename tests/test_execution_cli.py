@@ -1,10 +1,12 @@
-"""`Execution.status()` exit codes, `Execution.logs()` and `nest execution status|logs`
-against a scripted in-process Controller: JSON output and CI exit statuses."""
+"""`Execution.status()` exit codes, `Execution.logs()`, `Execution.cancel()` and
+`nest execution status|logs|cancel` against a scripted in-process Controller: JSON
+output and CI exit statuses."""
 
 import base64
 import io
 import json
 import os
+import sys
 import tempfile
 import uuid
 from concurrent import futures
@@ -18,7 +20,7 @@ from nest import cli
 from nest.execution import Execution
 from nest.proto import execution_pb2, execution_pb2_grpc
 
-EXECUTION_ID = uuid.uuid4().hex
+EXECUTION_ID = "0123456789abcdef0123456789abcdef"
 
 
 def status(state, **fields):
@@ -44,14 +46,24 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.streams = []
         self.legacy = False
         self.refuse = None
+        self.calls: list[str] = []
+        self.cancel_calls: list[str] = []
+        self.cancel_abort: tuple[grpc.StatusCode, str] | None = None
+        self.cancel_response = execution_pb2.CancelExecutionResponse(
+            outcome="CANCEL_REQUESTED",
+            signalled=True,
+            execution=status("RUNNING"),
+        )
 
     def GetExecution(self, request, context):
+        self.calls.append("GetExecution")
         if self.refuse is not None:
             context.abort(self.refuse, "Execution not found")
         assert request.execution_id == EXECUTION_ID
         return self.states.pop(0) if len(self.states) > 1 else self.states[0]
 
     def GetExecutionLog(self, request, context):
+        self.calls.append("GetExecutionLog")
         if self.refuse is not None:
             context.abort(self.refuse, "Execution not found")
         offset = request.offset if request.HasField("offset") else None
@@ -74,6 +86,16 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             stream="" if self.legacy else (request.stream or "output"),
             source=getattr(self, "source", ""),
         )
+
+    def CancelExecution(self, request, context):
+        self.calls.append("CancelExecution")
+        self.cancel_calls.append(request.execution_id)
+        assert request.execution_id == EXECUTION_ID
+        assert not request.idempotency_key
+        if self.cancel_abort is not None:
+            code, details = self.cancel_abort
+            context.abort(code, details)
+        return self.cancel_response
 
 
 @pytest.fixture
@@ -104,6 +126,49 @@ def run(capsys, *argv):
     code = cli.main(["execution", *argv])
     out, err = capsys.readouterr()
     return code, out, err
+
+
+class Terminal(io.StringIO):
+    """An in-memory stream that is a terminal for a confirmation prompt."""
+
+    def isatty(self):
+        return True
+
+
+def run_cancel(
+    monkeypatch,
+    *argv,
+    terminal=False,
+    answer="",
+    stdin=None,
+    stdin_terminal=None,
+    stderr_terminal=None,
+):
+    """Runs `nest execution cancel` with separate machine and diagnostic streams."""
+    out = io.StringIO()
+    stderr_tty = terminal if stderr_terminal is None else stderr_terminal
+    err = Terminal() if stderr_tty else io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    if stdin is not None:
+        monkeypatch.setattr(sys, "stdin", stdin)
+    else:
+        stdin_tty = terminal if stdin_terminal is None else stdin_terminal
+        monkeypatch.setattr(sys, "stdin", Terminal(answer) if stdin_tty else io.StringIO(answer))
+    code = cli.main(["execution", "cancel", *argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+def cancel_reply(outcome, *, signalled=False, state="RUNNING", **fields):
+    fields.setdefault("evidence", "recorded")
+    return execution_pb2.CancelExecutionResponse(
+        outcome=outcome,
+        signalled=signalled,
+        execution=status(state, **fields),
+    )
+
+
+PROMPT = f"Cancel execution {EXECUTION_ID}? Nest will ask the Controller to cancel it. [y/N] "
 
 
 def test_status_exposes_exit_code_signal_and_outcome(controller):
@@ -650,3 +715,383 @@ def test_status_shows_the_packages_of_a_run(controller, capsys, recwarn, fields,
     for field in ("package_download", "rebuild_notice"):
         assert (answer[field] is not None) == (field in fields)
     assert "u001b" not in out
+
+
+@pytest.mark.parametrize(
+    "ident",
+    [
+        "not-an-id",
+        EXECUTION_ID.upper(),
+        "7",
+        EXECUTION_ID[:-1],
+        f"{EXECUTION_ID}0",
+        f"{EXECUTION_ID},{EXECUTION_ID}",
+        "*",
+    ],
+)
+def test_cancel_refuses_non_canonical_ids_before_any_request(controller, capsys, ident):
+    code, out, err = run(capsys, "cancel", ident, "--yes")
+    assert (code, out) == (2, "")
+    assert err == "nest: A Nest execution ID is 32 lowercase hexadecimal characters\n"
+    assert controller.calls == []
+
+
+def test_cancel_refuses_several_ids_and_abbreviated_options(controller, capsys):
+    for argv in ((EXECUTION_ID, EXECUTION_ID, "--yes"), (EXECUTION_ID, "--y")):
+        with pytest.raises(SystemExit) as refused:
+            cli.main(["execution", "cancel", *argv])
+        assert refused.value.code == 2
+    assert controller.calls == []
+
+
+def test_cancel_non_interactive_without_yes_is_wrong_use_without_a_request(controller, capsys):
+    for extra in ((), ("--json",)):
+        code, out, err = run(capsys, "cancel", EXECUTION_ID, *extra)
+        assert (code, out) == (2, "")
+        assert err == "nest: cancel needs a terminal answer, or --yes without a terminal.\n"
+        assert "[y/N]" not in err
+        assert controller.calls == []
+
+
+@pytest.mark.parametrize(
+    ("stdin_terminal", "stderr_terminal"),
+    [(False, True), (True, False)],
+    ids=["stdin redirected", "stderr redirected"],
+)
+def test_cancel_refuses_when_only_one_terminal_stream_is_redirected(
+    controller, monkeypatch, stdin_terminal, stderr_terminal
+):
+    code, out, err = run_cancel(
+        monkeypatch,
+        EXECUTION_ID,
+        answer="yes\n",
+        stdin_terminal=stdin_terminal,
+        stderr_terminal=stderr_terminal,
+    )
+    assert (code, out) == (2, "")
+    assert "cancel needs a terminal answer, or --yes without a terminal." in err
+    assert "[y/N]" not in err
+    assert controller.calls == []
+
+
+def test_cancel_with_closed_standard_input_is_wrong_use_without_a_prompt(controller, monkeypatch):
+    closed = Terminal()
+    closed.close()
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, stdin=closed, stderr_terminal=True)
+    assert (code, out) == (2, "")
+    assert "cancel needs a terminal answer, or --yes without a terminal." in err
+    assert "Traceback" not in err and "[y/N]" not in err
+    assert controller.calls == []
+
+
+@pytest.mark.parametrize("answer", ["no\n", "\n", "", "yes please\n", "maybe\n", "y"])
+def test_cancel_declined_empty_or_invalid_answer_sends_nothing(controller, monkeypatch, answer):
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, terminal=True, answer=answer)
+    assert (code, out) == (1, "")
+    assert err == f"{PROMPT}nest: cancellation not requested.\n"
+    assert controller.calls == []
+
+
+def test_cancel_json_does_not_replace_confirmation(controller, monkeypatch):
+    for answer in ("no\n", ""):
+        code, out, err = run_cancel(
+            monkeypatch, EXECUTION_ID, "--json", terminal=True, answer=answer
+        )
+        assert (code, out) == (1, "")
+        assert err == f"{PROMPT}nest: cancellation not requested.\n"
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, "--json")
+    assert (code, out) == (2, "")
+    assert "cancel needs a terminal answer, or --yes without a terminal." in err
+    assert controller.calls == []
+
+
+def test_cancel_interrupted_at_the_prompt_sends_nothing(controller, monkeypatch):
+    class Interrupting(Terminal):
+        def readline(self, *args, **kwargs):
+            raise KeyboardInterrupt
+
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, terminal=True, stdin=Interrupting())
+    assert (code, out) == (130, "")
+    assert err == f"{PROMPT}\nnest: cancelled\n"
+    assert controller.calls == []
+
+
+@pytest.mark.parametrize("answer", ["y\n", " YES \n"])
+def test_cancel_terminal_affirmation_prompts_on_stderr_and_makes_one_request(
+    controller, monkeypatch, answer
+):
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, terminal=True, answer=answer)
+    assert code == 0
+    assert err == PROMPT
+    assert f"{EXECUTION_ID}  cancel outcome: CANCEL_REQUESTED" in out
+    assert "Nest accepted the cancellation request" in out
+    assert controller.calls == ["CancelExecution"]
+    assert controller.cancel_calls == [EXECUTION_ID]
+
+
+def test_cancel_yes_skips_the_prompt_on_a_terminal(controller, monkeypatch):
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, "--yes", terminal=True, answer="no\n")
+    assert code == 0 and err == ""
+    assert "[y/N]" not in out
+    assert controller.calls == ["CancelExecution"]
+
+
+def test_cancel_waits_for_the_terminal_answer_before_calling_the_sdk(controller, monkeypatch):
+    answered = False
+    real_cancel = Execution.cancel
+
+    def answering(self, *args, **kwargs):
+        nonlocal answered
+        answered = True
+        return "yes\n"
+
+    def checked(self):
+        assert answered, "cancellation started before the terminal answer"
+        return real_cancel(self)
+
+    monkeypatch.setattr(Terminal, "readline", answering)
+    monkeypatch.setattr(Execution, "cancel", checked)
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, terminal=True)
+    assert code == 0 and err == PROMPT
+    assert "cancel outcome: CANCEL_REQUESTED" in out
+    assert controller.calls == ["CancelExecution"]
+
+
+def test_cancel_json_with_terminal_prompt_keeps_stdout_machine_readable(controller, monkeypatch):
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, "--json", terminal=True, answer="yes\n")
+    assert code == 0 and err == PROMPT
+    payload = json.loads(out)
+    assert payload["outcome"] == "CANCEL_REQUESTED"
+    assert payload["signalled"] is True
+    assert payload["status"]["execution_id"] == EXECUTION_ID
+    assert payload["status"]["state"] == "RUNNING"
+    assert "[y/N]" not in out and "cancel outcome" not in out
+    assert controller.calls == ["CancelExecution"]
+
+
+@pytest.mark.parametrize("signalled", [True, False])
+def test_cancel_reports_an_accepted_request_without_claiming_slurm_stopped(
+    controller, capsys, signalled
+):
+    controller.cancel_response = cancel_reply(
+        "CANCEL_REQUESTED", signalled=signalled, state="RUNNING"
+    )
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, err) == (0, "")
+    assert f"{EXECUTION_ID}  cancel outcome: CANCEL_REQUESTED" in out
+    if signalled:
+        assert "Nest accepted the cancellation request and sent scancel for its Slurm job" in out
+        assert "retries it" not in out
+    else:
+        assert "Nest recorded the cancellation request; scancel was not sent now" in out
+        assert "recovery sweep retries it while the job is live" in out
+    assert "only once Slurm reports it" in out
+    assert f"`nest execution status {EXECUTION_ID}`" in out
+    assert "job stopped" not in out
+    assert controller.calls == ["CancelExecution"]
+    assert controller.cancel_calls == [EXECUTION_ID]
+
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["outcome"] == "CANCEL_REQUESTED"
+    assert payload["signalled"] is signalled
+    assert payload["status"]["state"] == "RUNNING"
+    assert payload["status"]["terminal"] is False
+    assert controller.calls == ["CancelExecution", "CancelExecution"]
+    assert controller.cancel_calls == [EXECUTION_ID, EXECUTION_ID]
+
+
+@pytest.mark.parametrize(
+    ("state", "evidence", "fragment"),
+    [
+        (
+            "UNKNOWN",
+            "recorded",
+            "no Slurm job can be signalled until an operator reconciles the UNKNOWN submission",
+        ),
+        (
+            "RUNNING",
+            "other_platform",
+            "this execution is on another Platform; this Controller does not send scancel for it",
+        ),
+        (
+            "RUNNING",
+            "user_session_required",
+            "this Controller may not operate this execution; it does not send scancel for it",
+        ),
+    ],
+)
+def test_cancel_without_a_signal_reports_the_actual_controller_reason(
+    controller, capsys, state, evidence, fragment
+):
+    controller.cancel_response = cancel_reply(
+        "CANCEL_REQUESTED", signalled=False, state=state, evidence=evidence
+    )
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, err) == (0, "")
+    assert f"{EXECUTION_ID}  cancel outcome: CANCEL_REQUESTED" in out
+    assert "Nest recorded the cancellation request" in out
+    assert fragment in out
+    assert "retries" not in out and "recovery sweep" not in out
+    assert "Nest accepted the cancellation request" not in out
+    assert "job stopped" not in out
+    assert f"`nest execution status {EXECUTION_ID}`" in out
+    assert controller.calls == ["CancelExecution"]
+
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["outcome"] == "CANCEL_REQUESTED"
+    assert payload["signalled"] is False
+    assert payload["status"]["state"] == state
+    assert payload["status"]["evidence"] == evidence
+    assert controller.calls == ["CancelExecution", "CancelExecution"]
+
+
+def test_cancel_before_sbatch_reports_no_slurm_job(controller, capsys):
+    controller.cancel_response = execution_pb2.CancelExecutionResponse(
+        outcome="CANCELLED",
+        signalled=False,
+        execution=execution_pb2.ExecutionStatus(
+            execution_id=EXECUTION_ID,
+            state="CANCELLED",
+            acknowledgement="ACCEPTED",
+            terminal=True,
+            error_kind="cancelled_before_sbatch",
+        ),
+    )
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, err) == (0, "")
+    assert f"{EXECUTION_ID}  cancel outcome: CANCELLED" in out
+    assert "before it was submitted to Slurm; no Slurm job exists" in out
+    assert "slurm job:" not in out
+    assert controller.calls == ["CancelExecution"]
+
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["outcome"] == "CANCELLED"
+    assert payload["signalled"] is False
+    assert payload["status"]["state"] == "CANCELLED"
+    assert payload["status"]["terminal"] is True
+    assert controller.calls == ["CancelExecution", "CancelExecution"]
+
+
+@pytest.mark.parametrize("state", ["SUCCEEDED", "FAILED", "CANCELLED"])
+def test_cancel_already_terminal_changes_nothing(controller, capsys, state):
+    controller.cancel_response = cancel_reply("ALREADY_FINAL", signalled=False, state=state)
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, err) == (0, "")
+    assert f"{EXECUTION_ID}  cancel outcome: ALREADY_FINAL" in out
+    assert "already final; there is nothing to cancel" in out
+    assert controller.calls == ["CancelExecution"]
+
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["outcome"] == "ALREADY_FINAL"
+    assert payload["signalled"] is False
+    assert payload["status"]["state"] == state
+    assert payload["status"]["terminal"] is True
+    assert controller.calls == ["CancelExecution", "CancelExecution"]
+
+
+@pytest.mark.parametrize(
+    "status_code", [grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND]
+)
+def test_cancel_refused_or_not_found_is_not_a_pass(controller, capsys, status_code):
+    controller.cancel_abort = (status_code, "No such execution, or not yours")
+    exit_status, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (exit_status, out) == (1, "")
+    assert err.startswith("nest: ") and "refused" in err
+    assert controller.calls == ["CancelExecution"]
+    assert controller.cancel_calls == [EXECUTION_ID]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "details", "fragment"),
+    [
+        (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "The Platform is no longer eligible for this execution [platform_unavailable]",
+            "platform_unavailable",
+        ),
+        (grpc.StatusCode.UNIMPLEMENTED, "Method not found", "UNIMPLEMENTED"),
+    ],
+)
+def test_cancel_rejected_by_the_controller_reports_the_refusal(
+    controller, capsys, status_code, details, fragment
+):
+    controller.cancel_abort = (status_code, details)
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, out) == (1, "")
+    assert err.startswith("nest: ") and fragment in err
+    assert controller.calls == ["CancelExecution"]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "details", "expected"),
+    [
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "reply lost after the request arrived", 1),
+        (grpc.StatusCode.INTERNAL, "failed after receiving the request", 1),
+        (grpc.StatusCode.UNAVAILABLE, "socket closed after the request arrived", 3),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cancel_unknown_post_send_outcome_is_not_retried_or_called_stopped(
+    controller, capsys, status_code, details, expected, as_json
+):
+    controller.cancel_abort = (status_code, details)
+    argv = ("--yes", "--json") if as_json else ("--yes",)
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, *argv)
+    assert (code, out) == (expected, "")
+    assert err.startswith("nest: ")
+    assert "could not confirm whether the cancellation request" in err
+    assert f"`nest execution status {EXECUTION_ID}`" in err
+    assert "not retried automatically" in err
+    assert "not confirmation that its Slurm job stopped" in err
+    assert "safe to try again" not in err
+    assert controller.cancel_calls == [EXECUTION_ID]
+    assert controller.calls == ["CancelExecution"]
+
+
+def test_cancel_unreachable_controller_that_never_connected_is_not_ambiguous(
+    controller, capsys, monkeypatch
+):
+    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", "127.0.0.1:1")
+    monkeypatch.setenv("NEST_RPC_TIMEOUT", "2")
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, out) == (3, "")
+    assert "did not reach the Controller" in err
+    assert "could not confirm" not in err
+    assert "safe to try again" not in err
+    assert controller.calls == []
+
+
+def test_cancel_interrupted_after_sending_reports_an_unknown_outcome(controller, monkeypatch):
+    calls = []
+
+    def interrupted(self):
+        calls.append(self.id)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Execution, "cancel", interrupted)
+    code, out, err = run_cancel(monkeypatch, EXECUTION_ID, "--yes")
+    assert (code, out) == (130, "")
+    assert "could not confirm whether the cancellation request" in err
+    assert f"`nest execution status {EXECUTION_ID}`" in err
+    assert "not retried automatically" in err
+    assert "not confirmation that its Slurm job stopped" in err
+    assert "nest: cancelled" not in err
+    assert calls == [EXECUTION_ID]
+    assert controller.calls == []
+
+
+def test_cancel_reports_an_unknown_server_outcome_without_claiming_success(controller, capsys):
+    controller.cancel_response = cancel_reply("MAYBE_LATER", signalled=False, state="RUNNING")
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, out) == (1, "")
+    assert "unknown cancellation outcome" in err and "MAYBE_LATER" in err
+    assert f"`nest execution status {EXECUTION_ID}`" in err
+    assert controller.calls == ["CancelExecution"]
