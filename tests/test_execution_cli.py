@@ -20,7 +20,7 @@ from nest import cli
 from nest.execution import Execution
 from nest.proto import execution_pb2, execution_pb2_grpc
 
-EXECUTION_ID = uuid.uuid4().hex
+EXECUTION_ID = "0123456789abcdef0123456789abcdef"
 
 
 def status(state, **fields):
@@ -160,6 +160,7 @@ def run_cancel(
 
 
 def cancel_reply(outcome, *, signalled=False, state="RUNNING", **fields):
+    fields.setdefault("evidence", "recorded")
     return execution_pb2.CancelExecutionResponse(
         outcome=outcome,
         signalled=signalled,
@@ -878,11 +879,12 @@ def test_cancel_reports_an_accepted_request_without_claiming_slurm_stopped(
     code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
     assert (code, err) == (0, "")
     assert f"{EXECUTION_ID}  cancel outcome: CANCEL_REQUESTED" in out
-    assert "Nest accepted the cancellation request" in out
     if signalled:
-        assert "sent scancel for its Slurm job" in out
+        assert "Nest accepted the cancellation request and sent scancel for its Slurm job" in out
+        assert "retries it" not in out
     else:
-        assert "scancel was not sent now" in out
+        assert "Nest recorded the cancellation request; scancel was not sent now" in out
+        assert "recovery sweep retries it while the job is live" in out
     assert "only once Slurm reports it" in out
     assert f"`nest execution status {EXECUTION_ID}`" in out
     assert "job stopped" not in out
@@ -898,6 +900,53 @@ def test_cancel_reports_an_accepted_request_without_claiming_slurm_stopped(
     assert payload["status"]["terminal"] is False
     assert controller.calls == ["CancelExecution", "CancelExecution"]
     assert controller.cancel_calls == [EXECUTION_ID, EXECUTION_ID]
+
+
+@pytest.mark.parametrize(
+    ("state", "evidence", "fragment"),
+    [
+        (
+            "UNKNOWN",
+            "recorded",
+            "no Slurm job can be signalled until an operator reconciles the UNKNOWN submission",
+        ),
+        (
+            "RUNNING",
+            "other_platform",
+            "this execution is on another Platform; this Controller does not send scancel for it",
+        ),
+        (
+            "RUNNING",
+            "user_session_required",
+            "this Controller may not operate this execution; it does not send scancel for it",
+        ),
+    ],
+)
+def test_cancel_without_a_signal_reports_the_actual_controller_reason(
+    controller, capsys, state, evidence, fragment
+):
+    controller.cancel_response = cancel_reply(
+        "CANCEL_REQUESTED", signalled=False, state=state, evidence=evidence
+    )
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes")
+    assert (code, err) == (0, "")
+    assert f"{EXECUTION_ID}  cancel outcome: CANCEL_REQUESTED" in out
+    assert "Nest recorded the cancellation request" in out
+    assert fragment in out
+    assert "retries" not in out and "recovery sweep" not in out
+    assert "Nest accepted the cancellation request" not in out
+    assert "job stopped" not in out
+    assert f"`nest execution status {EXECUTION_ID}`" in out
+    assert controller.calls == ["CancelExecution"]
+
+    code, out, err = run(capsys, "cancel", EXECUTION_ID, "--yes", "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert payload["outcome"] == "CANCEL_REQUESTED"
+    assert payload["signalled"] is False
+    assert payload["status"]["state"] == state
+    assert payload["status"]["evidence"] == evidence
+    assert controller.calls == ["CancelExecution", "CancelExecution"]
 
 
 def test_cancel_before_sbatch_reports_no_slurm_job(controller, capsys):

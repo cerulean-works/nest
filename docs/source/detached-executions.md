@@ -346,12 +346,15 @@ exit $status
 ```
 
 To cancel a run from an automated step, pass `--yes`; a terminal invocation asks
-first, and `--json` alone is not consent. A request accepted after `sbatch` is
-reported as `CANCEL_REQUESTED` (with whether `scancel` was sent now), not as proof
-that Slurm stopped the job: check `nest execution status "$EXECUTION_ID"`. If the
-reply is lost, times out or the command is interrupted after sending, it reports
-the outcome as unconfirmed, does not retry automatically and does not claim the
-job stopped:
+first, and `--json` alone is not consent. A declined answer, an empty line, EOF or
+any other invalid terminal answer sends no request and exits `1` (without a
+terminal and without `--yes` it exits `2`; Ctrl+C at the prompt sends no request
+and exits `130`). A request accepted after `sbatch` is reported as
+`CANCEL_REQUESTED` (with whether `scancel` was sent now, and if not, why the
+Controller did or could not send it), not as proof that Slurm stopped the job:
+check `nest execution status "$EXECUTION_ID"`. If the reply is lost, times out or
+the command is interrupted after sending, it reports the outcome as unconfirmed,
+does not retry automatically and does not claim the job stopped:
 
 ```bash
 nest execution cancel "$EXECUTION_ID" --yes --json
@@ -365,7 +368,7 @@ nest execution cancel "$EXECUTION_ID" --yes --json
 | `nest execution logs ID [--rank N] [--tail BYTES] [--offset N] [--json]` | What the function printed, as raw bytes, or one JSON object with `text`, `data_base64`, `stream` and the offsets | `0` once read |
 | `nest execution logs ID --worker [...]` | The whole worker job log (Platform administrators only) | `0` once read |
 | `nest execution logs ID --follow [--interval S] [--timeout S]` | New output as it arrives, until the execution is final (or `UNKNOWN`) | As `status --wait`; when the timeout passes first (checked after every read), as `status` at that read: `5` if not final yet |
-| `nest execution cancel ID [--yes] [--json]` | Asks the Controller to cancel one execution by its Nest execution ID (never a Slurm job ID, pattern or several IDs). Asks on a terminal unless `--yes` is given; a non-interactive call without `--yes`, a no, EOF, an invalid answer or Ctrl+C sends no request. Prints the Controller's answer — `CANCEL_REQUESTED` (accepted; whether `scancel` was sent now), `CANCELLED` (before `sbatch`; no Slurm job exists) or `ALREADY_FINAL` (nothing to cancel) — and the returned status; `--json` prints `outcome`, `signalled` and `status`, with prompts and diagnostics on stderr | `0` accepted or already final; `1` refused or outcome unknown; `2` needs a terminal answer or `--yes`; `3` Controller unreachable or connection lost; `130` interrupted |
+| `nest execution cancel ID [--yes] [--json]` | Asks the Controller to cancel one execution by its Nest execution ID (never a Slurm job ID, pattern or several IDs). Asks on a terminal unless `--yes` is given; a non-interactive call without `--yes`, a no, EOF, an invalid answer or Ctrl+C sends no request. Prints the Controller's answer — `CANCEL_REQUESTED` (accepted; whether `scancel` was sent now, and why not when it was not), `CANCELLED` (before `sbatch`; no Slurm job exists) or `ALREADY_FINAL` (nothing to cancel) — and the returned status; `--json` prints `outcome`, `signalled` and `status`, with prompts and diagnostics on stderr | `0` accepted or already final; `1` refused, outcome unknown, or a declined, empty, EOF or invalid terminal answer (no request sent); `2` needs a terminal answer or `--yes`; `3` Controller unreachable or connection lost; `130` interrupted |
 
 Every command also exits `1` when you are not signed in, or the execution is not
 found or not yours to read, `2` for an invalid argument, and `3` when the

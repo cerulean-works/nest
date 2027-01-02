@@ -114,8 +114,9 @@ execution `SUCCEEDED`, 4 when it ended otherwise (`FAILED`, `CANCELLED` or
 `UNKNOWN`), and 5 when it is not final yet (or `--timeout` passed first).
 `nest execution cancel` exits 0 when the Controller accepted the request or the
 execution was already final, 1 when the request was refused or its outcome is
-unknown after a timeout or other error, 2 when it needs a terminal answer or
-`--yes`, 3 when the Controller is unreachable or the connection was lost, and
+unknown after a timeout or other error, or when a terminal answer declined, was
+empty, EOF or invalid and no request was sent, 2 when it needs a terminal answer
+or `--yes`, 3 when the Controller is unreachable or the connection was lost, and
 130 when interrupted.
 """
 
@@ -1460,17 +1461,46 @@ def _print_cancel(outcome) -> None:
     if outcome.outcome == "CANCELLED":
         print("  Nest cancelled it before it was submitted to Slurm; no Slurm job exists.")
     elif outcome.outcome == "CANCEL_REQUESTED":
+        status = outcome.status
         if outcome.signalled:
             print("  Nest accepted the cancellation request and sent scancel for its Slurm job.")
+            print(
+                "  The execution is cancelled only once Slurm reports it; a job that finished "
+                "first keeps its final state."
+            )
+        elif status.evidence == "other_platform":
+            print(
+                "  Nest recorded the cancellation request, but this execution is on another "
+                "Platform; this Controller does not send scancel for it."
+            )
+        elif status.evidence == "user_session_required":
+            print(
+                "  Nest recorded the cancellation request, but this Controller may not operate "
+                "this execution; it does not send scancel for it."
+            )
+        elif status.state == "UNKNOWN":
+            print(
+                "  Nest recorded the cancellation request; nothing is released and no Slurm job "
+                "can be signalled until an operator reconciles the UNKNOWN submission."
+            )
+        elif status.slurm_job_id is None:
+            print(
+                "  Nest recorded the cancellation request; no Slurm job is recorded yet, and the "
+                "Controller sends scancel as soon as its job ID arrives."
+            )
+            print(
+                "  The execution is cancelled only once Slurm reports it; a job that finished "
+                "first keeps its final state."
+            )
         else:
             print(
-                "  Nest accepted the cancellation request; scancel was not sent now "
-                "(the Controller retries it, or no Slurm job exists yet)."
+                "  Nest recorded the cancellation request; scancel was not sent now. The "
+                "Controller's recovery sweep retries it while the job is live."
             )
-        print(
-            "  The execution is cancelled only once Slurm reports it; a job that finished "
-            "first keeps its final state."
-        )
+            print(
+                "  The execution is cancelled only once Slurm reports it; a job that finished "
+                "first keeps its final state."
+            )
         print(f"  Check `nest execution status {ident}` to confirm.")
     else:
         print("  The execution is already final; there is nothing to cancel.")
